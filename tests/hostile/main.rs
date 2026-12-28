@@ -52,6 +52,7 @@ mod objects;
 mod pdb;
 mod projects;
 mod records;
+mod relocs;
 mod resolvers;
 mod rsrc;
 mod search;

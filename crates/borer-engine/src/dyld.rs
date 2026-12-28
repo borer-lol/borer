@@ -14,7 +14,7 @@
 //! rebased words, which already hold their targets, and the bound slots.
 //!
 //! [`read`] decodes either into claims settled by
-//! [`crate::reloc::settle`]: a chained rebase's word is written with its
+//! [`Claims::settle`]: a chained rebase's word is written with its
 //! target (an arm64e pointer's authentication bits stripped), a chained
 //! bind's slot with zero, the one address the image cannot know, and every
 //! bind names its slot after its import. The pointer formats read are
@@ -35,8 +35,8 @@ use goblin::mach::load_command::CommandVariant;
 use crate::fxmap::FxHashSet;
 use crate::macho::uleb;
 use crate::num::{u16_le, u32_le, u64_le};
-use crate::program::{Program, Section, SectionRow};
-use crate::reloc::{Bind, Claim, ENTRIES_MAX, Import, Relocs, Signing, Table, file_range, settle};
+use crate::program::Section;
+use crate::reloc::{Bind, Claims, ENTRIES_MAX, Import, Relocs, Signing, Table};
 use crate::text::{Names, OUTSIDE_MAX, head};
 
 /// `DYLD_CHAINED_PTR_START_NONE`: a page no chain starts in.
@@ -339,10 +339,6 @@ fn name_at(data: &[u8], at: usize) -> Option<(String, usize)> {
 struct Walk<'a, 'n> {
     /// The whole file.
     file: &'a [u8],
-    /// The image's mapped sections.
-    sections: &'a [Section],
-    /// Their lookup rows, for [`file_range`].
-    index: Vec<SectionRow>,
     /// The image's segments, in load-command order.
     segments: &'a [Segment],
     /// The image base offsets count from.
@@ -352,7 +348,11 @@ struct Walk<'a, 'n> {
     /// The load's name budget, charged once per distinct import.
     names: &'n mut Names,
     /// The words claimed.
-    claims: Vec<Claim>,
+    claims: Claims<'a>,
+    /// The binds that name the slots claimed.
+    binds: Vec<Bind>,
+    /// How the loader signs the words claimed, by slot.
+    signed: Vec<(u64, Signing)>,
     /// Every word a chain walked or an opcode bind named: a chain running
     /// into one is cut there, and a rebase of a slot a lazy bind names
     /// (every lazy pointer is both, holding its stub helper until bound)
@@ -431,30 +431,18 @@ impl Walk<'_, '_> {
     /// # Arguments
     ///
     /// * `va` - The word's address.
-    /// * `width` - Its width in bytes.
     /// * `value` - What the loader writes, `None` where the word already
     ///   holds it.
     /// * `bind` - The bind naming the slot, `None` for a rebase.
     /// * `auth` - How the loader signs it, `None` when it does not.
-    fn claim(
-        &mut self,
-        va: u64,
-        width: u64,
-        value: Option<u64>,
-        bind: Option<Bind>,
-        auth: Option<Signing>,
-    ) {
-        match file_range(self.sections, &self.index, va, width) {
-            Some(at) => self.claims.push(Claim {
-                va,
-                at,
-                value,
-                site: bind.is_none(),
-                bind,
-                auth,
-            }),
-            None => self.refused += 1,
-        }
+    fn claim(&mut self, va: u64, value: Option<u64>, bind: Option<Bind>, auth: Option<Signing>) {
+        let Some(held) = self.claims.held(va) else {
+            self.refused += 1;
+            return;
+        };
+        self.claims.claim(va, value.unwrap_or(held), bind.is_none());
+        self.binds.extend(bind);
+        self.signed.extend(auth.map(|a| (va, a)));
     }
 
     /// Walks one chain.
@@ -492,7 +480,7 @@ impl Walk<'_, '_> {
             }
             let (fixup, next) = format.decode(w, self.base);
             match fixup {
-                Fixup::Rebase { target, auth } => self.claim(va, 8, Some(target), None, auth),
+                Fixup::Rebase { target, auth } => self.claim(va, Some(target), None, auth),
                 Fixup::Bind {
                     ordinal,
                     addend,
@@ -503,7 +491,6 @@ impl Walk<'_, '_> {
                 {
                     Some((import, own)) => self.claim(
                         va,
-                        8,
                         Some(0),
                         Some(Bind {
                             slot: va,
@@ -864,7 +851,7 @@ impl Walk<'_, '_> {
                 match (segment, va) {
                     (Some(s), Some(va)) if s.file_off(va, word).is_some() => {
                         if kind == TYPE_POINTER && !self.taken.contains(&va) {
-                            self.claim(va, word, None, None, None);
+                            self.claim(va, None, None, None);
                         }
                     }
                     _ => self.refused += 1,
@@ -879,18 +866,17 @@ impl Walk<'_, '_> {
     /// # Arguments
     ///
     /// * `va` - Bound slot virtual address.
-    /// * `word` - Pointer width in bytes.
     /// * `import` - Index in [`Walk::imports`].
     /// * `addend` - Signed addend added to the import's address.
     /// * `lazy` - Whether the slot comes from the lazy bind program.
-    fn bind_slot(&mut self, va: u64, word: u64, import: usize, addend: i64, lazy: bool) {
+    fn bind_slot(&mut self, va: u64, import: usize, addend: i64, lazy: bool) {
         let b = Bind {
             slot: va,
             import,
             addend,
             lazy,
         };
-        self.claim(va, word, None, Some(b), None);
+        self.claim(va, None, Some(b), None);
     }
 
     /// Runs an `LC_DYLD_INFO` bind program.
@@ -1006,7 +992,7 @@ impl Walk<'_, '_> {
                         let va = s.vmaddr.wrapping_add(off);
                         if kind == TYPE_POINTER && self.taken.insert(va) {
                             let idx = *import.get_or_insert_with(|| self.intern(n, ordinal, weak));
-                            self.bind_slot(va, word, idx, addend, lazy);
+                            self.bind_slot(va, idx, addend, lazy);
                         }
                     }
                     _ => self.refused += 1,
@@ -1103,15 +1089,16 @@ pub(crate) fn read(
             })
         })
         .collect();
+    let word: u64 = if m.is_64 { 8 } else { 4 };
     let mut walk = Walk {
         file,
-        sections,
-        index: Program::index_sections(sections),
         segments: &segments,
         base: image_base,
         libraries: m.libs.len().saturating_sub(1),
         names,
-        claims: Vec::new(),
+        claims: Claims::new(file, sections, word),
+        binds: Vec::new(),
+        signed: Vec::new(),
         taken: FxHashSet::default(),
         imports: Vec::new(),
         interned: BTreeMap::new(),
@@ -1126,7 +1113,6 @@ pub(crate) fn read(
         CommandVariant::DyldInfo(d) | CommandVariant::DyldInfoOnly(d) => Some(*d),
         _ => None,
     });
-    let word: u64 = if m.is_64 { 8 } else { 4 };
     /// What names a chained table whose pointer format did not read.
     const NO_FORMAT: &str = "no pointer format read";
     let table = if let Some((off, size)) = chained {
@@ -1166,7 +1152,9 @@ pub(crate) fn read(
     relocs.refused = walk.refused;
     relocs.imports = walk.imports;
     let pic = m.header.flags & MH_PIE != 0 || SLID.contains(&m.header.filetype);
-    settle(file, walk.claims, word, pic, &mut relocs);
+    relocs.binds = walk.binds;
+    relocs.signed = walk.signed;
+    walk.claims.settle(pic, &mut relocs);
     relocs
 }
 
@@ -1181,13 +1169,13 @@ fn repeated_import_words_keep_their_addends_and_weak_flags() {
     let mut names = Names::for_file(1024);
     let mut walk = Walk {
         file: &[],
-        sections: &[],
-        index: Vec::new(),
         segments: &[],
         base: 0,
         libraries: 1,
         names: &mut names,
-        claims: Vec::new(),
+        claims: Claims::new(&[], &[], 8),
+        binds: Vec::new(),
+        signed: Vec::new(),
         taken: FxHashSet::default(),
         imports: Vec::new(),
         interned: BTreeMap::new(),

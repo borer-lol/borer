@@ -28,7 +28,7 @@
 //! applied.
 //!
 //! A Mach-O's fixups ([`crate::dyld`]) claim words the same way and settle
-//! through [`settle`] into the same [`Relocs`], so every read of either
+//! through [`Claims::settle`] into the same [`Relocs`], so every read of either
 //! format's image goes through one relocated copy.
 
 use std::fmt::Write as _;
@@ -39,10 +39,6 @@ use crate::program::{Program, Section, SectionRow, section_in};
 /// Most entries read from one relocation table, whatever its size claims,
 /// and most words one Mach-O's fixups claim.
 pub(crate) const ENTRIES_MAX: usize = 1 << 20;
-
-/// Most relocated words claimed across every table: a `DT_RELR` word past
-/// it is refused, since one bitmap word can claim 63.
-const SITES_MAX: usize = 1 << 20;
 
 /// `DT_RELRSZ`: the size in bytes of the `DT_RELR` table.
 pub(crate) const DT_RELRSZ: u64 = 35;
@@ -151,7 +147,8 @@ pub struct Relocs {
     /// slot named.
     pub(crate) applied: usize,
     /// Entries refused: a slot no file-backed section holds, a word another
-    /// entry already wrote, a malformed `DT_RELR` table, or past the cap.
+    /// entry already wrote, a malformed `DT_RELR` table, a word past the
+    /// room of the file ([`Claims::room`]), or past the cap.
     pub(crate) refused: usize,
     /// The table the entries came from.
     pub(crate) table: Table,
@@ -333,11 +330,11 @@ impl Relocs {
         if self.refused > 0 {
             let why = if how.is_none() {
                 format!(
-                    "a slot outside the file-backed image, a word another entry wrote, a malformed DT_RELR table, or past the cap of {ENTRIES_MAX} per table"
+                    "a slot outside the file-backed image, a word another entry wrote, a malformed DT_RELR table, more words than the file has room for, or past the cap of {ENTRIES_MAX} per table"
                 )
             } else {
                 format!(
-                    "a slot outside its segment or the file-backed image, a word another fixup wrote, a chain running into one already walked, a pointer format or opcode this does not read, an import the table does not hold, or past the cap of {ENTRIES_MAX}"
+                    "a slot outside its segment or the file-backed image, a word another fixup wrote, a chain running into one already walked, a pointer format or opcode this does not read, an import the table does not hold, more words than the file has room for, or past the cap of {ENTRIES_MAX}"
                 )
             };
             out.push_str(&format!("; {} refused ({why})", self.refused));
@@ -361,7 +358,7 @@ impl Relocs {
 ///
 /// The first byte's file offset and the file extent of the section holding
 /// them all, or `None` when no file-backed section does.
-pub(crate) fn file_range(
+fn file_range(
     sections: &[Section],
     index: &[SectionRow],
     va: u64,
@@ -410,123 +407,284 @@ pub(crate) struct Applied {
 /// with no dynamic relocations.
 pub(crate) fn read_elf(elf: &goblin::elf::Elf<'_>, bytes: &[u8], sections: &[Section]) -> Applied {
     let machine = elf.header.e_machine;
-    let word: u64 = if elf.is_64 { 8 } else { 4 };
+    let word = if elf.is_64 { 8 } else { 4 };
     let mut out = Applied::default();
-    let mut claims: Vec<Claim> = Vec::new();
-    let index = Program::index_sections(sections);
-    for table in [&elf.dynrelas, &elf.dynrels, &elf.pltrelocs] {
+    let mut claims = Claims::new(bytes, sections, word);
+    let tables = [&elf.dynrelas, &elf.dynrels, &elf.pltrelocs];
+    let entries = tables.iter().map(|t| t.len().min(ENTRIES_MAX)).sum();
+    claims.reserve(entries);
+    out.bound.reserve_exact(entries);
+    for table in tables {
         out.relocs.refused += table.len().saturating_sub(ENTRIES_MAX);
         for r in table.iter().take(ENTRIES_MAX) {
             let Some(kind) = kind(machine, r.r_type) else {
                 continue;
             };
-            let Some(at) = file_range(sections, &index, r.r_offset, word) else {
+            let Some(held) = claims.held(r.r_offset) else {
                 out.relocs.refused += 1;
                 continue;
             };
             let sym = (r.r_sym != 0).then(|| elf.dynsyms.get(r.r_sym)).flatten();
             let defined = sym.as_ref().filter(|s| s.st_shndx != 0).map(|s| s.st_value);
-            let addend = r.r_addend.map(i64::cast_unsigned);
-            let implicit = || file_word(bytes, at.0, word);
+            let stated = r.r_addend.map(i64::cast_unsigned);
+            let addend = stated.unwrap_or(held);
             let value = match (kind, defined) {
                 (Kind::Relative, _) => addend,
-                (Kind::Absolute, Some(s)) => addend.or_else(implicit).map(|a| s.wrapping_add(a)),
+                (Kind::Absolute, Some(s)) => s.wrapping_add(addend),
                 (Kind::Absolute, None) if r.r_sym == 0 => addend,
-                (Kind::Bind, Some(s)) => Some(match machine {
-                    goblin::elf::header::EM_AARCH64 => s.wrapping_add(addend.unwrap_or(0)),
+                (Kind::Bind, Some(s)) => match machine {
+                    goblin::elf::header::EM_AARCH64 => s.wrapping_add(stated.unwrap_or(0)),
                     _ => s,
-                }),
+                },
                 (Kind::Absolute | Kind::Bind, None) => {
                     out.bound.push((r.r_sym, r.r_offset));
                     out.relocs.applied += 1;
                     continue;
                 }
             };
-            claims.push(Claim {
-                va: r.r_offset,
-                at,
-                value,
-                site: matches!(kind, Kind::Relative | Kind::Absolute),
-                bind: None,
-                auth: None,
-            });
+            let site = matches!(kind, Kind::Relative | Kind::Absolute);
+            claims.claim(r.r_offset, value, site);
         }
     }
-    relr(
-        elf,
-        bytes,
-        sections,
-        &index,
-        word,
-        &mut claims,
+    out.bound.shrink_to_fit();
+    relr(elf, bytes, &mut claims);
+    claims.settle(
+        elf.header.e_type == goblin::elf::header::ET_DYN,
         &mut out.relocs,
     );
-    let pic = elf.header.e_type == goblin::elf::header::ET_DYN;
-    settle(bytes, claims, word, pic, &mut out.relocs);
     out
 }
 
 /// One word a relocation or fixup claims, before overlaps are settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Claim {
+struct Claim {
     /// The slot's address.
-    pub(crate) va: u64,
-    /// The slot's file offset and its section's file extent.
-    pub(crate) at: (u64, (u64, u64)),
-    /// The value the loader writes, `None` where the slot already holds it
-    /// (an implicit addend, loaded at the link address).
-    pub(crate) value: Option<u64>,
+    va: u64,
+    /// The value the loader leaves in the slot, which may be the one it holds.
+    value: u64,
+    /// How many were claimed before it: of two for one slot, the first is kept.
+    order: u32,
     /// Whether the word is a pointer into the image, which every relative
     /// and absolute word is and a GOT bind to a defined symbol is not.
-    pub(crate) site: bool,
-    /// The Mach-O bind naming the slot, `None` for any other word.
-    pub(crate) bind: Option<Bind>,
-    /// How the loader signs the pointer (arm64e), `None` for one it does not.
-    pub(crate) auth: Option<Signing>,
+    site: bool,
 }
 
-/// Settles the words the relocations or fixups claim into the relocated
-/// image.
-///
-/// # Arguments
-///
-/// * `bytes` - The file.
-/// * `claims` - The claims, in table order.
-/// * `word` - The width of each word in bytes.
-/// * `pic` - Whether the image relocates every pointer it holds, so the
-///   pointer words are recorded as [`Relocs::sites`].
-/// * `relocs` - Receives the copies, the sites, the binds and the counts.
-pub(crate) fn settle(
-    bytes: &[u8],
-    mut claims: Vec<Claim>,
+/// The words an image's relocations or fixups claim.
+pub(crate) struct Claims<'a> {
+    /// The file.
+    bytes: &'a [u8],
+    /// The image's mapped sections, already fit to the file.
+    sections: &'a [Section],
+    /// Their lookup rows, for [`file_range`].
+    index: Vec<SectionRow>,
+    /// The width of each word in bytes.
     word: u64,
-    pic: bool,
-    relocs: &mut Relocs,
-) {
-    claims.sort_by_key(|c| c.va);
-    let mut last_end = 0u64;
-    let mut writes: Vec<(u64, (u64, u64), u64)> = Vec::new();
-    for c in claims {
-        if c.va < last_end {
-            relocs.refused += 1;
-            continue;
-        }
-        last_end = c.va.saturating_add(word);
-        relocs.applied += 1;
-        if let Some(s) = c.auth {
-            relocs.signed.push((c.va, s));
-        }
-        if c.site && pic {
-            relocs.sites.push(c.va);
-        }
-        if let Some(b) = c.bind {
-            relocs.binds.push(b);
-        }
-        if let Some(v) = c.value {
-            writes.push((c.at.0, c.at.1, v));
+    /// The words claimed one by one, in table order.
+    list: Vec<Claim>,
+    /// The slots a packed table claims: pointers that hold their value.
+    packed: Vec<u64>,
+    /// The words refused.
+    refused: usize,
+}
+
+impl<'a> Claims<'a> {
+    /// Starts with no word claimed.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The file.
+    /// * `sections` - The mapped sections, already fit to the file.
+    /// * `word` - The width of each word in bytes, 4 or 8.
+    pub(crate) fn new(bytes: &'a [u8], sections: &'a [Section], word: u64) -> Self {
+        Claims {
+            bytes,
+            sections,
+            index: Program::index_sections(sections),
+            word,
+            list: Vec::new(),
+            packed: Vec::new(),
+            refused: 0,
         }
     }
-    relocs.patched = patch(bytes, &writes, word);
+
+    /// Returns how many more words may be claimed: one for each the file holds,
+    /// since no two slots share one.
+    fn room(&self) -> usize {
+        let words = self.bytes.len() / saturating_usize(self.word);
+        words.saturating_sub(self.list.len() + self.packed.len())
+    }
+
+    /// Makes room for the words of the tables ahead, as far as the file goes, so the
+    /// list is never copied as it grows.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The entries of the tables.
+    fn reserve(&mut self, count: usize) {
+        self.list.reserve_exact(count.min(self.room()));
+    }
+
+    /// Finds a slot in the file.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - The slot's address.
+    ///
+    /// # Returns
+    ///
+    /// The slot's file offset and its section's file extent, or `None` when no
+    /// file-backed section holds it.
+    fn at(&self, va: u64) -> Option<(u64, (u64, u64))> {
+        file_range(self.sections, &self.index, va, self.word)
+    }
+
+    /// Reads the word the file holds in a slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - The slot's address.
+    ///
+    /// # Returns
+    ///
+    /// The word, or `None` when no file-backed section holds it.
+    pub(crate) fn held(&self, va: u64) -> Option<u64> {
+        file_word(self.bytes, self.at(va)?.0, self.word)
+    }
+
+    /// Claims one word, or refuses it when the file has no room for more.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - The slot's address, one [`Claims::held`] reads.
+    /// * `value` - What the loader leaves in it.
+    /// * `site` - Whether that is a pointer into the image.
+    pub(crate) fn claim(&mut self, va: u64, value: u64, site: bool) {
+        match u32::try_from(self.list.len()) {
+            Ok(order) if self.room() > 0 => self.list.push(Claim {
+                va,
+                value,
+                order,
+                site,
+            }),
+            _ => self.refused += 1,
+        }
+    }
+
+    /// Claims a slot of a packed table, or refuses it when no file-backed section
+    /// holds it or the file has no room for more.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - The slot's address.
+    fn claim_packed(&mut self, va: u64) {
+        if self.room() > 0 && self.at(va).is_some() {
+            self.packed.push(va);
+        } else {
+            self.refused += 1;
+        }
+    }
+
+    /// Settles the words claimed into the relocated image: of two that overlap the
+    /// lower is kept, and of two for one slot the first claimed.
+    ///
+    /// # Arguments
+    ///
+    /// * `pic` - Whether the image relocates every pointer it holds, so the
+    ///   pointer words are recorded as [`Relocs::sites`].
+    /// * `relocs` - Receives the copies, the sites and the counts, and loses the
+    ///   binds and signings of the words refused.
+    pub(crate) fn settle(mut self, pic: bool, relocs: &mut Relocs) {
+        relocs.refused += self.refused;
+        self.list.sort_unstable_by_key(|c| (c.va, c.order));
+        self.packed.sort_unstable();
+        if pic {
+            let most = self.list.len() + self.packed.len();
+            relocs.sites.reserve_exact(most);
+        }
+        let mut packed = std::mem::take(&mut self.packed).into_iter().peekable();
+        let mut last_end = 0u64;
+        let mut keep = |va: u64, site: bool| {
+            if va < last_end {
+                relocs.refused += 1;
+                return false;
+            }
+            last_end = va.saturating_add(self.word);
+            relocs.applied += 1;
+            if site && pic {
+                relocs.sites.push(va);
+            }
+            true
+        };
+        self.list.retain(|c| {
+            while let Some(va) = packed.next_if(|va| *va < c.va) {
+                keep(va, true);
+            }
+            keep(c.va, c.site)
+        });
+        for va in packed {
+            keep(va, true);
+        }
+        relocs.sites.shrink_to_fit();
+        let kept = |va: u64| self.list.binary_search_by_key(&va, |c| c.va).is_ok();
+        relocs.binds.retain(|b| kept(b.slot));
+        relocs.binds.sort_unstable_by_key(|b| b.slot);
+        relocs.signed.retain(|(va, _)| kept(*va));
+        relocs.signed.sort_unstable_by_key(|(va, _)| *va);
+        relocs.patched = self.patched();
+    }
+
+    /// Copies the section extents a kept word changes and puts each such word in
+    /// place.
+    ///
+    /// Overlapping extents merge into one copy, so the copies together are at
+    /// most the file's size.
+    ///
+    /// # Returns
+    ///
+    /// The copies, sorted by file offset and disjoint.
+    fn patched(&self) -> Vec<(u64, Vec<u8>)> {
+        let width = saturating_usize(self.word);
+        let changed = || {
+            self.list.iter().filter_map(|c| {
+                let (off, extent) = self.at(c.va)?;
+                let le = c.value.to_le_bytes();
+                let held = file_word(self.bytes, off, self.word);
+                (held != word_le(&le, 0, width)).then_some((off, extent, le))
+            })
+        };
+        let mut extents: Vec<(u64, u64)> = Vec::new();
+        for (_, extent, _) in changed() {
+            if extents.last() != Some(&extent) {
+                extents.push(extent);
+            }
+        }
+        extents.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in extents {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        let mut out: Vec<(u64, Vec<u8>)> = merged
+            .into_iter()
+            .filter_map(|(start, end)| {
+                let file = saturating_usize(start)..saturating_usize(end);
+                Some((start, self.bytes.get(file)?.to_vec()))
+            })
+            .collect();
+        for (off, _, le) in changed() {
+            let next = out.partition_point(|(start, _)| *start <= off);
+            let Some((start, copy)) = next.checked_sub(1).and_then(|k| out.get_mut(k)) else {
+                continue;
+            };
+            let at = saturating_usize(off - *start);
+            if let Some(dst) = copy.get_mut(at..at.saturating_add(width)) {
+                dst.copy_from_slice(le.get(..width).unwrap_or(&le));
+            }
+        }
+        out
+    }
 }
 
 /// Returns the value of the first dynamic entry with a tag: the address
@@ -560,119 +718,50 @@ pub(crate) fn dynamic_value(dynamic: &goblin::elf::Dynamic, tag: u64) -> Option<
 ///
 /// * `elf` - The parsed ELF.
 /// * `bytes` - The file.
-/// * `sections` - The mapped sections.
-/// * `index` - Their lookup rows ([`Program::index_sections`]).
-/// * `word` - The pointer width in bytes.
-/// * `claims` - Receives the slots, as pointers with nothing to write.
-/// * `relocs` - Counts what is refused.
-fn relr(
-    elf: &goblin::elf::Elf<'_>,
-    bytes: &[u8],
-    sections: &[Section],
-    index: &[SectionRow],
-    word: u64,
-    claims: &mut Vec<Claim>,
-    relocs: &mut Relocs,
-) {
+/// * `claims` - Receives the slots, and counts what is refused.
+fn relr(elf: &goblin::elf::Elf<'_>, bytes: &[u8], claims: &mut Claims<'_>) {
     let Some(dynamic) = &elf.dynamic else {
         return;
     };
+    let word = claims.word;
     let tag = |t: u64| dynamic_value(dynamic, t);
     let (Some(at), Some(size)) = (tag(DT_RELR), tag(DT_RELRSZ).filter(|s| *s > 0)) else {
         return;
     };
-    let table = file_range(sections, index, at, size)
+    let table = file_range(claims.sections, &claims.index, at, size)
         .filter(|_| tag(DT_RELRENT).is_none_or(|e| e == word))
         .and_then(|(off, _)| {
             let start = usize::try_from(off).ok()?;
             bytes.get(start..start.checked_add(usize::try_from(size).ok()?)?)
         });
     let Some(table) = table else {
-        relocs.refused += 1;
+        claims.refused += 1;
         return;
     };
+    let width = saturating_usize(word);
+    let stated = table.len() / width;
+    claims.refused += stated.saturating_sub(ENTRIES_MAX);
+    let entries = || (0..stated.min(ENTRIES_MAX)).filter_map(|k| word_le(table, k * width, width));
+    let slots = |e: u64| if e & 1 == 0 { 1 } else { (e >> 1).count_ones() };
+    let count: u64 = entries().map(|e| u64::from(slots(e))).sum();
+    let room = claims.room();
+    claims
+        .packed
+        .reserve_exact(saturating_usize(count).min(room));
     let bits = word * 8 - 1;
     let mut next = 0u64;
-    let mut record = |va: u64, relocs: &mut Relocs| match file_range(sections, index, va, word)
-        .filter(|_| claims.len() < SITES_MAX)
-    {
-        Some(at) => claims.push(Claim {
-            va,
-            at,
-            value: None,
-            site: true,
-            bind: None,
-            auth: None,
-        }),
-        None => relocs.refused += 1,
-    };
-    let entries = table.chunks_exact(saturating_usize(word));
-    relocs.refused += entries.len().saturating_sub(ENTRIES_MAX);
-    for entry in entries.take(ENTRIES_MAX) {
-        let mut le = [0u8; 8];
-        let Some(dst) = le.get_mut(..entry.len()) else {
-            continue;
-        };
-        dst.copy_from_slice(entry);
-        let e = u64::from_le_bytes(le);
+    for e in entries() {
         if e & 1 == 0 {
-            record(e, relocs);
+            claims.claim_packed(e);
             next = e.wrapping_add(word);
             continue;
         }
         let mut bitmap = e >> 1;
         while bitmap != 0 {
             let i = u64::from(bitmap.trailing_zeros());
-            record(next.wrapping_add(i.wrapping_mul(word)), relocs);
+            claims.claim_packed(next.wrapping_add(i.wrapping_mul(word)));
             bitmap &= bitmap - 1;
         }
         next = next.wrapping_add(bits.wrapping_mul(word));
     }
-}
-
-/// Copies the section extents the writes land in and puts each word in
-/// place.
-///
-/// Overlapping extents merge into one copy, so the copies together are at
-/// most the file's size; a copy where no write changed a byte is dropped.
-///
-/// # Arguments
-///
-/// * `bytes` - The file.
-/// * `writes` - The words to write, as `(file offset, section extent,
-///   value)`, at disjoint offsets.
-/// * `word` - The width of each word in bytes.
-///
-/// # Returns
-///
-/// The copies, sorted by file offset and disjoint.
-fn patch(bytes: &[u8], writes: &[(u64, (u64, u64), u64)], word: u64) -> Vec<(u64, Vec<u8>)> {
-    let mut extents: Vec<(u64, u64)> = writes.iter().map(|w| w.1).collect();
-    extents.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in extents {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    let width = saturating_usize(word);
-    let mut out = Vec::new();
-    for (start, end) in merged {
-        let Some(file) = bytes.get(saturating_usize(start)..saturating_usize(end)) else {
-            continue;
-        };
-        let mut copy = file.to_vec();
-        for (off, _, v) in writes.iter().filter(|w| w.0 >= start && w.0 < end) {
-            let at = saturating_usize(off - start);
-            if let Some(dst) = copy.get_mut(at..at.saturating_add(width)) {
-                let le = v.to_le_bytes();
-                dst.copy_from_slice(le.get(..width).unwrap_or(&le));
-            }
-        }
-        if copy != file {
-            out.push((start, copy));
-        }
-    }
-    out
 }

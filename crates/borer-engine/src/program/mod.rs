@@ -1442,7 +1442,7 @@ impl Program {
                     .chain(elf.dynrelas.iter())
                     .chain(elf.dynrels.iter())
                 {
-                    if r.r_sym != 0 {
+                    if r.r_sym != 0 && r.r_sym < elf.dynsyms.len() {
                         slots_of.entry(r.r_sym).or_insert_with(|| vec![r.r_offset]);
                     }
                 }
