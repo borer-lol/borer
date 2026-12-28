@@ -1,4 +1,4 @@
-//! A minimal ELF64 writer for tests.
+//! A minimal ELF writer for tests.
 //!
 //! Each section sits at the file offset equal to its address, one RWX
 //! `PT_LOAD` maps the file from address 0, and a `PT_DYNAMIC` covers the
@@ -24,6 +24,8 @@ pub(crate) const RELA: u32 = 4;
 pub(crate) const DYNAMIC: u32 = 6;
 /// `SHT_DYNSYM`.
 pub(crate) const DYNSYM: u32 = 11;
+/// `SHT_REL`.
+pub(crate) const REL: u32 = 9;
 /// `SHT_RELR`.
 pub(crate) const RELR: u32 = 19;
 /// `SHF_WRITE | SHF_ALLOC`.
@@ -182,6 +184,39 @@ pub(crate) fn dynamic(entries: &[(u64, u64)]) -> Vec<u8> {
 ///
 /// When an address or a size does not fit the platform's `usize`.
 pub(crate) fn build(e_type: u16, machine: u16, entry: u64, secs: &[Sec]) -> Vec<u8> {
+    build_sized(8, e_type, machine, entry, secs)
+}
+
+/// Builds an ELF64 or an ELF32 little-endian image.
+///
+/// # Arguments
+///
+/// * `word` - Bytes of an address, 8 or 4, which chooses the class.
+/// * `e_type` - `ET_EXEC`, `ET_DYN` or `ET_REL`.
+/// * `machine` - `e_machine`.
+/// * `entry` - The entry point.
+/// * `secs` - The sections in table order, each at its address.
+///
+/// # Panics
+///
+/// When an address or a size does not fit the platform's `usize`.
+pub(crate) fn build_sized(
+    word: usize,
+    e_type: u16,
+    machine: u16,
+    entry: u64,
+    secs: &[Sec],
+) -> Vec<u8> {
+    let size = |n: usize| u64::try_from(n).expect("fits");
+    let row = |out: &mut Vec<u8>, at: usize, fields: &[(u64, usize)]| {
+        let mut off = at;
+        for &(v, n) in fields {
+            put(out, off, v, n);
+            off += n;
+        }
+    };
+    let wide = word == 8;
+    let [header_size, segment_size, section_size] = if wide { [64, 56, 64] } else { [52, 32, 40] };
     let mut out = vec![0u8; 0x1000];
     for s in secs {
         let at = usize::try_from(s.addr).expect("fits");
@@ -190,109 +225,67 @@ pub(crate) fn build(e_type: u16, machine: u16, entry: u64, secs: &[Sec]) -> Vec<
         }
         out[at..at + s.data.len()].copy_from_slice(&s.data);
     }
-    let loaded = out.len();
+    let loaded = size(out.len());
     let mut shstr = vec![0u8];
     let mut names = Vec::new();
     for name in secs.iter().map(|s| s.name).chain([".shstrtab"]) {
-        names.push(u32::try_from(shstr.len()).expect("fits"));
+        names.push(size(shstr.len()));
         shstr.extend_from_slice(name.as_bytes());
         shstr.push(0);
     }
-    let shstr_off = out.len();
+    let shstr_off = size(out.len());
     out.extend_from_slice(&shstr);
     let shoff = out.len().next_multiple_of(8);
     let count = secs.len() + 2;
-    out.resize(shoff + count * 64, 0);
-    let header = |out: &mut Vec<u8>, i: usize, fields: [u64; 10]| {
-        let off = shoff + i * 64;
-        let [
-            name,
-            ty,
-            flags,
-            addr,
-            offset,
-            size,
-            link,
-            info,
-            align,
-            entsize,
-        ] = fields;
-        put(out, off, name, 4);
-        put(out, off + 4, ty, 4);
-        put(out, off + 8, flags, 8);
-        put(out, off + 16, addr, 8);
-        put(out, off + 24, offset, 8);
-        put(out, off + 32, size, 8);
-        put(out, off + 40, link, 4);
-        put(out, off + 44, info, 4);
-        put(out, off + 48, align, 8);
-        put(out, off + 56, entsize, 8);
-    };
-    for (i, s) in secs.iter().enumerate() {
-        let size = u64::try_from(s.data.len()).expect("fits");
-        header(
-            &mut out,
-            i + 1,
-            [
-                u64::from(names[i]),
-                u64::from(s.sh_type),
-                s.flags,
-                s.addr,
-                s.addr,
-                size,
-                u64::from(s.link),
-                u64::from(s.info),
-                8,
-                s.entsize,
-            ],
-        );
+    out.resize(shoff + count * section_size, 0);
+    let strings = Sec::new(".shstrtab", STRTAB, 0, 0, shstr);
+    for (i, s) in secs.iter().chain([&strings]).enumerate() {
+        let last = i == secs.len();
+        let fields = [
+            (names[i], 4),
+            (u64::from(s.sh_type), 4),
+            (s.flags, word),
+            (s.addr, word),
+            (if last { shstr_off } else { s.addr }, word),
+            (size(s.data.len()), word),
+            (u64::from(s.link), 4),
+            (u64::from(s.info), 4),
+            (if last { 1 } else { 8 }, word),
+            (s.entsize, word),
+        ];
+        row(&mut out, shoff + (i + 1) * section_size, &fields);
     }
-    let shstr_len = u64::try_from(shstr.len()).expect("fits");
-    let shstr_at = u64::try_from(shstr_off).expect("fits");
-    header(
-        &mut out,
-        secs.len() + 1,
-        [
-            u64::from(names[secs.len()]),
-            u64::from(STRTAB),
-            0,
-            0,
-            shstr_at,
-            shstr_len,
-            0,
-            0,
-            1,
-            0,
-        ],
-    );
     let dynamic = secs.iter().find(|s| s.sh_type == DYNAMIC);
-    out[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
-    put(&mut out, 0x10, u64::from(e_type), 2);
-    put(&mut out, 0x12, u64::from(machine), 2);
-    put(&mut out, 0x14, 1, 4);
-    put(&mut out, 0x18, entry, 8);
-    put(&mut out, 0x20, 0x40, 8);
-    put(&mut out, 0x28, u64::try_from(shoff).expect("fits"), 8);
-    put(&mut out, 0x34, 64, 2);
-    put(&mut out, 0x36, 56, 2);
-    put(&mut out, 0x38, if dynamic.is_some() { 2 } else { 1 }, 2);
-    put(&mut out, 0x3a, 64, 2);
-    put(&mut out, 0x3c, u64::try_from(count).expect("fits"), 2);
-    put(&mut out, 0x3e, u64::try_from(count - 1).expect("fits"), 2);
-    let phdr = |out: &mut Vec<u8>, off: usize, ty: u64, at: u64, size: u64| {
-        put(out, off, ty, 4);
-        put(out, off + 4, 7, 4);
-        put(out, off + 8, at, 8);
-        put(out, off + 16, at, 8);
-        put(out, off + 24, at, 8);
-        put(out, off + 32, size, 8);
-        put(out, off + 40, size, 8);
-        put(out, off + 48, 0x1000, 8);
+    let class = if wide { 2 } else { 1 };
+    out[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, 1, 1, 0]);
+    let fields = [
+        (u64::from(e_type), 2),
+        (u64::from(machine), 2),
+        (1, 4),
+        (entry, word),
+        (size(header_size), word),
+        (size(shoff), word),
+        (0, 4),
+        (size(header_size), 2),
+        (size(segment_size), 2),
+        (if dynamic.is_some() { 2 } else { 1 }, 2),
+        (size(section_size), 2),
+        (size(count), 2),
+        (size(count - 1), 2),
+    ];
+    row(&mut out, 0x10, &fields);
+    let segment = |out: &mut Vec<u8>, i: usize, ty: u64, at: u64, size: u64| {
+        let flags = (7, 4);
+        let mut fields = vec![(ty, 4)];
+        fields.extend(wide.then_some(flags));
+        fields.extend([at, at, at, size, size].map(|v| (v, word)));
+        fields.extend((!wide).then_some(flags));
+        fields.push((0x1000, word));
+        row(out, header_size + i * segment_size, &fields);
     };
-    phdr(&mut out, 0x40, 1, 0, u64::try_from(loaded).expect("fits"));
+    segment(&mut out, 0, 1, 0, loaded);
     if let Some(d) = dynamic {
-        let size = u64::try_from(d.data.len()).expect("fits");
-        phdr(&mut out, 0x78, 2, d.addr, size);
+        segment(&mut out, 1, 2, d.addr, size(d.data.len()));
     }
     out
 }

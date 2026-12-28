@@ -156,5 +156,4 @@ tests/support/common/code.rs::code_bytes#1	2229
 tests/support/common/mod.rs::data_bytes#1	420
 tests/support/common/mod.rs::fixture#1	248
 tests/support/elf_image.rs::elf_bytes#1	254
-tests/support/elfgen.rs::build#1	115
 tests/sweep/dogfood.rs::the_final_text_agrees_with_the_emulator_on_small_functions#1	143
