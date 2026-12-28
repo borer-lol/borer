@@ -2,30 +2,31 @@
 ///
 /// A compiler writes `clz` as `(width - 1) - bsr(x)` and spells the
 /// subtraction as an exclusive or, so both forms have to read as the
-/// count, and the width has to match the operands.
+/// count, and the width has to match the scan's.
 #[test]
 fn a_bit_scan_against_the_width_is_a_count() {
     let x = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
-    let scan = Expr::Un(super::UnOp::Bsr, Box::new(x.clone()));
-    let want = Expr::Un(super::UnOp::Lzcnt, Box::new(x));
-    assert_eq!(
-        super::fold(Op::Xor, scan.clone(), Expr::Const(63), 64),
-        want
-    );
-    assert_eq!(
-        super::fold(Op::Xor, Expr::Const(63), scan.clone(), 64),
-        want
-    );
-    assert_eq!(
-        super::fold(Op::Sub, Expr::Const(63), scan.clone(), 64),
-        want
-    );
-    assert_eq!(
-        super::fold(Op::Xor, scan.clone(), Expr::Const(31), 32),
-        want
-    );
-    assert_ne!(super::fold(Op::Xor, scan.clone(), Expr::Const(7), 64), want);
-    assert_ne!(super::fold(Op::Xor, scan, Expr::Const(31), 64), want);
+    let scan = |bits| Expr::Un(super::UnOp::Bsr(bits), Box::new(x.clone()));
+    let want = Expr::Un(super::UnOp::Lzcnt, Box::new(x.clone()));
+    for (width, top, bits) in [(64, 63, 64), (64, 63, 32), (32, 31, 32), (32, 31, 64)] {
+        let top = Expr::Const(top);
+        for count in [
+            super::fold(Op::Xor, scan(width), top.clone(), bits),
+            super::fold(Op::Xor, top.clone(), scan(width), bits),
+            super::fold(Op::Sub, top, scan(width), bits),
+        ] {
+            assert_eq!(count, want);
+        }
+    }
+    for (width, against, bits) in [(64, 7, 64), (64, 31, 64), (64, 31, 32), (32, 63, 64)] {
+        for op in [Op::Xor, Op::Sub] {
+            let kept = super::fold(op, Expr::Const(against), scan(width), bits);
+            assert!(
+                !matches!(kept, Expr::Un(super::UnOp::Lzcnt, _)),
+                "bsr{width} against {against} at {bits}: {kept:?}"
+            );
+        }
+    }
 }
 
 /// Every rewritten identity is true for all inputs, checked numerically.

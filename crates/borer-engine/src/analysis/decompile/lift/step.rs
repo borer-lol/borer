@@ -936,7 +936,7 @@ impl Exec<'_, '_> {
                     Mnemonic::Lzcnt => UnOp::Lzcnt,
                     Mnemonic::Popcnt => UnOp::Popcnt,
                     Mnemonic::Bsf => UnOp::Bsf,
-                    _ => UnOp::Bsr,
+                    _ => UnOp::Bsr(bits),
                 };
                 let src = self.lane_operand(instr, 1, bits);
                 let v = bits::counted(op, src.clone(), bits);

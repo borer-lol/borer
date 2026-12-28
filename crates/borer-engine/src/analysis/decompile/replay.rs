@@ -1420,7 +1420,8 @@ fn floating(e: &Expr) -> bool {
 ///
 /// A bit count, scan or byte swap works at its operand's type
 /// (`lzcnt((uint32_t)x)` counts 32 bits, as the lifter writes a 32-bit
-/// one), anything else at the register width.
+/// one), anything else at the register width, where a reverse scan finds
+/// the bit it finds at its own.
 ///
 /// # Arguments
 ///
@@ -1429,11 +1430,11 @@ fn floating(e: &Expr) -> bool {
 /// * `width` - The register width, 32 or 64.
 fn op_width(op: UnOp, x: &Expr, width: u8) -> u8 {
     match op {
-        UnOp::Bswap | UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Popcnt | UnOp::Bsf | UnOp::Bsr => match x {
+        UnOp::Bswap | UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Popcnt | UnOp::Bsf => match x {
             Expr::Cast(_, t, _) | Expr::Bitcast(_, t) | Expr::Deref(_, t) => t.bits().min(width),
             _ => width,
         },
-        UnOp::Neg | UnOp::Not | UnOp::Sqrt | UnOp::Fabs => width,
+        UnOp::Neg | UnOp::Not | UnOp::Sqrt | UnOp::Fabs | UnOp::Bsr(_) => width,
     }
 }
 

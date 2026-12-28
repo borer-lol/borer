@@ -125,7 +125,7 @@ fn un(op: UnOp, a: u64, w: u8) -> Option<u64> {
         UnOp::Tzcnt => u64::from(v.trailing_zeros().min(u32::from(w))),
         UnOp::Bsf => u64::from((v != 0).then(|| v.trailing_zeros())?),
         UnOp::Lzcnt => u64::from(lz),
-        UnOp::Bsr => u64::from((v != 0).then(|| u32::from(w) - 1 - lz)?),
+        UnOp::Bsr(_) => u64::from((v != 0).then(|| u32::from(w) - 1 - lz)?),
         UnOp::Popcnt => u64::from(v.count_ones()),
         UnOp::Sqrt | UnOp::Fabs => return None,
     };
@@ -776,7 +776,7 @@ fn local(t: &mut Tally, d: &Domain) {
         t.fold(name, (op, l, r), w, xs, ys);
     }
     let top = k(u64::from(w) - 1);
-    let scan = Expr::Un(UnOp::Bsr, Box::new(X));
+    let scan = Expr::Un(UnOp::Bsr(w), Box::new(X));
     t.fold(
         "bsr(x) ^ (w - 1)",
         (Op::Xor, scan.clone(), top.clone()),

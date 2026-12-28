@@ -407,8 +407,8 @@ pub(super) enum UnOp {
     Fabs,
     /// Bit scan forward (index of the lowest set bit).
     Bsf,
-    /// Bit scan reverse (index of the highest set bit).
-    Bsr,
+    /// Bit scan reverse at a width (index of the highest set bit).
+    Bsr(u8),
 }
 
 impl UnOp {
@@ -424,7 +424,7 @@ impl UnOp {
             UnOp::Sqrt => Some(Helper::Sqrt),
             UnOp::Fabs => Some(Helper::Fabs),
             UnOp::Bsf => Some(Helper::Bsf),
-            UnOp::Bsr => Some(Helper::Bsr),
+            UnOp::Bsr(_) => Some(Helper::Bsr),
         }
     }
 }
@@ -2486,33 +2486,35 @@ fn bit_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
 /// leaves its destination unspecified, so an expression built on it says
 /// nothing about zero either, and `lzcnt` is the name for what it computes
 /// everywhere else. `lzcnt` counts at its operand's width, where `bsr` finds
-/// the same bit at any, so a narrower operand is extended to `bits`.
+/// the same bit at any, so a narrower operand is extended to the scan's width.
+///
+/// The width is the scan's, whatever the operation around it is: `bsr rax,
+/// rcx; xor eax, 63` counts in 64 bits, and with 31 it counts in none, being
+/// 31 for 1.
 ///
 /// # Arguments
 ///
 /// * `op` - The operation being folded.
 /// * `l` - Left operand.
 /// * `r` - Right operand.
-/// * `bits` - Width of the operands.
 ///
 /// # Returns
 ///
 /// The leading-zero count, or `None` when this is not that shape.
-fn leading_zeros_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
-    /// Reads `bsr(x)` and returns `x`.
-    fn scan(e: &Expr) -> Option<&Expr> {
-        match e {
-            Expr::Un(UnOp::Bsr, x) => Some(x.as_ref()),
-            _ => None,
+fn leading_zeros_idiom(op: Op, l: &Expr, r: &Expr) -> Option<Expr> {
+    let (width, x) = match (op, l, r) {
+        (Op::Xor, Expr::Un(UnOp::Bsr(width), x), top)
+        | (Op::Xor | Op::Sub, top, Expr::Un(UnOp::Bsr(width), x))
+            if const_of(top) == Some(u64::from(*width).saturating_sub(1)) =>
+        {
+            (*width, x)
         }
-    }
-    let top = Expr::Const(u64::from(bits).saturating_sub(1));
-    let x = match op {
-        Op::Xor if *r == top => scan(l),
-        Op::Xor | Op::Sub if *l == top => scan(r),
-        _ => None,
-    }?;
-    Some(Expr::Un(UnOp::Lzcnt, Box::new(extended(x.clone(), bits))))
+        _ => return None,
+    };
+    Some(Expr::Un(
+        UnOp::Lzcnt,
+        Box::new(extended((**x).clone(), width)),
+    ))
 }
 
 /// Rewrites a mixed boolean-arithmetic identity back to what it computes.
@@ -3001,7 +3003,7 @@ pub(super) fn fold(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
     if let Some(e) = mba_linear(op, &l, &r, bits) {
         return e;
     }
-    if let Some(e) = leading_zeros_idiom(op, &l, &r, bits) {
+    if let Some(e) = leading_zeros_idiom(op, &l, &r) {
         return e;
     }
     if let Some(e) = like_terms(op, &l, &r, bits) {
@@ -3765,8 +3767,8 @@ pub(super) fn unary(op: UnOp, e: Expr, bits: u8) -> Expr {
                 let masked = c & m;
                 u64::from(masked.leading_zeros()) - (64 - u64::from(bits))
             }
-            UnOp::Bsr => {
-                let masked = c & m;
+            UnOp::Bsr(width) => {
+                let masked = c & mask_bits(width);
                 if masked == 0 {
                     return Expr::Un(op, Box::new(e));
                 }

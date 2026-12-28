@@ -177,7 +177,7 @@ impl Term {
                 | Op::FMax => *w,
             },
             Term::Un(op, w, _) => match op {
-                UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Popcnt | UnOp::Bsf | UnOp::Bsr => 7.min(*w),
+                UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Popcnt | UnOp::Bsf | UnOp::Bsr(_) => 7.min(*w),
                 UnOp::Neg | UnOp::Not | UnOp::Bswap | UnOp::Sqrt | UnOp::Fabs => *w,
             },
             Term::Sext(..) => 64,
@@ -863,7 +863,7 @@ pub(super) fn un(op: UnOp, w: u8, a: &Term) -> Term {
         | UnOp::Lzcnt
         | UnOp::Popcnt
         | UnOp::Bsf
-        | UnOp::Bsr
+        | UnOp::Bsr(_)
         | UnOp::Sqrt
         | UnOp::Fabs => match narrow(a, w) {
             Term::Undef => Term::Undef,

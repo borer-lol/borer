@@ -780,6 +780,64 @@ fn a_loaded_value_counts_its_zeros_at_the_width_of_the_register() {
     }
 }
 
+/// A 64-bit scan taken from 31 is no leading-zero count of either width: 1
+/// gives 31 where `lzcnt` of the `uint64_t` gives 63.
+#[test]
+fn a_64_bit_scan_against_31_stays_a_scan() {
+    let by_xor: &[u8] = &[
+        0x48, 0x0f, 0xbd, 0xc1, // ASM: bsr rax,rcx
+        0x83, 0xf0, 0x1f, 0xc3, // ASM: xor eax,31; ret
+    ];
+    let by_sub: &[u8] = &[
+        0x48, 0x0f, 0xbd, 0xc9, // ASM: bsr rcx,rcx
+        0xb8, 0x1f, 0x00, 0x00, 0x00, // ASM: mov eax,31
+        0x2b, 0xc1, 0xc3, // ASM: sub eax,ecx; ret
+    ];
+    for code in [by_xor, by_sub] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains("bsr(a1)"), "{text}");
+        assert!(!text.contains("lzcnt"), "{text}");
+    }
+}
+
+/// A scan taken from the top bit of its own width is the leading-zero count.
+///
+/// The low bit is set first, since the scan of a zero is undefined.
+#[test]
+fn a_scan_against_its_own_width_counts_leading_zeros() {
+    let whole: &[u8] = &[
+        0x48, 0x83, 0xc9, 0x01, // ASM: or rcx,1
+        0x48, 0x0f, 0xbd, 0xc1, // ASM: bsr rax,rcx
+        0x48, 0x83, 0xf0, 0x3f, 0xc3, // ASM: xor rax,63; ret
+    ];
+    let whole_from_low: &[u8] = &[
+        0x48, 0x83, 0xc9, 0x01, // ASM: or rcx,1
+        0x48, 0x0f, 0xbd, 0xc1, // ASM: bsr rax,rcx
+        0x83, 0xf0, 0x3f, 0xc3, // ASM: xor eax,63; ret
+    ];
+    let low: &[u8] = &[
+        0x83, 0xc9, 0x01, // ASM: or ecx,1
+        0x0f, 0xbd, 0xc1, // ASM: bsr eax,ecx
+        0x83, 0xf0, 0x1f, 0xc3, // ASM: xor eax,31; ret
+    ];
+    let on_x86 = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x83, 0xc9, 0x01, // ASM: or ecx,1
+        0x0f, 0xbd, 0xc1, // ASM: bsr eax,ecx
+        0x83, 0xf0, 0x1f, 0xc3, // ASM: xor eax,31; ret
+    ];
+    for (p, entry) in [
+        (program64(whole), 0x1_4000_1000),
+        (program64(whole_from_low), 0x1_4000_1000),
+        (program64(low), 0x1_4000_1000),
+        (program32(&on_x86), 0x40_1000),
+    ] {
+        let text = runs_agree(&p, entry);
+        assert!(text.contains("lzcnt("), "{text}");
+        assert!(!text.contains("bsr("), "{text}");
+    }
+}
+
 /// The difference of two pointers is signed in C, so a dword an unsigned
 /// compare takes beside it is cast to 64 bits.
 #[test]
