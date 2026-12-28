@@ -30,9 +30,9 @@
 //! return as they stood when the wave began, so the walks of a wave run
 //! across the cores and their results are the same whatever the order;
 //! they are committed in address order. A walk is held to [`WALK_MAX`]
-//! instructions, a guess to [`GUESS_WALK_MAX`], and all of them together
-//! to the fuel [`fuel_for`] gives the program and to what they may keep
-//! ([`Room`]).
+//! instructions and jump table entries, a guess to [`GUESS_WALK_MAX`]
+//! instructions too, and all of them together to the fuel [`fuel_for`] gives
+//! the program and to what they may keep ([`Room`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -534,9 +534,10 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
 ///
 /// * `known` - What the wave reads.
 /// * `entry` - Where to start.
-/// * `cap` - Most instructions to decode and jump table cases to follow.
+/// * `cap` - Most instructions to decode and jump table entries to read.
 /// * `guess` - Whether the entry is a guess, whose walk stops at code a
-///   kept function covers ([`Walked::enters_covered`]).
+///   kept function covers ([`Walked::enters_covered`]) and after
+///   [`GUESS_WALK_MAX`] instructions.
 fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut seen: FxHashSet<u64> = FxHashSet::default();
     let mut insns: Vec<Insn> = Vec::new();
@@ -566,7 +567,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             if seen.contains(&va) {
                 continue;
             }
-            if left == 0 {
+            if left == 0 || guess && from_usize(insns.len()) >= GUESS_WALK_MAX {
                 overlong = true;
                 break;
             }
@@ -1142,12 +1143,12 @@ impl Discovery<'_> {
             };
             for batch in wave.chunks(WAVE_BATCH) {
                 let first = self.walks(text, &covered, batch, FIRST_WALK_MAX);
-                let long = batch.iter().zip(&first).filter(|&(&e, w)| self.cut(e, w));
+                let long = batch.iter().zip(&first).filter(|(_, w)| w.overlong);
                 let long: Vec<u64> = long.map(|(&e, _)| e).collect();
                 let mut groups = long.chunks(WHOLE_WALKS);
                 let mut whole = Vec::new().into_iter();
                 for (&e, w) in batch.iter().zip(first) {
-                    let w = if self.cut(e, &w) {
+                    let w = if w.overlong {
                         if whole.len() == 0 {
                             let group = groups.next().unwrap_or_default();
                             whole = self.walks(text, &covered, group, WALK_MAX).into_iter();
@@ -1179,7 +1180,7 @@ impl Discovery<'_> {
     /// * `text` - The code.
     /// * `covered` - What the kept functions cover, where a guess is walked.
     /// * `entries` - The entries.
-    /// * `most` - Most instructions a walk decodes, below its own cap.
+    /// * `most` - Most instructions and jump table entries a walk takes.
     ///
     /// # Returns
     ///
@@ -1209,33 +1210,8 @@ impl Discovery<'_> {
         } else {
             SHARED_WALKS_MIN
         };
-        let one =
-            |(): &(), &e: &u64| walk(&known, e, self.cap(e).min(most), self.guessed.contains(&e));
+        let one = |(): &(), &e: &u64| walk(&known, e, most, self.guessed.contains(&e));
         striped_with(entries, fewest, || (), one)
-    }
-
-    /// Returns the most instructions the walk of an entry decodes.
-    ///
-    /// # Arguments
-    ///
-    /// * `entry` - The entry.
-    fn cap(&self, entry: u64) -> u64 {
-        if self.guessed.contains(&entry) {
-            GUESS_WALK_MAX
-        } else {
-            WALK_MAX
-        }
-    }
-
-    /// Tells whether a walk stopped before its entry's own cap, and is to be
-    /// made again.
-    ///
-    /// # Arguments
-    ///
-    /// * `entry` - The entry.
-    /// * `w` - The walk.
-    fn cut(&self, entry: u64, w: &Walked) -> bool {
-        w.overlong && w.spent < self.cap(entry)
     }
 
     /// Records one walk: rejected, or kept with its callees queued for
