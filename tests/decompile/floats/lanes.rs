@@ -3,6 +3,7 @@
 use crate::*;
 use borer_engine::analysis::protos::{Proto, Var, VarKey};
 use borer_engine::analysis::utypes::{UserType, parse_type};
+use borer_engine::program::{Arch, BinaryFormat};
 
 /// A byte swap's lane widens unsigned, for the register the swap works on
 /// zeroes the bits above it where a signed operand's conversion would
@@ -1382,7 +1383,7 @@ fn a_scalar_move_into_what_a_call_left_is_the_lane() {
 /// a product with an operand of no width of its own was converted to the
 /// integer, and a sign mask left `-` over the integer. The lane is a single
 /// only where the callee's declaration, the type stated for its parameter or
-/// its code shows one.
+/// its code certainly takes one.
 #[test]
 fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     let merge = |scalar: u8| {
@@ -1478,6 +1479,78 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     method.prototypes.insert(0x1_4000_1080, proto);
     let text = calling(&code, &single, &method);
     assert!(text.contains("((f32x4)xmm1)[0]"), "{text}");
+    let mut placed = Overlay::default();
+    placed.names.insert(0x1_4000_1080, "ns::Scale".to_owned());
+    let proto = Proto::parse("void f(double k, float s)").expect("a prototype");
+    placed.prototypes.insert(0x1_4000_1080, proto);
+    let code = [&merge(0xf2)[..], &call].concat();
+    let text = calling(&code, &double, &placed);
+    assert!(text.contains("((f64x2)xmm1)[0]"), "{text}");
+}
+
+/// A System V callee that does not certainly take a single is handed the
+/// whole low quadword.
+///
+/// Debug information lists parameters in declared order, where the text
+/// counts the integer registers first, so the `float` after a `double` stood
+/// at the position of `xmm0`. A structure of two singles travels in one
+/// register, and `movshdup` reads its second one.
+///
+/// # Panics
+///
+/// When a callee is handed a single.
+#[test]
+fn a_system_v_callee_is_handed_the_low_quadword() {
+    use borer_engine::dwarf::{Extent, Parameter, Subprogram};
+    let caller = [
+        0x48, 0x83, 0xec, 0x08, // ASM: sub rsp,8
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x06, // ASM: je 0x40100f
+        0x0f, 0x28, 0x46, 0x10, // ASM: movaps xmm0,[rsi+0x10]
+        0xeb, 0x07, // ASM: jmp 0x401016
+        0x0f, 0x28, 0x06, // ASM: movaps xmm0,[rsi]
+        0xf2, 0x0f, 0x10, 0xc1, // ASM: movsd xmm0,xmm1
+        0x0f, 0x29, 0x07, // ASM: movaps [rdi],xmm0
+        0xe8, 0x62, 0x00, 0x00, 0x00, // ASM: call 0x401080
+        0x48, 0x83, 0xc4, 0x08, // ASM: add rsp,8
+        0xc3, // ASM: ret
+    ];
+    let scaled = [
+        0xf3, 0x0f, 0x5a, 0xc9, // ASM: cvtss2sd xmm1,xmm1
+        0xf2, 0x0f, 0x59, 0xc1, // ASM: mulsd xmm0,xmm1
+        0xf2, 0x0f, 0x11, 0x07, // ASM: movsd [rdi],xmm0
+        0xc3, // ASM: ret
+    ];
+    let paired = [
+        0xf3, 0x0f, 0x16, 0xc8, // ASM: movshdup xmm1,xmm0
+        0xf3, 0x0f, 0x58, 0xc1, // ASM: addss xmm0,xmm1
+        0xc3, // ASM: ret
+    ];
+    let parameter = |(name, ty): (&str, &str)| Parameter {
+        name: name.to_owned(),
+        type_name: Some(ty.to_owned()),
+    };
+    let scale = Subprogram {
+        low_pc: 0x40_1080,
+        name: "scale".to_owned(),
+        extent: Extent::Whole,
+        parameters: [("k", "double"), ("s", "float"), ("out", "double *")]
+            .map(parameter)
+            .to_vec(),
+        return_type: Some("void".to_owned()),
+        locals: std::collections::BTreeMap::new(),
+    };
+    for (callee, debug) in [(&scaled[..], vec![scale]), (&paired[..], Vec::new())] {
+        let mut code = caller.to_vec();
+        code.resize(0x80, 0xcc);
+        code.extend(callee);
+        let mut p = crate::raw::image(Arch::X86_64, &code, &[]);
+        p.format = BinaryFormat::Elf;
+        p.debug_functions = debug;
+        let text = decompiled(&p, 0x40_1000);
+        assert!(text.contains("((f64x2)xmm0)[0]"), "{text}");
+        assert!(!text.contains("f32x4"), "{text}");
+    }
 }
 
 /// Decompiles a function that frees 0x28 bytes of stack after `code` and

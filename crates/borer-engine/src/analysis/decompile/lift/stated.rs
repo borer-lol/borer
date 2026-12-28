@@ -35,10 +35,10 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::analysis::decompile::header;
+use crate::analysis::decompile::lanes;
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::decompile::unit::implementation_named;
-use crate::analysis::protos::{CallConv, Proto};
+use crate::analysis::protos::{CallConv, Proto, VarKey};
 use crate::analysis::prototypes::{Pops, Prototype};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
@@ -1183,19 +1183,50 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// The lane, a double unless the callee's declaration takes a single or,
-    /// where that leaves the parameter open, the callee itself shows one
-    /// ([`header::callee_width`]). `None` for any other value and in the
-    /// dataflow, which prints nothing.
+    /// where that leaves the parameter open, the callee certainly does
+    /// ([`Exec::takes_single`]). `None` for any other value.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
-        (self.emit && r.is_vector_register() && self.declared_whole(e)).then(|| {
-            let shown = || target.and_then(|t| header::callee_width(self.ctx, t, r));
+        (r.is_vector_register() && self.declared_whole(e)).then(|| {
             let bits = match self.declared_take(target, r) {
                 Some(Take::Bits(bits @ ..=32)) => bits,
-                Some(Take::Truth) | None if shown() == Some(32) => 32,
+                Some(Take::Truth) | None if self.takes_single(target, r) => 32,
                 Some(Take::Bits(_) | Take::Truth) | None => 64,
             };
             self.whole_lane(e.clone(), bits)
         })
+    }
+
+    /// Tells whether a callee certainly takes a single in a vector register:
+    /// the type a user gave the parameter says so, or without one the code
+    /// does ([`lanes::reads_single`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct.
+    /// * `r` - The register.
+    fn takes_single(&self, target: Option<u64>, r: Register) -> bool {
+        let ctx = &*self.ctx;
+        let Some(f) = target.and_then(|t| ctx.analysis.function(t).filter(|f| f.entry == t)) else {
+            return false;
+        };
+        let typed = ctx.overlay.vars.get(&f.entry).filter(|_| ctx.bitness == 64);
+        let given = typed.and_then(|vars| {
+            let shape = callee_shape(ctx, f.entry)?;
+            let at = shape.conv.param_pos(r, &shape.params)?;
+            vars.get(&VarKey::Param(u8::try_from(at).ok()?))?
+                .ty
+                .as_ref()
+        });
+        if let Some(ty) = given {
+            let pass = ty.pass(&ctx.overlay.types, 8, ctx.program.format);
+            return pass == Some(Pass::Float(32));
+        }
+        let Some(entry) = f.blocks.iter().find(|b| b.start == f.entry) else {
+            return false;
+        };
+        let at = |va: u64| (va < entry.end).then(|| ctx.decode(va)).flatten();
+        let code = std::iter::successors(at(entry.start), |i| at(i.next_ip()));
+        lanes::reads_single(code, r, ctx.conv)
     }
 
     /// Returns what a call hands over of the value a register holds: a
@@ -1233,7 +1264,9 @@ impl Exec<'_, '_> {
         let Key::Reg(register) = held else {
             return Passed::Whole;
         };
-        if let Some(lane) = self.handed_lane(target, e, register) {
+        if self.emit
+            && let Some(lane) = self.handed_lane(target, e, register)
+        {
             return Passed::Cut(lane);
         }
         let low = self.emit

@@ -190,6 +190,97 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Con
     }
 }
 
+/// Tells whether a function certainly takes a single in a vector register.
+///
+/// Every use of the register, up to where its bits 32 to 63 are overwritten,
+/// has to be a scalar operation on its low 32 bits, and one has to read them.
+/// Whole copies are followed. A structure of two singles travels in the same
+/// 64 bits, so any other use says no: a shuffle, a mask, a store of more, an
+/// unknown instruction, and a call, a branch or a return that may hand the
+/// bits on.
+///
+/// # Arguments
+///
+/// * `code` - The instructions of the function's entry block.
+/// * `r` - The register.
+/// * `conv` - The calling convention.
+pub(super) fn reads_single(
+    code: impl Iterator<Item = Instruction>,
+    r: Register,
+    conv: &Conv,
+) -> bool {
+    let Some(param) = index(r) else {
+        return false;
+    };
+    let (mut low, mut high) = (1u32 << param, 1u32 << param);
+    let mut single = false;
+    let mut factory = InstructionInfoFactory::new();
+    for i in code {
+        match i.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::Return => {
+                let results = if conv.lone_params { 0b01 } else { 0b11 };
+                return single && high & results == 0;
+            }
+            _ => return false,
+        }
+        let (mn, n) = (i.mnemonic(), i.op_count());
+        let holds = |held: u32, op: u32| reg(&i, op).is_some_and(|x| held & (1 << x) != 0);
+        if source_width(mn) == Some(32) {
+            let result = result_width(mn);
+            let last_only = matches!(
+                mn,
+                Mnemonic::Movss
+                    | Mnemonic::Vmovss
+                    | Mnemonic::Sqrtss
+                    | Mnemonic::Vsqrtss
+                    | Mnemonic::Cvtss2sd
+                    | Mnemonic::Vcvtss2sd
+            );
+            let reads = |op: u32| match result {
+                Some(_) => op + 1 == n || !last_only && (n == 2 || op > 0),
+                None => true,
+            };
+            single |= (0..n).any(|op| reads(op) && holds(low, op));
+            if let (Some(width), Some(to)) = (result, reg(&i, 0)) {
+                let keeps = width == 32 && holds(high, u32::from(n == 3));
+                low &= !(1 << to);
+                high = (high & !(1 << to)) | (u32::from(keeps) << to);
+            }
+        } else {
+            let info = factory.info(&i);
+            let replaced = info.op0_access() == OpAccess::Write;
+            if let Some(&[Use::Join(to, from)]) = uses(&i).as_deref()
+                && n == 2
+                && replaced
+            {
+                for held in [&mut low, &mut high] {
+                    *held = (*held & !(1 << to)) | (((*held >> from) & 1) << to);
+                }
+                continue;
+            }
+            let (mut read, mut written) = (0, 0);
+            for u in info.used_registers() {
+                let bit = index(u.register()).map_or(0, |x| 1u32 << x);
+                if u.access() == OpAccess::Write {
+                    written |= bit;
+                } else {
+                    read |= bit;
+                }
+            }
+            if high & read != 0 {
+                return false;
+            }
+            low &= !written;
+            high &= !written;
+        }
+        if high == 0 {
+            return single;
+        }
+    }
+    false
+}
+
 /// What one instruction does with a vector register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
@@ -532,7 +623,7 @@ fn result_width(mn: Mnemonic) -> Option<u8> {
 )]
 mod tests {
     use super::super::abi::{MS_X64, SYSV_X64};
-    use super::{Conv, Lanes, Register, solve};
+    use super::{Conv, Lanes, Register, reads_single, solve};
     use crate::isa::x86::{Decoder, DecoderOptions};
 
     /// Solves one block of code at 0x1000.
@@ -582,6 +673,59 @@ mod tests {
         assert!(!lanes.reads_upper(Register::XMM1));
         for r in [Register::XMM2, Register::XMM3, Register::XMM4] {
             assert!(lanes.reads_upper(r), "{r:?}");
+        }
+    }
+
+    /// A parameter is a single where every use of it reads one, up to where
+    /// it is overwritten.
+    ///
+    /// Two singles travel in the same register, so a mask, a shuffle or a
+    /// return that may hand the second one on leaves the parameter open.
+    #[test]
+    fn a_single_is_taken_only_where_nothing_else_is_done_with_it() {
+        let cases: [(&[u8], &Conv, bool); 9] = [
+            // ASM: mulss xmm1,xmm1; ret
+            (&[0xf3, 0x0f, 0x59, 0xc9, 0xc3], &MS_X64, true),
+            (&[0xf3, 0x0f, 0x59, 0xc9, 0xc3], &SYSV_X64, false),
+            // ASM: comiss xmm1,[rcx]; xorps xmm1,xmm1; jmp 0x1000
+            (
+                &[0x0f, 0x2f, 0x09, 0x0f, 0x57, 0xc9, 0xeb, 0xf8],
+                &SYSV_X64,
+                true,
+            ),
+            // ASM: comiss xmm1,[rcx]; jmp 0x1000
+            (&[0x0f, 0x2f, 0x09, 0xeb, 0xfb], &MS_X64, false),
+            // ASM: comiss xmm1,[rcx]; andps xmm1,[rcx]; ret
+            (&[0x0f, 0x2f, 0x09, 0x0f, 0x54, 0x09, 0xc3], &MS_X64, false),
+            // ASM: comiss xmm1,[rcx]; movshdup xmm2,xmm1; ret
+            (
+                &[0x0f, 0x2f, 0x09, 0xf3, 0x0f, 0x16, 0xd1, 0xc3],
+                &MS_X64,
+                false,
+            ),
+            // ASM: movaps xmm0,xmm1; addss xmm0,xmm0; ret
+            (
+                &[0x0f, 0x28, 0xc1, 0xf3, 0x0f, 0x58, 0xc0, 0xc3],
+                &MS_X64,
+                false,
+            ),
+            // ASM: movss xmm1,xmm2; movss [rcx],xmm1; ret
+            (
+                &[0xf3, 0x0f, 0x10, 0xca, 0xf3, 0x0f, 0x11, 0x09, 0xc3],
+                &MS_X64,
+                false,
+            ),
+            // ASM: cvtss2sd xmm1,xmm1; mulsd xmm1,xmm1; ret
+            (
+                &[0xf3, 0x0f, 0x5a, 0xc9, 0xf2, 0x0f, 0x59, 0xc9, 0xc3],
+                &SYSV_X64,
+                true,
+            ),
+        ];
+        for (code, conv, single) in cases {
+            let decoder = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE);
+            let shown = reads_single(decoder.into_iter(), Register::XMM1, conv);
+            assert_eq!(shown, single, "{code:x?}");
         }
     }
 

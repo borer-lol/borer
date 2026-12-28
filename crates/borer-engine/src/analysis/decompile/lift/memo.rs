@@ -29,11 +29,6 @@ pub(in crate::analysis::decompile) struct Memo {
     /// ([`abi::callee`]).
     pub(in crate::analysis::decompile) shapes:
         std::cell::RefCell<BTreeMap<u64, std::sync::Arc<super::super::Shape>>>,
-    /// The width in bits of the float each callee asked about so far takes in
-    /// a vector register, by its entry
-    /// ([`callee_width`](super::super::header::callee_width)).
-    pub(in crate::analysis::decompile) vector_widths:
-        std::cell::RefCell<BTreeMap<u64, BTreeMap<Register, u8>>>,
     /// The variables the instructions the emission left as `/* asm */` read
     /// ([`Exec::asm_line`]).
     pub(in crate::analysis::decompile) asm_reads: BTreeSet<Key>,
