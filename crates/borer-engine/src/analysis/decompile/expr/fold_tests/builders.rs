@@ -12,6 +12,7 @@ use super::*;
 /// * `d` - The values.
 pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let (w, xs, ys, one) = (d.w, d.xs.as_slice(), d.ys.as_slice(), &[0u64][..]);
+    let shr = Op::Shr(w);
     let cut = |e: &Expr, m: u64| b(Op::And, e, &k(m));
     let inner = b(
         Op::Add,
@@ -111,7 +112,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
             for (name, l) in [
                 ("(x & e) & c", b(Op::And, &X, &k(e))),
                 ("(x << e) & c", b(Op::Shl, &X, &k(e % 64))),
-                ("(x >> e) & c", b(Op::Shr, &X, &k(e % 64))),
+                ("(x >> e) & c", b(shr, &X, &k(e % 64))),
             ] {
                 t.fold(name, (Op::And, l, k(c)), w, xs, one);
             }
@@ -378,22 +379,18 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let turned = fold(
         Op::Or,
         b(Op::Shl, &xl, &k(1)),
-        b(Op::Shr, &xl, &k(width - 1)),
+        b(shr, &xl, &k(width - 1)),
         w,
     );
     let other_way = fold(
         Op::Or,
-        b(Op::Shr, &xl, &k(1)),
+        b(shr, &xl, &k(1)),
         b(Op::Shl, &xl, &k(width - 1)),
         w,
     );
     t.same(
         "rotate",
-        &b(
-            Op::Or,
-            &b(Op::Shl, &xl, &k(1)),
-            &b(Op::Shr, &xl, &k(width - 1)),
-        ),
+        &b(Op::Or, &b(Op::Shl, &xl, &k(1)), &b(shr, &xl, &k(width - 1))),
         &turned,
         w,
         xs,
@@ -401,11 +398,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     );
     t.same(
         "rotate",
-        &b(
-            Op::Or,
-            &b(Op::Shr, &xl, &k(1)),
-            &b(Op::Shl, &xl, &k(width - 1)),
-        ),
+        &b(Op::Or, &b(shr, &xl, &k(1)), &b(Op::Shl, &xl, &k(width - 1))),
         &other_way,
         w,
         xs,
@@ -416,7 +409,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let mixed = fold(
         Op::Or,
         b(Op::Shl, &xl, &k(1)),
-        b(Op::Shr, &yl, &k(width - 1)),
+        b(shr, &yl, &k(width - 1)),
         w,
     );
     let arithmetic = fold(
@@ -429,7 +422,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let calling = fold(
         Op::Or,
         b(Op::Shl, &called, &k(1)),
-        b(Op::Shr, &called, &k(width - 1)),
+        b(shr, &called, &k(width - 1)),
         w,
     );
     assert!(
@@ -443,12 +436,12 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let spun = fold(
         Op::Or,
         b(Op::Shl, &yl, &cnt),
-        b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &rest),
+        b(shr, &b(shr, &yl, &k(1)), &rest),
         w,
     );
     let spun_r = fold(
         Op::Or,
-        b(Op::Shr, &yl, &cnt),
+        b(shr, &yl, &cnt),
         b(Op::Shl, &b(Op::Shl, &yl, &k(1)), &rest),
         w,
     );
@@ -470,7 +463,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
             &b(
                 Op::Or,
                 &b(Op::Shl, &yl, &cnt),
-                &b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &rest),
+                &b(shr, &b(shr, &yl, &k(1)), &rest),
             ),
             &spun,
             w,
@@ -481,7 +474,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
             "variable rotate",
             &b(
                 Op::Or,
-                &b(Op::Shr, &yl, &cnt),
+                &b(shr, &yl, &cnt),
                 &b(Op::Shl, &b(Op::Shl, &yl, &k(1)), &rest),
             ),
             &spun_r,
@@ -503,20 +496,20 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let unmasked = fold(
         Op::Or,
         b(Op::Shl, &yl, &xl),
-        b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &b(Op::Sub, &top, &xl)),
+        b(Op::Shr(w), &b(shr, &yl, &k(1)), &b(Op::Sub, &top, &xl)),
         w,
     );
     let other = fold(
         Op::Or,
         b(Op::Shl, &xl, &cnt),
-        b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &rest),
+        b(shr, &b(shr, &yl, &k(1)), &rest),
         w,
     );
     let called_y = b(Op::And, &Expr::Call("g".to_owned(), vec![Y]), &k(lane(w)));
     let calling_y = fold(
         Op::Or,
         b(Op::Shl, &called_y, &cnt),
-        b(Op::Shr, &b(Op::Shr, &called_y, &k(1)), &rest),
+        b(shr, &b(shr, &called_y, &k(1)), &rest),
         w,
     );
     assert!(
@@ -528,12 +521,12 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let average = b(
         Op::Add,
         &b(Op::And, &X, &Y),
-        &b(Op::Shr, &b(Op::Xor, &Y, &X), &k(1)),
+        &b(shr, &b(Op::Xor, &Y, &X), &k(1)),
     );
     let averaged = fold(
         Op::Add,
         b(Op::And, &X, &Y),
-        b(Op::Shr, &b(Op::Xor, &Y, &X), &k(1)),
+        b(shr, &b(Op::Xor, &Y, &X), &k(1)),
         w,
     );
     let is_mid = |e: &Expr| {
@@ -555,7 +548,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let called_avg = fold(
         Op::Add,
         b(Op::And, &called, &Y),
-        b(Op::Shr, &b(Op::Xor, &called, &Y), &k(1)),
+        b(shr, &b(Op::Xor, &called, &Y), &k(1)),
         w,
     );
     assert!(

@@ -150,7 +150,7 @@ impl Term {
                 Op::MulHi(n) | Op::SMulHi(n) | Op::Rol(n) | Op::Ror(n) => (*n).min(*w),
                 Op::Div => a.fits().min(*w),
                 Op::Rem => a.fits().min(b.fits()).min(*w),
-                Op::Shr => {
+                Op::Shr(_) => {
                     if let Term::Const(k) = **b {
                         a.fits()
                             .min(*w)
@@ -439,10 +439,10 @@ pub(super) fn reduce(t: &Term, w: u8) -> Term {
         Term::Logic(op, lw, xs) if *lw > w => unwrap(logic(*op, w, xs.clone()), w),
         Term::Ite(p, a, b) => ite((**p).clone(), reduce(a, w), reduce(b, w)),
         Term::Sext(a, b) if *b >= w => reduce(a, w),
-        Term::Bin(Op::Shr, bw, a, s) => match **s {
+        Term::Bin(op @ Op::Shr(_), bw, a, s) => match **s {
             Term::Const(k) => {
                 let need = u8::try_from((k & 63) + u64::from(w)).unwrap_or(64).min(*bw);
-                opaque(Op::Shr, *bw, reduce(a, need), Term::Const(k))
+                opaque(*op, *bw, reduce(a, need), Term::Const(k))
             }
             Term::In(..)
             | Term::Mem(..)
@@ -822,12 +822,17 @@ pub(super) fn bin(op: Op, w: u8, a: &Term, b: &Term) -> Term {
                 Term::Const(0)
             }
         }
-        Op::Shr | Op::Sar if matches!(b, Term::Const(k) if k & 63 == 0) => narrow(a, w),
-        Op::Shr | Op::Sar | Op::Div | Op::Rem | Op::SDiv | Op::SRem => {
-            let b = if matches!(op, Op::Shr | Op::Sar) {
+        Op::Shr(_) | Op::Sar if matches!(b, Term::Const(k) if k & 63 == 0) => narrow(a, w),
+        Op::Shr(_) | Op::Sar | Op::Div | Op::Rem | Op::SDiv | Op::SRem => {
+            let b = if matches!(op, Op::Shr(_) | Op::Sar) {
                 b.clone()
             } else {
                 narrow(b, w)
+            };
+            let op = if matches!(op, Op::Shr(_)) {
+                Op::Shr(w)
+            } else {
+                op
             };
             opaque(op, w, narrow(a, w), b)
         }
@@ -1423,7 +1428,7 @@ mod tests {
             Op::Or,
             Op::Xor,
             Op::Shl,
-            Op::Shr,
+            Op::Shr(64),
             Op::Sar,
             Op::Div,
             Op::Rem,
@@ -1443,7 +1448,7 @@ mod tests {
         if pick < 2 {
             let op = OPS[d.below(13)];
             let l = sub(d);
-            let r = if matches!(op, Op::Shl | Op::Shr | Op::Sar) {
+            let r = if matches!(op, Op::Shl | Op::Shr(_) | Op::Sar) {
                 Box::new(Node::C(d.next() % 70))
             } else {
                 sub(d)
@@ -1532,7 +1537,7 @@ mod tests {
     fn a_right_shift_runs_at_the_width_of_its_operand() {
         let shift = |l: &Expr| {
             let (v, by) = (Term::Const(0x1122_3344_5566_7788), Term::Const(16));
-            int_bin(Op::Shr, l, 32, &v, &by)
+            int_bin(Op::Shr(32), l, 32, &v, &by)
         };
         let read = Expr::Deref(Box::new(Expr::Const(0)), Ty::U64);
         assert_eq!(shift(&read), Term::Const(0x3344_5566));

@@ -121,7 +121,8 @@ fn opens_with_name(e: &Expr) -> bool {
         Expr::Var(_) | Expr::Helper(..) => true,
         Expr::Un(op, _) => op.helper().is_some(),
         Expr::Bin(op, l, _) => {
-            op.helper().is_some() || !op.hex_operands() && *op != Op::Shr && opens_with_name(l)
+            op.helper().is_some()
+                || !op.hex_operands() && !matches!(op, Op::Shr(_)) && opens_with_name(l)
         }
         _ => false,
     }

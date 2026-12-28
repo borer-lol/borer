@@ -17,7 +17,7 @@ use crate::num::{lo16, lo32};
 
 mod cast;
 pub(super) mod reach;
-pub(super) mod rotate;
+mod rotate;
 mod select;
 
 use rotate::rotate_idiom;
@@ -175,8 +175,11 @@ pub(super) enum Op {
     Xor,
     /// Shift left.
     Shl,
-    /// Logical shift right.
-    Shr,
+    /// Logical shift right of a value this many bits wide.
+    ///
+    /// The width is the instruction's, which the amount does not give: `>> 31`
+    /// reads the sign of a 32-bit value and bits 31 up of a 64-bit one.
+    Shr(u8),
     /// Arithmetic shift right.
     Sar,
     /// Rotate left within this many bits.
@@ -221,7 +224,7 @@ impl Op {
             Op::Or => 3,
             Op::Xor => 4,
             Op::And => 5,
-            Op::Shl | Op::Shr | Op::Sar => 8,
+            Op::Shl | Op::Shr(_) | Op::Sar => 8,
             Op::Add | Op::Sub | Op::FAdd | Op::FSub => 9,
             Op::Mul | Op::Div | Op::Rem | Op::SDiv | Op::SRem | Op::FMul | Op::FDiv => 10,
             Op::Rol(_)
@@ -256,7 +259,7 @@ impl Op {
             Op::Or => "|",
             Op::Xor => "^",
             Op::Shl => "<<",
-            Op::Shr | Op::Sar => ">>",
+            Op::Shr(_) | Op::Sar => ">>",
             Op::Rol(_)
             | Op::Ror(_)
             | Op::MulHi(_)
@@ -293,7 +296,7 @@ impl Op {
             Op::Or => Some("|="),
             Op::Xor => Some("^="),
             Op::Shl => Some("<<="),
-            Op::Shr => Some(">>="),
+            Op::Shr(_) => Some(">>="),
             Op::Div
             | Op::Rem
             | Op::SDiv
@@ -337,7 +340,7 @@ impl Op {
             | Op::Or
             | Op::Xor
             | Op::Shl
-            | Op::Shr
+            | Op::Shr(_)
             | Op::Sar
             | Op::FAdd
             | Op::FSub
@@ -373,7 +376,7 @@ impl Op {
             | Op::FSub
             | Op::FMul
             | Op::FDiv => 0,
-            Op::Shl | Op::Shr | Op::Sar => 1,
+            Op::Shl | Op::Shr(_) | Op::Sar => 1,
             Op::And | Op::Or | Op::Xor => 2,
             Op::Rol(_)
             | Op::Ror(_)
@@ -733,7 +736,7 @@ impl Expr {
     /// Whether this is a logical shift right by a constant, the shape of a
     /// signed quotient's sign-bit fix.
     fn is_shift_fix(&self) -> bool {
-        matches!(self, Expr::Bin(Op::Shr, _, amount) if const_of(amount).is_some())
+        matches!(self, Expr::Bin(Op::Shr(_), _, amount) if const_of(amount).is_some())
     }
 
     /// Tells whether the expression is the constant zero.
@@ -1529,19 +1532,64 @@ fn exact_below(m: u128, d: u128, p: u32, top: u128, closed: bool) -> bool {
     holds(top) && (top < d || holds(top / d * d - 1))
 }
 
+/// Tells whether a logical shift moves a value of `bits` bits: it is of that
+/// width, or no bit above it can be set.
+///
+/// # Arguments
+///
+/// * `shifted` - The width of the shift ([`Op::Shr`]).
+/// * `x` - The value shifted.
+/// * `bits` - The width asked for.
+fn shifts_at(shifted: u8, x: &Expr, bits: u8) -> bool {
+    shifted == bits || known_bits(x) <= mask_bits(bits)
+}
+
+/// Returns the value whose sign at `bits`, as 0 or 1, a logical shift reads.
+///
+/// It is a shift by `bits - 1` of a value that wide ([`shifts_at`]), or by 63
+/// of its sign extension. `x >> 31` of a 64-bit `x` keeps 33 bits and is no
+/// sign.
+///
+/// # Arguments
+///
+/// * `e` - The shift.
+/// * `bits` - The width.
+fn sign_bit_of(e: &Expr, bits: u8) -> Option<&Expr> {
+    let Expr::Bin(Op::Shr(shifted), x, amount) = e else {
+        return None;
+    };
+    let amount = const_of(amount)?;
+    match x.as_ref() {
+        Expr::Sext(v, from) if amount == 63 && *from == bits => Some(v),
+        v => (amount == u64::from(bits) - 1 && shifts_at(*shifted, v, bits)).then_some(v),
+    }
+}
+
+/// Tells whether two values agree in their low `bits` bits, by their shape
+/// without the cuts those bits pass through ([`low_bits_read`]).
+///
+/// # Arguments
+///
+/// * `a` - One value.
+/// * `b` - The other.
+/// * `bits` - The width read.
+fn same_low_bits(a: &Expr, b: &Expr, bits: u8) -> bool {
+    a == b || low_bits_read(a.clone(), bits) == low_bits_read(b.clone(), bits)
+}
+
 /// Reverses a signed division by a power of two.
 ///
 /// Rounding toward zero adds `2^k - 1` to a negative dividend before the
 /// arithmetic shift, and the sign supplies it: MSVC divides by two as
 /// `(x - (x >> 31)) >> 1` (the sign is `0` or `-1`) and by `2^k` as
 /// `(x + ((x >> 31) & (2^k - 1))) >> k`; other compilers add the sign bit
-/// alone, `(x + ((uint32_t)x >> 31)) >> 1`. A 32-bit dividend is read
-/// through its sign extension, as `cdq` reads it, so the quotient is
-/// `(int32_t)x / 2`. The sign has the shift's own width: a 64-bit sign
-/// fixed into a 32-bit shift, or a 32-bit one into a 64-bit shift, rounds
-/// a value the shift does not hold, and the result is no quotient. The
-/// divisor `2^k` is a positive number at that width only below its sign
-/// bit: a 32-bit shift by 31 divides by `INT_MIN` if anything.
+/// alone, `(x + ((uint32_t)x >> 31)) >> 1` ([`sign_bit_of`]). A 32-bit
+/// dividend is read through its sign extension, as `cdq` reads it, so the
+/// quotient is `(int32_t)x / 2`. The sign has the shift's own width: a 64-bit
+/// sign fixed into a 32-bit shift, or a 32-bit one into a 64-bit shift,
+/// rounds a value the shift does not hold, and the result is no quotient. The
+/// divisor `2^k` is a positive number at that width only below its sign bit:
+/// a 32-bit shift by 31 divides by `INT_MIN` if anything.
 ///
 /// # Arguments
 ///
@@ -1565,12 +1613,12 @@ fn signed_power_quotient(l: &Expr, k: u64, bits: u8) -> Option<Expr> {
             _ => None,
         }
     }
-    if k == 0 || k >= 32 {
+    if k == 0 || k >= 32 || bits < 32 {
         return None;
     }
     let found = match l {
         Expr::Bin(Op::Sub, x, sign) if k == 1 => sign_of(sign)
-            .filter(|(_, s)| *s == x.as_ref())
+            .filter(|(_, s)| same_low_bits(s, x, bits))
             .map(|(w, _)| (w, x.as_ref())),
         Expr::Bin(Op::Add, a, b) => [(a.as_ref(), b.as_ref()), (b.as_ref(), a.as_ref())]
             .into_iter()
@@ -1579,21 +1627,16 @@ fn signed_power_quotient(l: &Expr, k: u64, bits: u8) -> Option<Expr> {
                     Expr::Bin(Op::And, sign, m) if const_of(m) == Some((1u64 << k) - 1) => {
                         sign_of(sign)?
                     }
-                    Expr::Bin(Op::Shr, s, amount) if k == 1 && const_of(amount) == Some(31) => {
-                        (32, s.as_ref())
-                    }
-                    Expr::Bin(Op::Shr, s, amount) if k == 1 && const_of(amount) == Some(63) => {
-                        (64, s.as_ref())
-                    }
+                    bit if k == 1 => (u64::from(bits), sign_bit_of(bit, bits)?),
                     _ => return None,
                 };
-                (s == x).then_some((w, x))
+                same_low_bits(s, x, bits).then_some((w, x))
             }),
         _ => None,
     };
     let (w, x) = found.filter(|(w, _)| *w == u64::from(bits) && k + 1 < *w)?;
     let dividend = if w == 32 {
-        Expr::Sext(Box::new(x.clone()), 32)
+        sign_extend(x.clone(), 32)
     } else {
         x.clone()
     };
@@ -1663,13 +1706,13 @@ fn overflow_division(l: &Expr, s: u64) -> Option<Expr> {
         return None;
     };
     for (half, high) in [(p.as_ref(), q.as_ref()), (q.as_ref(), p.as_ref())] {
-        let Expr::Bin(Op::Shr, diff, one) = half else {
+        let Expr::Bin(Op::Shr(shifted), diff, one) = half else {
             continue;
         };
         let Some((w, m, x)) = mulhi_of(high, false) else {
             continue;
         };
-        if const_of(one) != Some(1) {
+        if const_of(one) != Some(1) || !shifts_at(*shifted, diff, w) {
             continue;
         }
         let dividend = match diff.as_ref() {
@@ -1707,7 +1750,7 @@ fn overflow_division(l: &Expr, s: u64) -> Option<Expr> {
 ///
 /// # Arguments
 ///
-/// * `op` - The shift, [`Op::Shr`] or [`Op::Sar`].
+/// * `op` - The shift, [`Op::Shr`] of 64 bits or [`Op::Sar`].
 /// * `l` - The product: a sign-extended word times a constant that fits a
 ///   signed word, or a word cut to its low 32 bits times one that fits an
 ///   unsigned word.
@@ -1720,7 +1763,7 @@ fn overflow_division(l: &Expr, s: u64) -> Option<Expr> {
 fn wide_high(op: Op, l: &Expr, r: &Expr) -> Option<Expr> {
     /// The mask of a word's bits.
     const WORD: u64 = 0xffff_ffff;
-    if !matches!(op, Op::Shr | Op::Sar) {
+    if !matches!(op, Op::Shr(64) | Op::Sar) {
         return None;
     }
     let k = const_of(r).filter(|k| (32..64).contains(k))?;
@@ -1738,13 +1781,13 @@ fn wide_high(op: Op, l: &Expr, r: &Expr) -> Option<Expr> {
     let high = |hi: Op| fold(hi, x.clone(), Expr::Const(c), 32);
     let rest = Expr::Const(k - 32);
     match (op, signed) {
-        (Op::Shr, true) if k == 32 => Some(high(Op::SMulHi(32))),
-        (Op::Shr, true) => Some(Expr::Bin(
-            Op::Shr,
+        (Op::Shr(_), true) if k == 32 => Some(high(Op::SMulHi(32))),
+        (Op::Shr(_), true) => Some(Expr::Bin(
+            Op::Shr(32),
             Box::new(high(Op::SMulHi(32))),
             Box::new(rest),
         )),
-        (Op::Shr, false) => Some(fold(Op::Shr, high(Op::MulHi(32)), rest, 64)),
+        (Op::Shr(_), false) => Some(fold(op, high(Op::MulHi(32)), rest, 64)),
         (Op::Sar, true) => Some(fold(
             Op::Sar,
             Expr::Sext(Box::new(high(Op::SMulHi(32))), 32),
@@ -1774,23 +1817,6 @@ fn quotient_operand(q: &Expr) -> &Expr {
     }
 }
 
-/// `e` with its outer cut to the low word taken off: a sign extension of
-/// it or a mask of it (a cast stays, which from a float converts).
-///
-/// Two values the same below that cut agree in every bit an operation of
-/// 32 bits or fewer reads.
-///
-/// # Arguments
-///
-/// * `e` - The value.
-fn low_word(e: &Expr) -> &Expr {
-    match e {
-        Expr::Sext(x, 32) => x.as_ref(),
-        Expr::Bin(Op::And, x, m) if const_of(m) == Some(0xffff_ffff) => x.as_ref(),
-        other => other,
-    }
-}
-
 /// Reverses the strength reduction of a division or remainder by a constant.
 ///
 /// Unsigned `x / d` comes back as `mulhi(M, x) >> s`, or `mulhi(M, x)`
@@ -1798,17 +1824,17 @@ fn low_word(e: &Expr) -> &Expr {
 /// divisor's), or the shape of [`overflow_division`] when the magic needs a
 /// bit more; signed as the quotient of [`signed_quotient_of`] plus its own
 /// sign bit (`q + (q >>> (w - 1))`), the sign read off the quotient, the
-/// dividend or the value the quotient shifts, a 32-bit lane's through its
-/// 64-bit extension; `x % d` as `x - (x / d) * d` or `x + (x / d) * -d` once
-/// the division is back, and `x - (x / y) * y` by a divisor that is no
-/// constant (`sdiv; msub`), the dividend at 32 bits or fewer matched through
-/// its cut to the low word ([`low_word`]). Each is rendered as the operator
-/// it was, the divisor recovered by [`magic_divisor`] or
-/// [`signed_magic_divisor`], a dividend the multiply read at fewer bits
-/// than the register holds cut to those bits. The sign bit of such a quotient on its own,
-/// that is `q >>> (w - 1)` for a quotient the compiler kept in a register and
-/// fixed up elsewhere, is the sign bit of the dividend, since the divisor is
-/// positive; the fix-up then matches either spelling.
+/// dividend or the value the quotient shifts ([`sign_bit_of`]); `x % d` as
+/// `x - (x / d) * d` or `x + (x / d) * -d` once the division is back, and
+/// `x - (x / y) * y` by a divisor that is no constant (`sdiv; msub`), the
+/// values matched by the bits the operation reads ([`same_low_bits`]). Each
+/// is rendered as the operator it was, the divisor recovered by
+/// [`magic_divisor`] or [`signed_magic_divisor`], a dividend the multiply
+/// read at fewer bits than the register holds cut to those bits. The sign bit
+/// of such a quotient on its own, that is `q >>> (w - 1)` for a quotient the
+/// compiler kept in a register and fixed up elsewhere, is the sign bit of the
+/// dividend, since the divisor is positive; the fix-up then matches either
+/// spelling.
 ///
 /// # Arguments
 ///
@@ -1843,7 +1869,7 @@ fn division_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
                 Box::new(Expr::Const(d)),
             ))
         }
-        Op::Shr => {
+        Op::Shr(shifted) => {
             let s = const_of(r)?;
             if let Expr::Bin(Op::Div, x, d) = l
                 && let Some(d) = const_of(d).filter(|d| *d > 0)
@@ -1855,6 +1881,7 @@ fn division_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
                 return Some(Expr::Bin(Op::Div, x.clone(), Box::new(Expr::Const(wider))));
             }
             if let Some((w, m, x)) = mulhi_of(l, false)
+                && w <= shifted
                 && let Some(d) = magic_divisor(w, m, s)
             {
                 return Some(Expr::Bin(
@@ -1865,10 +1892,11 @@ fn division_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
             }
             if let Some((w, m, x, s2, negative)) = signed_quotient_of(l)
                 && s == u64::from(w) - 1
+                && shifts_at(shifted, l, w)
                 && signed_magic_divisor(w, m, s2, negative).is_some()
             {
                 return Some(Expr::Bin(
-                    Op::Shr,
+                    op,
                     Box::new(mask(x.clone(), mask_bits(w))),
                     Box::new(Expr::Const(s)),
                 ));
@@ -1877,24 +1905,14 @@ fn division_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         }
         Op::Add if l.is_shift_fix() || r.is_shift_fix() => {
             for (q, fix) in [(l, r), (r, l)] {
-                let Expr::Bin(Op::Shr, sign_of, amount) = fix else {
-                    continue;
-                };
                 let Some((w, m, x, s, negative)) = signed_quotient_of(q) else {
                     continue;
                 };
-                let top = u64::from(w) - 1;
-                let sign_of = match (const_of(amount), sign_of.as_ref()) {
-                    (Some(a), Expr::Bin(Op::And, v, k))
-                        if a == top && const_of(k) == Some(mask_bits(w)) =>
-                    {
-                        v.as_ref()
-                    }
-                    (Some(63), Expr::Sext(v, b)) if *b == w => v.as_ref(),
-                    (Some(a), other) if a == top => other,
-                    _ => continue,
+                let Some(sign_of) = sign_bit_of(fix, w) else {
+                    continue;
                 };
-                if sign_of != q && sign_of != x && sign_of != quotient_operand(q) {
+                let signs = [q, x, quotient_operand(q)];
+                if !signs.iter().any(|e| same_low_bits(sign_of, e, w)) {
                     continue;
                 }
                 let d = signed_magic_divisor(w, m, s, negative)?;
@@ -1914,7 +1932,6 @@ fn division_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         Op::Sub | Op::Add => {
             let negated = op == Op::Add;
             let lane = mask_bits(bits);
-            let same = |a: &Expr, b: &Expr| a == b || (bits <= 32 && low_word(a) == low_word(b));
             let orders: &[(&Expr, &Expr)] = if negated {
                 &[(l, r), (r, l)]
             } else {
@@ -1938,9 +1955,9 @@ fn division_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
                             let factor = if negated { dc.wrapping_neg() } else { dc };
                             const_of(d).is_some_and(|c| (c ^ factor) & lane == 0)
                         }
-                        None => !negated && same(d, d2),
+                        None => !negated && same_low_bits(d, d2, bits),
                     };
-                    if divides && same(x2, x) {
+                    if divides && same_low_bits(x2, x, bits) {
                         return Some(Expr::Bin(rem, x2.clone(), d2.clone()));
                     }
                 }
@@ -2195,7 +2212,7 @@ fn midpoint_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     /// The value a logical shift by one shifts, or `None`.
     fn halved(e: &Expr) -> Option<&Expr> {
         match e {
-            Expr::Bin(Op::Shr, v, n) if const_of(n) == Some(1) => Some(v.as_ref()),
+            Expr::Bin(Op::Shr(_), v, n) if const_of(n) == Some(1) => Some(v.as_ref()),
             _ => None,
         }
     }
@@ -2317,7 +2334,7 @@ fn align_up_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
 /// The bit test, or `None` when this is not that shape.
 fn bit_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     let top = u64::from(bits).checked_sub(1)?;
-    let (Op::Shr, Expr::Bin(Op::Shl, x, a)) = (op, l) else {
+    let (Op::Shr(_), Expr::Bin(Op::Shl, x, a)) = (op, l) else {
         return None;
     };
     if const_of(r)? != top {
@@ -2580,7 +2597,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
                     Op::Or => a | b,
                     Op::Xor => a ^ b,
                     Op::Shl => a.wrapping_shl(lo32(b) & 63),
-                    Op::Shr => a.wrapping_shr(lo32(b) & 63),
+                    Op::Shr(_) => a.wrapping_shr(lo32(b) & 63),
                     Op::Sar => sext(a, bits)
                         .cast_signed()
                         .wrapping_shr(lo32(b) & 63)
@@ -2649,7 +2666,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         }
         match e {
             Expr::Bin(Op::Shl, a, count) => !mentions(count, x, y) && linear(a, x, y),
-            Expr::Bin(Op::Shr | Op::Sar, ..) => false,
+            Expr::Bin(Op::Shr(_) | Op::Sar, ..) => false,
             Expr::Bin(Op::Mul | Op::Div | Op::Rem | Op::SDiv | Op::SRem, a, b) => {
                 !(mentions(a, x, y) && mentions(b, x, y)) && linear(a, x, y) && linear(b, x, y)
             }
@@ -2905,7 +2922,7 @@ pub(super) fn fold(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
             Op::Or => a | b,
             Op::Xor => a ^ b,
             Op::Shl => (a & m).wrapping_shl(lo32(b) & 63),
-            Op::Shr => (a & m).wrapping_shr(lo32(b) & 63),
+            Op::Shr(_) => (a & m).wrapping_shr(lo32(b) & 63),
             Op::Sar => sext(a & m, bits)
                 .cast_signed()
                 .wrapping_shr(lo32(b) & 63)
@@ -2947,14 +2964,14 @@ pub(super) fn fold(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
     match (op, &l, &r) {
         (Op::Xor | Op::Sub | Op::USubO(_), a, b) if a == b => return Expr::Const(0),
         (Op::USubO(_), Expr::Const(0), Expr::Cond(_)) => return r,
-        (Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Shr | Op::Sar, _, Expr::Const(0)) => {
-            return l;
-        }
+        (
+            Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Shr(_) | Op::Sar,
+            _,
+            Expr::Const(0),
+        ) => return l,
         (Op::Mul | Op::Div | Op::SDiv, _, Expr::Const(1)) => return l,
-        (Op::UAddO(_) | Op::USubO(_), _, Expr::Const(0)) => return Expr::Const(0),
-        (Op::And | Op::Mul, _, Expr::Const(0)) | (Op::And | Op::Mul, Expr::Const(0), _) => {
-            return Expr::Const(0);
-        }
+        (Op::And | Op::Mul | Op::UAddO(_) | Op::USubO(_), _, Expr::Const(0)) => return r,
+        (Op::And | Op::Mul, Expr::Const(0), _) => return l,
         (Op::Add | Op::Or | Op::Xor, Expr::Const(0), _) => return r,
         (Op::And, _, Expr::Const(c)) if *c == m => return l,
         (Op::Or, _, Expr::Const(c)) | (Op::Or, Expr::Const(c), _) if *c & m == m => {
@@ -3105,7 +3122,7 @@ pub(super) fn known_bits(e: &Expr) -> u64 {
         Expr::Bin(Op::And, a, b) => known_bits(a) & known_bits(b),
         Expr::Bin(Op::Or | Op::Xor, a, b) | Expr::Ternary(_, a, b) => known_bits(a) | known_bits(b),
         Expr::Bin(Op::Shl, a, s) if let Expr::Const(s @ ..64) = **s => known_bits(a) << s,
-        Expr::Bin(Op::Shr, a, s) if let Expr::Const(s @ ..64) = **s => known_bits(a) >> s,
+        Expr::Bin(Op::Shr(_), a, s) if let Expr::Const(s @ ..64) = **s => known_bits(a) >> s,
         Expr::Bin(Op::Div | Op::Rem, a, _) => u64::MAX.unbounded_shr(known_bits(a).leading_zeros()),
         Expr::Un(UnOp::Popcnt | UnOp::Tzcnt | UnOp::Lzcnt, _) => 0x7f,
         Expr::Bin(Op::MulHi(w) | Op::Rol(w) | Op::Ror(w), ..) => mask_bits(*w),
@@ -3687,7 +3704,7 @@ pub(super) fn sign_extend(e: Expr, from_bits: u8) -> Expr {
 /// # Arguments
 ///
 /// * `e` - The value.
-/// * `bits` - How many low bits are read, below 64.
+/// * `bits` - How many low bits are read, at most 64.
 pub(super) fn low_bits_read(e: Expr, bits: u8) -> Expr {
     let keep = mask_bits(bits);
     let kept = |m: &Expr| const_of(m).is_some_and(|c| c & keep == keep);

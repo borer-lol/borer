@@ -42,7 +42,7 @@ fn scaled(x: Expr, shift: Shift, n: u8) -> Expr {
     match (shift, n) {
         (_, 0) => x,
         (Shift::Lsl, _) => fold(Op::Shl, x, by, 32),
-        (Shift::Lsr, _) => fold(Op::Shr, x, by, 32),
+        (Shift::Lsr, _) => fold(Op::Shr(32), x, by, 32),
         (Shift::Asr, _) => super::step::sar(x, by),
         (Shift::Ror | Shift::Rrx, _) => fold(Op::Ror(32), x, by, 32),
     }

@@ -83,7 +83,7 @@ fn bin(op: Op, a: u64, b: u64, w: u8) -> Option<u64> {
         Op::Or => ua | ub,
         Op::Xor => ua ^ ub,
         Op::Shl => ua << n,
-        Op::Shr => ua >> n,
+        Op::Shr(_) => ua >> n,
         Op::Sar => (sa >> n).cast_unsigned(),
         Op::Rol(hw) => rotl(hw, b),
         Op::Ror(hw) => rotl(hw, u64::from(hw) - b % u64::from(hw)),
@@ -456,7 +456,7 @@ fn ops(w: u8) -> [Op; 20] {
         Op::Or,
         Op::Xor,
         Op::Shl,
-        Op::Shr,
+        Op::Shr(w),
         Op::Sar,
         Op::Rol(w),
         Op::Ror(w),
@@ -516,7 +516,7 @@ fn local(t: &mut Tally, d: &Domain) {
         ("x | 0", Op::Or, X, k(0)),
         ("x ^ 0", Op::Xor, X, k(0)),
         ("x << 0", Op::Shl, X, k(0)),
-        ("x >> 0", Op::Shr, X, k(0)),
+        ("x >> 0", Op::Shr(w), X, k(0)),
         ("x sar 0", Op::Sar, X, k(0)),
         ("x * 1", Op::Mul, X, k(1)),
         ("x / 1", Op::Div, X, k(1)),
@@ -961,41 +961,41 @@ fn mba_rows_hold_at_16_bits() {
 /// * `magics` - The multipliers and shifts to try.
 /// * `xs` - The dividends.
 fn divisions(t: &mut Tally, w: u8, magics: &[(u64, u64)], xs: &[u64]) {
-    let one = [0u64];
+    let (one, shr) = ([0u64], Op::Shr(w));
     for &(m, s) in magics {
         let hi = b(Op::MulHi(w), &k(m), &X);
-        t.fold("mulhi(m, x) >> s", (Op::Shr, hi.clone(), k(s)), w, xs, &one);
+        t.fold("mulhi(m, x) >> s", (shr, hi.clone(), k(s)), w, xs, &one);
         let quot = fold(Op::MulHi(w), k(m), X, w);
-        t.fold("x / d >> s", (Op::Shr, quot, k(s)), w, xs, &one);
+        t.fold("x / d >> s", (shr, quot, k(s)), w, xs, &one);
         t.fold(
             "mulhi(x, m) >> s",
-            (Op::Shr, b(Op::MulHi(w), &X, &k(m)), k(s)),
+            (shr, b(Op::MulHi(w), &X, &k(m)), k(s)),
             w,
             xs,
             &one,
         );
         if s >= 1 {
-            let half = b(Op::Shr, &b(Op::Sub, &X, &hi), &k(1));
+            let half = b(shr, &b(Op::Sub, &X, &hi), &k(1));
             t.fold(
                 "((x - hi) >> 1 + hi) >> s",
-                (Op::Shr, b(Op::Add, &half, &hi), k(s - 1)),
+                (shr, b(Op::Add, &half, &hi), k(s - 1)),
                 w,
                 xs,
                 &one,
             );
             t.fold(
                 "(hi + (x - hi) >> 1) >> s",
-                (Op::Shr, b(Op::Add, &hi, &half), k(s - 1)),
+                (shr, b(Op::Add, &hi, &half), k(s - 1)),
                 w,
                 xs,
                 &one,
             );
             let x5 = b(Op::Add, &X, &k(5));
             let hi5 = b(Op::MulHi(w), &k(m), &x5);
-            let half5 = b(Op::Shr, &b(Op::Add, &b(Op::Sub, &X, &hi5), &k(5)), &k(1));
+            let half5 = b(shr, &b(Op::Add, &b(Op::Sub, &X, &hi5), &k(5)), &k(1));
             t.fold(
                 "((x - hi) + 5 >> 1 + hi) >> s",
-                (Op::Shr, b(Op::Add, &half5, &hi5), k(s - 1)),
+                (shr, b(Op::Add, &half5, &hi5), k(s - 1)),
                 w,
                 xs,
                 &one,
@@ -1017,9 +1017,9 @@ fn divisions(t: &mut Tally, w: u8, magics: &[(u64, u64)], xs: &[u64]) {
                 sar(&Expr::Sext(Box::new(shi.clone()), w)),
             ),
         ];
-        let sign = |e: &Expr| b(Op::Shr, e, &k(u64::from(w) - 1));
+        let sign = |e: &Expr| b(shr, e, &k(u64::from(w) - 1));
         for (name, q) in quotients {
-            t.fold(name, (Op::Shr, q.clone(), k(u64::from(w) - 1)), w, xs, &one);
+            t.fold(name, (shr, q.clone(), k(u64::from(w) - 1)), w, xs, &one);
             t.fold(
                 "q + (q >> w - 1)",
                 (Op::Add, q.clone(), sign(&q)),
@@ -1072,7 +1072,7 @@ fn wide_quotients(t: &mut Tally, magics: &[(u64, u64)], xs: &[u64]) {
         let p = b(Op::Mul, &Expr::Sext(Box::new(X), 32), &k(c));
         t.fold(
             "sext(x) * c >> k",
-            (Op::Shr, p.clone(), k(32 + s)),
+            (Op::Shr(64), p.clone(), k(32 + s)),
             64,
             xs,
             &one,
@@ -1085,14 +1085,20 @@ fn wide_quotients(t: &mut Tally, magics: &[(u64, u64)], xs: &[u64]) {
             &one,
         );
         let u = b(Op::Mul, &b(Op::And, &X, &k(word)), &k(m));
-        t.fold("(x & word) * c >> k", (Op::Shr, u, k(32 + s)), 64, xs, &one);
+        t.fold(
+            "(x & word) * c >> k",
+            (Op::Shr(64), u, k(32 + s)),
+            64,
+            xs,
+            &one,
+        );
         let q = fold(Op::Sar, p.clone(), k(32 + s), 64);
-        let sign = fold(Op::Shr, p.clone(), k(63), 64);
+        let sign = fold(Op::Shr(64), p.clone(), k(63), 64);
         t.fold("q + (p >> 63)", (Op::Add, q, sign), 64, xs, &one);
-        let hi = fold(Op::Shr, p, k(32), 64);
+        let hi = fold(Op::Shr(64), p, k(32), 64);
         let sum = fold(Op::Add, b(Op::And, &X, &k(word)), hi, 64);
         let q = fold(Op::Sar, sign_extend(sum.clone(), 32), k(s), 64);
-        let fix = fold(Op::Shr, mask(sum, word), k(31), 64);
+        let fix = fold(Op::Shr(64), mask(sum, word), k(31), 64);
         t.fold("q + ((x + hi) >> 31)", (Op::Add, q, fix), 32, xs, &one);
     }
 }
@@ -1143,7 +1149,7 @@ fn power_quotients(t: &mut Tally, w: u8, xs: &[u64]) {
         );
     }
     for top in [31, 63] {
-        let bit = b(Op::Shr, &X, &k(top));
+        let bit = b(Op::Shr(w), &X, &k(top));
         t.fold(
             "(x + (x >> top)) sar 1",
             (Op::Sar, b(Op::Add, &X, &bit), k(1)),
@@ -1321,7 +1327,7 @@ fn mba_refusals_stay_unfolded() {
     };
     let smuggled_l = b(
         Op::Add,
-        &b(Op::Add, &b(Op::Shr, &X, &k(1)), &Y),
+        &b(Op::Add, &b(Op::Shr(64), &X, &k(1)), &Y),
         &b(Op::And, &X, &Y),
     );
     let smuggled_r = b(Op::Add, &Y, &b(Op::And, &X, &Y));
@@ -1424,7 +1430,7 @@ fn tree(s: &mut u64, depth: u8, sext: bool) -> Expr {
         4 => b(Op::Sub, &sub(s, depth - 1), &sub(s, depth - 1)),
         5 => b(Op::Mul, &sub(s, depth - 1), &k(next(s))),
         6 => b(Op::Shl, &sub(s, depth - 1), &k(pick(s, 40))),
-        7 => b(Op::Shr, &sub(s, depth - 1), &k(pick(s, 40))),
+        7 => b(Op::Shr(32), &sub(s, depth - 1), &k(pick(s, 40))),
         8 => u(sub(s, depth - 1)),
         9 => Expr::Un(UnOp::Neg, Box::new(sub(s, depth - 1))),
         _ => leaf(s),

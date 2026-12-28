@@ -1,45 +1,13 @@
 //! The shifts [`super::fold`] reads as a rotate.
 
-use super::{Expr, Op, const_of, fold, invokes, known_bits, mask_bits};
+use super::{Expr, Op, const_of, invokes, shifts_at};
 
-/// Returns `l | r` where a logical shift in either is one of the operation's
-/// own width, which only the lifter that wrote it knows: a rotate, or the or.
+/// `(x << n) | (x >> (width - n))` as a rotate.
 ///
-/// # Arguments
-///
-/// * `l` - Left operand.
-/// * `r` - Right operand.
-/// * `bits` - Width of the operation and of the shifts.
-pub(in crate::analysis::decompile) fn joined_shifts(l: Expr, r: Expr, bits: u8) -> Expr {
-    own_rotate(Op::Or, &l, &r, bits).unwrap_or_else(|| fold(Op::Or, l, r, bits))
-}
-
-/// Reads a rotate ([`own_rotate`]) whose shifts may be wider than the
-/// operation.
-///
-/// `x >> 27` of a 64-bit `x` moves bits 32 and up into a 32-bit result, where
-/// `rotl32(x, 5)` has only the low 32. So the value has to fit the width.
-///
-/// # Arguments
-///
-/// * `op` - The operation being folded.
-/// * `l` - Left operand.
-/// * `r` - Right operand.
-/// * `bits` - Width of the operation.
-///
-/// # Returns
-///
-/// The rotate, or `None` when this is not that shape.
-pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
-    own_rotate(op, l, r, bits)
-        .filter(|e| matches!(e, Expr::Bin(_, x, _) if known_bits(x) <= mask_bits(bits)))
-}
-
-/// `(x << n) | (x >> (width - n))` as a rotate, the shifts taken to be of the
-/// operation's width.
-///
-/// The shifts are logical, of one value, by constants that add to the
-/// operation width. The width is one `rotl` and `rotr` already name (8,
+/// The shifts are logical, of one value of the operation's width
+/// ([`shifts_at`]), by constants that add to it: `x >> 27` of a 64-bit `x`
+/// moves bits 32 and up into a 32-bit result, where `rotl32(x, 5)` has only
+/// the low 32. The width is one `rotl` and `rotr` already name (8,
 /// 16, 32, or 64). The printed count is the smaller of the two, and
 /// `rotl` on a tie. An arithmetic shift is not a rotate: it fills with
 /// the sign. A value that calls stays an or, so the text does not claim
@@ -60,19 +28,15 @@ pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr>
 /// # Returns
 ///
 /// The rotate, or `None` when this is not that shape.
-fn own_rotate(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
+pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     if op != Op::Or || !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
     }
-    /// `(left, value, count)` of a logical shift, or `None`.
-    fn shift(e: &Expr) -> Option<(bool, &Expr, u64)> {
-        match e {
-            Expr::Bin(Op::Shl, v, n) => Some((true, v.as_ref(), const_of(n)?)),
-            Expr::Bin(Op::Shr, v, n) => Some((false, v.as_ref(), const_of(n)?)),
-            _ => None,
-        }
-    }
-    if let (Some(a), Some(b)) = (shift(l), shift(r)) {
+    let counted = |e| {
+        let (left, x, n) = logical_shift(e, bits)?;
+        Some((left, x, const_of(n)?))
+    };
+    if let (Some(a), Some(b)) = (counted(l), counted(r)) {
         if a.1 != b.1 || a.0 == b.0 || invokes(a.1) {
             return None;
         }
@@ -93,6 +57,25 @@ fn own_rotate(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         ));
     }
     variable_rotate(l, r, bits)
+}
+
+/// Returns whether a logical shift of a value of `bits` bits goes left, the
+/// value and the count.
+///
+/// # Arguments
+///
+/// * `e` - The shift.
+/// * `bits` - The width.
+///
+/// # Returns
+///
+/// `None` for another operation and for a shift right of a wider value.
+fn logical_shift(e: &Expr, bits: u8) -> Option<(bool, &Expr, &Expr)> {
+    match e {
+        Expr::Bin(Op::Shl, x, n) => Some((true, x, n)),
+        Expr::Bin(Op::Shr(shifted), x, n) if shifts_at(*shifted, x, bits) => Some((false, x, n)),
+        _ => None,
+    }
 }
 
 /// `shld` or `shrd` of one value by a count masked to the width.
@@ -119,13 +102,6 @@ fn variable_rotate(l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         return None;
     }
     let mask = u64::from(bits) - 1;
-    /// `(op, value, count)` of a logical shift, or `None`.
-    fn shift(e: &Expr) -> Option<(Op, &Expr, &Expr)> {
-        match e {
-            Expr::Bin(op @ (Op::Shl | Op::Shr), v, n) => Some((*op, v.as_ref(), n.as_ref())),
-            _ => None,
-        }
-    }
     /// The value under `& mask`, or `None`.
     fn under_mask(e: &Expr, mask: u64) -> Option<&Expr> {
         match e {
@@ -135,13 +111,10 @@ fn variable_rotate(l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         }
     }
     /// `(value, rest)` of a shift by one then by `rest`, or `None`.
-    fn doubled(e: &Expr, op: Op) -> Option<(&Expr, &Expr)> {
-        let (which, inner, rest) = shift(e)?;
-        if which != op {
-            return None;
-        }
-        let (which, base, one) = shift(inner)?;
-        (which == op && const_of(one) == Some(1)).then_some((base, rest))
+    fn doubled(e: &Expr, left: bool, bits: u8) -> Option<(&Expr, &Expr)> {
+        let (outer, inner, rest) = logical_shift(e, bits)?;
+        let (first, base, one) = logical_shift(inner, bits)?;
+        (outer == left && first == left && const_of(one) == Some(1)).then_some((base, rest))
     }
     /// Whether `rest` is `(width - 1) - cnt`.
     fn complement(rest: &Expr, cnt: &Expr, mask: u64) -> bool {
@@ -151,24 +124,19 @@ fn variable_rotate(l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         }
     }
     for (near, far) in [(l, r), (r, l)] {
-        let Some((near_op, base, cnt)) = shift(near) else {
+        let Some((left, base, cnt)) = logical_shift(near, bits) else {
             continue;
         };
         let Some(count) = under_mask(cnt, mask) else {
             continue;
         };
-        let far_op = if near_op == Op::Shl { Op::Shr } else { Op::Shl };
-        let Some((other, rest)) = doubled(far, far_op) else {
+        let Some((other, rest)) = doubled(far, !left, bits) else {
             continue;
         };
         if other != base || !complement(rest, cnt, mask) || invokes(base) || invokes(count) {
             continue;
         }
-        let op = if near_op == Op::Shl {
-            Op::Rol(bits)
-        } else {
-            Op::Ror(bits)
-        };
+        let op = if left { Op::Rol(bits) } else { Op::Ror(bits) };
         return Some(Expr::Bin(
             op,
             Box::new(base.clone()),

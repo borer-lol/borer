@@ -312,7 +312,7 @@ fn spelled(op: Op) -> Option<Bin> {
         Op::Or => Some(Bin::Or),
         Op::Xor => Some(Bin::Xor),
         Op::Shl => Some(Bin::Shl),
-        Op::Shr => Some(Bin::Shr),
+        Op::Shr(_) => Some(Bin::Shr),
         Op::Sar | Op::SDiv | Op::SRem => None,
         Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::FMin | Op::FMax => None,
         Op::Rol(_)
@@ -375,7 +375,7 @@ fn sides(
     n: Option<&Names<'_>>,
 ) -> (Typed, Typed) {
     let inner = reads_upper(op, r, wide);
-    let hex = hex || op.hex_operands() || op == Op::Shr;
+    let hex = hex || op.hex_operands() || matches!(op, Op::Shr(_));
     let operand = |e: &Expr| match e {
         Expr::Const(v) if hex => {
             let cut = |n: &Names<'_>| operand_mask(*v, [l, r], n);
@@ -416,7 +416,7 @@ fn sides(
 fn unsigned_type(op: Op, l: &Expr, left: Typed, right: Typed, word: u8) -> Option<Ty> {
     let divides = matches!(op, Op::Div | Op::Rem);
     let by_signed = divides && right.negative;
-    if !by_signed && !(left.negative && (divides || op == Op::Shr)) {
+    if !by_signed && !(left.negative && (divides || matches!(op, Op::Shr(_)))) {
         return None;
     }
     let own = signed_cast(l).filter(|_| !by_signed);
@@ -465,7 +465,8 @@ fn meets_in_word(op: Op, l: &Expr, r: &Expr) -> bool {
         Expr::Var(key) => !matches!(key, Key::Global(..)),
         _ => matches!(e, Expr::Call(..) | Expr::Str(_) | Expr::Sp(_)),
     };
-    !matches!(op, Op::Div | Op::Rem) && (whole(l) || !matches!(op, Op::Shl | Op::Shr) && whole(r))
+    !matches!(op, Op::Div | Op::Rem)
+        && (whole(l) || !matches!(op, Op::Shl | Op::Shr(_)) && whole(r))
 }
 
 /// Returns the type the text of `l op r` casts its left operand to: the one

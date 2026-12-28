@@ -260,7 +260,7 @@ fn pack(n: Expr, z: Expr, c: Expr, v: Expr) -> Flags {
 fn nz(r: &Expr) -> (Expr, Expr) {
     let n = fold(
         Op::And,
-        fold(Op::Shr, r.clone(), Expr::Const(31), 32),
+        fold(Op::Shr(32), r.clone(), Expr::Const(31), 32),
         Expr::Const(1),
         32,
     );
@@ -403,7 +403,7 @@ pub(super) fn with_carry(x: &Expr, y: &Expr, cin: &Expr, r: &Expr) -> Flags {
     );
     let v = fold(
         Op::And,
-        fold(Op::Shr, signs, Expr::Const(31), 32),
+        fold(Op::Shr(32), signs, Expr::Const(31), 32),
         Expr::Const(1),
         32,
     );

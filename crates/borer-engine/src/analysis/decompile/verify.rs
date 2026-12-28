@@ -826,11 +826,10 @@ pub(super) fn sext(v: u64, bits: u8) -> Option<u64> {
 /// * `width` - The register width, 32 or 64.
 pub(super) fn bin_width(op: Op, l: &Expr, width: u8) -> u8 {
     match (op, l) {
-        (Op::Shr | Op::Sar, Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty))
-            if *ty == Ty::U64 =>
-        {
-            ty.bits()
-        }
+        (
+            Op::Shr(_) | Op::Sar,
+            Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty),
+        ) if *ty == Ty::U64 => ty.bits(),
         _ => width,
     }
 }
