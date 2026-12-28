@@ -29,7 +29,7 @@ use super::lexer::{Lex, Line, Tok};
 use super::traces::{Handler, Stmt, statements};
 use super::*;
 
-mod source;
+pub(super) mod source;
 mod webs;
 
 use source::{FreshNames, Rewrite, Source};
