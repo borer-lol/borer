@@ -498,10 +498,11 @@ impl Text {
             return None;
         }
         let found = found?;
-        self.intern_left = self.intern_left.checked_sub(found.len())?;
+        let left = self.intern_left.checked_sub(found.len())?;
         if !self.holds_for(tag, STRING_HEAP.saturating_add(found.len())) {
             return None;
         }
+        self.intern_left = left;
         let s: Arc<str> = Arc::from(found);
         self.interned.insert((lines, at), Arc::clone(&s));
         Some(s)
