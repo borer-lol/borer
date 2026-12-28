@@ -528,7 +528,7 @@ impl<'a> Builder<'a> {
         let signed = match conv {
             FloatCast::FromInt(Sign::Signed) => true,
             FloatCast::FromInt(Sign::Unsigned) => false,
-            FloatCast::Encoding => {
+            FloatCast::Encoding | FloatCast::Held => {
                 let x = self.lower(inner, d);
                 let x = self.int(x, 64);
                 return self.reread(x, tb);

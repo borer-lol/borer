@@ -144,6 +144,68 @@ impl BitOrAssign for RegSet {
     }
 }
 
+/// The vector registers a single was last written to, on every path here.
+///
+/// A register written out says the same of its variable, which C may have
+/// widened to the `double` it is declared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Singles {
+    /// The registers whose low lane is a single.
+    held: RegSet,
+}
+
+impl Singles {
+    /// Tells whether a register's low lane is a single.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn holds(&self, k: &Key) -> bool {
+        self.held.contains(k)
+    }
+
+    /// Notes a single written to a register's low lane.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn insert(&mut self, k: Key) {
+        self.held.insert(k);
+    }
+
+    /// Forgets a register something else is written to.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn forget(&mut self, k: &Key) {
+        self.held.remove(k);
+    }
+
+    /// Notes that a register is a copy of another.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The register copied.
+    /// * `to` - The copy.
+    pub(super) fn copy(&mut self, from: Key, to: Key) {
+        if self.held.contains(&from) {
+            self.held.insert(to);
+        } else {
+            self.held.remove(&to);
+        }
+    }
+
+    /// Keeps what another path agrees on.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The registers of the other path.
+    pub(super) fn meet(&mut self, other: Self) {
+        self.held &= other.held;
+    }
+}
+
 /// The registers and stack slots some instruction wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Written {

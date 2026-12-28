@@ -1175,8 +1175,7 @@ impl Exec<'_, '_> {
     ///
     /// * `r` - The register.
     fn forget_volatile(&mut self, r: Key) {
-        self.env.vals.remove(&r);
-        self.env.narrow.remove(&r);
+        self.env.drop_value(&r);
         if r == Key::Reg(Register::ECX) {
             self.env.empty(r);
         }

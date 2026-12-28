@@ -31,7 +31,7 @@ use crate::isa::x86::{
     ConditionCode, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
 };
 
-use super::super::expr::{CastKind, FloatCast, IntCast};
+use super::super::expr::{CastKind, IntCast};
 use super::super::expr::{Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, either_width, tls_slot};
 use super::super::fcmp::FPred;
 use super::super::floats::operand_width;
@@ -572,9 +572,7 @@ type Evaluated = Result<Term, Why>;
 /// A conversion to a float, or a truncated float of no width.
 fn cast(ty: Ty, kind: CastKind, width: Option<u8>, x: impl FnOnce() -> Evaluated) -> Evaluated {
     Ok(match kind {
-        CastKind::Float(FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding) => {
-            return Err("a float conversion");
-        }
+        CastKind::Float(_) => return Err("a float conversion"),
         CastKind::Int(IntCast::FromFloat(_)) => {
             term::to_int(width.ok_or("a float of no width")?, ty.bits(), &x()?)
         }

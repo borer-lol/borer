@@ -85,6 +85,11 @@ pub(in crate::analysis::decompile) enum FloatCast {
     Resize,
     /// Integer bits taken as the float they encode, the number unconverted.
     Encoding,
+    /// The single a register holds in a variable the text declares `double`.
+    ///
+    /// C widened the number when the variable was written, so `(float)x` is the
+    /// single again. The register held its 32 bits throughout.
+    Held,
 }
 
 impl CastKind {
@@ -94,9 +99,9 @@ impl CastKind {
         match self {
             CastKind::Int(IntCast::FromFloat(_)) => true,
             CastKind::Int(IntCast::Zext | IntCast::Trunc)
-            | CastKind::Float(FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding) => {
-                false
-            }
+            | CastKind::Float(
+                FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding | FloatCast::Held,
+            ) => false,
         }
     }
 
@@ -106,9 +111,9 @@ impl CastKind {
         match self {
             CastKind::Int(IntCast::FromFloat(w)) => Some(w.bits()),
             CastKind::Int(IntCast::Zext | IntCast::Trunc)
-            | CastKind::Float(FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding) => {
-                None
-            }
+            | CastKind::Float(
+                FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding | FloatCast::Held,
+            ) => None,
         }
     }
 }

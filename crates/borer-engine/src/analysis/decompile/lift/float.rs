@@ -489,6 +489,9 @@ impl Exec<'_, '_> {
         if self.reg_type(key).is_none_or(|noted| noted == Ty::U128) {
             self.ctx.reg_ty.insert(key, ty);
         }
+        if ty == Ty::F32 {
+            self.env.singles.insert(key);
+        }
     }
 
     /// Tells whether a vector register's value is a float, so that a move
@@ -722,15 +725,68 @@ impl Exec<'_, '_> {
     /// * `instr` - The move.
     /// * `v` - The value it copies.
     pub(super) fn copy_write(&mut self, instr: &Instruction, v: Expr) {
-        if instr.op0_kind() == OpKind::Register
-            && instr.op0_register().is_vector_register()
-            && instr.op1_kind() == OpKind::Memory
+        let vector = |op: u32| {
+            instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_vector_register()
+        };
+        if !vector(0) {
+            self.write_op0(instr, v);
+            return;
+        }
+        let key = self.canon(instr.op0_register());
+        if instr.op1_kind() == OpKind::Memory
             && let Expr::Sp(k) = self.addr(instr, 1)
         {
-            let key = self.canon(instr.op0_register());
             self.copied.insert(key, (k, v.clone()));
         }
+        if matches!(instr.mnemonic(), Mnemonic::Movss | Mnemonic::Vmovss) {
+            self.write_single(instr, v);
+            return;
+        }
         self.write_op0(instr, v);
+        if vector(1) {
+            self.env.singles.copy(self.canon(instr.op1_register()), key);
+        }
+    }
+
+    /// Writes a single to a register's low lane and notes it
+    /// ([`Env::singles`]).
+    ///
+    /// A value that names another register is a single where that register is
+    /// one: a reload of the low half of a spilled `double` is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction, its operand 0 a vector register.
+    /// * `v` - The value.
+    fn write_single(&mut self, instr: &Instruction, v: Expr) {
+        let key = self.canon(instr.op0_register());
+        let named = matches!(v, Expr::Var(Key::Reg(_)));
+        self.write_op0(instr, v);
+        if !named {
+            self.env.singles.insert(key);
+        }
+    }
+
+    /// Reads the bits of a value as an integer, `*(uint32_t*)&x`.
+    ///
+    /// A single in a variable the text declares `double` is converted back
+    /// first ([`FloatCast::Held`]), as the low half of the `double` is not its
+    /// bits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `ty` - [`Ty::U32`] or [`Ty::U64`].
+    pub(super) fn bits_of(&self, v: Expr, ty: Ty) -> Expr {
+        let widened = matches!(&v, Expr::Var(k) if ty == Ty::U32
+            && self.declared_ty(*k) == Ty::F64
+            && !self.env.vals.contains_key(k)
+            && self.env.singles.holds(k));
+        if widened {
+            Expr::Bitcast(Box::new(FloatCast::Held.cast(v, Ty::F32)), ty)
+        } else {
+            bitcast(v, ty)
+        }
     }
 
     /// Records that a float operation reads operand `k`, holding `v`.
@@ -939,7 +995,7 @@ impl Exec<'_, '_> {
         } else if ty == Ty::U64 && computed && self.single_alone(&v) {
             self.stored_quadword(v, ty)
         } else {
-            bitcast(v, ty)
+            self.bits_of(v, ty)
         }
     }
 
@@ -1062,7 +1118,7 @@ impl Exec<'_, '_> {
     /// * `ty` - The type read.
     pub(super) fn stored_as(&self, v: &Expr, ty: Ty) -> Expr {
         match ty {
-            Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
+            Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => self.bits_of(v.clone(), ty),
             Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
             Ty::F32 | Ty::F64 => v.clone().float_lane_at(ty),
             Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => v.clone(),
@@ -1396,7 +1452,11 @@ impl Exec<'_, '_> {
     /// * `ty` - Its type.
     pub(super) fn float_write(&mut self, instr: &Instruction, v: Expr, ty: Ty) {
         self.note_reg_ty(instr, ty);
-        self.write_op0(instr, v);
+        if ty == Ty::F32 && instr.op0_kind() == OpKind::Register {
+            self.write_single(instr, v);
+        } else {
+            self.write_op0(instr, v);
+        }
     }
 
     /// Tells whether nothing in the function reads the destination of a

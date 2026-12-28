@@ -405,7 +405,8 @@ pub(super) fn declared_float(declared: &BTreeMap<Key, Ty>, e: &Expr) -> Option<u
 /// A value cast to a float, as the conversion the cast names makes it.
 ///
 /// An integer rounds once ([`integer_to_float`]), at the sign the
-/// instruction read it. An encoding keeps the bits, zero above a single.
+/// instruction read it. An encoding and a held single keep the bits, zero
+/// above a single.
 /// A resize converts a float of a width `width` knows; a float operation
 /// that carries no width computes at the cast's ([`float_carried`]).
 ///
@@ -431,7 +432,7 @@ pub(super) fn cast_float(
 ) -> Option<u64> {
     match conv {
         FloatCast::FromInt(sign) => Some(integer_to_float(leaf(x)?, sign, to)),
-        FloatCast::Encoding => Some(leaf(x)? & low(to.bits())),
+        FloatCast::Encoding | FloatCast::Held => Some(leaf(x)? & low(to.bits())),
         FloatCast::Resize => match operand_width(x, width) {
             Some(from) => Some(convert_float(leaf(x)?, Some(from), to)),
             None => float_carried(x, to.bits(), leaf),

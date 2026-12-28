@@ -133,6 +133,7 @@ fn conv_code(conv: CastKind) -> u8 {
         CastKind::Float(FloatCast::Resize) => 4,
         CastKind::Float(FloatCast::Encoding) => 5,
         CastKind::Float(FloatCast::FromInt(Sign::Unsigned)) => 6,
+        CastKind::Float(FloatCast::Held) => 8,
     }
 }
 
@@ -152,6 +153,7 @@ fn conv_of(code: u8) -> Option<CastKind> {
         4 => CastKind::Float(FloatCast::Resize),
         5 => CastKind::Float(FloatCast::Encoding),
         6 => CastKind::Float(FloatCast::FromInt(Sign::Unsigned)),
+        8 => CastKind::Float(FloatCast::Held),
         _ => return None,
     })
 }
@@ -1040,7 +1042,7 @@ mod tests {
             assert_eq!(TYS[usize::from(ty_code(ty))], ty);
         }
         let convs: Vec<u8> = (0..=u8::MAX).filter(|&c| conv_of(c).is_some()).collect();
-        assert_eq!(convs, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(convs, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         for code in convs {
             assert_eq!(conv_of(code).map(conv_code), Some(code));
         }
@@ -1053,6 +1055,7 @@ mod tests {
             CastKind::Float(FloatCast::FromInt(Sign::Unsigned)),
             CastKind::Float(FloatCast::Resize),
             CastKind::Float(FloatCast::Encoding),
+            CastKind::Float(FloatCast::Held),
         ];
         for conv in every {
             match conv {
@@ -1064,7 +1067,8 @@ mod tests {
                 | CastKind::Float(
                     FloatCast::FromInt(Sign::Signed | Sign::Unsigned)
                     | FloatCast::Resize
-                    | FloatCast::Encoding,
+                    | FloatCast::Encoding
+                    | FloatCast::Held,
                 ) => assert_eq!(conv_of(conv_code(conv)), Some(conv)),
             }
         }

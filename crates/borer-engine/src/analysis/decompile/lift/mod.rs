@@ -67,7 +67,7 @@ pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use refused::{Lifted, Noted};
 use region::{Asked, Escapes, StackWords, WideTail, agree, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
-use regs::{RegSet, Written, access_keeps};
+use regs::{RegSet, Singles, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, shift_right};
@@ -242,6 +242,9 @@ pub(super) struct Env {
     /// that nothing wrote since: their text variables name no value the
     /// machine holds.
     pub clobbered: RegSet,
+    /// The vector registers that hold a single, and so the variables they were
+    /// written out to.
+    pub singles: Singles,
     /// Whether a rounding of the stack pointer reaches here, kept out of the
     /// fixpoint's equality ([`Rounding`]).
     pub rounding: Rounding,
@@ -315,6 +318,7 @@ impl Env {
             fresh: Written::default(),
             touched: RegSet::default(),
             clobbered: RegSet::default(),
+            singles: Singles::default(),
             rounding: Rounding::default(),
         }
     }
@@ -448,6 +452,7 @@ impl Env {
         self.fresh.meet(&other.fresh);
         self.touched |= other.touched;
         self.clobbered |= other.clobbered;
+        self.singles.meet(other.singles);
         self.result_in_rax &= other.result_in_rax;
         self.rounding = self.rounding.join(other.rounding);
         if self.sp != other.sp {
@@ -478,6 +483,17 @@ impl Env {
     pub(super) fn empty(&mut self, k: Key) {
         self.unset.insert(k);
         self.inherited.remove(&k);
+    }
+
+    /// Drops the pending value of a variable and what was known of its width.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    pub(super) fn drop_value(&mut self, k: &Key) {
+        self.vals.remove(k);
+        self.narrow.remove(k);
+        self.singles.forget(k);
     }
 
     /// Forgets the value of a register a call may change and what its text
@@ -532,6 +548,10 @@ impl Env {
         self.clobbered.remove(&k);
         self.touched.insert(k);
         self.fresh.insert(k);
+        match &v {
+            Expr::Var(src) if !self.vals.contains_key(src) => self.singles.copy(*src, k),
+            _ => self.singles.forget(&k),
+        }
         let bits = match &v {
             Expr::Var(src) if self.vals.contains_key(src) => None,
             Expr::Var(src) => self.narrow.get(src).copied(),

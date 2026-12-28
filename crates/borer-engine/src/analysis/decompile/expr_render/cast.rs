@@ -30,7 +30,9 @@ pub(super) fn render_cast(e: &Expr, ty: Ty, kind: CastKind, n: &Names<'_>) -> (S
             operand(&bits_of(e, n), ty, n, ty.bits() > 32)
         }
         CastKind::Int(IntCast::FromFloat(_))
-        | CastKind::Float(FloatCast::Resize | FloatCast::Encoding) => operand(e, ty, n, true),
+        | CastKind::Float(FloatCast::Resize | FloatCast::Encoding | FloatCast::Held) => {
+            operand(e, ty, n, true)
+        }
     };
     (format!("({}){es}", cast_name(ty, kind)), UNARY)
 }
@@ -234,7 +236,9 @@ fn reads_as(e: &Expr, sign: Sign) -> bool {
         Expr::Cast(
             _,
             _,
-            CastKind::Float(FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding),
+            CastKind::Float(
+                FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding | FloatCast::Held,
+            ),
         )
         | Expr::Var(_)
         | Expr::Str(_)

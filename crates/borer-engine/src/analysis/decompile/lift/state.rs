@@ -2498,9 +2498,8 @@ impl<'a> Exec<'_, 'a> {
         self.end_fact(&|e: &Expr| e.is_var(key));
         self.protect_readers(key, &mut Vec::new(), None);
         self.protect_flag_readers(key);
-        self.env.vals.remove(&key);
+        self.env.drop_value(&key);
         self.env.forget_object(key);
-        self.env.narrow.remove(&key);
         self.env.unset.remove(&key);
         self.big_written.remove(&key);
         if let Key::Slot(o) = key {
