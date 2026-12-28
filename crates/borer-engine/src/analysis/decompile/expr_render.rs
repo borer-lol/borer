@@ -1083,10 +1083,7 @@ impl Expr {
                 let inner = typed::reads_upper(*op, r, wide);
                 let (lb, rb) = (cast::bits_in(*op, l, n), cast::bits_in(*op, r, n));
                 let (l, r) = (lb.as_ref(), rb.as_ref());
-                let modular = matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Shl);
-                let left_cast = (!address || !modular)
-                    .then(|| typed::left_cast(*op, l, r, wide, hexo, n))
-                    .flatten();
+                let left_cast = typed::left_cast(*op, l, r, wide, hexo, address, n);
                 let widen = left_cast.filter(|_| !matches!(op, Op::Shr(_) | Op::Div | Op::Rem));
                 let widened = |(s, sp): (String, u8)| match widen {
                     Some(ty) => {

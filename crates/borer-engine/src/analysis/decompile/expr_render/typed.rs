@@ -520,6 +520,10 @@ fn meets_in_word(op: Op, l: &Expr, r: &Expr) -> bool {
 /// Returns the type the text of `l op r` casts its left operand to: the one
 /// [`widen_to`] or else the one [`unsigned_type`] gives.
 ///
+/// A term of an address prints without the cast of a sum, a product or a left
+/// shift, except a shift whose count may pass the type C computes it in: that
+/// one has no value in C.
+///
 /// # Arguments
 ///
 /// * `op` - The operator.
@@ -527,6 +531,7 @@ fn meets_in_word(op: Op, l: &Expr, r: &Expr) -> bool {
 /// * `r` - The right operand.
 /// * `wide` - The bits above the low 32 of the result are read.
 /// * `hex` - The text spells constants in hex, as inside a bitwise operation.
+/// * `address` - The operation is an address or a term of its sum.
 /// * `n` - Name resolution.
 pub(super) fn left_cast(
     op: Op,
@@ -534,16 +539,21 @@ pub(super) fn left_cast(
     r: &Expr,
     wide: bool,
     hex: bool,
+    address: bool,
     n: &Names<'_>,
 ) -> Option<Ty> {
     spelled(op)?;
-    if meets_in_word(op, l, r) {
+    if meets_in_word(op, l, r) || address && matches!(op, Op::Add | Op::Sub | Op::Mul) {
         return None;
     }
     let (left, right) = sides(op, l, r, wide, hex, Some(n));
     let word = n.word_bits();
     let unsigned = unsigned_type(op, l, left, right, word);
     let left = unsigned.map_or(left, |ty| left.convert(stored(ty).ty));
+    let shifted_out = || agreeing(Bin::Shl, CTy::int(word, false), left, right, word) == 0;
+    if address && op == Op::Shl && !shifted_out() {
+        return None;
+    }
     widen_to(op, left, right, wide, word).or(unsigned)
 }
 

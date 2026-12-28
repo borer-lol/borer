@@ -1356,3 +1356,17 @@ fn reads_as(cases: &[(&[u32], &str, &str)]) {
         agrees(words);
     }
 }
+
+/// `lslv` in an address shifts 64 bits by up to 63, so a constant it shifts is
+/// widened there.
+#[test]
+fn a_shift_by_a_register_in_an_address_is_widened() {
+    let words = [
+        0x5280_0028, // ASM: mov w8, #0x1
+        0x9ac1_2108, // ASM: lsl x8, x8, x1
+        0x3868_6800, // ASM: ldrb w0, [x0, x8]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (_, _, text) = decompiled_words(&words);
+    assert!(text.contains("(uint64_t)1 << "), "{text}");
+}
