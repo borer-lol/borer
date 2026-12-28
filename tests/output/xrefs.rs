@@ -2,7 +2,6 @@
 
 #![expect(
     clippy::missing_panics_doc,
-    clippy::expect_used,
     reason = "assertions are the point of a test"
 )]
 
