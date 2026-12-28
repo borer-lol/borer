@@ -46,9 +46,9 @@ const NAME_MAX: usize = 512;
 /// file-backed section, and one whose table does not hold together (an
 /// encoding this does not read, a table past its section, a site or landing
 /// pad outside code, more sites than [`SITES_MAX`] or than all functions may
-/// hold together ([`Records`]) contribute nothing: the file is hostile by
+/// hold together ([`Records`])) contribute nothing: the file is hostile by
 /// definition, and a lie is answered by the absence of facts, never by a
-/// guess.
+/// guess. A function with more sites than either is told apart as unread.
 ///
 /// # Arguments
 ///
@@ -114,7 +114,7 @@ fn first_imports(program: &Program) -> BTreeMap<u64, &str> {
 /// its unwind fits a compact encoding: each first-level index entry of
 /// `__unwind_info` names where its run of `{function offset, LSDA offset}`
 /// pairs begins, and the next entry where it ends, both offsets from
-/// `__TEXT`. Past [`SITES_MAX`] pairs the rest is not read.
+/// `__TEXT`. The section holds them, so its bytes bound them.
 ///
 /// # Arguments
 ///
@@ -152,10 +152,7 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
         return out;
     }
     let text = program.image_base;
-    for at in (u64::from(first)..u64::from(last))
-        .step_by(8)
-        .take(SITES_MAX)
-    {
+    for at in (u64::from(first)..u64::from(last)).step_by(8) {
         let (Some(func), Some(lsda)) = (word(at), word(at + 4)) else {
             break;
         };
@@ -240,7 +237,8 @@ fn sites_of(
     let code = |va: u64| crate::analysis::is_executable_va(program, va);
     let mut out = Vec::new();
     while t.pos < table.len() {
-        if out.len() >= SITES_MAX {
+        let number = out.len() + 1;
+        if records.capped(number, SITES_MAX) < number {
             return None;
         }
         records.take(1)?;

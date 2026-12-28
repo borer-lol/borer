@@ -682,6 +682,98 @@ fn a_function_whose_scopes_were_not_read_may_return() {
     }
 }
 
+/// A function whose table states more than is read of one may still catch, so
+/// its callers go on after the call.
+///
+/// One table holds 16,385 call sites, one states 4,097 scopes and one 4,097
+/// states. Bytes that no name says are a table do not count as one.
+#[test]
+fn a_function_whose_table_is_over_its_cap_may_return() {
+    const SITES: usize = 16_385;
+    let _held = serial();
+    let mut table = vec![0xff, 0xff, 0x01];
+    uleb(&mut table, SITES * 4);
+    table.extend([0, 2, 10, 0].repeat(SITES));
+    let mut p = sharing(6, &table);
+    throwing(&mut p, 0x20);
+    goes_on(&p, 0x20, true);
+
+    let states = [0x10_0004, 0x1993_0522, 4_097, 0x10_0020, 0, 0, 0, 0, 0, 0];
+    for (words, name) in [
+        (
+            vec![4_097u32, 0x1040, 0x1042, 1, 0x1048],
+            "__C_specific_handler",
+        ),
+        (states.to_vec(), "__CxxFrameHandler3"),
+    ] {
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut p = scoped(&bytes);
+        throwing(&mut p, 0x40);
+        name.clone_into(&mut p.symbols[0].name);
+        p.headers.exception_handlers = vec![ExceptionHandler {
+            function: 0x1040,
+            handler: 0x3000,
+            data: 0x10_0000,
+        }];
+        goes_on(&p, 0x40, true);
+    }
+    let mut p = scoped(&4_097u32.to_le_bytes());
+    p.symbols.clear();
+    p.headers.exception_handlers = vec![ExceptionHandler {
+        function: 0x1040,
+        handler: 0x3000,
+        data: 0x10_0000,
+    }];
+    let a = Analysis::compute(&p);
+    assert!(a.unread_tables.is_empty(), "{:x?}", a.unread_tables);
+}
+
+/// A function with a handler the loader kept no record of may still catch, so
+/// its callers go on after the call.
+///
+/// Its unwind info is of version 3 and names a handler, then continues
+/// another entry's, which has its own.
+#[test]
+fn a_function_whose_handler_was_not_kept_may_return() {
+    let _held = serial();
+    for (head, unread) in [(0x0b, true), (0x23, false)] {
+        let words = [0x1040u32, 0x1050, 0x10_000c, head];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut p = scoped(&bytes);
+        throwing(&mut p, 0x40);
+        p.headers.exception_table = Some((0x10_0000, 12));
+        if unread {
+            goes_on(&p, 0x40, true);
+        } else {
+            let a = Analysis::compute(&p);
+            assert!(a.unread_tables.is_empty(), "{:x?}", a.unread_tables);
+        }
+    }
+}
+
+/// Every function the compact unwind table of a Mach-O file names has its
+/// call sites read, the last of 16,385 too.
+///
+/// It throws and catches, and the reading stopped at the one before it.
+#[test]
+fn a_long_compact_unwind_table_is_read_to_its_end() {
+    const PAIRS: u32 = 16_385;
+    const INFO: u32 = 0x10_0000;
+    const FIRST: u32 = 52;
+    let _held = serial();
+    let last = FIRST + PAIRS * 8;
+    let mut words = vec![1, 0, 0, 0, 0, 28, 2, 0, 0, FIRST, 0, 0, last];
+    words.extend((1..PAIRS).flat_map(|k| [0x1100 + k % 0x1000, 0]));
+    words.extend([0x1040, INFO + last]);
+    let mut info: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    info.extend([0xff, 0xff, 0x01, 4, 0, 2, 10, 0]);
+    let mut p = scoped(&info);
+    p.sections[1].name = "__TEXT,__unwind_info".to_owned();
+    throwing(&mut p, 0x40);
+    goes_on(&p, 0x40, false);
+    assert_eq!(Analysis::compute(&p).throw_sites[&0x1040].len(), 1);
+}
+
 /// A declared start after one call of a function whose scope table was not
 /// read ends that caller alone, not the function's other callers.
 #[test]
