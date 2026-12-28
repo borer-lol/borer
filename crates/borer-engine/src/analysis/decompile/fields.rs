@@ -666,21 +666,19 @@ fn order_field(line: &mut String, base: &str, off: u64, letter: &str) {
 
 /// Counts assignments to identifiers in one trimmed line, including each
 /// part of a `for (` header: its first value and its step both write.
+///
+/// An identifier holds no space, so the operator that writes it opens at
+/// the first space, and only that one is read.
 fn note_assigned_line<'a>(t: &'a str, assigned: &mut BTreeMap<&'a str, usize>) {
-    /// Counts the assignment one statement or header part opens with.
-    fn note<'a>(t: &'a str, assigned: &mut BTreeMap<&'a str, usize>) {
-        for op in [
-            " = ", " += ", " -= ", " |= ", " &= ", " ^= ", " <<= ", " >>= ", " *= ",
-        ] {
-            if let Some((lhs, _)) = t.split_once(op)
-                && is_ident(lhs)
-            {
-                *assigned.entry(lhs).or_default() += 1;
-            }
-        }
-    }
+    const WRITES: [&str; 9] = [
+        " = ", " += ", " -= ", " |= ", " &= ", " ^= ", " <<= ", " >>= ", " *= ",
+    ];
     for part in header_parts(t).chain([t]) {
-        note(part, assigned);
+        let end = part.find(' ').unwrap_or(part.len());
+        let (lhs, rest) = part.split_at(end);
+        if is_ident(lhs) && WRITES.iter().any(|op| rest.starts_with(op)) {
+            *assigned.entry(lhs).or_default() += 1;
+        }
     }
 }
 
@@ -1347,11 +1345,15 @@ fn call_args_at(line: &str, open: usize, limit: usize) -> Option<Vec<&str>> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{LineMap, api_typed, apply_layouts, lexer, rename_typed, step_block_comment};
+    use super::{
+        LineMap, api_typed, apply_layouts, lexer, note_assigned_line, rename_typed,
+        step_block_comment,
+    };
     use crate::analysis::decompile::interp::{End, Script};
     use crate::analysis::decompile::line::drawn_lines;
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{BinaryFormat, Program};
+    use std::collections::BTreeMap;
 
     /// A line that opens no comment starts its code at its first token, as
     /// a scan of the whole line finds it, over drawn lines read in order.
@@ -1386,6 +1388,29 @@ mod tests {
                 assert_eq!(step_block_comment(&line, &mut fast), first, "{line}");
                 assert_eq!(fast, plain, "{line}");
             }
+        }
+    }
+
+    /// A line's writes are the identifiers before an assignment operator,
+    /// each part of a `for (` header read as a statement of its own.
+    #[test]
+    fn a_write_is_an_identifier_before_its_operator() {
+        let cases: [(&str, &[(&str, usize)]); 9] = [
+            ("a = b = 1;", &[("a", 1)]),
+            ("rax <<= 3;", &[("rax", 1)]),
+            ("a >>= a;", &[("a", 1)]),
+            ("a == b;", &[]),
+            ("a % b = 1;", &[]),
+            ("*(uint32_t*)a = 1;", &[]),
+            ("return a;", &[]),
+            ("i++;", &[]),
+            ("for (i = 0; i < 9; i += 1) {", &[("i", 2)]),
+        ];
+        for (line, want) in cases {
+            let mut assigned = BTreeMap::new();
+            note_assigned_line(line, &mut assigned);
+            let want: BTreeMap<&str, usize> = want.iter().copied().collect();
+            assert_eq!(assigned, want, "{line}");
         }
     }
 
