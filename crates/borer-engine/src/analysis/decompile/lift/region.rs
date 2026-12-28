@@ -2077,6 +2077,8 @@ impl Exec<'_, '_> {
     /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
     /// what `x` held before the store, and `x` what it left there. A register's
     /// save and the guard slot's cookie stay pending: only the return reads them.
+    /// A write may also leave another address in such a slot
+    /// ([`FramePointers::lose_slot_floors`]).
     ///
     /// A store written out changes what an earlier load through such an address
     /// reads too. So all that still reads memory as it was goes first, the flags
@@ -2157,6 +2159,11 @@ impl Exec<'_, '_> {
         }
         self.write_out_readers(readers);
         self.env.wide_reads = wide;
+        if writes {
+            self.env
+                .pointers
+                .lose_slot_floors(|o| reach.covers(o, o.saturating_add(reach.word)));
+        }
     }
 
     /// Reads every pending load the stores of some slots may change, before any

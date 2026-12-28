@@ -510,6 +510,32 @@ fn an_arm64_callee_may_move_a_pointer_a_slot_holds() {
     assert!(text.contains("return local_20;"), "{text}");
 }
 
+/// So may a store through a pointer read back from memory, once the slot's own
+/// address was stored there.
+#[test]
+fn a_store_through_a_loaded_pointer_may_move_a_pointer_a_slot_holds() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x89, 0x10, // ASM: mov [rax],rdx
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_20 = 1;", " = 2;");
+    assert!(text.contains("return local_20;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+}
+
 /// Returns an x64 function that keeps one local's address in two slots and
 /// stores another's through a pointer that names either slot.
 ///
