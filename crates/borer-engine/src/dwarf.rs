@@ -890,6 +890,9 @@ impl<'a> Abbrevs<'a> {
         let mut c = Cursor::new(section, offset);
         let mut count = 0usize;
         let parsed = abbreviations(&mut c, |_, _| count += 1);
+        if parsed.is_none() {
+            text.leave_unit();
+        }
         let table = parsed.and_then(|()| {
             let heap = TABLE_HEAP + count * ABBREVIATION_HEAP;
             let free = self.heap_free.min(heap);
@@ -1530,6 +1533,40 @@ fn type_expr(
     }
 }
 
+/// Reads the entry a code opens, noting the unit left when it does not read
+/// ([`Text::leave_unit`]).
+///
+/// # Arguments
+///
+/// * `c` - The cursor, after the code.
+/// * `code` - The code, or `None` when the unit ends inside it.
+/// * `table` - The unit's abbreviations.
+/// * `sizes` - How wide the unit's sized forms are.
+/// * `unit_base` - The section offset of the unit's header.
+/// * `strings` - The string sections.
+/// * `text` - The walk's budgets.
+///
+/// # Returns
+///
+/// The entry with its shape, or `None` when there is no more to read of the
+/// unit.
+fn next_entry<'t, 'a, 's>(
+    c: &mut Cursor<'a>,
+    code: Option<u64>,
+    table: &'t Table<'s>,
+    sizes: Sizes,
+    unit_base: u64,
+    strings: &Strings<'_>,
+    text: &mut Text,
+) -> Option<(&'t Abbreviation<'s>, Entry<'a>)> {
+    let shape = code.and_then(|code| table.get(&code));
+    let entry = shape.and_then(|shape| read_entry(c, shape, sizes, unit_base, strings, text));
+    if entry.is_none() {
+        text.leave_unit();
+    }
+    shape.zip(entry)
+}
+
 /// One type the unit states, gathered until its members resolve.
 struct Stated {
     /// The type's name.
@@ -1635,16 +1672,17 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         let at_start = at;
         let mut c = Cursor::new(info, at);
         let Some((body_end, abbrev_offset, sizes)) = unit_header(&mut c) else {
+            text.unparsed |= info.iter().skip(at).any(|&b| b != 0);
             break;
         };
         at = body_end;
         let end = body_end.min(info.len());
         c.bytes = info.get(..end).unwrap_or_default();
-        let Some(table) = usize::try_from(abbrev_offset)
-            .ok()
-            .filter(|_| !c.done(end))
-            .and_then(|o| tables.at(o, text))
-        else {
+        if c.done(end) {
+            continue;
+        }
+        let offset = usize::try_from(abbrev_offset).ok();
+        let Some(table) = offset.and_then(|o| tables.at(o, text)) else {
             continue;
         };
         let first = out.len();
@@ -1663,8 +1701,8 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         while !text.spent() && !c.done(end) {
             let here = from_usize(c.at);
             text.paces(info.len() - c.at, info.len());
-            let Some(code) = c.uleb() else { break };
-            if code == 0 {
+            let code = c.uleb();
+            if code == Some(0) {
                 if depth.pop() == Some(true) {
                     open.pop();
                     open_level.pop();
@@ -1675,11 +1713,8 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 array_scopes.pop();
                 continue;
             }
-            let Some(abbreviation) = table.get(&code) else {
-                break;
-            };
-            let Some(entry) = read_entry(&mut c, abbreviation, sizes, unit_base, strings, text)
-            else {
+            let read = next_entry(&mut c, code, &table, sizes, unit_base, strings, text);
+            let Some((abbreviation, entry)) = read else {
                 break;
             };
             record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
@@ -1852,6 +1887,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         globals,
         skipped: text.skipped,
         unread: text.unread || text.spent() || units == UNITS_MAX,
+        unparsed: text.unparsed,
     }
 }
 
@@ -1871,6 +1907,7 @@ fn end_scopes(out: &mut [Walked], functions: &[usize], types: &[Option<usize>], 
         }
     }
     for &at in types.iter().flatten() {
+        text.leave_unit();
         text.cut_type(at);
     }
 }
@@ -2103,28 +2140,36 @@ pub struct Debug {
     /// than the file's size allows ([`budget::WORK_PER_FILE_BYTE`]), states more
     /// text than a load copies, or has too many units or levels.
     pub unread: bool,
+    /// Whether a unit was left before its end, as its header, its abbreviations
+    /// or an entry's form is not one that is read.
+    pub unparsed: bool,
 }
 
 impl Debug {
-    /// Returns the load warning for the entries a cap left out.
+    /// Returns the load warning for what is left out.
     ///
     /// # Returns
     ///
     /// The line for `Headers::lenient`, or `None` when nothing was left out.
     #[must_use]
     pub(crate) fn note(&self) -> Option<String> {
-        let what = match (self.skipped, self.unread) {
-            (0, false) => return None,
+        let past = match (self.skipped, self.unread) {
+            (0, false) => None,
             (_, true) => {
-                "debug info past the work or the text a file of this size may take".to_owned()
+                Some("debug info past the work or the text a file of this size may take".to_owned())
             }
             (1, false) => {
-                "1 debug info entry past the memory a file of this size may take".to_owned()
+                Some("1 debug info entry past the memory a file of this size may take".to_owned())
             }
-            (n, false) => {
-                format!("{n} debug info entries past the memory a file of this size may take")
-            }
+            (n, false) => Some(format!(
+                "{n} debug info entries past the memory a file of this size may take"
+            )),
         };
+        let unparsed = self
+            .unparsed
+            .then(|| "debug info in a form not read".to_owned());
+        let what: Vec<String> = past.into_iter().chain(unparsed).collect();
+        let what = (!what.is_empty()).then(|| what.join(" and "))?;
         Some(format!(
             "{what} left out, so some functions, parameters, types, array lengths and inlined names read as unknown"
         ))

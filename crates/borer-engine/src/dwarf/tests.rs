@@ -1731,3 +1731,41 @@ fn a_struct_with_a_member_unread_is_left_out() {
     assert_eq!(names, ["small"]);
     assert_eq!(debug.skipped, 1);
 }
+
+/// A unit left before its end says so, and padding after the last does not.
+///
+/// The first function reads. After it stands an entry in a form not read
+/// (`DW_FORM_GNU_strp_alt`), one of no abbreviation, a unit of an unknown
+/// version, a unit without a table, or zeros. Abbreviations: 1 a function, 2 one
+/// named in that form.
+#[test]
+fn a_unit_left_before_its_end_says_so() {
+    let abbrev = [
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0xa1, 0x3e,
+        0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let function = b"\x01f\0\0\x10\0\0\0\0\0\0";
+    let entries = |after: &[u8]| unit(&[&function[..], after].concat());
+    let mut future = unit(&[0x01, 0]);
+    future[4] = 1;
+    let mut lost = unit(&[0x01, 0]);
+    lost[8] = 0xff;
+    let left = "debug info in a form not read left out";
+    for (info, expected) in [
+        (entries(&[0x02, 0, 0, 0, 0]), Some(left)),
+        (entries(&[0x07]), Some(left)),
+        ([entries(&[]), future].concat(), Some(left)),
+        ([entries(&[]), lost].concat(), Some(left)),
+        ([entries(&[]), vec![0; 32]].concat(), None),
+    ] {
+        let debug = read_in(&info, &abbrev, &strings);
+        assert_eq!(debug.subprograms.len(), 1);
+        let note = debug.note();
+        let said = note.as_deref().and_then(|n| n.split_once(", so"));
+        assert_eq!(said.map(|(what, _)| what), expected);
+    }
+}
