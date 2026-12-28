@@ -16,9 +16,10 @@
 //! of one flow into the other. A register whose joined reads all stop at 32
 //! bits needs nothing above its single ([`Lanes::read`]); one whose joined
 //! writes are all singles or zeros holds a `float` wherever it is read
-//! ([`Lanes::single`]). An instruction this does not know reads and writes
-//! the whole of every vector register it uses, so a guess never drops a bit
-//! something reads nor calls an integer a float.
+//! ([`Lanes::single`]). An instruction this does not know reads the whole of
+//! every vector register it does not only write, and writes the whole of every
+//! one it does not only read, so a guess never drops a bit something reads nor
+//! calls an integer a float.
 //!
 //! The same reads say whose upper half the machine may read
 //! ([`Lanes::reads_upper`]). A call counts there by what its convention
@@ -117,7 +118,9 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Con
                     let Some(r) = index(u.register()) else {
                         continue;
                     };
-                    read[r] = WHOLE;
+                    if u.access() != OpAccess::Write {
+                        read[r] = WHOLE;
+                    }
                     if !matches!(u.access(), OpAccess::Read | OpAccess::CondRead) {
                         written[r] = WHOLE;
                     }
@@ -244,7 +247,7 @@ fn reg(i: &Instruction, op: u32) -> Option<usize> {
 /// # Returns
 ///
 /// The uses, or `None` for an instruction this does not model, which reads
-/// and writes every vector register it uses whole.
+/// and writes whole what it uses.
 fn uses(i: &Instruction) -> Option<Vec<Use>> {
     let mn = i.mnemonic();
     let n = i.op_count();
@@ -548,6 +551,21 @@ mod tests {
             assert!(!ms.reads_upper(Register::XMM0), "{code:x?}");
         }
         assert!(!solved(&stay, &SYSV_X64).reads_upper(Register::XMM0));
+    }
+
+    /// An instruction with no model here reads whole what it reads, and nothing
+    /// of a register it only writes.
+    #[test]
+    fn a_packed_result_is_no_read_of_its_register() {
+        let code = [
+            0x0f, 0x51, 0xca, // ASM: sqrtps xmm1,xmm2
+            0x0f, 0x58, 0xdc, // ASM: addps xmm3,xmm4
+        ];
+        let lanes = solved(&code, &MS_X64);
+        assert!(!lanes.reads_upper(Register::XMM1));
+        for r in [Register::XMM2, Register::XMM3, Register::XMM4] {
+            assert!(lanes.reads_upper(r), "{r:?}");
+        }
     }
 
     /// A read counts at its own width, and through a copy.
