@@ -220,6 +220,45 @@ fn an_argument_changed_two_jumps_on_is_not_read_as_stored() {
     }
 }
 
+/// Returns whether the caller's text tells that its argument changes in the
+/// one target that changes it, of seventeen a function jumps on to.
+///
+/// # Arguments
+///
+/// * `nth` - Which target changes it, from 0.
+/// * `before` - The functions that hand the argument on to the one that jumps
+///   to the targets.
+fn tells_of_target(nth: usize, before: &[&[u8]]) -> bool {
+    let mut jumps = Vec::new();
+    for target in 0..17u32 {
+        jumps.extend([
+            0xff, 0xc9, // ASM: dec ecx
+            0x75, 0x05, // ASM: jnz past the jump
+            0xe9, // ASM: jmp the target, sixteen bytes after the one before
+        ]);
+        jumps.extend((0xa0 + 16 * target - 9 * (target + 1)).to_le_bytes());
+    }
+    jumps.push(0xc3); // ASM: ret
+    let mut chain = before.to_vec();
+    chain.push(&jumps);
+    let keeps = [
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    chain.extend((0..17).map(|n| if n == nth { &ADDS[..] } else { &keeps[..] }));
+    decompiled(&hands_its_arguments_on(&chain), 0x1_4000_1000).contains("arg_after_call")
+}
+
+/// Sixteen functions are searched for what changes a word, those on the way
+/// among them, and none after.
+#[test]
+fn a_changed_argument_is_searched_for_in_sixteen_functions() {
+    assert!(tells_of_target(15, &[]));
+    assert!(!tells_of_target(16, &[]));
+    assert!(tells_of_target(14, &[&WORKS]));
+    assert!(!tells_of_target(15, &[&WORKS]));
+}
+
 /// Two functions that jump to each other end the search for what changes the
 /// word, which the second of them clears.
 #[test]
