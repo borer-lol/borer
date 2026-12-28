@@ -1619,7 +1619,7 @@ fn decompile_in<L: Lifter>(
     let ends = st.ends(&ctx, cleanup, skip);
     let body = Traced::seeded(body, ctx.spelled.as_ref());
     let (body, objects) = if cleanup {
-        body.map_with(|b| share(b, &ctx, f))
+        share(body, &ctx, f)
     } else {
         (body, Objects::default())
     };
@@ -1916,7 +1916,7 @@ fn decompile_in<L: Lifter>(
             name_of(analysis, overlay, e)
         );
     }
-    let slots = declared::named_slots(&body, &ctx.declared, &names);
+    let slots = declared::known_slots(&ctx.declared, &names);
     let nameable = globals::nameable(&ctx.globals, &names);
     let keyed: Vec<(Key, Ty, String)> = ctx
         .declared
@@ -1929,6 +1929,7 @@ fn decompile_in<L: Lifter>(
         .chain(nameable.iter().map(|g| &g.name))
         .chain(names.vars.locals.values());
     let used = words_among(&body, asked.map(String::as_str), is_scratch_slot);
+    let slots = declared::named_slots(slots, &used, &ctx.declared, &names);
     let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
     let result_typed = typed_results(&body, &ctx.result_types);
@@ -1959,15 +1960,13 @@ fn decompile_in<L: Lifter>(
         .chain(std::iter::once("retaddr"))
         .collect();
     let debug_named: BTreeSet<&str> = names.vars.locals.values().map(String::as_str).collect();
-    let mut escaped: Vec<String> = used
+    let escaped: Vec<String> = used
         .iter()
         .filter(|w| {
             (is_scratch_slot(w) || debug_named.contains(**w)) && !declared_names.contains(**w)
         })
         .map(|w| (*w).to_owned())
         .collect();
-    escaped.sort();
-    escaped.dedup();
     if !escaped.is_empty() {
         by_type
             .entry("uint64_t".to_owned())

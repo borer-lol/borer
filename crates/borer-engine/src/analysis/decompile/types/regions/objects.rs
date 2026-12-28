@@ -3,6 +3,8 @@
 use super::super::super::cir;
 use super::super::super::lexer::Line;
 use super::super::super::lift::region::bytes_of;
+use super::super::super::origin::Traced;
+use super::super::super::places::leading_name;
 use super::super::super::vars::webs::mixed_slots;
 use super::*;
 use crate::analysis::Function;
@@ -12,12 +14,26 @@ use crate::analysis::Function;
 struct Span {
     /// Where it starts, from the entry stack pointer.
     off: i64,
-    /// Past its last byte: its longest store's where that is past its type's.
+    /// Past its last byte: its longest store's or its widest access's where
+    /// that is past its type's.
     end: i64,
     /// The type it is declared with.
     ty: Ty,
     /// The name the text gives it.
     name: String,
+}
+
+impl Span {
+    /// Returns the type of all its bytes, the one it is declared with unless
+    /// the text accesses more.
+    fn whole(&self) -> Ty {
+        let bytes = u8::try_from(self.end - self.off).unwrap_or(u8::MAX);
+        if i64::from(bytes) > bytes_of(self.ty.bits()) {
+            Ty::from_bits(bytes.saturating_mul(8))
+        } else {
+            self.ty
+        }
+    }
 }
 
 /// Where the text finds a slot that is no variable of its own.
@@ -60,7 +76,8 @@ impl Objects {
         let end = group.iter().fold(first.end, |end, s| end.max(s.end));
         let on = |s: &Span| lines.get(s.name.as_str()).copied().unwrap_or(0);
         let owner = &first.name;
-        if first.end == end && on(first) >= parts.iter().map(on).sum::<usize>() {
+        let declared = first.off.saturating_add(bytes_of(first.ty.bits()));
+        if declared == end && on(first) >= parts.iter().map(on).sum::<usize>() {
             self.owners.insert(owner.clone());
             self.places.extend(parts.iter().map(|s| {
                 let at = format!("((uint8_t*)&{owner} + {})", s.off - first.off);
@@ -171,9 +188,9 @@ impl Objects {
 /// do not mix, with each other or with a third's, stay variables of their
 /// own, as the compiler only reused the space.
 ///
-/// Slots beside one the text indexes by a computed offset, or stores more
-/// bytes to than its type says, stay apart, and the header says they
-/// overlap.
+/// Slots beside one the text indexes by a computed offset, or beside one a
+/// store too long for any type starts at, stay apart, and the header says
+/// they overlap.
 ///
 /// # Arguments
 ///
@@ -186,40 +203,114 @@ impl Objects {
 /// The body with those slots spelled as places, a line for each of its own,
 /// and what became of them.
 pub(in crate::analysis::decompile) fn share(
-    body: &str,
+    body: Traced,
     ctx: &Ctx<'_>,
     f: &Function,
-) -> (String, Objects) {
-    let mut objects = Objects::default();
+) -> (Traced, Objects) {
+    match spans(&body, ctx).and_then(|spans| joined(&body, &spans, ctx, f)) {
+        Some((text, objects)) => (body.to(text), objects),
+        None => (body, Objects::default()),
+    }
+}
+
+/// Returns the stack slots a body names, by offset, each to the end of its
+/// widest access.
+///
+/// Nearly every function has none that share a byte, so what it costs to
+/// tell comes first: the declared slots against each other, then the ones
+/// whose address the body takes, then the words of the body.
+///
+/// # Arguments
+///
+/// * `body` - The body.
+/// * `ctx` - The decompilation, for its slots and their names.
+///
+/// # Returns
+///
+/// The slots, or `None` when no two may share a byte.
+fn spans(body: &str, ctx: &Ctx<'_>) -> Option<Vec<Span>> {
     let names = ctx.names();
-    let spans: Vec<Span> = declared::named_slots(body, &ctx.declared, &names)
+    let stated = !names.vars.locals.is_empty();
+    let addressed = addressed(body, |name| stated || is_scratch_slot(name));
+    let end = |off: i64, ty: Ty| off.saturating_add(ctx.frame.length(off, ty));
+    let declared = declared::declared_slots(&ctx.declared);
+    if addressed.is_empty() && declared.is_sorted_by(|&(off, ty), &(next, _)| end(off, ty) <= next)
+    {
+        return None;
+    }
+    let known = declared::known_slots(&ctx.declared, &names);
+    let words = addressed.keys().copied();
+    let mut spans: Vec<Span> = declared::with_unnamed(known, words, &ctx.declared, &names)
         .into_iter()
         .filter(|(off, ..)| names.stack_param(*off).is_none())
-        .map(|(off, ty, name)| Span {
-            off,
-            end: off.saturating_add(ctx.frame.length(off, ty)),
-            ty,
-            name,
+        .map(|(off, ty, name)| {
+            let widest = addressed.get(name.as_str()).copied().unwrap_or(0);
+            let end = end(off, ty).max(off.saturating_add(widest));
+            Span { off, end, ty, name }
         })
         .collect();
-    let mut sharing = groups(&spans);
+    if groups(&spans).is_empty() {
+        return None;
+    }
+    let used = words_among(body, spans.iter().map(|s| s.name.as_str()), |_| false);
+    spans.retain(|s| used.contains(s.name.as_str()));
+    Some(spans)
+}
+
+/// Returns the names a body takes the address of, each with the bytes the
+/// widest access through it reads or writes, 0 where none does.
+///
+/// # Arguments
+///
+/// * `body` - The body.
+/// * `asked` - Tells which names count.
+fn addressed(body: &str, asked: impl Fn(&str) -> bool) -> BTreeMap<&str, i64> {
+    let mut out: BTreeMap<&str, i64> = BTreeMap::new();
+    for (at, _) in body.match_indices('&') {
+        let Some((name, _)) = leading_name(&body[at + 1..]).filter(|(name, _)| asked(name)) else {
+            continue;
+        };
+        let bytes = typed_access(&body[..at]).map_or(0, |(_, ty)| bytes_of(ty.bits()));
+        let widest = out.entry(name).or_default();
+        *widest = bytes.max(*widest);
+    }
+    out
+}
+
+/// Joins the slots whose uses mix ([`share`]).
+///
+/// # Arguments
+///
+/// * `body` - The body.
+/// * `spans` - The slots it names, by offset.
+/// * `ctx` - The decompilation, for its frame.
+/// * `f` - The function, for the blocks its handlers start at.
+///
+/// # Returns
+///
+/// The body with those slots spelled as places and what became of them, or
+/// `None` when it stays as it is.
+fn joined(body: &str, spans: &[Span], ctx: &Ctx<'_>, f: &Function) -> Option<(String, Objects)> {
+    let mut sharing = groups(spans);
     if sharing.is_empty() {
-        return (body.to_owned(), objects);
+        return None;
     }
     let lines: Vec<String> = body.lines().map(str::to_owned).collect();
     let indexed = indexed_through(&lines);
     sharing.retain(|group| {
         group.iter().all(|s| {
-            s.end == s.off.saturating_add(bytes_of(s.ty.bits()))
+            ctx.frame.length(s.off, s.ty) == bytes_of(s.ty.bits())
                 && !indexed.contains(s.name.as_str())
         })
     });
     if sharing.is_empty() {
-        return (body.to_owned(), objects);
+        return None;
     }
-    let types: BTreeMap<String, Ty> = sharing
-        .iter()
-        .flat_map(|group| group.iter().map(|s| (s.name.clone(), s.ty)))
+    let slots = || sharing.iter().flat_map(|group| group.iter());
+    let types: BTreeMap<String, Ty> = slots().map(|s| (s.name.clone(), s.whole())).collect();
+    let partial: BTreeMap<String, Ty> = slots()
+        .filter(|s| s.whole() != s.ty)
+        .map(|s| (s.name.clone(), s.ty))
         .collect();
     let roots: Vec<u64> = ctx
         .eh_roots
@@ -244,15 +335,13 @@ pub(in crate::analysis::decompile) fn share(
         for name in accessed {
             *on.entry(name).or_default() += 1;
         }
-        text.push_str(&whole_accesses(line, &types));
+        text.push_str(&whole_accesses(&typed_accesses(line, &partial), &types));
         text.push('\n');
     }
     let shares = sharers(&sharing);
     let mixed = mixed_slots(&text, &shares, &roots);
     let mixes = |name: &str| mixed.as_ref().is_none_or(|mixed| mixed.contains(name));
-    let joined: Vec<Span> = sharing
-        .into_iter()
-        .flatten()
+    let joined: Vec<Span> = slots()
         .filter(|s| {
             let others = shares.get(s.name.as_str());
             mixes(&s.name) || others.is_some_and(|others| others.iter().any(|other| mixes(other)))
@@ -260,18 +349,19 @@ pub(in crate::analysis::decompile) fn share(
         .cloned()
         .collect();
     let fills = regions(&lines);
+    let mut objects = Objects::default();
     for group in groups(&joined) {
         objects.hold(group, &on, &fills);
     }
     if objects.places.is_empty() {
-        return (body.to_owned(), objects);
+        return None;
     }
     let mut out = String::with_capacity(body.len());
     for line in &lines {
         out.push_str(&objects.respell(line));
         out.push('\n');
     }
-    (out, objects)
+    Some((out, objects))
 }
 
 /// Returns the runs of slots of which each shares bytes with one before it.
@@ -332,6 +422,48 @@ fn uses<'s, V>(line: &str, slots: &'s BTreeMap<String, V>) -> Vec<(usize, &'s st
         .collect()
 }
 
+/// Reads the typed access before the address of a variable.
+///
+/// # Arguments
+///
+/// * `head` - The text up to the `&`.
+///
+/// # Returns
+///
+/// The text before the access and the type it reads or writes, `rax = ` and
+/// [`Ty::U32`] for `rax = *(uint32_t*)`.
+fn typed_access(head: &str) -> Option<(&str, Ty)> {
+    let head = head.strip_suffix("*)")?;
+    [
+        Ty::U8,
+        Ty::U16,
+        Ty::U32,
+        Ty::F32,
+        Ty::U64,
+        Ty::F64,
+        Ty::U128,
+    ]
+    .into_iter()
+    .find_map(|ty| Some((head.strip_suffix(ty.name())?.strip_suffix("*(")?, ty)))
+}
+
+/// Spells a line's plain uses of some slots as accesses of their type, since
+/// the slot is more bytes than those.
+///
+/// # Arguments
+///
+/// * `line` - One line of the body.
+/// * `partial` - Each such slot's type, by name.
+fn typed_accesses(line: &str, partial: &BTreeMap<String, Ty>) -> String {
+    let mut out = line.to_owned();
+    for (at, name, ty) in uses(line, partial) {
+        if !takes_address(&line[..at]) {
+            out.insert_str(at, &format!("*({}*)&", ty.name()));
+        }
+    }
+    out
+}
+
 /// Spells a line's accesses of another width than their slot's as accesses
 /// of the slot, so none reads as an address taken.
 ///
@@ -345,27 +477,11 @@ fn uses<'s, V>(line: &str, slots: &'s BTreeMap<String, V>) -> Vec<(usize, &'s st
 fn whole_accesses(line: &str, types: &BTreeMap<String, Ty>) -> String {
     let mut out = line.to_owned();
     for (at, name, ty) in uses(line, types) {
-        let Some((before, read)) = line[..at]
-            .strip_suffix("*)&")
-            .and_then(|head| head.rsplit_once("*("))
-        else {
-            continue;
-        };
-        let Some(bits) = [
-            Ty::U8,
-            Ty::U16,
-            Ty::U32,
-            Ty::F32,
-            Ty::U64,
-            Ty::F64,
-            Ty::U128,
-        ]
-        .into_iter()
-        .find_map(|t| (t.name() == read).then_some(t.bits())) else {
+        let Some((before, read)) = line[..at].strip_suffix('&').and_then(typed_access) else {
             continue;
         };
         let end = at + name.len();
-        if bits >= ty.bits() || !line[end..].starts_with(" = ") {
+        if read.bits() >= ty.bits() || !line[end..].starts_with(" = ") {
             out.replace_range(before.len()..end, name);
         } else if before.trim().is_empty() {
             out.replace_range(before.len()..=end, &format!("{name} |"));
@@ -382,7 +498,7 @@ fn whole_accesses(line: &str, types: &BTreeMap<String, Ty>) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{Objects, Span, Ty, whole_accesses};
+    use super::{Objects, Span, Ty, addressed, is_scratch_slot, typed_accesses, whole_accesses};
 
     /// Returns what becomes of an 8-byte `local_8` and a part of it.
     ///
@@ -457,6 +573,20 @@ mod tests {
             objects.respell("return local_4;"),
             "return *(uint64_t*)&local_8[4];"
         );
+    }
+
+    /// A slot the text reads wider than its type ends where the read does,
+    /// and a store of its type is then a store to part of it.
+    #[test]
+    fn a_wider_access_is_more_of_the_slot() {
+        let body = "local_8 = a1;\nrax = *(uint64_t*)&local_8 & local_4;\nf(&local_18, rax);\n";
+        let widest = BTreeMap::from([("local_18", 0), ("local_8", 8)]);
+        assert_eq!(addressed(body, is_scratch_slot), widest);
+        let partial = BTreeMap::from([("local_8".to_owned(), Ty::U32)]);
+        let typed = typed_accesses("local_8 = a1;", &partial);
+        assert_eq!(typed, "*(uint32_t*)&local_8 = a1;");
+        let types = BTreeMap::from([("local_8".to_owned(), Ty::U64)]);
+        assert_eq!(whole_accesses(&typed, &types), "local_8 |= a1;");
     }
 
     /// An access of another width is one of the slot, a narrower store one

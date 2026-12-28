@@ -249,57 +249,76 @@ pub(super) fn slot_types(
         .collect()
 }
 
-/// Returns the declared stack slots, by frame offset, with their types and
-/// names.
+/// Returns the declared stack slots with their types, by frame offset.
+///
+/// # Arguments
+///
+/// * `declared` - The variables the lifting declares, with their types.
+pub(super) fn declared_slots(declared: &BTreeMap<Key, Ty>) -> impl Iterator<Item = (i64, Ty)> {
+    declared.iter().filter_map(|(k, ty)| match k {
+        Key::Slot(off) => Some((*off, *ty)),
+        Key::Reg(_)
+        | Key::Global(..)
+        | Key::Tmp(_)
+        | Key::Param(_)
+        | Key::A64(_)
+        | Key::A32(_)
+        | Key::Rv(_) => None,
+    })
+}
+
+/// A stack slot: its frame offset, its type and its name.
+pub(super) type NamedSlot = (i64, Ty, String);
+
+/// Returns the slot at an offset no access declares.
+///
+/// Nothing says how long a slot is that the text only takes the address of:
+/// it is the byte there.
+///
+/// # Arguments
+///
+/// * `off` - The frame offset.
+/// * `declared` - The variables the lifting declares, with their types.
+/// * `names` - The name resolver.
+///
+/// # Returns
+///
+/// The slot, or `None` when it is declared or a parameter.
+fn undeclared(off: i64, declared: &BTreeMap<Key, Ty>, names: &Names<'_>) -> Option<NamedSlot> {
+    (!declared.contains_key(&Key::Slot(off)) && names.stack_param(off).is_none())
+        .then(|| (off, Ty::U8, names.slot(off)))
+}
+
+/// Returns the stack slots a body may name: the declared ones, and those the
+/// user or the debug information named.
 ///
 /// # Arguments
 ///
 /// * `declared` - The variables the lifting declares, with their types.
 /// * `names` - The name resolver.
-fn collect_slots(declared: &BTreeMap<Key, Ty>, names: &Names<'_>) -> Vec<(i64, Ty, String)> {
-    declared
-        .iter()
-        .filter_map(|(k, t)| match k {
-            Key::Slot(o) => Some((*o, *t, names.slot(*o))),
-            Key::Reg(_)
-            | Key::Global(..)
-            | Key::Tmp(_)
-            | Key::Param(_)
-            | Key::A64(_)
-            | Key::A32(_)
-            | Key::Rv(_) => None,
-        })
+pub(super) fn known_slots(declared: &BTreeMap<Key, Ty>, names: &Names<'_>) -> Vec<NamedSlot> {
+    let named = names.vars.locals.keys();
+    declared_slots(declared)
+        .map(|(off, ty)| (off, ty, names.slot(off)))
+        .chain(named.filter_map(|off| undeclared(*off, declared, names)))
         .collect()
 }
 
-/// Returns the stack slots a body names, by frame offset, with their types
-/// and names.
-///
-/// No access declares a slot the body only takes the address of, so nothing
-/// says how long it is: it is the byte there.
+/// Adds the slots a body names by their offset alone to those known, and
+/// puts them in order.
 ///
 /// # Arguments
 ///
-/// * `body` - The body.
+/// * `slots` - The slots known ([`known_slots`]).
+/// * `words` - The words of the body.
 /// * `declared` - The variables the lifting declares, with their types.
 /// * `names` - The name resolver.
-pub(super) fn named_slots(
-    body: &str,
+pub(super) fn with_unnamed<'w>(
+    mut slots: Vec<NamedSlot>,
+    words: impl Iterator<Item = &'w str>,
     declared: &BTreeMap<Key, Ty>,
     names: &Names<'_>,
-) -> Vec<(i64, Ty, String)> {
-    let mut slots = collect_slots(declared, names);
-    let addressed = |off: i64| {
-        (!declared.contains_key(&Key::Slot(off)) && names.stack_param(off).is_none())
-            .then(|| (off, Ty::U8, names.slot(off)))
-    };
-    slots.extend(names.vars.locals.keys().filter_map(|off| addressed(*off)));
-    let used = words_among(
-        body,
-        slots.iter().map(|(.., name)| name.as_str()),
-        is_scratch_slot,
-    );
-    slots.retain(|(.., name)| used.contains(name.as_str()));
+) -> Vec<NamedSlot> {
     let known: BTreeSet<i64> = slots.iter().map(|(off, ..)| *off).collect();
     let word = if names.first_stack == 0 {
         0
@@ -307,14 +326,34 @@ pub(super) fn named_slots(
         names.word
     };
     let frame = frame_base(names.program);
-    slots.extend(used.into_iter().filter_map(|spelled| {
+    let unnamed = words.filter(|word| is_scratch_slot(word));
+    slots.extend(unnamed.filter_map(|spelled| {
         let Ok(VarKey::Slot(off)) = VarKey::parse(spelled, word, frame) else {
             return None;
         };
-        addressed(off).filter(|(.., name)| name == spelled && !known.contains(&off))
+        undeclared(off, declared, names)
+            .filter(|(.., name)| name == spelled && !known.contains(&off))
     }));
     slots.sort_unstable_by_key(|(off, ..)| *off);
     slots
+}
+
+/// Returns the stack slots a body names, by frame offset.
+///
+/// # Arguments
+///
+/// * `slots` - The slots known ([`known_slots`]).
+/// * `used` - The words of the body, the names of those slots among them.
+/// * `declared` - The variables the lifting declares, with their types.
+/// * `names` - The name resolver.
+pub(super) fn named_slots(
+    mut slots: Vec<NamedSlot>,
+    used: &BTreeSet<&str>,
+    declared: &BTreeMap<Key, Ty>,
+    names: &Names<'_>,
+) -> Vec<NamedSlot> {
+    slots.retain(|(.., name)| used.contains(name.as_str()));
+    with_unnamed(slots, used.iter().copied(), declared, names)
 }
 
 /// The typed pointers among a function's parameters and locals, with the

@@ -39,7 +39,7 @@ pub(super) struct Place<'t> {
 /// # Returns
 ///
 /// The name and the text after it, or `None` when no identifier leads.
-fn leading_name(text: &str) -> Option<(&str, &str)> {
+pub(super) fn leading_name(text: &str) -> Option<(&str, &str)> {
     let end = text.find(|c| !is_ident_char(c)).unwrap_or(text.len());
     let (name, rest) = text.split_at_checked(end)?;
     (!name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit())).then_some((name, rest))

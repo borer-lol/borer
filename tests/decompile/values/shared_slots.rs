@@ -373,3 +373,29 @@ fn a_string_built_from_stores_that_overlap_is_a_strcpy() {
     );
     assert!(!text.contains("&local_18"), "{text}");
 }
+
+/// Two dwords read as one qword are one array, though neither is as wide.
+#[test]
+fn slots_a_wider_read_spans_are_one_array() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],ecx
+        0x89, 0x54, 0x24, 0x0c, // ASM: mov [rsp+0xc],edx
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+        0x44, 0x01, 0x44, 0x24, 0x0c, // ASM: add [rsp+0xc],r8d
+        0xff, 0xc8, // ASM: dec eax
+        0x75, 0xf7, // ASM: jne 0x140001011
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let text = agrees_as_iso_c(&program64(&code), 0x1_4000_1000);
+    holds_lines(
+        &text,
+        &[
+            "uint8_t local_8[8];",
+            "*(uint32_t*)&local_8[4] += a3;",
+            "return *(uint64_t*)&local_8[0];",
+        ],
+    );
+}
