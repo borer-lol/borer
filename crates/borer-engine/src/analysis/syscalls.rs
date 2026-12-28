@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::typelib::{self, Decl};
-use super::{Analysis, BasicBlock};
+use super::{Analysis, BasicBlock, Function};
 use crate::isa::Isa;
 use crate::isa::a32::{self, DpKind, ItState, Op, Operand, Width};
 use crate::isa::x86::{
@@ -67,8 +67,6 @@ impl Gate {
 pub struct SyscallSite {
     /// The `syscall`, `int 0x80` or `svc #0` instruction's address.
     pub at: u64,
-    /// The entry of the function it is in.
-    pub function: u64,
     /// How it enters the kernel.
     pub gate: Gate,
     /// The number its block sets, `None` when the block does not set one.
@@ -79,6 +77,20 @@ pub struct SyscallSite {
 }
 
 impl SyscallSite {
+    /// Makes a site of an entry into the kernel, its number named.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The entry.
+    fn of((at, gate, nr): Entry) -> Self {
+        Self {
+            at,
+            gate,
+            nr,
+            name: nr.and_then(|nr| gate.name(nr)),
+        }
+    }
+
     /// The site as listings tag it: `syscall socket`, `syscall 999` for a
     /// number the table does not list, `syscall ?` for one its block does
     /// not set.
@@ -354,6 +366,43 @@ pub fn syscall_sites(p: &Program, a: &Analysis) -> Arc<Vec<SyscallSite>> {
     })
 }
 
+/// Finds the syscall sites of one function, in address order, at most
+/// [`SITES_MAX`].
+///
+/// Functions may share a block, or enter it at different places, and
+/// [`syscall_sites`] reads each instruction in one of them only. So the
+/// function's own blocks are read here: one that jumps past the `mov` that
+/// sets the number for the others has a site without a number.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - Its functions.
+/// * `f` - The function.
+///
+/// # Returns
+///
+/// The sites, none where [`syscall_sites`] has none in its blocks.
+pub(crate) fn sites_of(p: &Program, a: &Analysis, f: &Function) -> Vec<SyscallSite> {
+    let known = syscall_sites(p, a);
+    let Some(isa) = p.arch.isa() else {
+        return Vec::new();
+    };
+    let holds_one = |b: &&BasicBlock| {
+        let next = known.partition_point(|s| s.at < b.start);
+        known.get(next).is_some_and(|s| s.at < b.end)
+    };
+    let read = f.blocks.iter().filter(holds_one);
+    let mut out: Vec<SyscallSite> = read
+        .flat_map(|b| entries(p, isa, b))
+        .map(SyscallSite::of)
+        .collect();
+    out.sort_by_key(|s| s.at);
+    out.dedup_by_key(|s| s.at);
+    out.truncate(SITES_MAX);
+    out
+}
+
 /// Counts the instructions [`syscall_sites`] leaves out because the ELF
 /// states a system whose numbers are not Linux's, at most [`SITES_MAX`].
 ///
@@ -387,6 +436,22 @@ pub(crate) fn unnamed_sites(p: &Program, a: &Analysis) -> Option<(usize, &'stati
 /// gate, and the number the block leaves there.
 type Entry = (u64, Gate, Option<u64>);
 
+/// Reads a block's entries into the kernel, at most [`SITES_MAX`].
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `isa` - Its instruction set.
+/// * `block` - The block.
+fn entries(p: &Program, isa: Isa, block: &BasicBlock) -> Vec<Entry> {
+    match isa {
+        Isa::A64 => svc_entries(p, block),
+        Isa::A32 => eabi_entries(p, block),
+        Isa::Rv(_) => Vec::new(),
+        Isa::X86 { bits } => x86_entries(p, block, bits),
+    }
+}
+
 /// Searches the executable sections for syscall sites ([`syscall_sites`]),
 /// whatever system the image is for.
 ///
@@ -415,22 +480,11 @@ fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
             if !read.insert(block.start) {
                 continue;
             }
-            let entries = match isa {
-                Isa::A64 => svc_entries(p, block),
-                Isa::A32 => eabi_entries(p, block),
-                Isa::Rv(_) => Vec::new(),
-                Isa::X86 { bits } => x86_entries(p, block, bits),
-            };
-            out.extend(entries.into_iter().filter_map(|(at, gate, nr)| {
-                let (function, own) = a.block_at(at)?;
-                (own.start == block.start).then(|| SyscallSite {
-                    at,
-                    function: function.entry,
-                    gate,
-                    nr,
-                    name: nr.and_then(|nr| gate.name(nr)),
-                })
-            }));
+            let own = entries(p, isa, block).into_iter().filter(|&(at, ..)| {
+                a.block_at(at)
+                    .is_some_and(|(_, own)| own.start == block.start)
+            });
+            out.extend(own.map(SyscallSite::of));
             if out.len() >= SITES_MAX {
                 break 'sections;
             }

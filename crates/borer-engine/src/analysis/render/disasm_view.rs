@@ -272,7 +272,7 @@ fn disasm_into<S: Sink>(
     );
     out.end_line();
     let mut budget = max_instrs;
-    let sites = syscalls::syscall_sites(p, a);
+    let sites = syscalls::sites_of(p, a, f);
     let mut x86 = match isa {
         Isa::X86 { bits } => Some((bits, disasm::X86Format::new())),
         Isa::A64 | Isa::A32 | Isa::Rv(_) => None,
