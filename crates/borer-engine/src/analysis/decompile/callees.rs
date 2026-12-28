@@ -49,6 +49,37 @@ pub(super) struct Callees {
     open: BTreeMap<String, Open>,
 }
 
+/// What the callee of one call reads of its arguments.
+#[derive(Debug)]
+pub(super) struct CallReads {
+    /// The file's format, which gives the width of a `long`.
+    system: BinaryFormat,
+    /// How many arguments the callee's declaration converts.
+    fixed: usize,
+    /// What the format the call passes asks for past those, nothing where the
+    /// call passes none that reads.
+    asked: Vec<Arg>,
+}
+
+impl CallReads {
+    /// Returns what the callee reads of the argument at a position from zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `place` - The position.
+    pub(super) fn of(&self, place: usize) -> Reads {
+        let Some(variable) = place.checked_sub(self.fixed) else {
+            return Reads::Taken;
+        };
+        match self.asked.get(variable) {
+            Some(Arg::Int | Arg::Double) => Reads::Taken,
+            Some(Arg::CLong) if self.system == BinaryFormat::Pe => Reads::Taken,
+            Some(Arg::CLong | Arg::Word | Arg::Long | Arg::Pointer) => Reads::Whole,
+            None => Reads::Unknown,
+        }
+    }
+}
+
 impl Callees {
     /// Returns the callees of a text.
     ///
@@ -76,39 +107,52 @@ impl Callees {
         names.any(|name| name.rsplit("::").next() == Some(last))
     }
 
-    /// Returns what a callee reads of one of its arguments.
+    /// Reads the format a call passes, or returns `None` where the callee's
+    /// declaration converts every argument.
     ///
     /// # Arguments
     ///
     /// * `callee` - The callee's name.
-    /// * `place` - The argument's position from zero.
     /// * `argument` - Returns the argument at a position, if it reads.
-    pub(super) fn reads<'e>(
+    pub(super) fn call<'e>(
         &self,
         callee: &str,
-        place: usize,
         argument: impl Fn(usize) -> Option<&'e Ast>,
-    ) -> Reads {
-        let Some(open) = self.open.get(callee) else {
-            return Reads::Taken;
-        };
-        let Some(variable) = place.checked_sub(open.fixed) else {
-            return Reads::Taken;
-        };
+    ) -> Option<CallReads> {
+        let open = self.open.get(callee)?;
         let asked = open.format.and_then(|format| {
             let Some(Ast::Str(bytes)) = argument(format.at) else {
                 return None;
             };
-            let asked = format.arguments(&characters(bytes, format.wide))?;
-            asked.get(variable).copied()
+            format.arguments(&characters(bytes, format.wide))
         });
-        match asked {
-            Some(Arg::Int | Arg::Double) => Reads::Taken,
-            Some(Arg::CLong) if self.system == BinaryFormat::Pe => Reads::Taken,
-            Some(Arg::CLong | Arg::Word | Arg::Long | Arg::Pointer) => Reads::Whole,
-            None => Reads::Unknown,
-        }
+        Some(CallReads {
+            system: self.system,
+            fixed: open.fixed,
+            asked: asked.unwrap_or_default(),
+        })
     }
+}
+
+/// Tells whether a text may hand a callee something [`Callees`] decides: a string
+/// literal with a conversion, or a sign extension inside a call.
+///
+/// # Arguments
+///
+/// * `text` - The function.
+pub(super) fn may_matter(text: &str) -> bool {
+    let formats = |line: &str| {
+        let literal = line.split_once('"');
+        literal.is_some_and(|(_, rest)| rest.contains('%'))
+    };
+    let extends = |line: &str| {
+        let head = line.rsplit_once(Wide::Int64.cast()).map(|(head, _)| head);
+        head.is_some_and(|head| {
+            let mut pairs = head.bytes().zip(head.bytes().skip(1));
+            pairs.any(|(name, open)| open == b'(' && (name == b'_' || name.is_ascii_alphanumeric()))
+        })
+    };
+    text.lines().any(|line| formats(line) || extends(line))
 }
 
 /// A call of a named callee.
@@ -234,11 +278,14 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
         let read = |span: &Range<usize>| declared.expression(line.get(span.clone())?);
         let values: Vec<Option<Ast>> = call.args.iter().map(read).collect();
         let argument = |at: usize| values.get(at)?.as_ref();
+        let Some(reads) = callees.call(call.name, argument) else {
+            continue;
+        };
         for (place, span) in call.args.iter().enumerate() {
             let Some(value) = argument(place) else {
                 continue;
             };
-            if callees.reads(call.name, place, argument) != Reads::Whole {
+            if reads.of(place) != Reads::Whole {
                 continue;
             }
             let Some(ty) = declared.narrow_type(value) else {
@@ -312,7 +359,7 @@ fn enclosed(text: &str) -> bool {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Callees, Open, calls, widened};
+    use super::{Callees, Open, calls, may_matter, widened};
     use crate::analysis::decompile::data_model::DataModel;
     use crate::analysis::decompile::format::Format;
     use crate::analysis::typelib;
@@ -353,6 +400,23 @@ mod tests {
             let expected: Vec<(&str, Vec<&str>)> =
                 expected.iter().map(|(n, a)| (*n, a.to_vec())).collect();
             assert_eq!(read, expected, "{line}");
+        }
+    }
+
+    /// The callees are read for a format or a sign extension handed to a call,
+    /// not for a remainder or an extension no call takes.
+    #[test]
+    fn the_callees_are_read_only_where_they_may_matter() {
+        for (text, expected) in [
+            (r#"printf("a\"b %d", a1);"#, true),
+            ("var1 = g(a1, (int64_t)a2);", true),
+            ("var1 = g(a1, 2 * (int64_t)a2);", true),
+            ("var1 = a1 % 10;\ng(var1);", false),
+            (r#"puts("done");"#, false),
+            ("return (int64_t)a1 / 2;", false),
+            ("if ((int64_t)a1 < 0) {\n    g(a1);", false),
+        ] {
+            assert_eq!(may_matter(text), expected, "{text}");
         }
     }
 

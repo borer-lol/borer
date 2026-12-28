@@ -250,8 +250,8 @@ pub(super) fn polish_skipping(
 /// Returns the callees no declaration converts for ([`unit::unconverted`]), or
 /// `None` where no pass asks for them.
 ///
-/// 32-bit code passes words, and a text with no sign extension and no format
-/// has nothing to keep or to cast.
+/// 32-bit code passes words, and a text that hands no call a sign extension or a
+/// format has nothing to keep or to cast.
 ///
 /// # Arguments
 ///
@@ -259,8 +259,7 @@ pub(super) fn polish_skipping(
 /// * `word` - The machine word in bits.
 /// * `scope` - The image, the analysis, the names in force and the function.
 fn unconverted(text: &str, word: u8, scope: Option<Subject<'_>>) -> Option<callees::Callees> {
-    let asks = word == 64 && ["(int64_t)", "%"].iter().any(|mark| text.contains(mark));
-    let scope = scope.filter(|_| asks)?;
+    let scope = scope.filter(|_| word == 64 && callees::may_matter(text))?;
     Some(unit::unconverted(text, scope))
 }
 

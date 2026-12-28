@@ -7,7 +7,7 @@
 //! the two agree on, the value is cast. That reader is a target, a result, an
 //! argument, an address, a `>>`, a quotient or a compare.
 
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 use std::ops::Range;
 
 use super::callees::{Callees, Reads};
@@ -1177,9 +1177,10 @@ impl Line<'_> {
         };
         let mut first = None;
         let open = self.declared.model.callees;
+        let reads = LazyCell::new(|| open?.call(name, |at| args.get(at)));
         let taken = |place| {
-            let literal = |at| args.get(at);
-            open.is_none_or(|open| open.reads(name, place, literal) == Reads::Taken)
+            let reads = reads.as_ref();
+            reads.is_none_or(|reads| reads.of(place) == Reads::Taken)
         };
         for (place, x) in args.iter().enumerate() {
             let x = self.read(x, word);
