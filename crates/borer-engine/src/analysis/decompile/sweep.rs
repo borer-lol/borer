@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -19,6 +19,26 @@ use crate::timing::{Step, timed};
 
 /// The memo kind a swept callee's filing is kept under, by entry ([`raw`]).
 const FILINGS: ItemKind<u64, Filed> = ItemKind::new("swept_text");
+
+/// Bytes the decompile of a large function is taken to hold for each of its
+/// instructions.
+///
+/// Indexing shell32 with sixteen workers peaked about 380 MiB above the
+/// loaded analysis. Its sixteen largest functions, 124,747 instructions,
+/// make that 3.2 KB each if all ran then.
+const INSTRUCTION_BYTES: usize = 3 << 10;
+
+/// Most bytes the large functions running at once are charged ([`charge`]).
+///
+/// An index of shell32 holds about 170 MiB as its sweep starts and 340 MiB
+/// as it ends, with every text and posting list. This keeps the sweep's
+/// start below its end, with some 40 MiB left for the small functions and
+/// the memo; a lower budget would not lower the peak.
+const IN_FLIGHT_BYTES: usize = 128 << 20;
+
+/// Most bytes one function is charged, so that four of any size run side
+/// by side: a file of huge functions would else be read one at a time.
+const TURN_BYTES_MAX: usize = IN_FLIGHT_BYTES / 4;
 
 /// What a swept callee files for its callers: all a caller's text reads.
 ///
@@ -104,7 +124,8 @@ impl Body {
 /// starts it, and the small callees it waits for go first. A worker that
 /// finds no function ready starts one whose callees are all taken: its
 /// raw decompile overlaps theirs, and it waits for them before it reads
-/// them.
+/// them. The large functions running at once share a budget of bytes
+/// ([`IN_FLIGHT_BYTES`]), and small ones run beside them.
 ///
 /// Each worker has a decompile's stack and runs the decompile it renders
 /// and that function's warning line in place ([`stack::worker`]), one
@@ -355,6 +376,17 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 /// lower in the condensed call graph, which has no cycle: the lowest runs
 /// on, and every wait ends. The same order makes the minimal function not
 /// taken ready or started, so no worker leaves while one is left.
+///
+/// A large function ([`charge`]) waits for room in the budget, set aside
+/// while the workers take small ones. Those set aside go strictly by rank,
+/// so none is passed over for a smaller one that fits, and a worker idles
+/// only when no small one is left. No caller waits for a large function, so
+/// among them the rank is the size.
+///
+/// The wait for room ends: whoever waits holds no turn of this sweep, only
+/// running turns are charged, and each gives its bytes back as it ends. The
+/// callees a running turn waits for are taken already and need no room.
+/// With nothing charged every function fits.
 #[derive(Debug)]
 struct Ready<'a> {
     /// The loaded binary.
@@ -369,7 +401,7 @@ struct Ready<'a> {
     names: u64,
     /// What the workers take and release.
     queue: Mutex<Queue>,
-    /// Woken when a turn releases its callers.
+    /// Woken when a turn releases its callers and when a large one ends.
     releases: Condvar,
     /// Per position, the positions of the callers waiting for it.
     waiters: Vec<Vec<usize>>,
@@ -390,6 +422,8 @@ struct Rank {
     entry: Reverse<u64>,
     /// Its position in the sweep's entries, the lower first.
     at: Reverse<usize>,
+    /// Bytes its turn is charged ([`charge`]); its position decides first.
+    charge: usize,
 }
 
 /// The part of [`Ready`] the workers change.
@@ -400,6 +434,11 @@ struct Queue {
     /// The ranks of the functions whose every callee is taken, maybe
     /// ready or taken since.
     started: BinaryHeap<Rank>,
+    /// The large functions set aside until they fit, none of them taken: a
+    /// set, as one started comes again once it is ready.
+    large: BTreeSet<Rank>,
+    /// Bytes the running turns are charged, at most [`IN_FLIGHT_BYTES`].
+    in_flight: usize,
     /// Per position, the callees that have not released it.
     waits: Vec<usize>,
     /// Per position, the callees it waits for that no worker took.
@@ -424,6 +463,8 @@ pub(super) struct Turn<'a> {
     ready: &'a Ready<'a>,
     /// Its position in the sweep's entries.
     at: usize,
+    /// Bytes it is charged until it ends.
+    charge: usize,
     /// Whether its callers were released.
     released: Cell<bool>,
 }
@@ -476,6 +517,7 @@ impl<'a> Ready<'a> {
                 work: work[i],
                 entry: Reverse(e),
                 at: Reverse(i),
+                charge: function(i).map_or(0, |f| charge(f.instr_count)),
             })
             .collect();
         let waits: Vec<usize> = awaited.iter().map(Vec::len).collect();
@@ -493,6 +535,8 @@ impl<'a> Ready<'a> {
             queue: Mutex::new(Queue {
                 ready,
                 started: BinaryHeap::new(),
+                large: BTreeSet::new(),
+                in_flight: 0,
                 untaken: waits.clone(),
                 waits,
                 readers: waiters.iter().map(Vec::len).collect(),
@@ -506,9 +550,11 @@ impl<'a> Ready<'a> {
         }
     }
 
-    /// Takes the ready function of the highest rank, or the started one of
-    /// the highest rank when none is ready; a caller whose last untaken
+    /// Takes the function the queue admits ([`Queue::admit`]), waiting while
+    /// only large ones without room are left; a caller whose last untaken
     /// callee this is becomes started.
+    ///
+    /// A cancel ends such a wait once a running turn ends on it.
     ///
     /// # Returns
     ///
@@ -516,13 +562,25 @@ impl<'a> Ready<'a> {
     /// raised, or when every function was taken.
     fn take(&self) -> Option<Turn<'_>> {
         let mut guard = self.lock();
-        if crate::cancel::Cancel::raised() {
-            return None;
-        }
+        let rank = loop {
+            if crate::cancel::Cancel::raised() {
+                return None;
+            }
+            if let Some(rank) = guard.admit() {
+                break rank;
+            }
+            if guard.large.is_empty() {
+                return None;
+            }
+            guard = self
+                .releases
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
         let queue = &mut *guard;
-        let at = untaken(&mut queue.ready, &queue.taken)
-            .or_else(|| untaken(&mut queue.started, &queue.taken))?;
+        let at = rank.at.0;
         queue.taken[at] = true;
+        queue.in_flight = queue.in_flight.saturating_add(rank.charge);
         for &i in self.waiters.get(at).into_iter().flatten() {
             let Some(left) = queue.untaken.get_mut(i) else {
                 continue;
@@ -538,6 +596,7 @@ impl<'a> Ready<'a> {
         Some(Turn {
             ready: self,
             at,
+            charge: rank.charge,
             released: Cell::new(false),
         })
     }
@@ -588,6 +647,46 @@ impl<'a> Ready<'a> {
     }
 }
 
+impl Queue {
+    /// Picks the function a worker takes next, in the order [`Ready`] gives.
+    ///
+    /// # Returns
+    ///
+    /// Its rank; `None` when no small function is left and the highest
+    /// large one does not fit, or none is left.
+    fn admit(&mut self) -> Option<Rank> {
+        let room = IN_FLIGHT_BYTES.saturating_sub(self.in_flight);
+        while self.large.last().is_none_or(|rank| rank.charge > room) {
+            let next = untaken(&mut self.ready, &self.taken)
+                .or_else(|| untaken(&mut self.started, &self.taken))?;
+            if next.charge == 0 {
+                return Some(next);
+            }
+            self.large.insert(next);
+        }
+        self.large.pop_last()
+    }
+}
+
+/// Returns the bytes a function's turn is charged against
+/// [`IN_FLIGHT_BYTES`].
+///
+/// A function small enough for a caller to wait for
+/// ([`CALLEE_INSTRUCTIONS_MAX`]) is charged nothing, so no budget holds up a
+/// callee, and none more than [`TURN_BYTES_MAX`].
+///
+/// # Arguments
+///
+/// * `instructions` - How many instructions the function has.
+fn charge(instructions: usize) -> usize {
+    if instructions <= CALLEE_INSTRUCTIONS_MAX {
+        return 0;
+    }
+    instructions
+        .saturating_mul(INSTRUCTION_BYTES)
+        .min(TURN_BYTES_MAX)
+}
+
 /// Pops the highest rank of a heap whose function no worker took.
 ///
 /// # Arguments
@@ -597,12 +696,9 @@ impl<'a> Ready<'a> {
 ///
 /// # Returns
 ///
-/// The function's position, or `None` when every function in the heap
-/// was taken.
-fn untaken(heap: &mut BinaryHeap<Rank>, taken: &[bool]) -> Option<usize> {
-    std::iter::from_fn(|| heap.pop())
-        .map(|r| r.at.0)
-        .find(|&at| !taken.get(at).copied().unwrap_or(true))
+/// The rank, or `None` when every function in the heap was taken.
+fn untaken(heap: &mut BinaryHeap<Rank>, taken: &[bool]) -> Option<Rank> {
+    std::iter::from_fn(|| heap.pop()).find(|r| !taken.get(r.at.0).copied().unwrap_or(true))
 }
 
 impl Turn<'_> {
@@ -691,14 +787,15 @@ impl Turn<'_> {
 }
 
 impl Drop for Turn<'_> {
-    /// Ends the turn: releases its callers when nothing did before, and
-    /// lets go of each callee's filed decompile no other caller still
-    /// reads.
+    /// Ends the turn: releases its callers when nothing did before, gives
+    /// its bytes back, and lets go of each callee's filed decompile no
+    /// other caller still reads.
     fn drop(&mut self) {
         self.release();
         let ready = self.ready;
         let held = {
             let mut queue = ready.lock();
+            queue.in_flight = queue.in_flight.saturating_sub(self.charge);
             let mut done = Vec::new();
             for &j in ready.awaited.get(self.at).into_iter().flatten() {
                 if let Some(left) = queue.readers.get_mut(j) {
@@ -710,6 +807,9 @@ impl Drop for Turn<'_> {
             }
             ready.take_filed(&mut queue, done)
         };
+        if self.charge > 0 {
+            ready.releases.notify_all();
+        }
         ready.give_up(held);
     }
 }
@@ -792,7 +892,10 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
 mod tests {
     use super::super::finish::POLISHES;
     use super::super::{finished_swept, finished_traced};
-    use super::{FILINGS, Kept, Traced, Turn, polished_callee, raw, render_all};
+    use super::{
+        FILINGS, IN_FLIGHT_BYTES, INSTRUCTION_BYTES, Kept, Ready, Traced, Turn, polished_callee,
+        raw, render_all,
+    };
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
@@ -1685,5 +1788,85 @@ mod tests {
         });
         let caller = (cores >= 2).then_some(0x1000);
         assert_eq!(got, vec![caller, Some(0x1010)], "on {cores} cores");
+    }
+
+    /// Returns a [`chain`] of ready functions, ranked in their order.
+    ///
+    /// # Arguments
+    ///
+    /// * `percent` - How much of the budget each takes; 0 for a small one.
+    fn unlinked(percent: &[usize]) -> (Program, Analysis, Vec<u64>) {
+        let (p, mut a, entries) = chain(percent.len());
+        for (f, share) in a.functions.iter_mut().zip(percent) {
+            f.instr_count = IN_FLIGHT_BYTES / INSTRUCTION_BYTES * share / 100;
+            f.callees.clear();
+        }
+        (p, a, entries)
+    }
+
+    /// Four functions run side by side whatever their size, a small one
+    /// beside them, and those without room go by size though a smaller one
+    /// fits.
+    ///
+    /// # Panics
+    ///
+    /// When a turn was given out of order or not at all.
+    #[test]
+    fn large_functions_wait_for_room_in_the_order_of_their_size() {
+        ended(|| {
+            let (p, a, entries) = unlinked(&[200, 100, 25, 20, 15, 5, 0]);
+            let names = Overlay::default();
+            let ready = Ready::new(&p, &a, &names, &entries);
+            let take = |at: usize| ready.take().filter(|turn| turn.at == at).expect("in order");
+            let first = take(0);
+            let _beside = [1, 2, 3, 6].map(take);
+            assert!(ready.lock().admit().is_none(), "one went out of order");
+            drop(first);
+            let _last = [4, 5].map(take);
+            assert!(ready.take().is_none());
+        });
+    }
+
+    /// A wait for room ends when a turn gives its bytes back, also one that
+    /// released its callers long before, and when a turn ends on a cut.
+    ///
+    /// # Panics
+    ///
+    /// When the waiter took another function than the fifth, or one after
+    /// the cut, or it still waits.
+    #[test]
+    fn a_wait_for_room_ends_with_a_turn() {
+        let settle = || (0..SETTLE_SPINS).for_each(|_| std::thread::yield_now());
+        let got = ended(move || {
+            let (p, a, entries) = unlinked(&[25; 6]);
+            let names = Overlay::default();
+            let ready = Ready::new(&p, &a, &names, &entries);
+            let (cut, waits) = (crate::cancel::Cancel::new(), AtomicBool::new(false));
+            let mut turns: Vec<Turn<'_>> = (0..4).map_while(|_| ready.take()).collect();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    cut.within(|| {
+                        waits.store(true, Ordering::Release);
+                        let fifth = ready.take();
+                        let after = ready.take().map(|turn| turn.at);
+                        (fifth.map(|turn| turn.at), after)
+                    })
+                });
+                turns[0].release();
+                while !waits.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                settle();
+                drop(turns.remove(0));
+                while !ready.lock().taken[4] {
+                    std::thread::yield_now();
+                }
+                settle();
+                cut.raise();
+                turns.clear();
+                waiter.join().expect("the waiter ends")
+            })
+        });
+        assert_eq!(got, (Some(4), None));
     }
 }
