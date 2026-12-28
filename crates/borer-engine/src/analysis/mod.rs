@@ -1849,7 +1849,7 @@ impl Analysis {
         }
         self.import_index = Some(import_index);
         for sites in self.xrefs.values_mut() {
-            sites.sort_by_key(|s| s.va);
+            sites.sort_by_key(|s| (s.va, s.from_entry));
         }
     }
 
