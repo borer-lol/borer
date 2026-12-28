@@ -620,6 +620,10 @@ fn a_slot_that_holds_a_frame_address_points_there() {
     assert_eq!(loaded.frame_floor(&held), None);
     let indexed = bin(Op::Add, &loaded, &param);
     assert_eq!(indexed.frame_escape(&held, lowest), Some(-0x20));
+    let up = bin(Op::Add, &loaded, &Expr::Const(8));
+    assert_eq!(up.frame_escape(&held, lowest), Some(-0x20));
+    let down = bin(Op::Sub, &loaded, &Expr::Const(8));
+    assert_eq!(down.frame_escape(&held, lowest), lowest);
     held.forget(slot);
     assert_eq!(loaded.frame_base(&held), None);
 }

@@ -423,7 +423,9 @@ impl Expr {
     /// too small to be an address (`p & 7`) hands none on.
     ///
     /// An address loaded from a slot escaped when it was stored there, so the
-    /// load alone hands none on, and a slot's missing floor says nothing more.
+    /// load alone hands none on. A slot's missing floor says nothing more, as a
+    /// callee may have moved the address, until an index steps it down
+    /// (`p - 8` in a loop).
     ///
     /// PERF: a value with no frame address has no floor either, so the walk
     /// for one is left out: most values a call or a store names are such.
@@ -449,8 +451,11 @@ impl Expr {
             return self.min_sp();
         };
         let base = (bound(self) > SMALL).then_some(at);
-        let named = |k: Key| !matches!(k, Key::Slot(_)) && held.holds(k);
-        let sinks = || self.steps_down(held) || self.any_var(&named);
+        let sinks = || {
+            let down = counts_down(self, held);
+            let named = |k: Key| held.holds(k) && (down || !matches!(k, Key::Slot(_)));
+            self.steps_down(held) || self.any_var(&named)
+        };
         let floor = match self.frame_floor(held) {
             None if base.is_some() && sinks() => lowest,
             floor => floor,
