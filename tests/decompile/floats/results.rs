@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::protos::{Var, VarKey};
 use borer_engine::analysis::render::check_generated;
+use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
@@ -1054,7 +1055,25 @@ fn a_float_parameter_of_an_import_takes_the_low_half_of_a_double_slot() {
 /// * `declaration` - The parameter's type and name.
 /// * `entry` - The entry of the function decompiled.
 fn with_a_typed_fifth(p: &Program, callee: u64, declaration: &str, entry: u64) -> String {
-    let mut overlay = Overlay::default();
+    with_a_typed_fifth_under(Overlay::default(), p, callee, declaration, entry)
+}
+
+/// Decompiles as [`with_a_typed_fifth`] does, under an overlay.
+///
+/// # Arguments
+///
+/// * `overlay` - What the agent stated before.
+/// * `p` - The program.
+/// * `callee` - The entry of the function whose parameter is typed.
+/// * `declaration` - The parameter's type and name.
+/// * `entry` - The entry of the function decompiled.
+fn with_a_typed_fifth_under(
+    mut overlay: Overlay,
+    p: &Program,
+    callee: u64,
+    declaration: &str,
+    entry: u64,
+) -> String {
     let stated = Var::parse(declaration).expect("a declaration");
     let vars = overlay.vars.entry(callee).or_default();
     vars.insert(VarKey::Param(4), stated);
@@ -1074,6 +1093,22 @@ fn a_parameter_typed_by_another_name_of_float_is_read_by_its_bits() {
     assert!(text.contains("*(uint32_t*)&x"), "{text}");
 }
 
+/// An agent's typedef wins over the SDK's of the same name: a `FLOAT` stated to
+/// be an integer has no bits to take.
+#[test]
+fn an_agents_typedef_wins_over_an_sdk_name() {
+    let p = program64(&[
+        0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+        0xc3, // ASM: ret
+    ]);
+    let mut overlay = Overlay::default();
+    let integer = UserType::Alias(parse_type("u32").expect("a type the language spells"));
+    overlay.types.insert("FLOAT".to_owned(), integer);
+    let text = with_a_typed_fifth_under(overlay, &p, 0x1_4000_1000, "FLOAT x", 0x1_4000_1000);
+    assert!(text.contains("FLOAT x)"), "{text}");
+    assert!(!text.contains("&x"), "{text}");
+}
+
 /// A stack parameter typed an integer is read as a `double` by its bits.
 #[test]
 fn an_integer_parameter_on_the_stack_is_read_as_a_double_by_its_bits() {
@@ -1088,10 +1123,9 @@ fn an_integer_parameter_on_the_stack_is_read_as_a_double_by_its_bits() {
     assert!(!text.contains("&x"), "{text}");
 }
 
-/// A stack word is passed at the type the callee's header prints, though its body
-/// reads the word otherwise.
-#[test]
-fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
+/// A function at `0x140001000` that copies a `double` to the stack for its
+/// callee at `0x140001030`, whose body reads the word as an integer.
+fn copies_a_double_to_a_callees_stack() -> Program {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
@@ -1106,7 +1140,14 @@ fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
         0x48, 0x89, 0x01, // ASM: mov [rcx],rax
         0xc3, // ASM: ret
     ]);
-    let p = program64(&code);
+    program64(&code)
+}
+
+/// A stack word is passed at the type the callee's header prints, though its body
+/// reads the word otherwise.
+#[test]
+fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
+    let p = copies_a_double_to_a_callees_stack();
     for (declaration, passed) in [
         ("double x", "*(double*)a1)"),
         ("DOUBLE x", "*(double*)a1)"),
@@ -1115,6 +1156,23 @@ fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
         let text = with_a_typed_fifth(&p, 0x1_4000_1030, declaration, 0x1_4000_1000);
         assert!(text.contains(passed), "{declaration}: {text}");
     }
+}
+
+/// A stack word nobody typed is passed as a `double` once an agent makes the word
+/// its callee's header prints a typedef of one, also after the text was kept.
+#[test]
+fn a_stack_word_follows_an_edit_of_the_word_its_callee_prints() {
+    let p = copies_a_double_to_a_callees_stack();
+    let a = Analysis::compute(&p);
+    let plain = Overlay::default();
+    let text = decompile(&p, &a, &plain, 0x1_4000_1000).unwrap_or_default();
+    assert!(text.contains("*(uint64_t*)a1)"), "{text}");
+    let mut edited = plain.clone();
+    let double = UserType::Alias(parse_type("f64").expect("a type the language spells"));
+    edited.types.insert("uint64_t".to_owned(), double);
+    a.derived.moved(&a, &plain, &edited);
+    let text = decompile(&p, &a, &edited, 0x1_4000_1000).unwrap_or_default();
+    assert!(text.contains("*(double*)a1)"), "{text}");
 }
 
 /// A word stored zero-extended and read back as a `double` is no `float` load:
