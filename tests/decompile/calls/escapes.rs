@@ -178,3 +178,51 @@ fn a_store_through_a_frame_address_leaks_nothing() {
         assert!(!text.contains("escapes"), "{text}");
     }
 }
+
+/// Returns the lifted text of a 32-bit function that hands a callee, twice, a
+/// local's address or the one at `[esp+other]`, and returns its first
+/// parameter as read between the calls.
+///
+/// # Arguments
+///
+/// * `other` - The displacement: `0x1c` is the first parameter's own, `0x0c`
+///   another local's.
+fn between_calls_given(other: u8) -> String {
+    let code = [
+        0x56, // ASM: push esi
+        0x53, // ASM: push ebx
+        0x83, 0xec, 0x10, // ASM: sub esp,0x10
+        0x8d, 0x74, 0x24, 0x08, // ASM: lea esi,[esp+8]
+        0x83, 0x7c, 0x24, 0x20, 0x00, // ASM: cmp dword [esp+0x20],0
+        0x74, 0x04, // ASM: je 0x401014
+        0x8d, 0x74, 0x24, other, // ASM: lea esi,[esp+other]
+        0x56,  // ASM: push esi
+        0xe8, 0x18, 0x00, 0x00, 0x00, // ASM: call 0x401032
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0x8b, 0x5c, 0x24, 0x1c, // ASM: mov ebx,[esp+0x1c]
+        0x56, // ASM: push esi
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x401032
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0x89, 0xd8, // ASM: mov eax,ebx
+        0x83, 0xc4, 0x10, // ASM: add esp,0x10
+        0x5b, // ASM: pop ebx
+        0x5e, // ASM: pop esi
+        0xc3, // ASM: ret
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xff, 0x00, // ASM: inc dword [eax]
+        0xc3, // ASM: ret
+    ];
+    lifted(&raw::image(Arch::X86, &code, &[]), 0x40_1000)
+}
+
+/// An address that is a local's on one path and a parameter's on the other
+/// lets the callee change the parameter too, and two locals' let it not.
+#[test]
+fn an_address_of_a_local_or_a_parameter_reaches_both() {
+    let text = between_calls_given(0x1c);
+    ordered(&text, "ebx = a1;", "sub_401032(");
+    assert!(text.contains("return ebx;"), "{text}");
+    let text = between_calls_given(0x0c);
+    assert!(text.contains("return a1;"), "{text}");
+    assert!(!text.contains("ebx = "), "{text}");
+}

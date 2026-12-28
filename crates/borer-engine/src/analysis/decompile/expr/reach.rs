@@ -25,6 +25,9 @@ pub(in crate::analysis::decompile) struct FramePointer {
     /// The lowest offset it may land on ([`Expr::frame_floor`]), `None` when
     /// it may land anywhere.
     floor: Option<i64>,
+    /// The highest offset it may be based on: on one path the address of a
+    /// local, on another that of a parameter.
+    top: i64,
 }
 
 /// The registers, temporaries and stack slots whose text value is an address
@@ -87,7 +90,8 @@ impl FramePointers {
             })
         };
         let floor = v.frame_floor(self).filter(|&lo| !steps_below(lo));
-        Some(FramePointer { base, floor })
+        let top = v.frame_ends(self).map_or(base, |(_, top)| top);
+        Some(FramePointer { base, floor, top })
     }
 
     /// Tells whether a variable holds one.
@@ -170,6 +174,7 @@ impl FramePointers {
         let joined = held.map_or(at, |held| FramePointer {
             base: held.base.min(at.base),
             floor: held.floor.zip(at.floor).map(|(a, b)| a.min(b)),
+            top: held.top.max(at.top),
         });
         if held != Some(joined) {
             Arc::make_mut(&mut self.0).insert(k, joined);
@@ -453,8 +458,8 @@ impl Expr {
         min_opt(self.min_sp(), min_opt(base, floor))
     }
 
-    /// Tells whether the address, or one a choice may take, is based in the
-    /// caller's part of the frame.
+    /// Tells whether the address, or one a choice or a path may take, is based
+    /// in the caller's part of the frame.
     ///
     /// # Arguments
     ///
@@ -465,10 +470,7 @@ impl Expr {
         held: &FramePointers,
         from: i64,
     ) -> bool {
-        match self {
-            Expr::Ternary(_, a, b) => a.names_caller(held, from) || b.names_caller(held, from),
-            _ => self.frame_address(held).is_some_and(|base| base >= from),
-        }
+        self.frame_ends(held).is_some_and(|(_, top)| top >= from)
     }
 
     /// Tells whether an index of no known bound is taken off the frame
@@ -502,17 +504,32 @@ impl Expr {
     ///
     /// * `held` - The variables that hold a frame address.
     fn frame_address(&self, held: &FramePointers) -> Option<i64> {
+        self.frame_ends(held).map(|(lowest, _)| lowest)
+    }
+
+    /// The lowest and the highest frame offset the expression's value is based
+    /// on as an address ([`Expr::frame_address`]), two where it is a choice.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    fn frame_ends(&self, held: &FramePointers) -> Option<(i64, i64)> {
+        let either = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| {
+            a.into_iter()
+                .chain(b)
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        };
         match self {
-            Expr::Sp(k) => Some(*k),
-            Expr::Var(_) | Expr::Deref(..) => held.held_in(self).map(|at| at.base),
-            Expr::Bin(op, l, r) => match (op, l.frame_address(held), r.frame_address(held)) {
+            Expr::Sp(k) => Some((*k, *k)),
+            Expr::Var(_) | Expr::Deref(..) => held.held_in(self).map(|at| (at.base, at.top)),
+            Expr::Bin(op, l, r) => match (op, l.frame_ends(held), r.frame_ends(held)) {
                 (Op::Sub, Some(_), Some(_)) => None,
-                (_, l, r) => min_opt(l, r),
+                (_, l, r) => either(l, r),
             },
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.frame_address(held)
+                e.frame_ends(held)
             }
-            Expr::Ternary(_, a, b) => min_opt(a.frame_address(held), b.frame_address(held)),
+            Expr::Ternary(_, a, b) => either(a.frame_ends(held), b.frame_ends(held)),
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
@@ -800,7 +817,12 @@ mod tests {
         ];
         let mut held = FramePointers::default();
         for (n, floor) in [(1, Some(-40)), (2, None)] {
-            held.join(Key::Tmp(n), Some(FramePointer { base: -32, floor }));
+            let at = FramePointer {
+                base: -32,
+                floor,
+                top: -32,
+            };
+            held.join(Key::Tmp(n), Some(at));
         }
         let leaves = [
             Expr::Sp(-16),
