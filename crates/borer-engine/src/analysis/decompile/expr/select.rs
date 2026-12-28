@@ -185,14 +185,41 @@ pub(super) fn arm_under(cond: &Cond, holds: bool, arm: Expr) -> Expr {
             other => other,
         }
     }
+    if !selects(&arm) || !names_its_flags(cond) {
+        return arm;
+    }
     let inverse = cond.invert();
-    if !names_its_flags(cond) || inverse == *cond {
+    if inverse == *cond {
         return arm;
     }
     if holds {
         decide(cond, &inverse, arm)
     } else {
         decide(&inverse, cond, arm)
+    }
+}
+
+/// Tells whether a value holds a select where [`arm_under`] looks for one;
+/// it hands back a value without one as it was.
+///
+/// # Arguments
+///
+/// * `e` - The value.
+fn selects(e: &Expr) -> bool {
+    match e {
+        Expr::Ternary(..) => true,
+        Expr::Bin(_, l, r) => selects(l) || selects(r),
+        Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) => selects(e),
+        Expr::Const(_)
+        | Expr::Var(_)
+        | Expr::Str(_)
+        | Expr::Sp(_)
+        | Expr::Deref(..)
+        | Expr::Cond(_)
+        | Expr::Bitcast(..)
+        | Expr::Call(..)
+        | Expr::Helper(..)
+        | Expr::FConst(..) => false,
     }
 }
 
