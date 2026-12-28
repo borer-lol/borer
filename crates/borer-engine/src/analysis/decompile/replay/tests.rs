@@ -1159,6 +1159,18 @@ fn packed_square_roots_are_compared_and_a_wrong_one_flagged() {
     ]);
 }
 
+/// A scalar sum over packed square roots, stored whole, is checked over the
+/// upper half it keeps as well as the lane it computes.
+#[test]
+fn a_scalar_sum_over_packed_roots_is_compared_whole() {
+    packed_agrees(&[
+        0x0f, 0x51, 0x09, // ASM: sqrtps xmm1,[rcx]
+        0xf2, 0x0f, 0x58, 0x49, 0x10, // ASM: addsd xmm1,[rcx+0x10]
+        0xf3, 0x0f, 0x7f, 0x49, 0x30, // ASM: movdqu [rcx+0x30],xmm1
+        0xc3, // ASM: ret
+    ]);
+}
+
 /// A register's upper half a later block stores is still compared at the
 /// end of the block that writes it, and one the text cleared is flagged.
 #[test]

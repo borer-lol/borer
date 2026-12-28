@@ -1228,6 +1228,96 @@ fn scalar_work_on_a_named_vector_reads_its_lane() {
     assert!(!text.contains("movs"), "{text}");
 }
 
+/// Scalar arithmetic on a vector keeps its high lane where the register is
+/// stored whole, and is its lane alone where only that is stored.
+///
+/// `sqrtps xmm1,[rsi]; addsd xmm1,xmm2; movaps [rdi],xmm1` stored the sum over
+/// all sixteen bytes.
+#[test]
+fn scalar_arithmetic_keeps_the_high_lane_of_a_packed_result() {
+    let cases: [(&[u8], &str, &str); 4] = [
+        // ASM: sqrtps xmm1,[rsi]; addsd xmm1,xmm2
+        (
+            &[0x0f, 0x51, 0x0e, 0xf2, 0x0f, 0x58, 0xca],
+            " = movsd(sqrtps(*(uint128_t*)a2), ",
+            ")[0] + ",
+        ),
+        // ASM: vsqrtps xmm1,[rsi]; vaddsd xmm1,xmm1,xmm2
+        (
+            &[0xc5, 0xf8, 0x51, 0x0e, 0xc5, 0xf3, 0x58, 0xca],
+            " = vmovsd(vsqrtps(*(uint128_t*)a2), ",
+            ")[0] + ",
+        ),
+        // ASM: sqrtps xmm1,[rsi]; addss xmm1,xmm2
+        (
+            &[0x0f, 0x51, 0x0e, 0xf3, 0x0f, 0x58, 0xca],
+            " = movss(sqrtps(*(uint128_t*)a2), ",
+            ")[0] + ",
+        ),
+        // ASM: sqrtps xmm1,[rsi]; sqrtsd xmm1,xmm2
+        (
+            &[0x0f, 0x51, 0x0e, 0xf2, 0x0f, 0x51, 0xca],
+            " = movsd(sqrtps(*(uint128_t*)a2), ",
+            "sqrt(",
+        ),
+    ];
+    for (work, merged, lane) in cases {
+        let ending = |store: &[u8]| {
+            let mut p = program64(&[work, store, &[0xc3]].concat()); // ASM: ret
+            p.format = borer_engine::program::BinaryFormat::Elf;
+            decompiled(&p, 0x1_4000_1000)
+        };
+        let whole = ending(&[0x0f, 0x29, 0x0f]); // ASM: movaps [rdi],xmm1
+        for part in [merged, lane] {
+            assert!(whole.contains(part), "missing `{part}`\n{whole}");
+        }
+        let low = ending(&[0xf3, 0x0f, 0x11, 0x0f]); // ASM: movss [rdi],xmm1
+        assert!(!low.contains("movs"), "{low}");
+    }
+}
+
+/// The last `addsd` of a vector's sum is its lane alone, though the loop's
+/// `addpd` reads the register whole.
+#[test]
+fn the_last_sum_of_a_reduction_is_a_double() {
+    let text = decompiled(
+        &program64(&[
+            0x66, 0x0f, 0x28, 0x0a, // ASM: movapd xmm1,[rdx]
+            0x66, 0x0f, 0x58, 0x4a, 0x10, // ASM: addpd xmm1,[rdx+0x10]
+            0x66, 0x0f, 0x28, 0xd9, // ASM: movapd xmm3,xmm1
+            0x66, 0x0f, 0x15, 0xdb, // ASM: unpckhpd xmm3,xmm3
+            0xf2, 0x0f, 0x58, 0xcb, // ASM: addsd xmm1,xmm3
+            0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("*(double*)a1 = "), "{text}");
+    assert!(!text.contains("movsd("), "{text}");
+}
+
+/// Scalar arithmetic on a register two paths load whole and a later block
+/// stores whole declares it whole.
+#[test]
+fn a_sum_in_a_register_stored_by_a_later_block_is_declared_whole() {
+    let p = program64(&[
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+        0x74, 0x06, // ASM: je 0x14000100b
+        0x0f, 0x28, 0x4a, 0x10, // ASM: movaps xmm1,[rdx+0x10]
+        0xeb, 0x07, // ASM: jmp 0x140001012
+        0x0f, 0x28, 0x0a, // ASM: movaps xmm1,[rdx]
+        0xf2, 0x0f, 0x58, 0xca, // ASM: addsd xmm1,xmm2
+        0x0f, 0x29, 0x09, // ASM: movaps [rcx],xmm1
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    for part in ["uint128_t xmm1", "movsd(", "*(uint128_t*)a1 = xmm1;"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    assert!(!text.contains("double xmm1"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
 /// A scalar move into a register another block stores whole declares the
 /// register whole, and a scalar read of it there names the lane.
 ///

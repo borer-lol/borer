@@ -30,6 +30,7 @@
 use std::collections::BTreeSet;
 
 pub(super) use taken::{Taken, taken_width};
+pub(super) use upper::read_above;
 
 use super::abi::Conv;
 use crate::isa::x86::{
@@ -37,6 +38,7 @@ use crate::isa::x86::{
 };
 
 mod taken;
+mod upper;
 
 /// Number of vector registers tracked, `xmm0` to `xmm31`.
 const REGS: usize = 32;

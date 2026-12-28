@@ -399,6 +399,9 @@ struct Ctx<'a> {
     /// The vector registers nothing in the function reads above a single,
     /// and those that only ever hold one ([`lanes::solve`]).
     lanes: lanes::Lanes,
+    /// The scalar instructions that keep a vector's upper half something
+    /// reads, by address ([`lanes::read_above`]).
+    read_above: BTreeSet<u64>,
     /// The frame's slots and the types solved for them ([`frame::Frame`]).
     frame: frame::Frame,
     /// The choice points the lift met besides the passes ([`choice::Site`]).
@@ -838,6 +841,7 @@ fn new_ctx<'a>(
         arg_count: 0,
         arg_floats: 0,
         lanes: lanes::Lanes::default(),
+        read_above: BTreeSet::new(),
         frame: frame::Frame::default(),
         sites: BTreeSet::new(),
         returns_value: f.returns_value,
@@ -1477,7 +1481,7 @@ fn decompile_in<L: Lifter>(
         }),
     }
     .filter(|_| bitness == 64 || ctx.ret_sse);
-    ctx.lanes = L::lanes(&code, ctx.ret_width, ctx.conv);
+    (ctx.lanes, ctx.read_above) = L::lanes(&code, &succs, ctx.ret_width, ctx.conv);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
         let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());

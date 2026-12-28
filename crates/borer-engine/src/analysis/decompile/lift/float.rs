@@ -5,6 +5,7 @@ use super::*;
 use crate::analysis::decompile::header::float_at;
 use crate::analysis::decompile::params::Shape;
 use crate::analysis::prototypes::Prototype;
+use crate::isa::x86::EncodingKind;
 
 /// Evaluates a four-lane mask as the four bits `movmskps` would gather.
 /// Each lane must be known to be exactly zero or all ones. The latter is a
@@ -271,6 +272,25 @@ pub(super) fn moved_into(v: &Expr) -> Option<(&Expr, u8)> {
         _ => return None,
     };
     Some((args.last()?, moved))
+}
+
+/// Returns the value whose bits above a lane a scalar result keeps, without the
+/// scalar moves into that lane it replaces: `v` of `movsd(v, x)`.
+///
+/// # Arguments
+///
+/// * `v` - The register's value before.
+/// * `bits` - The lane's width, 32 or 64.
+fn above_lane(v: &Expr, bits: u8) -> &Expr {
+    match v {
+        Expr::Call(name, args)
+            if matches!(name.as_str(), "movss" | "vmovss")
+                || bits == 64 && matches!(name.as_str(), "movsd" | "vmovsd") =>
+        {
+            args.first().map_or(v, |kept| above_lane(kept, bits))
+        }
+        _ => v,
+    }
 }
 
 /// Returns the lowest lane of a whole vector register as the float a scalar
@@ -1278,7 +1298,34 @@ impl Exec<'_, '_> {
                 .is_some_and(|m| m & 1 == 1)
     }
 
+    /// Tells whether a scalar result keeps bits above its low quadword that the
+    /// text has to hold: a packed value's ([`Exec::set_whole`]), which something
+    /// reads after the instruction ([`Ctx::read_above`]).
+    ///
+    /// Not over a register a call left behind, nor in one the text declares a
+    /// float, the one a float is returned in among them: C would convert the
+    /// 128 bits.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The scalar instruction.
+    /// * `upper` - The value whose upper bits it keeps.
+    fn keeps_upper(&self, instr: &Instruction, upper: &Expr) -> bool {
+        if instr.op0_kind() != OpKind::Register || !self.ctx.read_above.contains(&instr.ip()) {
+            return false;
+        }
+        let to = self.canon(instr.op0_register());
+        let left = matches!(upper, Expr::Var(key) if self.env.clobbered.contains(key));
+        let scalar = self.reg_type(to).is_some_and(|ty| ty != Ty::U128)
+            || self.ctx.ret_float && to == Key::Reg(Register::XMM0);
+        !left && !scalar && self.set_whole(upper)
+    }
+
     /// Writes a scalar float, keeping bit 63 when `upper` still has it.
+    ///
+    /// Over a vector whose upper half something still reads, the result is
+    /// spelled as the move of the lane into it, `movsd(v, x)`
+    /// ([`Exec::keeps_upper`]).
     ///
     /// A scalar single replaces the low lane and leaves the bits above it.
     /// When nothing reads those bits ([`Exec::single_lane`]), the single is
@@ -1304,6 +1351,19 @@ impl Exec<'_, '_> {
         ty: Ty,
         upper: &Expr,
     ) {
+        if self.keeps_upper(instr, upper) {
+            self.note_whole(instr, ty);
+            let vex = instr.encoding() != EncodingKind::Legacy;
+            let name = match (vex, ty == Ty::F32) {
+                (false, false) => "movsd",
+                (false, true) => "movss",
+                (true, false) => "vmovsd",
+                (true, true) => "vmovss",
+            };
+            let args = vec![above_lane(upper, ty.bits()).clone(), low];
+            self.write_op0(instr, Expr::Call(name.to_owned(), args));
+            return;
+        }
         if ty == Ty::F32 && !lane_zeros_above(upper) && !self.single_lane(instr) {
             self.stamp_reg_ty(instr, Ty::U64);
             let kept = if sign_above_low(upper).is_some() {
