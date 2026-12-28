@@ -387,8 +387,8 @@ pub(in crate::analysis::decompile) fn runtime_import(ctx: &Ctx<'_>, target: Opti
 }
 
 /// Most tail jumps followed to the `ret` that pops for a function
-/// ([`function_pop`]).
-const TAIL_DEPTH: u8 = 4;
+/// ([`function_pop`]), or to those that change its stack arguments.
+pub(in crate::analysis::decompile) const TAIL_DEPTH: u8 = 4;
 
 /// Returns the bytes a function pops on return, as its own `ret imm16`
 /// says, or as the functions it ends in a jump to say alike.

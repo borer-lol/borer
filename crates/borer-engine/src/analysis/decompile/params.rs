@@ -11,7 +11,7 @@ use abi::{ArgReads, Elsewhere, Placement};
 use lanes::LaneRead;
 use lift::{Forwarded, Homes};
 use pushed_ahead::{call_stack_arity, pushed_ahead};
-use stack_params::{StackParams, stack_params};
+use stack_params::{StackChanges, StackParams, stack_params};
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -673,9 +673,8 @@ pub(super) struct Shape {
     /// The types its header prints, where they are known
     /// ([`header::passed_types`]).
     pub(super) passed_types: header::PassedTypes,
-    /// A bit per stack word its body stores to
-    /// ([`StackParams::changed`]), on x86 alone.
-    pub(super) changed: u32,
+    /// The stack words it changes ([`StackParams::changed`]), on x86 alone.
+    pub(super) changed: StackChanges,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -1132,6 +1131,31 @@ fn variadic_fixed(ctx: &Ctx<'_>, entry: u64) -> Option<usize> {
     None
 }
 
+/// Returns where a block jumps to outside its function: a function's entry,
+/// or the import slot it jumps through.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for its block starts.
+/// * `block` - The block's decoded instructions.
+///
+/// # Returns
+///
+/// `None` for a block that ends in no unconditional jump, in one within the
+/// function, or in one whose target nothing states.
+pub(super) fn tail_target(ctx: &Ctx<'_>, block: &[Instruction]) -> Option<u64> {
+    block
+        .last()
+        .filter(|i| {
+            matches!(
+                i.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+            )
+        })
+        .and_then(lift::static_target)
+        .filter(|t| !ctx.block_starts.contains(t))
+}
+
 /// Counts the stack words a function hands on to a callee through a tail
 /// jump.
 ///
@@ -1154,15 +1178,7 @@ fn variadic_fixed(ctx: &Ctx<'_>, entry: u64) -> Option<usize> {
 /// variable arguments, which the function jumping to it never had.
 pub(super) fn forwarded_stack(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> u32 {
     code.iter()
-        .filter_map(|b| b.last())
-        .filter(|i| {
-            matches!(
-                i.flow_control(),
-                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-            )
-        })
-        .filter_map(lift::static_target)
-        .filter(|t| !ctx.block_starts.contains(t))
+        .filter_map(|b| tail_target(ctx, b))
         .filter_map(|t| match lift::import_prototype(ctx, Some(t)) {
             Some(p) if ctx.bitness == 32 => Some(u32::from(p.stack_params())),
             Some(p) => {

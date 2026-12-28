@@ -148,7 +148,7 @@ pub(super) struct StackWords {
     /// ([`Exec::callee_stack_args`]). A word shown past them is a guess from
     /// what the caller stored, and may be a local of its own.
     stated: usize,
-    /// A bit per word the callee's body stores to
+    /// A bit per word the callee changes
     /// ([`Shape::changed`](crate::analysis::decompile::params::Shape::changed)).
     changed: u32,
 }
@@ -917,7 +917,7 @@ impl Exec<'_, '_> {
         StackWords {
             shown,
             stated: stated.unwrap_or(0),
-            changed: shape.map_or(0, |s| s.changed),
+            changed: shape.map_or(0, |s| s.changed.words(self.ctx)),
         }
     }
 

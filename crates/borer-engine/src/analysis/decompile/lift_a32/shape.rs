@@ -17,6 +17,7 @@ use super::super::abi::{self, a32 as a32_abi};
 use super::super::expr::{Expr, Key};
 use super::super::header::PassedTypes;
 use super::super::lift::{self, Env};
+use super::super::stack_params::StackChanges;
 use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
 use super::call::named_syscall;
 use super::{decode_blocks, live};
@@ -991,7 +992,7 @@ pub(in crate::analysis::decompile) fn shape(
         stated_short: None,
         low_only: 0,
         passed_types: PassedTypes::default(),
-        changed: 0,
+        changed: StackChanges::default(),
         float_mask: Some(float_mask(&regs)),
     }
 }

@@ -275,7 +275,7 @@ pub(in crate::analysis::decompile) fn shape(
             Some(Isa::Rv(_)) => lift_rv::built_shape(program, analysis, overlay, f),
             Some(Isa::X86 { .. }) | None => shape_built(program, analysis, overlay, f, bitness),
         },
-        |shape| shape.params.capacity() * size_of::<Register>(),
+        |shape| shape.params.capacity() * size_of::<Register>() + shape.changed.bytes(),
     )
 }
 

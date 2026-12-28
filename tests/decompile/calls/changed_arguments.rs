@@ -1,7 +1,8 @@
 //! Stack arguments read again after the call that took them: the word is the
 //! callee's own, and holds what the callee left in it.
 
-use borer_engine::program::Arch;
+use borer_engine::num::from_usize;
+use borer_engine::program::{Arch, Program};
 
 use crate::decompiled::{program64, runs_agree};
 use crate::raw;
@@ -88,6 +89,89 @@ fn an_argument_changed_through_a_frame_pointer_is_not_read_as_stored() {
     ]);
     let text = runs_agree(&raw::image(Arch::X86, &code, &[]), 0x40_1000);
     assert!(text.contains("arg_after_call(0x401009, 0)"), "{text}");
+}
+
+/// Returns the 64-bit program of `returns_its_fifth_argument`, its callee and
+/// the function that jumps on to, at `0x140001050`, declared apart.
+///
+/// # Arguments
+///
+/// * `callee` - The callee's code, at most sixteen bytes.
+/// * `target` - The code it jumps on to.
+fn hands_its_arguments_on(callee: &[u8], target: &[u8]) -> Program {
+    let mut both = callee.to_vec();
+    both.resize(0x10, 0xcc);
+    both.extend_from_slice(target);
+    let mut p = program64(&returns_its_fifth_argument(&both));
+    p.function_ranges = [
+        (0x1000, 0x26),
+        (0x1040, callee.len()),
+        (0x1050, target.len()),
+    ]
+    .map(|(at, len)| (0x1_4000_0000 + at, 0x1_4000_0000 + at + from_usize(len)))
+    .into();
+    p
+}
+
+/// A callee that jumps on hands its stack words over with it, so the word
+/// changes in the function it reaches, past work of its own or none.
+#[test]
+fn an_argument_changed_past_a_tail_jump_is_not_read_as_stored() {
+    let adds = [
+        0x01, 0x4c, 0x24, 0x28, // ASM: add [rsp+0x28],ecx
+        0xc3, // ASM: ret
+    ];
+    let works = [
+        0xff, 0xc1, // ASM: inc ecx
+        0xe9, 0x09, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
+    ];
+    let link = [
+        0xe9, 0x0b, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
+    ];
+    for callee in [&works[..], &link[..]] {
+        let text = runs_agree(&hands_its_arguments_on(callee, &adds), 0x1_4000_1000);
+        assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+    }
+}
+
+/// Two functions that jump to each other end the search for what changes the
+/// word, which the second of them clears.
+#[test]
+fn an_argument_changed_in_a_cycle_of_tail_jumps_is_not_read_as_stored() {
+    let p = hands_its_arguments_on(
+        &[
+            0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+            0xe9, 0x07, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
+        ],
+        &[
+            0x83, 0x64, 0x24, 0x28, 0x00, // ASM: and dword [rsp+0x28],0
+            0x85, 0xc0, // ASM: test eax,eax
+            0x74, 0x05, // ASM: jz 0x14000105e
+            0xe9, 0xe2, 0xff, 0xff, 0xff, // ASM: jmp 0x140001040
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+}
+
+/// A jump with a register still saved puts the target's first stack word one
+/// below the caller's, in the home space, so the argument keeps its value.
+#[test]
+fn an_argument_kept_past_a_jump_from_an_open_frame_keeps_its_value() {
+    let p = hands_its_arguments_on(
+        &[
+            0x53, // ASM: push rbx
+            0xe9, 0x0a, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
+        ],
+        &[
+            0x01, 0x4c, 0x24, 0x28, // ASM: add [rsp+0x28],ecx
+            0x5b, // ASM: pop rbx
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(!text.contains("arg_after_call"), "{text}");
 }
 
 /// A callee that only reads its argument leaves the stored value known.

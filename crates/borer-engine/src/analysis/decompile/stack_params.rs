@@ -5,14 +5,67 @@ use super::lift::region::ranges_overlap;
 use super::*;
 
 /// What a function's body does to the stack words its caller passes.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 pub(super) struct StackParams {
     /// How many it reads, up to the highest one.
     pub(super) loaded: u32,
-    /// A bit per word one of its stores writes, from the first word up. Only
-    /// a store at a known distance from the entry's stack pointer counts, so
-    /// a word without its bit may change all the same.
-    pub(super) changed: u32,
+    /// Those it changes.
+    pub(super) changed: StackChanges,
+}
+
+/// Which stack words its caller passes a function changes, itself and in the
+/// functions it hands them on to.
+///
+/// Only what is known counts, so a word this leaves out may change all the
+/// same.
+#[derive(Debug, Clone, Default)]
+pub(super) struct StackChanges {
+    /// A bit per word one of its own stores writes, from the first word up,
+    /// at a known distance from the entry's stack pointer.
+    own: u32,
+    /// Where it jumps on to with the stack pointer where it stood at the
+    /// entry, which leaves the target the same words, at most
+    /// [`StackChanges::TARGETS_MAX`] of them.
+    tails: BTreeSet<u64>,
+}
+
+impl StackChanges {
+    /// Most functions the words are followed to, over all jumps.
+    const TARGETS_MAX: usize = 16;
+
+    /// Returns a bit per word that the function changes, or one it jumps on
+    /// to within [`lift::TAIL_DEPTH`] jumps. A target with no body to read
+    /// adds none.
+    ///
+    /// Each target's own shape is asked for, which holds nothing of the
+    /// targets after it, so a cycle of jumps ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - The calling function's context.
+    pub(super) fn words(&self, ctx: &Ctx<'_>) -> u32 {
+        let (mut words, mut seen) = (self.own, BTreeSet::new());
+        let mut targets = self.tails.clone();
+        for _ in 0..lift::TAIL_DEPTH {
+            let mut next = BTreeSet::new();
+            for t in targets {
+                if seen.len() >= Self::TARGETS_MAX || !seen.insert(t) {
+                    continue;
+                }
+                if let Some(shape) = callee_shape(ctx, t) {
+                    words |= shape.changed.own;
+                    next.extend(&shape.changed.tails);
+                }
+            }
+            targets = next;
+        }
+        words
+    }
+
+    /// Returns the heap the changes take, in bytes.
+    pub(super) fn bytes(&self) -> usize {
+        self.tails.len() * size_of::<u64>()
+    }
 }
 
 /// Returns how far a function's frame pointer stands from where the stack
@@ -69,7 +122,8 @@ fn frame_pointer(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> Opti
 /// shadow space before its block writes it is an argument; the highest one
 /// within [`STACK_PARAMS_MAX`] sets the count, and a read beyond that is no
 /// argument. A `pop` to memory stores where the stack pointer stands after
-/// it, so it counts as no change.
+/// it, so it counts as no change. A jump out of the function with the stack
+/// pointer back where it stood at the entry hands the words on.
 ///
 /// # Arguments
 ///
@@ -107,7 +161,7 @@ pub(super) fn stack_params(
                 let access = factory.info(i).op_access(k);
                 if lift::access_writes(access) && i.mnemonic() != Mnemonic::Pop {
                     let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
-                    found.changed |= words_over(o.saturating_sub(first), bytes, word);
+                    found.changed.own |= words_over(o.saturating_sub(first), bytes, word);
                 }
                 match access {
                     OpAccess::Write | OpAccess::CondWrite if loads => {
@@ -131,6 +185,9 @@ pub(super) fn stack_params(
                 }
             }
             sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
+        }
+        if sp == Some(0) && found.changed.tails.len() < StackChanges::TARGETS_MAX {
+            found.changed.tails.extend(tail_target(ctx, block));
         }
     }
     found
