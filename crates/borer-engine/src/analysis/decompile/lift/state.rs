@@ -1452,6 +1452,7 @@ impl<'a> Exec<'_, 'a> {
             | Key::A32(_)
             | Key::Rv(_) => val.clone(),
         };
+        let val = &self.written_float(key, val.clone());
         self.record(EffectKind::Assign(key, val.clone(), bits));
         let n = self.names();
         let name = match key {
