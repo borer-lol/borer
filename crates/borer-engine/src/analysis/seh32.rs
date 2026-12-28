@@ -382,6 +382,45 @@ fn enclosed(records: &[super::functions::ScopeRecord], k: i64, outer: i64) -> BT
     out
 }
 
+/// Checks that a try block over every state there is costs no more than the
+/// states the function is in.
+///
+/// # Panics
+///
+/// When the block does not guard the one instruction.
+#[test]
+fn a_try_block_over_every_state_guards_the_states_in_use() {
+    let words: [u32; 15] = [
+        0xc3, // ASM: ret
+        1,
+        0x100c,
+        0x8000_0000,
+        0x7fff_ffff,
+        0,
+        1,
+        0x1020,
+        0,
+        0,
+        0,
+        0x1000,
+        0,
+        0,
+        0,
+    ];
+    let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text = crate::program::Section::mapped(".text", 0x1000, 0, 60, false, true);
+    let p = Program::raw(
+        bytes,
+        crate::program::Arch::X86,
+        0,
+        Some(0x1000),
+        vec![text],
+    );
+    let guards = cxx(&p, 0x0ff8, &[(0x1000, 0x1001, 3)]).expect("one try block");
+    let ranges: Vec<_> = guards.iter().map(|g| g.ranges.clone()).collect();
+    assert_eq!(ranges, [vec![(0x1000, 0x1001)]]);
+}
+
 /// Collects the instructions whose index is one of `levels` into ranges.
 ///
 /// # Arguments
@@ -447,7 +486,9 @@ fn cxx(program: &Program, info: u64, spans: &[(u64, u64, i64)]) -> Option<Vec<Gu
                 selector: None,
             });
         }
-        let ranges = in_levels(spans, &(low..=high).collect());
+        let states = spans.iter().map(|s| s.2);
+        let held = states.filter(|l| (low..=high).contains(l)).collect();
+        let ranges = in_levels(spans, &held);
         if !ranges.is_empty() && !clauses.is_empty() {
             out.push(Guard {
                 dialect: Dialect::Cxx,
