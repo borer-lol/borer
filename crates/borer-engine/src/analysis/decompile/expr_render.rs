@@ -1296,6 +1296,9 @@ impl Expr {
 ///
 /// The text and its precedence.
 fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
+    if signed_cast(e).is_some_and(|from| from.bits() < ty.bits()) {
+        return render_bitcast(&IntCast::Zext.cast(e.clone(), Ty::U64), ty, n);
+    }
     let from = match ty {
         Ty::U32 => Ty::F32,
         Ty::U64 => Ty::F64,
