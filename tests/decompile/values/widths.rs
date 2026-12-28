@@ -250,7 +250,8 @@ fn a_sum_of_loads_before_a_name_in_an_address_agrees_with_the_machine() {
         0x4d, 0x8d, 0x04, 0x08, // ASM: lea r8,[r8+rcx]
         0x42, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [rax+r8]; ret
     ];
-    runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)*(uint32_t*)a2 + "), "{text}");
 }
 
 /// The name of an address is a pointer however low the address lies, so a load
