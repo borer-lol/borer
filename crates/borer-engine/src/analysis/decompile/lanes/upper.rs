@@ -35,6 +35,10 @@ const UPPER_DOUBLES: u8 = 0x3;
 /// The one of [`UPPER_DOUBLES`] that moves an upper lane into the low quadword.
 const UPPER_DOUBLES_DOWN: u8 = 0x1;
 
+/// The immediate bits of a blend that pick a lane above the low quadword of an
+/// `xmm` register: of two doubles, four singles or eight words.
+const BLEND_UPPER: [u8; 3] = [0x2, 0xc, 0xf0];
+
 /// The bytes of an `xmm` register.
 const XMM_BYTES: usize = 16;
 
@@ -89,6 +93,17 @@ fn bit(i: &Instruction, op: u32) -> u32 {
     }
 }
 
+/// Returns the immediate that picks a shuffle's lanes, or `None` where a
+/// register or memory does (`vpermilps xmm1,xmm2,xmm3`).
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn selector(i: &Instruction) -> Option<u8> {
+    let last = i.op_count().checked_sub(1)?;
+    (i.op_kind(last) == OpKind::Immediate8).then(|| i.immediate8())
+}
+
 /// Tells whether an instruction writes the whole of a vector register from
 /// nothing above the low quadword of its sources.
 ///
@@ -131,10 +146,14 @@ fn reads_low(i: &Instruction) -> bool {
         | Mnemonic::Vmovddup
         | Mnemonic::Vcvtps2pd
         | Mnemonic::Vcvtdq2pd => one_lane,
-        Mnemonic::Pshufd | Mnemonic::Vpshufd | Mnemonic::Shufps | Mnemonic::Vshufps => {
-            one_lane && i.immediate8() & UPPER_SINGLES == 0
+        Mnemonic::Pshufd
+        | Mnemonic::Vpshufd
+        | Mnemonic::Shufps
+        | Mnemonic::Vshufps
+        | Mnemonic::Vpermilps => one_lane && selector(i).is_some_and(|s| s & UPPER_SINGLES == 0),
+        Mnemonic::Shufpd | Mnemonic::Vshufpd | Mnemonic::Vpermilpd => {
+            one_lane && selector(i).is_some_and(|s| s & UPPER_DOUBLES == 0)
         }
-        Mnemonic::Shufpd | Mnemonic::Vshufpd => one_lane && i.immediate8() & UPPER_DOUBLES == 0,
         _ => false,
     }
 }
@@ -189,14 +208,20 @@ fn uses_high(i: &Instruction) -> bool {
         | Mnemonic::Vpalignr
         | Mnemonic::Vptest
         | Mnemonic::Vpmovmskb => true,
-        Mnemonic::Pshufd | Mnemonic::Vpshufd | Mnemonic::Shufps | Mnemonic::Vshufps => {
-            i.immediate8() & UPPER_SINGLES_DOWN != 0
+        Mnemonic::Pshufd
+        | Mnemonic::Vpshufd
+        | Mnemonic::Shufps
+        | Mnemonic::Vshufps
+        | Mnemonic::Vpermilps => selector(i).is_some_and(|s| s & UPPER_SINGLES_DOWN != 0),
+        Mnemonic::Shufpd | Mnemonic::Vshufpd | Mnemonic::Vpermilpd => {
+            selector(i).is_some_and(|s| s & UPPER_DOUBLES_DOWN != 0)
         }
-        Mnemonic::Shufpd | Mnemonic::Vshufpd => i.immediate8() & UPPER_DOUBLES_DOWN != 0,
         Mnemonic::Pextrq | Mnemonic::Vpextrq => i.immediate8() & 1 != 0,
         Mnemonic::Pextrd | Mnemonic::Vpextrd | Mnemonic::Extractps | Mnemonic::Vextractps => {
             i.immediate8() & 2 != 0
         }
+        Mnemonic::Pextrw | Mnemonic::Vpextrw => i.immediate8() & 4 != 0,
+        Mnemonic::Pextrb | Mnemonic::Vpextrb => i.immediate8() & 8 != 0,
         _ => i.op0_kind() == OpKind::Memory && i.memory_size().size() >= XMM_BYTES,
     }
 }
@@ -253,6 +278,40 @@ fn scalar(i: &Instruction) -> Option<Flow> {
     })
 }
 
+/// Returns what a blend by an immediate leaves above the low quadword of the
+/// register it writes: the bits of the sources the immediate names there.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+///
+/// # Returns
+///
+/// The bits' flow, or `None` for any other instruction and for a `ymm` one.
+fn blend(i: &Instruction) -> Option<Flow> {
+    let [doubles, singles, words] = BLEND_UPPER;
+    let upper = match i.mnemonic() {
+        Mnemonic::Blendpd | Mnemonic::Vblendpd => doubles,
+        Mnemonic::Blendps | Mnemonic::Vblendps | Mnemonic::Vpblendd => singles,
+        Mnemonic::Pblendw | Mnemonic::Vpblendw => words,
+        _ => return None,
+    };
+    if !i.op0_register().is_xmm() {
+        return None;
+    }
+    let second = i.op_count().checked_sub(2)?;
+    let picked = selector(i)? & upper;
+    let named = |op: u32, any: bool| if any { bit(i, op) } else { 0 };
+    let dst = bit(i, 0);
+    Some(Flow {
+        at: i.ip(),
+        dst,
+        sources: named(second - 1, picked != upper) | named(second, picked != 0),
+        writes: dst,
+        ..Flow::default()
+    })
+}
+
 /// Returns what an instruction does with the bits of vector registers above
 /// their low quadword, or `None` for nothing.
 ///
@@ -278,8 +337,8 @@ fn flow(i: &Instruction, info: &mut InstructionInfoFactory) -> Option<Flow> {
         flow.writes = dst;
         return Some(flow);
     }
-    if let Some(scalar) = scalar(i) {
-        return Some(scalar);
+    if let Some(known) = scalar(i).or_else(|| blend(i)) {
+        return Some(known);
     }
     let written = info.info(i).op0_access();
     let Some(modeled) = uses(i) else {
@@ -429,13 +488,33 @@ mod tests {
             assert!(read(&[work, &store].concat()), "{work:x?}");
             assert!(!read(&[work, &low].concat()), "{work:x?}");
         }
-        let cases: [(&[u8], bool); 8] = [
-            (&[0x66, 0x0f, 0x7c, 0xd9], true),        // ASM: haddpd xmm3,xmm1
-            (&[0x0f, 0x17, 0x09], true),              // ASM: movhps [rcx],xmm1
-            (&[0x66, 0x0f, 0x70, 0xd9, 0xee], true),  // ASM: pshufd xmm3,xmm1,0xee
+        let blends: [(&[u8], bool); 5] = [
+            (&[0x66, 0x0f, 0x3a, 0x0d, 0xd9, 0x01], false), // ASM: blendpd xmm3,xmm1,1
+            (&[0x66, 0x0f, 0x3a, 0x0d, 0xd9, 0x02], true),  // ASM: blendpd xmm3,xmm1,2
+            (&[0xc4, 0xe3, 0x71, 0x0d, 0xdc, 0x02], false), // ASM: vblendpd xmm3,xmm1,xmm4,2
+            (&[0x66, 0x0f, 0x3a, 0x0c, 0xd9, 0x03], false), // ASM: blendps xmm3,xmm1,3
+            (&[0x66, 0x0f, 0x3a, 0x0e, 0xd9, 0x10], true),  // ASM: pblendw xmm3,xmm1,0x10
+        ];
+        for (work, expected) in blends {
+            assert_eq!(read(&[work, &store].concat()), expected, "{work:x?}");
+        }
+        let cases: [(&[u8], bool); 14] = [
+            (&[0xc4, 0xe3, 0x79, 0x05, 0xd9, 0x01], true), // ASM: vpermilpd xmm3,xmm1,1
+            (&[0xc4, 0xe3, 0x79, 0x04, 0xd9, 0x02], true), // ASM: vpermilps xmm3,xmm1,2
+            (&[0xc5, 0xf9, 0xc5, 0xc1, 0x04], true),       // ASM: vpextrw eax,xmm1,4
+            (&[0xc5, 0xf9, 0xc5, 0xc1, 0x03], false),      // ASM: vpextrw eax,xmm1,3
+            (&[0x66, 0x0f, 0x3a, 0x14, 0xc8, 0x08], true), // ASM: pextrb eax,xmm1,8
+            // ASM: vpermilps xmm1,xmm1,0; vmovups [rcx],xmm1
+            (
+                &[0xc4, 0xe3, 0x79, 0x04, 0xc9, 0x00, 0xc5, 0xf8, 0x11, 0x09],
+                false,
+            ),
+            (&[0x66, 0x0f, 0x7c, 0xd9], true), // ASM: haddpd xmm3,xmm1
+            (&[0x0f, 0x17, 0x09], true),       // ASM: movhps [rcx],xmm1
+            (&[0x66, 0x0f, 0x70, 0xd9, 0xee], true), // ASM: pshufd xmm3,xmm1,0xee
             (&[0x66, 0x0f, 0x70, 0xd9, 0x55], false), // ASM: pshufd xmm3,xmm1,0x55
-            (&[0x66, 0x0f, 0xe6, 0xd9], false),       // ASM: cvttpd2dq xmm3,xmm1
-            (&[0x66, 0x0f, 0x50, 0xc1], false),       // ASM: movmskpd eax,xmm1
+            (&[0x66, 0x0f, 0xe6, 0xd9], false), // ASM: cvttpd2dq xmm3,xmm1
+            (&[0x66, 0x0f, 0x50, 0xc1], false), // ASM: movmskpd eax,xmm1
             (&[0x66, 0x0f, 0x3a, 0x0b, 0xd9, 0x03], false), // ASM: roundsd xmm3,xmm1,3
             // ASM: vbroadcastsd ymm1,xmm1; vmovupd [rcx],ymm1
             (

@@ -26,6 +26,33 @@ fn a_movq_of_a_named_vector_is_its_low_quadword() {
     assert!(!sum.contains("(uint64_t)sqrtps("), "{sum}");
 }
 
+/// A shuffle by an immediate reads the upper lane it moves down, and a blend
+/// only the source its immediate names.
+///
+/// `v[0] += x` is a `vaddsd` and a `vblendpd` that takes the upper lane from
+/// the vector, so the sum is a double.
+#[test]
+fn an_immediate_says_which_upper_lane_is_read() {
+    let moved = [
+        0x66, 0x0f, 0x51, 0x0a, // ASM: sqrtpd xmm1,[rdx]
+        0xf2, 0x0f, 0x58, 0xca, // ASM: addsd xmm1,xmm2
+        0xc4, 0xe3, 0x79, 0x05, 0xd9, 0x01, // ASM: vpermilpd xmm3,xmm1,1
+        0xc5, 0xfb, 0x11, 0x19, // ASM: vmovsd [rcx],xmm3
+        0xc3, // ASM: ret
+    ];
+    let text = decompiled(&program64(&moved), 0x1_4000_1000);
+    assert!(text.contains("movsd(sqrtpd("), "{text}");
+    let element = [
+        0xc5, 0xf9, 0x10, 0x01, // ASM: vmovupd xmm0,[rcx]
+        0xc5, 0xfb, 0x58, 0xca, // ASM: vaddsd xmm1,xmm0,xmm2
+        0xc4, 0xe3, 0x71, 0x0d, 0xc0, 0x02, // ASM: vblendpd xmm0,xmm1,xmm0,2
+        0xc5, 0xf9, 0x11, 0x01, // ASM: vmovupd [rcx],xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = decompiled(&program64(&element), 0x1_4000_1000);
+    assert!(!text.contains("movsd("), "{text}");
+}
+
 /// The last `addsd` of a vector's sum is its lane alone, though the loop's
 /// `addpd` reads the register whole, and so is a scalar that goes through a
 /// vector instruction to its store.
