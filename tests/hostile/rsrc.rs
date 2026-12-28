@@ -7,6 +7,7 @@
 //! path it cannot follow is named, and the leaf walk stays small.
 
 use borer_engine::program::Program;
+use borer_engine::rsrc::{Kind, Resource, resources};
 
 use super::discover::load_within_the_bound;
 use super::{
@@ -136,6 +137,67 @@ fn a_named_type_spelled_like_an_id_is_not_that_type() {
     assert_eq!(p.headers.resources, ["named", "manifest"]);
 }
 
+/// Returns the resources read of a tree with 32-bit words replaced.
+///
+/// The root holds the named type `A`, its one resource `abc`, then type 10
+/// by id, its one resource `binary`; `.rsrc` begins at file offset `0x600`
+/// and ends with the file at `0xa00`.
+fn resources_of(damage: &[(usize, u32)]) -> Vec<Resource> {
+    let mut t = vec![0u8; 0x400];
+    let word = name_a(&mut t);
+    let named = one(&mut t, 0x100, b"abc");
+    let by_id = one(&mut t, 0x200, b"binary");
+    dir(&mut t, 0, 1, &[(word, named), (10, by_id)]);
+    for &(at, v) in damage {
+        put32(&mut t, at, v);
+    }
+    resources(&load(with_tree(t)))
+}
+
+/// A tree's leaves are read with their type, name and file extent, and a
+/// damaged word costs only the leaf below it.
+///
+/// A leaf may end where the file does, not a byte past it, and a count past
+/// the entries there are makes up no leaf.
+#[test]
+fn a_damaged_resource_word_costs_only_its_leaf() {
+    let _serial = serial();
+    let leaf = |kind, off, len| Resource {
+        kind,
+        name: "#1".to_owned(),
+        off,
+        len,
+    };
+    let named = leaf(Kind::Named("A".to_owned()), 0x760, 3);
+    let by_id = |len| leaf(Kind::Id(10), 0x860, len);
+    let both = [named.clone(), by_id(6)];
+    for (what, damage, want) in [
+        ("nothing", (0, 0), both.as_slice()),
+        ("a leaf of no bytes", (0x244, 0), &[named.clone(), by_id(0)]),
+        (
+            "a leaf to the file's end",
+            (0x244, 0x1a0),
+            &[named.clone(), by_id(0x1a0)],
+        ),
+        ("a leaf a byte past it", (0x244, 0x1a1), &both[..1]),
+        ("a leaf of all ones", (0x244, u32::MAX), &both[..1]),
+        ("a leaf nowhere", (0x240, 0x9000), &both[..1]),
+        ("data for a name directory", (0x1c, 0x200), &both[..1]),
+        ("data for a language directory", (0x214, 0x220), &both[..1]),
+        ("a directory for data", (0x234, HIGH | 0x240), &both[..1]),
+        (
+            "a name directory nowhere",
+            (0x1c, HIGH | 0x4000),
+            &both[..1],
+        ),
+        ("a data entry nowhere", (0x234, 0x4000), &both[..1]),
+        ("a type nothing counts", (0x0c, 1), &both[..1]),
+        ("more types than there are", (0x0c, 0xffff_0001), &both),
+    ] {
+        assert_eq!(resources_of(&[damage]), want, "{what}");
+    }
+}
+
 /// Returns a tree of 64 icon names sharing one directory of 64 languages,
 /// 4096 leaves in about a kilobyte, then a manifest by id 24.
 ///
@@ -217,7 +279,7 @@ fn a_resource_tree_that_loops_stays_small() {
         ],
         &[(RESOURCE_DIR, 0x2000, len)],
     ));
-    let (res, extra) = measured(|| borer_engine::rsrc::resources(&p));
+    let (res, extra) = measured(|| resources(&p));
     assert!(res.len() <= 4096, "{} leaves", res.len());
     assert!(
         extra <= TOOLCHAIN_HEAP,
