@@ -47,6 +47,20 @@ const EDGES: [u64; 12] = [
     u64::MAX,
 ];
 
+/// Returns the point a 64-bit term is evaluated at under fixed variables.
+///
+/// # Arguments
+///
+/// * `ins` - The variables' values.
+fn point(ins: &FxHashMap<Key, u64>) -> Point<'_> {
+    Point {
+        ins,
+        seed: 1,
+        width: 64,
+        owned: None,
+    }
+}
+
 /// A condition over symbolic flags holds exactly where the lifter's own
 /// condition logic says it does once the flags' operands are known,
 /// for every code, width and kind of flags the proof reads.
@@ -58,11 +72,7 @@ fn a_condition_holds_where_the_lifter_s_logic_says() {
             for &a in &EDGES {
                 for &b in &EDGES {
                     let ins: FxHashMap<Key, u64> = KEYS.iter().copied().zip([a, b]).collect();
-                    let at = Point {
-                        ins: &ins,
-                        seed: 1,
-                        width: 64,
-                    };
+                    let at = point(&ins);
                     let (ca, cb) = (Expr::Const(a), Expr::Const(b));
                     let kinds = [
                         (
@@ -146,11 +156,7 @@ fn every_float_predicate_holds_as_its_outcome_set() {
             for &b in &floats {
                 let (a_bits, b_bits) = (a.to_bits(), b.to_bits());
                 let ins: FxHashMap<Key, u64> = KEYS.iter().copied().zip([a_bits, b_bits]).collect();
-                let at = Point {
-                    ins: &ins,
-                    seed: 1,
-                    width: 64,
-                };
+                let at = point(&ins);
                 let flags = if let Flags::FCmp(q, ..) = &shape {
                     Flags::FCmp(*q, Expr::Const(a_bits), Expr::Const(b_bits), 64)
                 } else {
@@ -183,11 +189,7 @@ fn a_float_condition_holds_where_the_machine_s_does() {
             for &b in &floats {
                 let (a_bits, b_bits) = (a.to_bits(), b.to_bits());
                 let ins: FxHashMap<Key, u64> = KEYS.iter().copied().zip([a_bits, b_bits]).collect();
-                let at = Point {
-                    ins: &ins,
-                    seed: 1,
-                    width: 64,
-                };
+                let at = point(&ins);
                 let want = float_cc(cc, float_of(a_bits, 64), float_of(b_bits, 64));
                 let p = float_pred(cc, 64, &x, &y);
                 let got = holds(&p, &at);

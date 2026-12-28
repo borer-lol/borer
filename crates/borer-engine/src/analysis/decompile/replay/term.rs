@@ -1207,6 +1207,88 @@ pub(super) struct Point<'a> {
     pub(super) seed: u64,
     /// The register width, 32 or 64, an address wraps at.
     pub(super) width: u8,
+    /// The stack the replayed function owns, where only an address built on
+    /// the stack pointer reads; `None` reads anywhere.
+    pub(super) owned: Option<Owned>,
+}
+
+/// The stack a replayed function owns, where no variable starts.
+///
+/// It runs from [`FRAME_SPAN`](super::super::verify::FRAME_SPAN) below a
+/// block's stack pointer, through the frame the function allocates after its
+/// entry, up past the return address, the shadow space its convention gives
+/// it and the stack slots the text names above them (its stack arguments).
+///
+/// The frame's addresses are constants of the terms (the replay's stack
+/// pointer is fixed), so the search would start variables at them, but
+/// no state the replay draws does: a caller cannot pass the address of a
+/// frame allocated after the call, nor of the return address and the
+/// arguments it hands over, and the sampled states draw variables at
+/// random or from the block's own constants. For the same reason a sum of
+/// variables that lands there is the address of nothing the function reads
+/// ([`Owned::strays`]). A pointer into the frame that the lift keeps as a
+/// bare variable, its tie to the stack pointer lost, stays outside what the
+/// replay checks, in the samples and the proof alike.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Owned {
+    /// The lowest address.
+    pub(super) lo: u64,
+    /// Bytes from `lo` to the first the function does not own.
+    pub(super) len: u64,
+    /// The mask of the register width.
+    pub(super) mask: u64,
+}
+
+impl Owned {
+    /// Tells whether an address lies in the stack the function owns.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The address.
+    pub(super) fn holds(self, at: u64) -> bool {
+        (at.wrapping_sub(self.lo) & self.mask) < self.len
+    }
+
+    /// Tells whether a read lands in the function's own stack through an
+    /// address no frame address is part of.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The address read through.
+    /// * `at` - Where the state puts it.
+    /// * `bytes` - How many bytes are read.
+    fn strays(self, address: &Term, at: u64, bytes: u8) -> bool {
+        (0..u64::from(bytes)).any(|i| self.holds(at.wrapping_add(i))) && !self.built_on(address)
+    }
+
+    /// Tells whether an address may be built on one in the function's own
+    /// stack: the stack pointer is a constant of the terms, so such an
+    /// address is a constant there, or a sum with one.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The address.
+    fn built_on(self, address: &Term) -> bool {
+        match address {
+            Term::Const(c) => self.holds(*c),
+            Term::Poly(_, p) => p.iter().any(|(atoms, k)| match atoms.as_slice() {
+                [] => self.holds(*k),
+                atoms => atoms.iter().any(|a| self.built_on(a)),
+            }),
+            Term::Logic(_, _, xs) => xs.iter().any(|x| self.built_on(x)),
+            Term::Ite(_, a, b) => self.built_on(a) || self.built_on(b),
+            Term::In(..)
+            | Term::Mem(..)
+            | Term::Undef
+            | Term::Bin(..)
+            | Term::Un(..)
+            | Term::Sext(..)
+            | Term::Truth(_)
+            | Term::Float(..)
+            | Term::FloatUn(..)
+            | Term::ToInt(..) => false,
+        }
+    }
 }
 
 impl Point<'_> {
@@ -1257,16 +1339,19 @@ fn mix(mut x: u64) -> u64 {
 ///
 /// # Returns
 ///
-/// The value, `None` where the replay's evaluation has none.
+/// The value, `None` where the replay's evaluation has none, or a read
+/// strays into the stack the function owns ([`Owned::strays`]).
 pub(super) fn value(t: &Term, at: &Point<'_>) -> Option<u64> {
     let c = Expr::Const;
     Some(match t {
         Term::Const(v) => *v,
         Term::In(k, b) => at.input(*k, *b),
-        Term::Mem(a, n, d) => {
-            let a = value(a, at)?;
+        Term::Mem(address, n, d) => {
+            let a = value(address, at)?;
             let mask = low(at.width);
-            if u64::from(n.saturating_sub(1)) > mask - (a & mask) {
+            if u64::from(n.saturating_sub(1)) > mask - (a & mask)
+                || at.owned.is_some_and(|o| o.strays(address, a, *n))
+            {
                 return None;
             }
             let mut v = 0u64;
@@ -1522,6 +1607,7 @@ mod tests {
                         ins: &ins,
                         seed: 1,
                         width: w,
+                        owned: None,
                     };
                     if let Some(v) = bits(&n, xs, w) {
                         assert_eq!(value(&t, &at), Some(v), "{n:?} at {xs:x?}: {t:?}");

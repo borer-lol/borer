@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::super::super::expr::Key;
 use super::super::super::verify::{FRAME_SPAN, low};
 use super::super::Witness;
-use super::super::term::{self, Point};
+use super::super::term::{self, Owned, Point};
 use super::Claimed;
 use crate::fxmap::FxHashMap;
 use crate::num::from_usize;
@@ -18,32 +18,6 @@ const SEARCH_POINTS: u64 = 192;
 /// bit of a byte, a word, a doubleword or a quadword, so a value that
 /// agrees with a constant only in its low bits is tried too.
 const SIGNS: [u64; 6] = [0, 0, 1 << 7, 1 << 15, 1 << 31, 1 << 63];
-
-/// The stack a replayed function owns, where no variable starts.
-///
-/// It runs from [`FRAME_SPAN`] below a block's stack pointer, through the
-/// frame the function allocates after its entry, up past the return
-/// address, the shadow space its convention gives it and the stack slots
-/// the text names above them (its stack arguments).
-///
-/// The frame's addresses are constants of the terms (the replay's stack
-/// pointer is fixed), so the search would start variables at them, but
-/// no state the replay draws does: a caller cannot pass the address of a
-/// frame allocated after the call, nor of the return address and the
-/// arguments it hands over, and the sampled states draw variables at
-/// random or from the block's own constants. A pointer into the frame
-/// that the lift keeps as a bare variable, its tie to the stack pointer
-/// lost, stays outside what the replay checks, in the samples and the
-/// proof alike.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Owned {
-    /// The lowest address.
-    lo: u64,
-    /// Bytes from `lo` to the first the function does not own.
-    len: u64,
-    /// The mask of the register width.
-    mask: u64,
-}
 
 impl Owned {
     /// Returns the stack owned at a block whose stack pointer is `rsp` at
@@ -72,15 +46,6 @@ impl Owned {
             mask,
         }
     }
-
-    /// Tells whether an address lies in the stack the function owns.
-    ///
-    /// # Arguments
-    ///
-    /// * `at` - The address.
-    fn holds(self, at: u64) -> bool {
-        (at.wrapping_sub(self.lo) & self.mask) < self.len
-    }
 }
 
 /// Looks for a state in which two terms differ in their low bits.
@@ -88,7 +53,9 @@ impl Owned {
 /// The variables start next to the constants the terms are built with,
 /// at zero, one and the signed and unsigned limits, or at random. Redraw
 /// a variable inside the function's own frame ([`Owned`]) once before
-/// rejecting the state, preserving all the other variables' draws.
+/// rejecting the state, preserving all the other variables' draws. A state
+/// in which a pointer built of variables lands there is none either
+/// ([`Owned::strays`]).
 ///
 /// # Arguments
 ///
@@ -136,6 +103,7 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
             ins: &ins,
             seed: splitmix(p),
             width,
+            owned: Some(owned),
         };
         if let (Some(x), Some(y)) = (term::value(&c.text, &at), term::value(&c.machine, &at))
             && (x ^ y) & low(c.bits) != 0
@@ -182,6 +150,42 @@ fn redraws_frame_addresses_without_admitting_them() {
         assert!(point.get(&k).is_some_and(|x| (200..=255).contains(x)));
     }
     assert_ne!(point.get(&Key::Tmp(0)), point.get(&Key::Tmp(1)));
+}
+
+/// Two sides that differ only in the function's own stack are told apart by
+/// an address built on the stack pointer, and by no sum of two pointers.
+///
+/// `mov [ebp-0xc],eax; mov dx,[eax+edx]` with a store the text leaves out
+/// was refuted by an `eax + edx` that pointed at `[ebp-0xc]`.
+///
+/// # Panics
+///
+/// When a stray pointer refutes the claim, or no index into the frame does.
+#[test]
+fn only_an_address_built_on_the_frame_reads_it() {
+    let owned = Owned {
+        lo: 0x100,
+        len: 0x100,
+        mask: u64::MAX,
+    };
+    let [x, y] = [0, 1].map(|k| term::Term::In(Key::Tmp(k), 8));
+    let stored: Vec<(u64, term::Term)> = (0x100..0x200)
+        .map(|at| (at, term::Term::Const(1)))
+        .collect();
+    let claim = |address: &term::Term| {
+        let read = |written: &[(u64, term::Term)]| {
+            term::Term::Mem(std::rc::Rc::new(address.clone()), 1, written.into())
+        };
+        Claimed {
+            text: read(&[]),
+            machine: read(&stored),
+            bits: 8,
+        }
+    };
+    let pointers = term::add(64, &x, &y);
+    assert_eq!(search(&claim(&pointers), 64, owned), None);
+    let slot = term::add(64, &x, &term::Term::Const(0x100));
+    assert!(search(&claim(&slot), 64, owned).is_some());
 }
 
 /// A state found after others were given up gives every variable a value of
