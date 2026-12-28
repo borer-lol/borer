@@ -67,6 +67,55 @@ fn typed_per_parameter(text: &str, word: &str) -> String {
     out
 }
 
+/// A parameter of a type no typing answers for is typed by none, whatever
+/// its uses.
+///
+/// # Panics
+///
+/// When one is, or when a type a typing answers for is passed over.
+#[test]
+fn a_parameter_of_a_settled_type_is_never_typed() {
+    let uses = [
+        "x = (uint64_t)a1 + (int64_t)(int32_t)a1;",
+        "local_10 = a1;",
+        "x = strlen(a1);",
+        "*(uint8_t*)0x1000 = a1;",
+        "x = a1->field_0x0;",
+        "x = ((uint8_t*)a1)[2];",
+        "if ((a1 & 0xff) == 0) {",
+        "return a1;",
+    ];
+    let (mut typed, mut settled) = (0, 0);
+    for declared in [
+        "float",
+        "double",
+        "FILE *",
+        "char *",
+        "uint32_t *",
+        "HWND",
+        "int64_t",
+        "void *",
+        "uint8_t *",
+        "uint32_t",
+        "uint64_t",
+        "int16_t",
+    ] {
+        for word in ["uint32_t", "uint64_t"] {
+            for line in uses {
+                let text = lines(&format!("// signature: void f({declared} a1)\n\n{line}\n"));
+                let typing = parameter_typing(&Casts::of(&text), word, declared, "a1", false);
+                typed += usize::from(typing.is_some());
+                if !super::typable(declared, word) {
+                    assert!(typing.is_none(), "{word}: {declared} in {line}: {typing:?}");
+                    settled += 1;
+                }
+            }
+        }
+    }
+    assert!(typed > 20, "{typed} typed");
+    assert_eq!(settled, 7 * 2 * uses.len());
+}
+
 /// A function of several integer parameters is typed as the plain
 /// reference types it.
 ///

@@ -106,7 +106,8 @@ pub(in crate::analysis::decompile) fn type_parameters(
             };
             let named_signed =
                 is_ident(name) && narrow_type(&ty).is_some_and(|(_, mask)| mask.is_none());
-            (is_param_name(name) || named_signed).then(|| (ty, name.to_owned(), shown_wide(name)))
+            ((is_param_name(name) || named_signed) && typable(&ty, word))
+                .then(|| (ty, name.to_owned(), shown_wide(name)))
         })
         .collect();
     let originals: Vec<&str> = if params.is_empty() {
@@ -212,6 +213,21 @@ impl Typing {
         };
         (ty != declared).then_some(ty)
     }
+}
+
+/// Tells whether [`parameter_typing`] may answer for a parameter's type.
+///
+/// It may for the word, an integer its uses may point through, a byte
+/// pointer and a narrow integer. Any other type stays as it is declared.
+///
+/// # Arguments
+///
+/// * `declared` - The type the signature declares the parameter.
+/// * `word` - The machine word's type.
+fn typable(declared: &str, word: &str) -> bool {
+    declared == word
+        || matches!(declared, "void *" | "uint8_t *" | "uint32_t" | "uint64_t")
+        || narrow_type(declared).is_some()
 }
 
 /// Returns what [`type_parameters`] writes for one parameter.
