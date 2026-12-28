@@ -427,6 +427,22 @@ impl Ctx<'_> {
             .as_ref()
             .is_some_and(|l| l.returns == lift::Returns::Nothing)
     }
+
+    /// Tells whether a prototype or the debug information makes the function's
+    /// result an integer of 64 bits, so that the caller reads the bits a 32-bit
+    /// write cleared.
+    ///
+    /// A type name the file's system does not settle is as wide as the lifting
+    /// takes it.
+    pub(super) fn returns_64_bits(&self) -> bool {
+        let pass = match self.stated {
+            Some(p) => (p.ret.as_ref())
+                .and_then(|ty| ty.pass(&self.overlay.types, 64, self.program.format)),
+            None => (self.debug_ret.as_deref())
+                .and_then(|ty| typelib::stated_pass(ty, 64, self.program.format)),
+        };
+        self.bitness == 64 && matches!(pass, Some(typelib::Pass::Int { bits: 64, .. }))
+    }
 }
 
 /// Returns the C name a function's name spells, with the bytes a

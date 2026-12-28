@@ -2054,16 +2054,54 @@ impl Exec<'_, '_> {
         if !self.emit {
             return;
         }
-        let value = self.full_value(key);
+        let (text, value) = self.whole_result(key, pending);
+        let line = format!("{} = {text};", self.names().key(key));
+        self.lines.push(line);
+        self.record(EffectKind::Assign(key, value, 64));
+    }
+
+    /// Returns the text and the value of a result whose register the caller
+    /// reads whole ([`Exec::set_second`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register it is handed back in.
+    /// * `pending` - Its value, what a 32-bit write computed not yet cut.
+    pub(in crate::analysis::decompile) fn whole_result(
+        &self,
+        key: Key,
+        pending: &Expr,
+    ) -> (String, Expr) {
         let names = self.names();
+        let value = if self.kept_bits(key) == 32 {
+            mask(pending.clone(), mask_bits(32))
+        } else {
+            pending.clone()
+        };
         let text = if pending.computes_uint32(&names) {
             returned_text(pending, &names, true, self.env.narrow.get(&key))
         } else {
             returned_text(&value, &names, true, None)
         };
-        let line = format!("{} = {text};", names.key(key));
-        self.lines.push(line);
-        self.record(EffectKind::Assign(key, value, 64));
+        (text, value)
+    }
+
+    /// Tells whether a function's result is computed by a 32-bit write whose
+    /// cleared bits its declared type hands back ([`Ctx::returns_64_bits`]).
+    ///
+    /// What a callee returned, and a variable, are 32 bits as they stand. A value
+    /// C computes with a sign is the choice point of the return
+    /// ([`Exec::returned`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register it is handed back in.
+    /// * `value` - The result.
+    pub(in crate::analysis::decompile) fn clears_result(&self, key: Key, value: &Expr) -> bool {
+        self.kept_bits(key) == 32
+            && !matches!(value, Expr::Var(_) | Expr::Call(..))
+            && value.computes_uint64(&self.names())
+            && self.ctx.returns_64_bits()
     }
 
     /// Returns what stands for a variable's pending value once it is written

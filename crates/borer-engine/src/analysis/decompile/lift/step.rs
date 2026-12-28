@@ -217,8 +217,13 @@ impl Exec<'_, '_> {
                 let (v, bits) = strip_partial_result(v);
                 self.ctx.ret_bits = self.ctx.ret_bits.max(bits.min(self.ctx.ret_lane));
                 let wide = bits == 64 && self.ctx.ret_lane == 64 && self.bitness() == 64;
-                let v = self.returned(v, bits);
-                let text = returned_text(&v, &self.names(), wide, self.env.narrow.get(&rax));
+                let (text, v) = if wide && self.clears_result(rax, &v) {
+                    self.whole_result(rax, &v)
+                } else {
+                    let v = self.returned(v, bits);
+                    let narrow = self.env.narrow.get(&rax);
+                    (returned_text(&v, &self.names(), wide, narrow), v)
+                };
                 (format!("return {text};"), Some(v))
             }
             None if (self.ctx.rax_written || self.env.result_in_rax || x87)

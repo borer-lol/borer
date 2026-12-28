@@ -464,13 +464,17 @@ impl Lift<'_, '_> {
             }
             Some(_) | None => value,
         };
-        let narrow = self.ex.env.narrow.get(&back);
-        let line = match &value {
-            Some(v) => format!(
-                "return {};",
-                returned_text(v, &self.ex.names(), wide, narrow)
-            ),
-            None => "return;".to_owned(),
+        let (line, value) = match value {
+            Some(v) if wide && self.ex.clears_result(back, &v) => {
+                let (text, v) = self.ex.whole_result(back, &v);
+                (format!("return {text};"), Some(v))
+            }
+            Some(v) => {
+                let narrow = self.ex.env.narrow.get(&back);
+                let text = returned_text(&v, &self.ex.names(), wide, narrow);
+                (format!("return {text};"), Some(v))
+            }
+            None => ("return;".to_owned(), None),
         };
         self.ex.lines.push(line);
         self.ex.record(EffectKind::Return(value));

@@ -103,6 +103,16 @@ impl Expr {
             | Expr::Cond(_) => self.size(),
         }
     }
+
+    /// Tells whether C computes the value in 64 bits without a sign, and so
+    /// keeps the bits a 32-bit write of the machine clears.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Name resolution.
+    pub(in crate::analysis::decompile) fn computes_uint64(&self, n: &Names<'_>) -> bool {
+        typed(self, true, Some(n)).ty == CTy::int(64, false)
+    }
 }
 
 /// Returns the type and the range of the text [`Expr::render_in`] prints.

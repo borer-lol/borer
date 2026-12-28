@@ -1040,3 +1040,33 @@ fn a_cut_stays_where_a_type_of_the_signature_may_have_64_bits() {
         assert!(out.contains("agrees"), "{out}\n{text}");
     }
 }
+
+/// A stated result of 64 bits hands back the bits a 32-bit sum clears, so the
+/// text cuts the sum where C computes it in 64 and leaves it where C wraps it.
+#[test]
+fn a_stated_result_of_64_bits_is_cut_where_c_computes_it_wider() {
+    let on_x64 = [0x8d, 0x04, 0x37, 0xc3]; // ASM: lea eax,[rdi+rsi]; ret
+    let on_arm64 = [
+        0x00, 0x00, 0x01, 0x0b, // ASM: add w0, w0, w1
+        0xc0, 0x03, 0x5f, 0xd6, // ASM: ret
+    ];
+    let arm64 = crate::raw::image(Arch::Arm64, &on_arm64, &[]);
+    for (p, entry) in [
+        (&super::sysv(&on_x64), super::ENTRY),
+        (&arm64, super::RAW_ENTRY),
+    ] {
+        for (proto, line) in [
+            (
+                "uint64_t f(uint64_t, uint64_t)",
+                "return (a1 + a2) & 0xffffffff;",
+            ),
+            ("uint64_t f(uint32_t, uint32_t)", "return a1 + a2;"),
+        ] {
+            let mut o = Overlay::default();
+            let stated = Proto::parse(proto).expect("a prototype");
+            o.prototypes.insert(entry, stated);
+            let text = decompile(p, &Analysis::compute(p), &o, entry).expect("decompiles");
+            assert!(text.contains(line), "{proto}: {text}");
+        }
+    }
+}

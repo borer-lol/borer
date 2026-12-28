@@ -131,7 +131,7 @@ fn ends_before(line: &str, name: &Range<usize>, opened: usize) -> bool {
 
 /// Drops each 32-bit mask of a value C computes as an `unsigned int`, and the
 /// parentheses that only held it together: a pair around it, an index's, or an
-/// assigned value's.
+/// assigned or returned value's.
 ///
 /// Where the line takes bits C drops ([`fates`]) the value is cast:
 /// `((v + 1) & 0xffffffff) * 2` is `(uint64_t)(v + 1) * 2`.
@@ -260,7 +260,7 @@ impl Group {
                 (Some(before), Some(after), Some((open, close)))
                     if before == "[" && after == "]"
                         || before == " "
-                            && ends_in_assignment(head)
+                            && (ends_in_assignment(head) || head.ends_with("return"))
                             && matches!(after, ";" | ")" | ",") =>
                 {
                     edits.extend([(open, open + 1, ""), (close, close + 1, "")]);
