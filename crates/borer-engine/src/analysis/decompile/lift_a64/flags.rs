@@ -18,7 +18,7 @@
 
 use super::super::expr::{Cc, Cond, Expr, Flags, Op, fold, ternary};
 use super::super::fcmp::FPred;
-use super::super::lift::bits::signed_overflow;
+use super::super::lift::bits::{Sum, signed_overflow};
 use crate::emulate::a64::{SYSREG_NZCV, SYSREG_TPIDR_EL0};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
@@ -232,7 +232,7 @@ pub(in crate::analysis::decompile) fn condition(flags: &Flags, c: a64::Cond) -> 
         Flags::Cmp(a, b, bits) => match c {
             a64::Cond::Vs | a64::Cond::Vc => {
                 let difference = fold(Op::Sub, a.clone(), b.clone(), 64);
-                let overflow = signed_overflow(Op::Sub, a, b, difference, *bits, 64);
+                let overflow = signed_overflow(Sum::Sub, a, b, difference, *bits, 64);
                 Cond {
                     cc,
                     flags: Flags::Truth(overflow, Cc(ConditionCode::o)),
