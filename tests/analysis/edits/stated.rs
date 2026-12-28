@@ -19,7 +19,7 @@ use borer_engine::analysis::stated::{
 use borer_engine::analysis::utypes::{UserType, build_enum, list_tsv, parse_type};
 use borer_engine::analysis::{Analysis, EnumSource, Overlay};
 use borer_engine::cancel::Cancel;
-use borer_engine::program::{Arch, Program, Section};
+use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 /// The class the tests state fields of: its table is at 0x2800.
 const CLASS: &str = "class_2800";
@@ -1066,6 +1066,49 @@ fn a_field_is_stated_through_an_object_a_statement_renamed() {
         other.contains(" accesses +0x30 through other, not through its own object, "),
         "{other}"
     );
+}
+
+/// A function's object is its own under the `obj_` the text prints it by
+/// beside a global `obj` that the function stores to.
+#[test]
+fn a_field_is_stated_through_an_object_named_like_a_global() {
+    let mut bytes = vec![0xccu8; 0x2000];
+    let constructor = [
+        0x48, 0x8d, 0x05, 0xf9, 0x17, 0x00, 0x00, // ASM: lea rax, [rip+0x17f9]
+        0x48, 0x89, 0x01, // ASM: mov [rcx], rax
+        0xc3, // ASM: ret
+    ];
+    let method = [
+        0x8b, 0x81, 0x70, 0x02, 0x00, 0x00, // ASM: mov eax, [rcx+0x270]
+        0x89, 0x05, 0xb4, 0x1e, 0x00, 0x00, // ASM: mov [rip+0x1eb4], eax
+        0xc3, // ASM: ret
+    ];
+    let other = [0x8b, 0x41, 0x10, 0xc3]; // ASM: mov eax, [rcx+0x10]; ret
+    let table = [0x1040u64, 0x1080, 0, 0x1000].map(u64::to_le_bytes);
+    for (at, piece) in [
+        (0, constructor.as_slice()),
+        (0x40, method.as_slice()),
+        (0x80, other.as_slice()),
+        (0x1800, table.as_flattened()),
+    ] {
+        bytes[at..at + piece.len()].copy_from_slice(piece);
+    }
+    let mut p = mapped(bytes);
+    p.symbols = vec![Symbol {
+        name: "obj".to_owned(),
+        addr: 0x2f00,
+        kind: SymbolKind::Data,
+    }];
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let var = Var::parse("obj").expect("a name");
+    o.vars.insert(0x1040, [(VarKey::Param(0), var)].into());
+    let text = decompile_named(&p, &a, &o, 0x1040).expect("a text");
+    assert!(text.contains("obj_"), "{text}");
+    let own = plan_at(&p, &a, &o, 0x1040, 0x270, field("m_own", None))
+        .expect("0x270 is read through the parameter named obj")
+        .would();
+    assert!(own.contains("-> m_own (accessed 4 byte(s) wide)"), "{own}");
 }
 
 /// A method no table hints states a field of the class its `this` is

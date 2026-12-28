@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::classes::{self, FieldLabel, FieldUse};
-use super::edit::{Change, to};
+use super::edit::{Change, VarNames, to};
 use super::protos::VarKey;
 use super::utypes::{self, TypeExpr, UserStruct, UserType};
 use super::{Analysis, Function, Overlay, bare_name, name_of};
@@ -1053,7 +1053,7 @@ pub fn plan_at(
 /// ([`classes::field_accesses`]), and tells whether its own object is one.
 ///
 /// The object is `this`, else the first parameter, by the name the text
-/// gives it: `a1`, or the name a variable statement or a prototype stated.
+/// prints it by: `a1`, or the one it is given ([`VarNames::named`]).
 /// A class's layout reads a method's accesses off the same object.
 ///
 /// # Arguments
@@ -1070,14 +1070,9 @@ pub fn plan_at(
 /// spells it, and whether the function's object is among them.
 fn through(p: &Program, a: &Analysis, o: &Overlay, entry: u64, off: u64) -> (Vec<String>, bool) {
     let accesses = classes::field_accesses(p, a, o, entry).unwrap_or_default();
-    let vars = o.vars.get(&entry);
-    let named = vars.and_then(|vars| vars.get(&VarKey::Param(0)));
-    let declared = o.prototypes.get(&entry).and_then(|d| d.params.first());
-    let object = |base: &str| {
-        matches!(base, "this" | "a1")
-            || named.is_some_and(|var| var.name == base)
-            || declared.is_some_and(|param| param.name == base)
-    };
+    let names = VarNames::of(p, a, o, entry);
+    let object =
+        |base: &str| matches!(base, "this" | "a1") || names.named(base) == Some(VarKey::Param(0));
     let bases: Vec<String> = accesses
         .into_keys()
         .filter(|(_, at)| *at == off)
