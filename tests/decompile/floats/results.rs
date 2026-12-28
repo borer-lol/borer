@@ -1111,3 +1111,22 @@ fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
         assert!(text.contains(passed), "{declaration}: {text}");
     }
 }
+
+/// A word stored zero-extended and read back as a `double` is no `float` load:
+/// the `double` has the word in its low half.
+///
+/// The text still converts the integer there, where the machine reads the bits as
+/// they are.
+#[test]
+fn a_word_read_back_as_a_double_is_no_single() {
+    let text = decompiled(
+        &program64(&[
+            0x8b, 0x01, // ASM: mov eax,[rcx]
+            0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(!text.contains("*(float*)"), "{text}");
+}
