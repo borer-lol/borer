@@ -665,21 +665,36 @@ fn closing(toks: &[Tok], open: usize) -> Option<usize> {
 /// * `p` - The separator.
 pub(super) fn split_top<'t>(toks: &'t [Tok], p: &str) -> Vec<&'t [Tok]> {
     let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut from = 0;
-    for (k, t) in toks.iter().enumerate() {
-        match t {
-            Tok::Punct("(" | "[") => depth += 1,
-            Tok::Punct(")" | "]") => depth = depth.saturating_sub(1),
-            Tok::Punct(q) if *q == p && depth == 0 => {
-                out.push(toks.get(from..k).unwrap_or(&[]));
-                from = k + 1;
-            }
-            _ => {}
-        }
+    let mut rest = toks;
+    while let Some(at) = first_top(rest, p) {
+        out.push(rest.get(..at).unwrap_or(&[]));
+        rest = rest.get(at + 1..).unwrap_or(&[]);
     }
-    out.push(toks.get(from..).unwrap_or(&[]));
+    out.push(rest);
     out
+}
+
+/// Returns the index of the first top-level punctuation `p`, or `None` when
+/// there is none.
+///
+/// # Arguments
+///
+/// * `toks` - The tokens.
+/// * `p` - The punctuation, no bracket.
+fn first_top(toks: &[Tok], p: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    toks.iter().position(|t| match t {
+        Tok::Punct("(" | "[") => {
+            depth += 1;
+            false
+        }
+        Tok::Punct(")" | "]") => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        Tok::Punct(q) => *q == p && depth == 0,
+        _ => false,
+    })
 }
 
 /// A piece of a line of text.
@@ -704,31 +719,67 @@ pub(super) enum Clause<'t> {
 /// The pieces in order, or `None` when a group, a label or a statement does
 /// not end.
 pub(super) fn clauses(toks: &[Tok]) -> Option<Vec<Clause<'_>>> {
-    let mut all = Vec::new();
+    pieces(toks).collect()
+}
+
+/// Returns the pieces of a line one at a time, as [`clauses`] lists them.
+///
+/// # Arguments
+///
+/// * `toks` - The line's tokens.
+///
+/// # Returns
+///
+/// The pieces in order, ending with `None` where a group, a label or a
+/// statement does not end.
+pub(super) fn pieces(toks: &[Tok]) -> impl Iterator<Item = Option<Clause<'_>>> {
     let mut rest = toks;
-    loop {
-        rest = match rest {
-            [] => return Some(all),
-            [Tok::Punct("{" | "}" | ";"), tail @ ..] => tail,
-            [Tok::Name(word), tail @ ..] if matches!(word.as_str(), "else" | "do") => tail,
-            [Tok::Name(word), ..] if matches!(word.as_str(), "case" | "default") => {
-                let end = rest.iter().position(|t| *t == Tok::Punct(":"))?;
-                rest.get(end + 1..)?
+    std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let Some((clause, tail)) = lead(rest) else {
+                rest = &[];
+                return Some(None);
+            };
+            rest = tail;
+            if clause.is_some() {
+                return Some(clause);
             }
-            [Tok::Name(word), Tok::Punct("("), ..]
-                if matches!(word.as_str(), "if" | "while" | "for" | "switch") =>
-            {
-                let close = closing(rest, 1)?;
-                all.push(Clause::Group(word, rest.get(2..close)?));
-                rest.get(close + 1..)?
-            }
-            _ => {
-                let statement = *split_top(rest, ";").first()?;
-                all.push(Clause::Statement(statement));
-                rest.get(statement.len() + 1..)?
-            }
-        };
-    }
+        }
+        None
+    })
+}
+
+/// Takes the first brace, keyword, label, group or statement off a line.
+///
+/// # Arguments
+///
+/// * `toks` - The line's tokens, at least one.
+///
+/// # Returns
+///
+/// The piece it is, if it is one, and the tokens after it; `None` when it
+/// does not end.
+fn lead(toks: &[Tok]) -> Option<(Option<Clause<'_>>, &[Tok])> {
+    Some(match toks {
+        [Tok::Punct("{" | "}" | ";"), tail @ ..] => (None, tail),
+        [Tok::Name(word), tail @ ..] if matches!(word.as_str(), "else" | "do") => (None, tail),
+        [Tok::Name(word), ..] if matches!(word.as_str(), "case" | "default") => {
+            let end = toks.iter().position(|t| *t == Tok::Punct(":"))?;
+            (None, toks.get(end + 1..)?)
+        }
+        [Tok::Name(word), Tok::Punct("("), ..]
+            if matches!(word.as_str(), "if" | "while" | "for" | "switch") =>
+        {
+            let close = closing(toks, 1)?;
+            let group = Clause::Group(word, toks.get(2..close)?);
+            (Some(group), toks.get(close + 1..)?)
+        }
+        _ => {
+            let end = first_top(toks, ";")?;
+            let statement = Clause::Statement(toks.get(..end)?);
+            (Some(statement), toks.get(end + 1..)?)
+        }
+    })
 }
 
 /// Reads a type at `at`, moving past it only when one reads.

@@ -419,6 +419,8 @@ fn a_statement_behind_a_label_and_an_if_is_refused() {
         ("else rax = 1;", None),
         ("else if (a1) rax = 1;", None),
         ("rax = 1; rcx = 2;", None),
+        ("rax = 1; rcx = 2", None),
+        ("if (a1) rax = 1; rcx = 2", None),
     ] {
         let toks = super::tokens(line).unwrap();
         let expected = expected.map(|text| super::tokens(text).unwrap());
