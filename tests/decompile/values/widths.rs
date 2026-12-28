@@ -182,6 +182,23 @@ fn a_term_of_an_address_its_type_holds_takes_no_cast() {
     }
 }
 
+/// On a 32-bit machine a word shifted into bit 31 of an address is shifted as an
+/// `unsigned int`: C leaves the shift of an `int` there undefined.
+#[test]
+fn a_shift_into_the_sign_of_a_32_bit_address_is_unsigned() {
+    let code = [
+        0x8b, 0x44, 0x24, 0x04, 0x0f, 0xb7,
+        0x00, // ASM: mov eax,[esp+4]; movzx eax,word [eax]
+        0xc1, 0xe0, 0x10, // ASM: shl eax,0x10
+        0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx,[esp+8]
+        0x0f, 0xb6, 0x04, 0x01, 0xc3, // ASM: movzx eax,byte [ecx+eax]; ret
+    ];
+    let text = decompiled(&program32(&code), 0x40_1000);
+    let shifted =
+        ["<< 16", "<< 0x10", "* 0x10000"].map(|by| format!("(uint32_t)*(uint16_t*)a1 {by}"));
+    assert!(shifted.iter().any(|s| text.contains(s)), "{text}");
+}
+
 /// An address whose sum starts with narrow terms is added in 64 bits: a load
 /// and a constant, two loads, and a load with a sign.
 ///
