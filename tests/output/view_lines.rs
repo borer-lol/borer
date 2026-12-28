@@ -499,7 +499,8 @@ fn every_stated_name_makes_way_for_an_unnamed_parameter() {
 /// parameter by the name it was given, so the text prints it as before.
 ///
 /// `f(void *, void *x1, void *a2)` stores `edx` at `[rcx+8]`. A prototype
-/// cannot state `a2`, so it leaves that parameter without a name.
+/// cannot state `a2`, so it states the `a2_` printed, and so does a statement
+/// of that name alone.
 #[test]
 fn a_prototype_read_off_a_text_states_the_names_given() {
     let code = vec![0x89, 0x51, 0x08, 0xc3]; // ASM: mov [rcx+8], edx; ret
@@ -517,22 +518,25 @@ fn a_prototype_read_off_a_text_states_the_names_given() {
     };
     let made = offer(&p, &a, &o, &Ref::Function(TEXT), edit::Kind::Retype).expect("offered");
     let offered = Proto::parse(&made.now).expect("a prototype");
-    assert_eq!(names(&offered), ["", "x1", ""], "{}", made.now);
+    assert_eq!(names(&offered), ["", "x1", "a2_"], "{}", made.now);
+    let (named, _) = committed((&p, &a), &rename("a2_", None, "a2_"), VarKey::Param(2));
+    assert_eq!(named.as_deref(), Some("a2_"));
     let made = from_pointer(&p, &a, &o, &format!("{TEXT:#x},rcx"), "Seen").expect("a plan");
     let [(TEXT, proto)] = made.prototypes.as_slice() else {
         panic!("{:?}", made.prototypes);
     };
-    assert_eq!(names(proto), ["", "x1", ""], "{}", proto.spell());
+    assert_eq!(names(proto), ["", "x1", "a2_"], "{}", proto.spell());
     o.prototypes.insert(TEXT, proto.clone());
     let after = decompile_named(&p, &a, &o, TEXT).expect("a text");
     assert!(
-        after.contains("(Seen *a1, void *x1_, void *a3)\n"),
+        after.contains("(Seen *a1, void *x1_, void *a2__)\n"),
         "{after}"
     );
 }
 
-/// A prototype's `x1` renames by that name and by the `x1_` the text prints,
-/// a type stated under the printed name keeps the given one, and the plan
+/// A prototype's `x1` renames by that name and by the `x1_` the text prints.
+///
+/// A type stated under the printed name keeps the given one, and the plan
 /// says how a new name prints. Renamed and named back, it has its first name.
 ///
 /// The image is [`filling`]'s, whose code reads one parameter.

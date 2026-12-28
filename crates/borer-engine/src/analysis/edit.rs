@@ -28,7 +28,7 @@ use std::fmt;
 
 use super::decompile::abi::lists_result;
 use super::decompile::decompile_named;
-use super::decompile::line::{opening_control_word, variable_name};
+use super::decompile::line::variable_name;
 use super::protos::{self, Proto, Var, VarKey};
 use super::reads::{Tag, Tracked};
 use super::settable::{self, Annotation};
@@ -1285,10 +1285,11 @@ pub(crate) struct VarNames<'a> {
     /// first a statement names so, else the first parameter the prototype
     /// does. With it the name as it was given.
     stated: BTreeMap<Cow<'a, str>, (VarKey, &'a str)>,
-    /// The variable each debug name, as the text prints it, is for: the
-    /// lowest slot named so, else the first parameter where no prototype is
-    /// stated, and only where no statement names that variable otherwise.
-    /// With it the name as it was given.
+    /// The variable each debug name, as the text prints it, is for.
+    ///
+    /// It is the lowest slot named so, else the first parameter where no
+    /// prototype is stated, and only where no statement names that variable
+    /// otherwise. With it the name as it was given.
     debug: BTreeMap<Cow<'a, str>, (VarKey, &'a str)>,
     /// The variable each of those names is for as it was given, `result` left
     /// out: where the text prints another, it calls the address of the
@@ -1434,8 +1435,9 @@ impl<'a> VarNames<'a> {
     /// the text prints it the same again.
     ///
     /// That is the name the variable was given, where the text told it apart
-    /// from its own with a `_` ([`variable_name`]). One it cleared of a control
-    /// word is no name a statement takes, and prints the same as it is.
+    /// from its own with a `_` ([`variable_name`]). Where no statement takes
+    /// that name, a control word or the lifter's own `a2`, it is the printed
+    /// one.
     ///
     /// # Arguments
     ///
@@ -1446,7 +1448,7 @@ impl<'a> VarNames<'a> {
     {
         self.printed(printed)
             .map(|(_, given)| given)
-            .filter(|given| opening_control_word(given).is_none())
+            .filter(|given| local_name_ok(given))
             .unwrap_or(printed)
     }
 
@@ -1454,21 +1456,21 @@ impl<'a> VarNames<'a> {
     /// function's text prints ([`Self::restated`]), so that a prototype read
     /// off the text prints as it did.
     ///
-    /// A given name no statement takes (`a2`) leaves the parameter without
-    /// one, and one another parameter has already is not taken.
+    /// The name of a local stays as it is printed, and so does one whose given
+    /// name another parameter has already.
     ///
     /// # Arguments
     ///
     /// * `params` - The parameters.
     pub(crate) fn restate(&self, params: &mut [protos::Param]) {
         let given = |q: &protos::Param| {
+            let parameter = matches!(self.named(&q.name), Some(VarKey::Param(_)));
             let given = self.restated(&q.name);
-            if given == q.name || params.iter().any(|other| other.name == given) {
-                q.name.clone()
-            } else if local_name_ok(given) {
+            let free = params.iter().all(|other| other.name != given);
+            if parameter && free {
                 given.to_owned()
             } else {
-                String::new()
+                q.name.clone()
             }
         };
         let names: Vec<String> = params.iter().map(given).collect();
@@ -1843,25 +1845,31 @@ fn variable_names_must_end_at_a_word_boundary() {
     assert!(names_word("β + (a1)", "a1"));
 }
 
-/// A prototype read off a text takes the given names back, but not one
-/// another parameter has already nor one no prototype states.
+/// A prototype read off a text takes the given names back, but not a local's,
+/// one another parameter has already, or one no prototype states.
 ///
 /// # Panics
 ///
 /// When a parameter has another name.
 #[test]
 fn a_restated_name_is_no_other_parameters() {
-    let given = [("result_", "result"), ("a2_", "a2"), ("x1_", "x1")];
+    let parameter = VarKey::Param(1);
     let names = VarNames {
-        debug: given
-            .map(|(printed, name)| (printed.into(), (VarKey::Param(1), name)))
-            .into(),
+        debug: [
+            ("result_", (parameter, "result")),
+            ("a2_", (parameter, "a2")),
+            ("x1_", (parameter, "x1")),
+            ("x2_", (VarKey::Slot(8), "x2")),
+        ]
+        .map(|(printed, given)| (printed.into(), given))
+        .into(),
         ..VarNames::default()
     };
     for (line, want) in [
         ("void (int *result, int result_)", ["result", "result_"]),
         ("void (int *first, int result_)", ["first", "result"]),
-        ("void (int a2_, int x1_)", ["", "x1"]),
+        ("void (int a2_, int x1_)", ["a2_", "x1"]),
+        ("void (int x2_, int x1_)", ["x2_", "x1"]),
     ] {
         let mut proto = Proto::parse(line).expect("a prototype");
         names.restate(&mut proto.params);
