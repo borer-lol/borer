@@ -539,9 +539,9 @@ fn a_negative_constant_may_be_an_int() {
         (0x00b5_0533, 4), // ASM: add a0, a0, a1
         (0x0000_8067, 4), // ASM: ret
     ];
-    let texts = decompiled_named(&code, &[("f", 0), ("g", 0x20)]);
+    let texts = decompiled_named(&code, &[("f", 0), ("_g", 0x20)]);
     let caller = texts.first().expect("the caller");
-    assert!(caller.contains("g(a1, -5)"), "{caller}");
+    assert!(caller.contains("_g(a1, -5)"), "{caller}");
 }
 
 /// A result an `ecall` may read after the call is not taken as dropped:
