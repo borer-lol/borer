@@ -23,6 +23,8 @@
 //! export - and told by the shape of its data when it does not: a runtime
 //! linked in statically has no name, and the same records.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::isa::x86::{FlowControl, OpKind, Register};
 
 use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
@@ -90,13 +92,31 @@ enum Kind {
     Other,
 }
 
+/// What one reading of the exception tables found.
+#[derive(Debug, Default)]
+pub(crate) struct Read<T> {
+    /// What was read.
+    pub(crate) found: T,
+    /// Entries of the functions whose table there was no room left for
+    /// ([`Records`]). Any may hold a handler that resumes its function.
+    pub(crate) unread: BTreeSet<u64>,
+}
+
+/// The guards each function's x64 table declares, by the function's entry.
+pub(crate) type Guards = Read<BTreeMap<u64, Vec<Guard>>>;
+
 /// What one reading of a program's exception tables may still hold.
 ///
 /// Any number of functions may name one table, and each keeps its own rows
 /// of it, for the addresses in them count from the function. Without
 /// sharing no table comes near the bound, so a reading stops there: the
-/// functions after it have nothing.
-pub(crate) struct Records(usize);
+/// functions after it have nothing, and are told apart ([`Read::unread`]).
+pub(crate) struct Records {
+    /// Records left.
+    left: usize,
+    /// Whether one was refused since [`Self::refused`] was last asked.
+    refused: bool,
+}
 
 impl Records {
     /// Bytes of the file for each record, the size of the smallest call site.
@@ -112,7 +132,10 @@ impl Records {
     ///
     /// * `program` - The loaded image.
     pub(crate) fn of(program: &Program) -> Self {
-        Self((program.bytes.len() / Self::FILE_BYTES).max(Self::MIN))
+        Self {
+            left: (program.bytes.len() / Self::FILE_BYTES).max(Self::MIN),
+            refused: false,
+        }
     }
 
     /// Takes room for `count` records.
@@ -125,9 +148,16 @@ impl Records {
     ///
     /// `None` when there is not enough, which ends the reading.
     pub(crate) fn take(&mut self, count: usize) -> Option<()> {
-        let left = self.0.checked_sub(count);
-        self.0 = left.unwrap_or(0);
+        let left = self.left.checked_sub(count);
+        self.left = left.unwrap_or(0);
+        self.refused |= left.is_none();
         left.map(|_| ())
+    }
+
+    /// Tells whether a table was cut for want of room since this was last
+    /// asked.
+    pub(crate) fn refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
     }
 
     /// Takes room for a clause and the name of the type it catches.
@@ -173,7 +203,7 @@ pub fn funclets(program: &Program) -> Vec<Funclet> {
 ///
 /// One entry per funclet and parent, in the order of their addresses.
 pub(crate) fn parented(program: &Program) -> Vec<Funclet> {
-    let mut out = named(program);
+    let mut out = named(program).found;
     out.retain(|f| !resumes_parent(program, f));
     out.sort_unstable_by_key(|f| (f.entry, f.parent));
     out.dedup_by_key(|f| (f.entry, f.parent));
@@ -187,12 +217,14 @@ pub(crate) fn parented(program: &Program) -> Vec<Funclet> {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
-pub(crate) fn catching(program: &Program) -> FxHashSet<u64> {
-    named(program)
+pub(crate) fn catching(program: &Program) -> Read<FxHashSet<u64>> {
+    let Read { found, unread } = named(program);
+    let found = found
         .into_iter()
         .filter(|f| matches!(f.role, FuncletRole::Catch(..) | FuncletRole::Except(_)))
         .map(|f| f.parent)
-        .collect()
+        .collect();
+    Read { found, unread }
 }
 
 /// Visits the handlers the x64 exception tables register, in table order.
@@ -202,16 +234,28 @@ pub(crate) fn catching(program: &Program) -> FxHashSet<u64> {
 /// * `program` - The loaded image; a 32-bit one has none.
 /// * `visit` - Takes what the reading may still hold, a handler and what its
 ///   data is.
-fn each_handler(program: &Program, mut visit: impl FnMut(&mut Records, &ExceptionHandler, Kind)) {
+///
+/// # Returns
+///
+/// The functions whose table there was no room left for.
+fn each_handler(
+    program: &Program,
+    mut visit: impl FnMut(&mut Records, &ExceptionHandler, Kind),
+) -> BTreeSet<u64> {
+    let mut unread = BTreeSet::new();
     if !program.is_64 {
-        return;
+        return unread;
     }
     let names = HandlerNames::of(program);
     let records = &mut Records::of(program);
     for h in &program.headers.exception_handlers {
         let read = kind(program, &names, records, h);
         visit(records, h, read);
+        if records.refused() {
+            unread.insert(h.function);
+        }
     }
+    unread
 }
 
 /// Reads every handler the x64 exception tables name, `__except` bodies
@@ -224,25 +268,25 @@ fn each_handler(program: &Program, mut visit: impl FnMut(&mut Records, &Exceptio
 /// # Returns
 ///
 /// The handlers in table order, one several functions name once for each.
-fn named(program: &Program) -> Vec<Funclet> {
-    let mut out = Vec::new();
-    each_handler(program, |records, h, kind| match kind {
+fn named(program: &Program) -> Read<Vec<Funclet>> {
+    let mut found = Vec::new();
+    let unread = each_handler(program, |records, h, kind| match kind {
         Kind::Cxx3(info) => {
-            cxx3(program, records, h.function, info, &mut out);
+            cxx3(program, records, h.function, info, &mut found);
         }
         Kind::Cxx4(info) => {
-            if let Some(found) = cxx4(program, records, h.function, info) {
-                out.extend(found.funclets);
+            if let Some(read) = cxx4(program, records, h.function, info) {
+                found.extend(read.funclets);
             }
         }
         Kind::Seh => {
-            if let Some(found) = seh(program, records, h.function, h.data) {
-                out.extend(found);
+            if let Some(read) = seh(program, records, h.function, h.data) {
+                found.extend(read);
             }
         }
         Kind::Other => {}
     });
-    out
+    Read { found, unread }
 }
 
 /// Tells whether the x64 exception table registers a handler for the code
@@ -437,9 +481,9 @@ pub fn continuations(program: &Program) -> Vec<(u64, u64)> {
 ///
 /// The guards of each function whose table holds any, by entry.
 #[must_use]
-pub(crate) fn guards(program: &Program) -> std::collections::BTreeMap<u64, Vec<Guard>> {
-    let mut out = std::collections::BTreeMap::new();
-    each_handler(program, |records, h, kind| {
+pub(crate) fn guards(program: &Program) -> Guards {
+    let mut out = BTreeMap::new();
+    let unread = each_handler(program, |records, h, kind| {
         let found = match kind {
             Kind::Cxx3(info) => cxx3_guards(program, records, h.function, info),
             Kind::Cxx4(info) => cxx4_guards(program, records, h.function, info),
@@ -450,7 +494,7 @@ pub(crate) fn guards(program: &Program) -> std::collections::BTreeMap<u64, Vec<G
             out.entry(h.function).or_insert(found);
         }
     });
-    out
+    Read { found: out, unread }
 }
 
 /// Returns where the function the exception table declares at `parent`
@@ -1421,7 +1465,7 @@ mod tests {
             data.extend_from_slice(&v.to_le_bytes());
         }
         let p = image(&data, Some("__C_specific_handler"));
-        let found = guards(&p);
+        let found = guards(&p).found;
         let rows = &found[&(BASE + 0x1000)];
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -1467,13 +1511,15 @@ mod tests {
                 ..first.clone()
             })
             .collect();
-        let found = guards(&p);
+        let found = guards(&p).found;
         let ranges = |g: &Guard| g.ranges.len();
         let shapes: Vec<(usize, usize)> = found
             .values()
             .map(|rows| (rows.len(), rows.iter().map(ranges).sum()))
             .collect();
         assert_eq!(shapes, [(100, 10_000); 6]);
+        let after: Vec<u64> = (6..20).map(|k| first.function + k).collect();
+        assert!(guards(&p).unread.into_iter().eq(after));
     }
 
     /// A scope table names the `__finally`, the filter and the `__except` body.
@@ -1700,7 +1746,7 @@ mod tests {
         d[0xd0..0xdc].copy_from_slice(b".?AVError@@\0");
         let mut p = image(&d, Some("__CxxFrameHandler3"));
         p.function_ranges = vec![(BASE + 0x1000, BASE + 0x1100)];
-        let found = guards(&p);
+        let found = guards(&p).found;
         assert_eq!(
             found.get(&(BASE + 0x1000)),
             Some(&vec![Guard {
@@ -1743,7 +1789,7 @@ mod tests {
         d[0xa0..0xa5].copy_from_slice(&[2 << 1, 4 << 1, 1 << 1, 0xc << 1, 0]);
         let mut p = image(&d, Some("__CxxFrameHandler4"));
         p.function_ranges = vec![(BASE + 0x1000, BASE + 0x1100)];
-        let found = guards(&p);
+        let found = guards(&p).found;
         assert_eq!(
             found.get(&(BASE + 0x1000)),
             Some(&vec![Guard {
@@ -1771,7 +1817,7 @@ mod tests {
     fn a_scope_table_record_is_a_guard() {
         let mut p = image(&scope_table(), Some("__C_specific_handler"));
         p.function_ranges = vec![(BASE + 0x1000, BASE + 0x1400)];
-        let found = guards(&p);
+        let found = guards(&p).found;
         let seh = |ranges, kind, funclet, resume| Guard {
             dialect: Dialect::Seh,
             ranges,

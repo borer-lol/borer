@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, btree_map};
 use crate::analysis::ThrowSite;
 use crate::eh_frame::Cursor;
 use crate::program::{Program, SymbolKind};
-use crate::unwind::Records;
+use crate::unwind::{Read, Records};
 
 /// `DW_EH_PE_omit`: no value present.
 const OMIT: u8 = 0xff;
@@ -58,8 +58,8 @@ const NAME_MAX: usize = 512;
 ///
 /// The call sites of each function that carries a readable LSDA, by the
 /// function's entry, each list sorted by site start.
-pub(crate) fn throw_sites(program: &Program) -> BTreeMap<u64, Vec<ThrowSite>> {
-    let mut out: BTreeMap<u64, Vec<ThrowSite>> = BTreeMap::new();
+pub(crate) fn throw_sites(program: &Program) -> Read<BTreeMap<u64, Vec<ThrowSite>>> {
+    let mut out: Read<BTreeMap<u64, Vec<ThrowSite>>> = Read::default();
     let mut lsdas = compact_lsdas(program);
     if let Some(sec) = program
         .sections
@@ -79,11 +79,14 @@ pub(crate) fn throw_sites(program: &Program) -> BTreeMap<u64, Vec<ThrowSite>> {
     let imports = first_imports(program);
     let mut records = Records::of(program);
     for (func, at) in lsdas {
-        if let btree_map::Entry::Vacant(free) = out.entry(func)
+        if let btree_map::Entry::Vacant(free) = out.found.entry(func)
             && let Some(sites) = sites_of(program, &imports, &mut records, func, at)
             && !sites.is_empty()
         {
             free.insert(sites);
+        }
+        if records.refused() {
+            out.unread.insert(func);
         }
     }
     out
