@@ -113,7 +113,7 @@ impl Variables {
         let mut params = params(proto, debug, vars);
         let mut locals = locals(debug, vars);
         let print = |name: &mut String, own: &str| {
-            *name = super::line::variable_name(program.arch, name, own, || false).into_owned();
+            *name = variable_name(program.arch, name, own, || false).into_owned();
         };
         for (i, p) in params.iter_mut().enumerate() {
             print(&mut p.name, &unnamed_param(i));
@@ -135,7 +135,7 @@ impl Variables {
         let params = self.params.iter_mut().map(|p| &mut p.name);
         for name in params.chain(self.locals.values_mut()) {
             if name == "result" {
-                *name = super::line::apart(arch, "result".into()).into_owned();
+                *name = apart(arch, "result".into()).into_owned();
             }
         }
     }

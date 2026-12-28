@@ -977,7 +977,7 @@ fn export_with(
     let mut entries = order(analysis, library);
     let left_out = analysis.functions.len().saturating_sub(entries.len());
     if let Some(only) = only {
-        let arm = program.arch == crate::program::Arch::Arm;
+        let arm = program.arch == Arch::Arm;
         entries.retain(|entry| only.contains(entry) || (arm && only.contains(&(entry | 1))));
     }
     let mut hoisted = Hoisted::new(

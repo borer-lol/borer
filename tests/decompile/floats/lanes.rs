@@ -1264,7 +1264,7 @@ fn scalar_arithmetic_keeps_the_high_lane_of_a_packed_result() {
     for (work, merged, lane) in cases {
         let ending = |store: &[u8]| {
             let mut p = program64(&[work, store, &[0xc3]].concat()); // ASM: ret
-            p.format = borer_engine::program::BinaryFormat::Elf;
+            p.format = BinaryFormat::Elf;
             decompiled(&p, 0x1_4000_1000)
         };
         let whole = ending(&[0x0f, 0x29, 0x0f]); // ASM: movaps [rdi],xmm1
@@ -1350,7 +1350,7 @@ fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
         0xc5, 0xf8, 0x29, 0x07, // ASM: vmovaps [rdi],xmm0
         0xc3, // ASM: ret
     ]);
-    p.format = borer_engine::program::BinaryFormat::Elf;
+    p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(text.contains("*(uint128_t*)a1 = vmovsd(a2, a3);"), "{text}");
 }
@@ -1367,7 +1367,7 @@ fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
         0xc5, 0xf8, 0x29, 0x17, // ASM: vmovaps [rdi],xmm2
         0xc3, // ASM: ret
     ]);
-    p.format = borer_engine::program::BinaryFormat::Elf;
+    p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
     for part in [
         "uint128_t xmm2",
@@ -1402,7 +1402,7 @@ fn a_double_copied_before_a_call_stays_a_double() {
         0xc3, // ASM: ret
     ]);
     let mut p = program64(&code);
-    p.format = borer_engine::program::BinaryFormat::Elf;
+    p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
     for part in ["double xmm2", "*(double*)a1 = xmm2;"] {
         assert!(text.contains(part), "missing `{part}`\n{text}");
@@ -1752,7 +1752,7 @@ fn a_system_v_callee_is_handed_the_low_quadword() {
         let mut code = caller.to_vec();
         code.resize(0x80, 0xcc);
         code.extend(callee);
-        let mut p = crate::raw::image(Arch::X86_64, &code, &[]);
+        let mut p = raw::image(Arch::X86_64, &code, &[]);
         p.format = BinaryFormat::Elf;
         p.debug_functions = debug;
         let text = decompiled(&p, 0x40_1000);

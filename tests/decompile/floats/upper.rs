@@ -208,7 +208,7 @@ fn a_scalar_moved_into_a_vector_is_handed_alone() {
         0xf2, 0x0f, 0x11, 0x07, // ASM: movsd [rdi],xmm0
         0xc3, // ASM: ret
     ]);
-    let mut p = crate::raw::image(Arch::X86_64, &code, &[]);
+    let mut p = raw::image(Arch::X86_64, &code, &[]);
     p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x40_1000);
     assert!(text.contains("(a1, a3)"), "{text}");
