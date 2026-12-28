@@ -34,6 +34,8 @@ pub(super) enum Rest {
     Listed(Option<Format>),
     /// Nothing: it is an import no library states, which may well declare them.
     Unstated,
+    /// Its own code, for a function of the image the text calls undeclared.
+    Undeclared,
 }
 
 impl Open {
@@ -41,7 +43,7 @@ impl Open {
     fn format(&self) -> Option<Format> {
         match self.rest {
             Rest::Listed(format) => format,
-            Rest::Unstated => None,
+            Rest::Unstated | Rest::Undeclared => None,
         }
     }
 }
@@ -60,6 +62,21 @@ pub(super) enum Reads {
     Unknown,
     /// Nothing says, nor whether the callee declares a parameter for it.
     Unstated,
+    /// What the callee's own code reads of the register, which holds zeros above
+    /// the 32 bits C hands over: a `mov` of them clears the rest.
+    Undeclared,
+}
+
+impl Reads {
+    /// Tells whether the callee reads what C hands over ([`Reads::Taken`]).
+    pub(super) fn taken(self) -> bool {
+        match self {
+            Self::Taken => true,
+            Self::Whole | Self::Pointer | Self::Unknown | Self::Unstated | Self::Undeclared => {
+                false
+            }
+        }
+    }
 }
 
 /// The callees of a text with arguments no declaration converts, by the names
@@ -159,6 +176,7 @@ impl Callees {
             others: match open.rest {
                 Rest::Listed(_) => Reads::Unknown,
                 Rest::Unstated => Reads::Unstated,
+                Rest::Undeclared => Reads::Undeclared,
             },
         })
     }
@@ -317,7 +335,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
                 continue;
             };
             let pointer = match reads.of(place) {
-                Reads::Taken | Reads::Unknown | Reads::Unstated => continue,
+                Reads::Taken | Reads::Unknown | Reads::Unstated | Reads::Undeclared => continue,
                 Reads::Whole => false,
                 Reads::Pointer => true,
             };

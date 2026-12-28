@@ -548,19 +548,7 @@ fn a_dword_a_format_reads_whole_is_zero_extended() {
 /// `movsxd rdx,edx` fills the 64 bits the callee returns whole.
 #[test]
 fn a_sign_extension_handed_to_a_variable_argument_stays() {
-    let mut code = vec![
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
-        0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
-        0xe8, 0x34, 0x00, 0x00, 0x00, // ASM: call 0x140001040
-        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
-        0xc3, // ASM: ret
-    ];
-    code.resize(0x40, 0xcc); // ASM: int3
-    code.extend([
-        0x48, 0x89, 0xd0, // ASM: mov rax,rdx
-        0xc3, // ASM: ret
-    ]);
-    let p = program64(&code);
+    let p = extending();
     for (callee, argument) in [
         ("int64_t g(int a1, ...)", "(int64_t)a2"),
         ("int64_t g(int a1, int64_t a2)", "a2"),
@@ -574,4 +562,32 @@ fn a_sign_extension_handed_to_a_variable_argument_stays() {
         let call = format!("sub_140001040(a1, {argument})");
         assert!(text.contains(&call), "{call}: {text}");
     }
+}
+
+/// A sign extension handed to a function the unit does not declare, for its
+/// name, keeps its cast: nothing converts the argument.
+#[test]
+fn a_sign_extension_handed_to_an_undeclared_function_stays() {
+    let mut o = Overlay::default();
+    o.names.insert(ENTRY + 0x40, "_g".to_owned());
+    let text = runs_agree_under(&extending(), &o, ENTRY);
+    assert!(text.contains("_g(a1, (int64_t)a2)"), "{text}");
+}
+
+/// A function that sign-extends its second argument for a callee at `0x40` past
+/// it, which returns all 64 bits.
+fn extending() -> Program {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+        0xe8, 0x34, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x89, 0xd0, // ASM: mov rax,rdx
+        0xc3, // ASM: ret
+    ]);
+    program64(&code)
 }

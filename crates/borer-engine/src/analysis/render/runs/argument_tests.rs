@@ -183,6 +183,43 @@ fn a_constant_agrees_under_a_name_the_unit_does_not_declare() {
     }
 }
 
+/// A sign extension the text drops is a difference where the unit declares the
+/// callee nowhere and its code reads 64 bits, for its name or for two counts.
+///
+/// # Panics
+///
+/// When a verdict is another.
+#[test]
+fn a_dropped_sign_extension_differs_for_an_undeclared_callee() {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+        0xe8, 0x37, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0xe8, 0x32, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0x5b, 0xc3, // ASM: pop rbx; ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
+    let p = Program::raw_x64(&code);
+    let input = [Arg::Int(1), Arg::Int(u64::from(5_u32.wrapping_neg()))];
+    for (name, first) in [("_g", "a1, (int64_t)a2"), ("g", "a1, (int64_t)a2, 0")] {
+        let mut o = Overlay::default();
+        o.names.insert(0x1040, name.to_owned());
+        for (second, agrees) in [("(int64_t)a2", true), ("a2", false)] {
+            let text = format!(
+                "// signature: int64_t f(int a1, int a2)\n\n{name}({first});\nreturn {name}(a1, {second});\n"
+            );
+            let verdict = ran(&p, &o, &text, &input).verdict;
+            assert_eq!(verdict == Verdict::Agrees, agrees, "{text}{verdict:?}");
+            assert_eq!(
+                matches!(verdict, Verdict::Differs(..)),
+                !agrees,
+                "{text}{verdict:?}"
+            );
+        }
+    }
+}
+
 /// A sign extension the text drops is a difference where the callee takes the
 /// argument in `...` and reads 64 bits, and nothing where it reads 32 or its
 /// prototype converts.

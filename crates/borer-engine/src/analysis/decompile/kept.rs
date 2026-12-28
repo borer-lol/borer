@@ -10,7 +10,7 @@
 use std::cell::{LazyCell, OnceCell};
 use std::ops::Range;
 
-use super::callees::{Callees, Reads};
+use super::callees::Callees;
 use super::conversions::{
     ALL_BITS, COUNT_BITS, INT, INT_BITS, Typed, UINT, agreeing, computed_in, exact, moved,
     overflows, result, type_of,
@@ -1180,7 +1180,7 @@ impl Line<'_> {
         let reads = LazyCell::new(|| open?.call(name, |at| args.get(at)));
         let taken = |place| {
             let reads = reads.as_ref();
-            reads.is_none_or(|reads| reads.of(place) == Reads::Taken)
+            reads.is_none_or(|reads| reads.of(place).taken())
         };
         for (place, x) in args.iter().enumerate() {
             let x = self.read(x, word);

@@ -3,10 +3,11 @@
 use super::{
     ALIASES_MAX, CTy, Caller, DataModel, Declared, Index, Item, Table, call_arities, code_of,
     declarable, declare_globals, implementation_named, library_items, own_prototype, param,
-    parse_proto, plain_type, platform_declarations, undeclared_words, under_header, words,
+    parse_proto, plain_type, platform_declarations, unconverted, undeclared_words, under_header,
+    words,
 };
-use crate::analysis::Overlay;
 use crate::analysis::utypes::{TypeExpr, UserType};
+use crate::analysis::{Analysis, Overlay};
 use crate::dwarf::Typedefs;
 
 /// Returns the rules of a 64-bit file without debug information or user types.
@@ -18,6 +19,32 @@ fn library(format: BinaryFormat) -> DataModel<'static> {
     DataModel {
         format,
         ..DataModel::unknown(64)
+    }
+}
+
+/// A function of the image is listed as one nothing converts for where the unit
+/// leaves it undeclared, for its name or for two counts, and not else.
+///
+/// # Panics
+///
+/// When a callee is listed, or left out, against that.
+#[test]
+fn an_undeclared_function_of_the_image_converts_nothing() {
+    let mut code = vec![0xe8, 0x3b, 0x00, 0x00, 0x00, 0xc3]; // ASM: call 0x1040; ret
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
+    let p = Program::raw_x64(&code);
+    let a = Analysis::compute(&p);
+    for (name, body, listed) in [
+        ("_g", "return _g(a1, a2);", true),
+        ("g", "g(a1);\nreturn g(a1, a2);", true),
+        ("g", "return g(a1, a2);", false),
+    ] {
+        let mut o = Overlay::default();
+        o.names.insert(0x1040, name.to_owned());
+        let text = format!("// signature: int64_t f(int a1, int a2)\n\n{body}\n");
+        let callees = unconverted(&text, (&p, &a, &o, 0x1000), &|_| true);
+        assert_eq!(callees.lists(name), listed, "{text}");
     }
 }
 
@@ -173,7 +200,7 @@ fn undeclared_words_leave_out_the_declared_names() {
 }
 use crate::analysis::decompile::cir;
 use crate::analysis::decompile::line::{drawn_lines, header_len};
-use crate::program::BinaryFormat;
+use crate::program::{BinaryFormat, Program};
 use std::collections::BTreeMap;
 
 /// A text's identifiers leave out comments, literals and members.

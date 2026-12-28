@@ -6,6 +6,8 @@
 //! holds above its 32 bits. A run fills that half with [`UNSET_HALF`], so a
 //! callee that reads it does something the binary does not. An import nothing
 //! states may declare the parameter, so its argument is passed whole and noted.
+//! A function of the image the text leaves undeclared gets zeros there, as the
+//! `mov` of 32 bits that hands the argument over leaves them.
 
 use std::collections::BTreeSet;
 
@@ -141,7 +143,8 @@ impl Running<'_, '_> {
     ///
     /// A zero a format reads as a pointer is left whole: the text spells it
     /// `nullptr`, which reads as the same literal as `0`. So is an argument of an
-    /// import nothing states, which is noted alone.
+    /// import nothing states, which is noted alone. One of an undeclared function
+    /// of the image has zeros above what C hands over.
     ///
     /// # Arguments
     ///
@@ -169,25 +172,34 @@ impl Running<'_, '_> {
                 let reads = call.of(place);
                 let ty = self.s.type_of(arg).filter(|ty| is_narrow(*ty));
                 let null = reads == Reads::Pointer && matches!(arg, Ast::Int(0, _));
-                let Some(ty) = ty.filter(|_| reads != Reads::Taken && !null) else {
+                let Some(ty) = ty.filter(|_| !null) else {
                     continue;
                 };
-                if reads == Reads::Unstated {
-                    let note = || HalfArgument {
-                        callee: name.to_owned(),
-                        place,
-                        line: self.line,
-                        used: HalfUse::Unseen,
-                    };
-                    self.half.unstated.get_or_insert_with(note);
-                    continue;
-                }
+                let above = match reads {
+                    Reads::Taken => continue,
+                    Reads::Unstated => {
+                        let note = || HalfArgument {
+                            callee: name.to_owned(),
+                            place,
+                            line: self.line,
+                            used: HalfUse::Unseen,
+                        };
+                        self.half.unstated.get_or_insert_with(note);
+                        continue;
+                    }
+                    Reads::Undeclared => 0,
+                    Reads::Whole | Reads::Pointer => {
+                        self.half_at = self.half_at.or(Some(place));
+                        self.note(name, place, HalfUse::Read);
+                        UNSET_HALF
+                    }
+                    Reads::Unknown => {
+                        self.half_at = self.half_at.or(Some(place));
+                        UNSET_HALF
+                    }
+                };
                 let low = self.convert(*val, ty.promote(64))?.bits;
-                *val = self.int(low | UNSET_HALF, CTy::int(64, false));
-                self.half_at = self.half_at.or(Some(place));
-                if matches!(reads, Reads::Whole | Reads::Pointer) {
-                    self.note(name, place, HalfUse::Read);
-                }
+                *val = self.int(low | above, CTy::int(64, false));
             }
         }
         self.passed(target, vals)
