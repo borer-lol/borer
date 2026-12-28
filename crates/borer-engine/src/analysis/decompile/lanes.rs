@@ -59,9 +59,6 @@ pub(super) struct Lanes {
     pub(super) read: u32,
     /// Bit `n` set when everything `xmm{n}` is given is a single or a zero.
     pub(super) single: u32,
-    /// Bit `n` set when the first scalar the function writes to `xmm{n}` is a
-    /// single.
-    single_first: u32,
     /// Bit `n` set when nothing reads `xmm{n}` above its low 64 bits, a
     /// call counted by its convention.
     lower: u32,
@@ -100,20 +97,6 @@ impl Lanes {
     pub(super) fn uses_upper(self, r: Register) -> bool {
         index(r).is_none_or(|n| self.unused & (1 << n) == 0)
     }
-
-    /// Returns the width in bits of the first scalar the function writes to a
-    /// register: a single's 32, or a double's 64 where it writes none.
-    ///
-    /// # Arguments
-    ///
-    /// * `r` - The register.
-    pub(super) fn first_width(self, r: Register) -> u8 {
-        if index(r).is_some_and(|n| self.single_first & (1 << n) != 0) {
-            32
-        } else {
-            64
-        }
-    }
 }
 
 /// Solves the vector registers of a function.
@@ -134,7 +117,6 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Con
     let mut parent: [usize; REGS] = std::array::from_fn(|i| i);
     let mut read = [0u8; REGS];
     let mut written = [0u8; REGS];
-    let mut first = [0u8; REGS];
     let mut info = InstructionInfoFactory::new();
     for i in code.iter().flatten() {
         match uses(i) {
@@ -142,12 +124,7 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Con
                 for u in us {
                     match u {
                         Use::Read(r, w) => read[r] = read[r].max(w),
-                        Use::Write(r, w) => {
-                            written[r] = written[r].max(w);
-                            if first[r] == 0 && w < WHOLE {
-                                first[r] = w;
-                            }
-                        }
+                        Use::Write(r, w) => written[r] = written[r].max(w),
                         Use::Join(a, b) => {
                             let (ra, rb) = (root(&parent, a), root(&parent, b));
                             parent[ra] = rb;
@@ -212,9 +189,6 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Con
     Lanes {
         read: mask(&handed(read, calls), 32),
         single: mask(&written, 32),
-        single_first: (0..REGS)
-            .filter(|&r| first[r] == 32)
-            .fold(0, |m, r| m | (1 << r)),
         lower: mask(&seen, 64),
         unused: mask(&read, 64),
     }

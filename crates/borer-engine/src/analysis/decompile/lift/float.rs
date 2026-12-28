@@ -333,12 +333,27 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - An instruction whose operand 0 may be a vector register.
     /// * `ty` - [`Ty::F32`] or [`Ty::F64`], or [`Ty::U128`] where the register
-    ///   is read whole.
+    ///   is read whole ([`Exec::note_whole`]).
     pub(super) fn note_reg_ty(&mut self, instr: &Instruction, ty: Ty) {
         if instr.op0_kind() == OpKind::Register && instr.op0_register().is_vector_register() {
             let key = self.canon(instr.op0_register());
             self.ctx.reg_ty.entry(key).or_insert(ty);
         }
+    }
+
+    /// Records that a register is read whole after a scalar is written to its
+    /// low lane, and the scalar's type ([`Ctx::moved_ty`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The scalar instruction, its operand 0 the register.
+    /// * `ty` - [`Ty::F32`] or [`Ty::F64`].
+    pub(super) fn note_whole(&mut self, instr: &Instruction, ty: Ty) {
+        let key = self.canon(instr.op0_register());
+        if self.reg_type(key).is_none() {
+            self.ctx.moved_ty.insert(key, ty);
+        }
+        self.note_reg_ty(instr, Ty::U128);
     }
 
     /// Records the scalar float type a call's result gives its register.
@@ -1317,7 +1332,11 @@ impl Exec<'_, '_> {
             && !self.ctx.conv.lone_params
             && matches!(upper, Expr::Var(Key::Param(_)));
         let whole = read && !returned && (merged || self.set_whole(&upper));
-        self.note_reg_ty(instr, if whole { Ty::U128 } else { ty });
+        if whole {
+            self.note_whole(instr, ty);
+        } else {
+            self.note_reg_ty(instr, ty);
+        }
         if kept == moved {
             self.write_op0(instr, upper);
             return;

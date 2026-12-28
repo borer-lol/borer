@@ -64,6 +64,7 @@ fn noted_apart(a: &Ctx<'_>, b: &Ctx<'_>) -> Vec<&'static str> {
         ("tmp_count", a.tmp_count == b.tmp_count),
         ("rebase_flags", a.rebase_flags == b.rebase_flags),
         ("reg_ty", a.reg_ty == b.reg_ty),
+        ("moved_ty", a.moved_ty == b.moved_ty),
         ("declared", a.declared == b.declared),
         ("global_types", a.global_types == b.global_types),
         ("globals", a.globals == b.globals),

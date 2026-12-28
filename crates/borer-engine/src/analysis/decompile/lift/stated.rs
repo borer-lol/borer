@@ -1184,17 +1184,19 @@ impl Exec<'_, '_> {
     ///
     /// The lane, as wide as the callee's declaration takes or, where that leaves
     /// the parameter open, its code certainly does ([`Exec::taken_width`]).
-    /// Where nothing says, it is as wide as the first scalar the function wrote
-    /// to the register ([`Lanes::first_width`](lanes::Lanes::first_width)), the
-    /// type a scalar register is declared with. `None` for any other value.
+    /// Where nothing says, it is as wide as the scalar moved into the register
+    /// the value names ([`Ctx::moved_ty`]). `None` for any other value.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
+        let Expr::Var(held) = e else {
+            return None;
+        };
         (r.is_vector_register() && self.declared_whole(e)).then(|| {
             let bits = match self.declared_take(target, r) {
                 Some(Take::Bits(bits @ ..=32)) => bits,
                 Some(Take::Bits(_)) => 64,
                 Some(Take::Truth) | None => self
                     .taken_width(target, r)
-                    .unwrap_or_else(|| self.ctx.lanes.first_width(r)),
+                    .unwrap_or_else(|| self.ctx.moved_ty.get(held).map_or(64, |ty| ty.bits())),
             };
             self.whole_lane(e.clone(), bits)
         })

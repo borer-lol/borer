@@ -1381,6 +1381,20 @@ const CALL: [u8; 5] = [
     0xe8, 0x62, 0x00, 0x00, 0x00, // ASM: call 0x140001080
 ];
 
+/// A callee that reads its float's bits: a move no operation says the width of.
+const BITS: [u8; 7] = [
+    0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
+    0x89, 0x01, // ASM: mov [rcx],eax
+    0xc3, // ASM: ret
+];
+
+/// A callee that masks its float whole, at 0x140001080.
+const MASKED: [u8; 12] = [
+    0x0f, 0x54, 0x0d, 0x79, 0x0f, 0x00, 0x00, // ASM: andps xmm1,[0x140002000]
+    0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+    0xc3, // ASM: ret
+];
+
 /// Returns code that leaves `xmm1` a vector two paths load, its low lane replaced
 /// by a scalar move, and stores it.
 ///
@@ -1442,9 +1456,10 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         0xf2, 0x0f, 0x11, 0x11, // ASM: movsd [rcx],xmm2
         0xc3, // ASM: ret
     ];
-    let masked = [
-        0x0f, 0x54, 0x0d, 0x79, 0x0f, 0x00, 0x00, // ASM: andps xmm1,[0x140002000]
-        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+    let converted = [
+        0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
+        0xf2, 0x0f, 0x5a, 0x49, 0x08, // ASM: cvtsd2ss xmm1,[rcx+8]
+        0xf3, 0x0f, 0x11, 0x49, 0x04, // ASM: movss [rcx+4],xmm1
         0xc3, // ASM: ret
     ];
     let branched = [
@@ -1462,24 +1477,20 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
         0xc3, // ASM: ret
     ];
-    let bits = [
-        0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
-        0x89, 0x01, // ASM: mov [rcx],eax
-        0xc3, // ASM: ret
-    ];
     let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
     let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
-    let cases: [(u8, &[u8], &[u8], &str, &str); 12] = [
+    let cases: [(u8, &[u8], &[u8], &str, &str); 13] = [
         (0xf3, &CALL, &single, handed, "f64x2"),
         (0xf2, &CALL, &branched, handed, "f64x2"),
         (0xf2, &CALL, &spilled, handed, "f64x2"),
-        (0xf3, &CALL, &bits, handed, "f64x2"),
+        (0xf2, &CALL, &converted, handed, "f64x2"),
+        (0xf3, &CALL, &BITS, handed, "f64x2"),
         (0xf3, &CALL, &double, whole, "f32x4"),
         (0xf3, &CALL, &copied, handed, "f64x2"),
         (0xf3, &CALL, &rewritten, handed, "f64x2"),
         (0xf2, &CALL, &double, whole, "a1, xmm1)"),
         (0xf2, &CALL, &open, whole, "f32x4"),
-        (0xf2, &CALL, &masked, whole, "f32x4"),
+        (0xf2, &CALL, &MASKED, whole, "f32x4"),
         (
             0xf2,
             &product,
@@ -1496,6 +1507,62 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
             assert!(text.contains(part), "missing `{part}`\n{text}");
         }
         assert!(!text.contains(wrong), "{text}");
+    }
+}
+
+/// A callee that does not say takes the lane as wide as the scalar moved into
+/// the register the value is in.
+///
+/// That is the register copied from, not the argument register, and the move
+/// lifted first, not the one at the lowest address: a loop's body below its
+/// test comes after it.
+///
+/// # Panics
+///
+/// When a callee is handed another lane.
+#[test]
+fn a_lane_is_as_wide_as_the_move_that_wrote_it() {
+    let copied = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+        0x74, 0x06, // ASM: je 0x14000100f
+        0x0f, 0x28, 0x62, 0x10, // ASM: movaps xmm4,[rdx+0x10]
+        0xeb, 0x07, // ASM: jmp 0x140001016
+        0x0f, 0x28, 0x22, // ASM: movaps xmm4,[rdx]
+        0xf3, 0x0f, 0x10, 0xe2, // ASM: movss xmm4,xmm2
+        0x0f, 0x29, 0x21, // ASM: movaps [rcx],xmm4
+        0x0f, 0x28, 0xcc, // ASM: movaps xmm1,xmm4
+        0xe8, 0x5f, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+    ];
+    let looped = [
+        0x53, // ASM: push rbx
+        0x56, // ASM: push rsi
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0xd9, // ASM: mov rbx,rcx
+        0x48, 0x8b, 0xf2, // ASM: mov rsi,rdx
+        0xeb, 0x0a, // ASM: jmp 0x140001018
+        0xf3, 0x0f, 0x10, 0x4e, 0x20, // ASM: movss xmm1,[rsi+0x20]
+        0xf3, 0x0f, 0x11, 0x4b, 0x10, // ASM: movss [rbx+0x10],xmm1
+        0x0f, 0x28, 0x0e, // ASM: movaps xmm1,[rsi]
+        0xf2, 0x0f, 0x10, 0x56, 0x30, // ASM: movsd xmm2,[rsi+0x30]
+        0xf2, 0x0f, 0x10, 0xca, // ASM: movsd xmm1,xmm2
+        0x0f, 0x29, 0x0b, // ASM: movaps [rbx],xmm1
+        0x48, 0x8b, 0xcb, // ASM: mov rcx,rbx
+        0xe8, 0x51, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+        0x85, 0xc0, // ASM: test eax,eax
+        0x75, 0xdb, // ASM: jne 0x14000100e
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0x5e, // ASM: pop rsi
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    let cases: [(&[u8], &[u8], &str); 2] = [
+        (&copied, &BITS, "((f32x4)xmm4)[0]"),
+        (&looped, &MASKED, "((f64x2)xmm1)[0]"),
+    ];
+    for (code, callee, lane) in cases {
+        let text = calling(code, callee, &Overlay::default());
+        assert!(text.contains(lane), "missing `{lane}`\n{text}");
     }
 }
 

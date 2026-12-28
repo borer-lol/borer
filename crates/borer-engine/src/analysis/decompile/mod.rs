@@ -366,6 +366,9 @@ struct Ctx<'a> {
     /// Declaration type of each vector register that held a scalar float
     /// (`float`/`double`); registers absent here declare as `uint128_t`.
     reg_ty: BTreeMap<Key, Ty>,
+    /// The type of the scalar write that had a register declared as a whole
+    /// vector: what [`Ctx::reg_ty`] would say of it had nothing read it whole.
+    moved_ty: BTreeMap<Key, Ty>,
     /// The word-wide type each declared callee whose result the text binds
     /// returns, by the callee's text (emission pass): what a variable that
     /// holds only such results is declared as ([`typed_results`]).
@@ -821,6 +824,7 @@ fn new_ctx<'a>(
         tmp_count: 0,
         effects: BTreeMap::new(),
         reg_ty: BTreeMap::new(),
+        moved_ty: BTreeMap::new(),
         result_types: BTreeMap::new(),
         result_groups: BTreeMap::new(),
         memo: lift::Memo::default(),

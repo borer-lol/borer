@@ -16,13 +16,19 @@ const CODE_MAX: usize = 1024;
 /// The bits of `xmm0`, the register a float or a pair of singles returns in.
 const RESULT: u32 = 1;
 
+/// The bits of `xmm1`, the register the second pair of four singles returns in.
+const SECOND_RESULT: u32 = 1 << 1;
+
 /// The registers a parameter is in, a bit each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Held {
     /// Those with its bits 0 to 31.
     low: u32,
     /// Those with its bits 32 to 63, all of [`Held::low`] among them.
     high: u32,
+    /// Those of [`Held::high`] whose low single a scalar operation wrote and
+    /// nothing read since.
+    results: u32,
 }
 
 /// What an instruction shows of a parameter's width.
@@ -31,7 +37,7 @@ enum Shown {
     Nothing,
     /// It reads a single.
     Single,
-    /// It may read bits 32 to 63: as a double's where a width is given.
+    /// It may read bits 32 to 63, and does where a width is given.
     More(Option<u8>),
 }
 
@@ -43,7 +49,8 @@ enum Shown {
 /// them. Whole copies are followed. A structure of two singles travels in the
 /// same 64 bits, so any other use leaves the width open: a shuffle, a mask, a
 /// store of more, an unknown instruction, a call or a jump that may hand the
-/// bits on, and a return of a convention that returns such a pair.
+/// bits on, and a return of a convention that returns such a pair in `xmm0`, or
+/// two of them in `xmm0` and `xmm1`.
 ///
 /// # Arguments
 ///
@@ -55,8 +62,8 @@ enum Shown {
 ///
 /// # Returns
 ///
-/// 32, 64 where a scalar operation reads a double first, or `None` where the
-/// code does not say.
+/// 32, 64 where a scalar operation or a `movq` reads 64 bits first, or `None`
+/// where the code does not say.
 pub(in crate::analysis::decompile) fn taken_width(
     blocks: &[BasicBlock],
     entry: u64,
@@ -72,6 +79,7 @@ pub(in crate::analysis::decompile) fn taken_width(
     let whole = Held {
         low: param,
         high: param,
+        results: 0,
     };
     let mut entries = BTreeMap::from([(entry, whole)]);
     let mut pending = BTreeSet::from([entry]);
@@ -104,10 +112,11 @@ pub(in crate::analysis::decompile) fn taken_width(
         }
         for &next in &block.successors {
             find(next)?;
-            let known = entries.entry(next).or_insert(Held { low: 0, high: 0 });
+            let known = entries.entry(next).or_default();
             let joined = Held {
                 low: known.low | held.low,
                 high: known.high | held.high,
+                results: known.results | held.results,
             };
             if *known != joined {
                 *known = joined;
@@ -139,7 +148,8 @@ impl Held {
         match i.flow_control() {
             FlowControl::Next => {}
             FlowControl::Return => {
-                let pair = !conv.lone_params && self.high & RESULT != 0;
+                let returned = RESULT | (self.results & SECOND_RESULT);
+                let pair = !conv.lone_params && self.high & returned != 0;
                 self.forget(u32::MAX);
                 return if pair {
                     Shown::More(None)
@@ -161,10 +171,9 @@ impl Held {
             | FlowControl::XbeginXabortXend
             | FlowControl::Exception => return Shown::Nothing,
         }
-        if source_width(i.mnemonic()) == Some(32) {
-            self.single(i)
-        } else {
-            self.other(i, info)
+        match source_width(i.mnemonic()) {
+            Some(width) => self.scalar(i, width),
+            None => self.other(i, info),
         }
     }
 
@@ -176,37 +185,62 @@ impl Held {
     fn forget(&mut self, registers: u32) {
         self.low &= !registers;
         self.high &= !registers;
+        self.results &= !registers;
     }
 
-    /// Follows the parameter over a scalar operation that reads singles.
+    /// Follows the parameter over a scalar operation.
     ///
-    /// Its result replaces the low 32 bits. The bits above come from the
-    /// destination, or from the first source of a VEX form, but for a double's
-    /// and those a load clears.
+    /// Its result replaces the low lane. The bits above a single come from the
+    /// destination, or from the first source of a VEX form, but for those a
+    /// load clears.
     ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
-    fn single(&mut self, i: &Instruction) -> Shown {
+    /// * `width` - The width it reads its source at ([`source_width`]).
+    fn scalar(&mut self, i: &Instruction, width: u8) -> Shown {
         let (mn, n) = (i.mnemonic(), i.op_count());
-        let holds = |held: u32, op: u32| reg(i, op).is_some_and(|x| held & (1 << x) != 0);
+        let named = |op: u32| reg(i, op).map_or(0, |x| 1u32 << x);
         let result = result_width(mn);
-        let moves = matches!(mn, Mnemonic::Movss | Mnemonic::Vmovss);
+        let moves = matches!(
+            mn,
+            Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Movsd | Mnemonic::Vmovsd
+        );
         let last_only = moves
             || matches!(
                 mn,
-                Mnemonic::Sqrtss | Mnemonic::Vsqrtss | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd
+                Mnemonic::Sqrtss
+                    | Mnemonic::Vsqrtss
+                    | Mnemonic::Sqrtsd
+                    | Mnemonic::Vsqrtsd
+                    | Mnemonic::Cvtss2sd
+                    | Mnemonic::Vcvtss2sd
+                    | Mnemonic::Cvtsd2ss
+                    | Mnemonic::Vcvtsd2ss
+                    | Mnemonic::Cvtsi2ss
+                    | Mnemonic::Vcvtsi2ss
+                    | Mnemonic::Cvtsi2sd
+                    | Mnemonic::Vcvtsi2sd
             );
-        let reads = |op: u32| match result {
-            Some(_) => op + 1 == n || !last_only && (n == 2 || op > 0),
-            None => true,
-        };
-        let single = (0..n).any(|op| reads(op) && holds(self.low, op));
-        if let (Some(width), Some(to)) = (result, reg(i, 0)) {
+        let read = (0..n)
+            .filter(|&op| match result {
+                Some(_) => op + 1 == n || !last_only && (n == 2 || op > 0),
+                None => true,
+            })
+            .fold(0, |all, op| all | named(op));
+        if width != 32 && self.high & read != 0 {
+            return Shown::More(Some(64));
+        }
+        let single = self.low & read != 0;
+        self.results &= !read;
+        if let (Some(bits), Some(to)) = (result, reg(i, 0)) {
             let loads = moves && i.op1_kind() == OpKind::Memory;
-            let keeps = width == 32 && !loads && holds(self.high, u32::from(n == 3));
+            let keeps = bits == 32 && !loads && self.high & named(u32::from(n == 3)) != 0;
             self.forget(1 << to);
-            self.high |= u32::from(keeps) << to;
+            if keeps {
+                self.high |= 1 << to;
+                self.results |= 1 << to;
+            }
         }
         if single {
             Shown::Single
@@ -229,8 +263,11 @@ impl Held {
             && i.op_count() == 2
             && replaced
         {
-            for held in [&mut self.low, &mut self.high] {
+            for held in [&mut self.low, &mut self.high, &mut self.results] {
                 *held = (*held & !(1 << to)) | (((*held >> from) & 1) << to);
+            }
+            if to != from {
+                self.results &= !(1 << from);
             }
             return Shown::Nothing;
         }
@@ -244,8 +281,8 @@ impl Held {
             }
         }
         if self.high & read != 0 {
-            let width = source_width(i.mnemonic()).filter(|w| *w == 64);
-            return Shown::More(width);
+            let qword = matches!(i.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq);
+            return Shown::More(qword.then_some(64));
         }
         self.forget(written);
         Shown::Nothing
@@ -305,9 +342,30 @@ mod tests {
     /// a System V return that may hand the second one on leaves it open.
     #[test]
     fn a_single_is_taken_only_where_nothing_else_is_done_with_it() {
-        let cases: [(&[u8], &Conv, Option<u8>); 9] = [
+        let cases: [(&[u8], &Conv, Option<u8>); 14] = [
             // ASM: mulss xmm1,xmm1; ret
             (&[0xf3, 0x0f, 0x59, 0xc9, 0xc3], &MS_X64, Some(32)),
+            (&[0xf3, 0x0f, 0x59, 0xc9, 0xc3], &SYSV_X64, None),
+            // ASM: mulss xmm1,xmm1; movss [rcx],xmm1; ret
+            (
+                &[0xf3, 0x0f, 0x59, 0xc9, 0xf3, 0x0f, 0x11, 0x09, 0xc3],
+                &SYSV_X64,
+                Some(32),
+            ),
+            // ASM: movss [rcx],xmm1; sqrtsd xmm1,xmm2; ret
+            (
+                &[0xf3, 0x0f, 0x11, 0x09, 0xf2, 0x0f, 0x51, 0xca, 0xc3],
+                &MS_X64,
+                Some(32),
+            ),
+            // ASM: movss [rcx],xmm1; cvtsi2ss xmm1,eax; ret
+            (
+                &[0xf3, 0x0f, 0x11, 0x09, 0xf3, 0x0f, 0x2a, 0xc8, 0xc3],
+                &MS_X64,
+                Some(32),
+            ),
+            // ASM: movq rax,xmm1; ret
+            (&[0x66, 0x48, 0x0f, 0x7e, 0xc8, 0xc3], &MS_X64, Some(64)),
             // ASM: comiss xmm1,[rcx]; andps xmm1,[rcx]; ret
             (&[0x0f, 0x2f, 0x09, 0x0f, 0x54, 0x09, 0xc3], &MS_X64, None),
             // ASM: comiss xmm1,[rcx]; movshdup xmm2,xmm1; ret
