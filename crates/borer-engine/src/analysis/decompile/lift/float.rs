@@ -917,7 +917,7 @@ impl Exec<'_, '_> {
     ///
     /// * `from` - The register.
     /// * `v` - Its value.
-    fn widened(&self, from: Key, v: &Expr) -> bool {
+    fn in_double(&self, from: Key, v: &Expr) -> bool {
         self.env.singles.holds(&from)
             && matches!(v, Expr::Var(k) if self.declared_ty(*k) == Ty::F64)
     }
@@ -935,7 +935,7 @@ impl Exec<'_, '_> {
     /// * `from` - The register.
     /// * `v` - Its value.
     pub(super) fn held_single(&self, from: Key, v: Expr) -> Expr {
-        if self.widened(from, &v) {
+        if self.in_double(from, &v) {
             FloatCast::Held.cast(v, Ty::F32)
         } else {
             v
