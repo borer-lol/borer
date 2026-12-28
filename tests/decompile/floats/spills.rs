@@ -38,13 +38,15 @@ fn a_wide_load_copied_narrow_is_the_bytes_copied() {
     let direct = [0xf2, 0x0f, 0x11, 0x02]; // ASM: movsd [rdx],xmm0
     let call = [0xe8, 0x27, 0x00, 0x00, 0x00]; // ASM: call 0x140001040
     let handed = [&COPIED[..], &call].concat();
-    let cases: [(&[u8], &str); 6] = [
+    let whole = [&COPIED[..], &[0x0f, 0x11, 0x02]].concat(); // ASM: movups [rdx],xmm0
+    let cases: [(&[u8], &str); 7] = [
         (&shifted, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 0x20;"),
         (&moved, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 0x20;"),
         (&widened, "*(uint128_t*)a2 = *(uint64_t*)a1;"),
         (&direct, "*(double*)a2 = *(double*)a1;"),
         (&COPIED, "return *(double*)a1;"),
         (&handed, "sub_140001040(*(double*)a1)"),
+        (&whole, "*(uint128_t*)a2 = *(uint64_t*)a1;"),
     ];
     for (body, expected) in cases {
         let mut code = [&LOADED[..], body, &LEFT].concat();
@@ -53,6 +55,32 @@ fn a_wide_load_copied_narrow_is_the_bytes_copied() {
         let p = program64(&code);
         let text = decompiled(&p, 0x1_4000_1000);
         assert!(text.contains(expected), "{expected}: {text}");
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
+}
+
+/// A double stored over sixteen bytes is stored as its bits, which are the low
+/// eight of them.
+///
+/// `movsd xmm0,[rcx]; movups [rdx],xmm0` once printed `*(uint128_t*)a2 =
+/// *(double*)a1`, which converts the number: 1.5 was stored as 1.
+#[test]
+fn a_double_stored_over_sixteen_bytes_is_its_bits() {
+    let square = [0xf2, 0x0f, 0x59, 0xc0]; // ASM: mulsd xmm0,xmm0
+    let cases: [(&[u8], &str); 2] = [
+        (&[], "*(uint128_t*)a2 = *(uint64_t*)a1;"),
+        (&square, ".from = *(double*)a1 * *(double*)a1 }).to;"),
+    ];
+    for (work, expected) in cases {
+        let code = [
+            &[0xf2, 0x0f, 0x10, 0x01][..], // ASM: movsd xmm0,[rcx]
+            work,
+            &[0x0f, 0x11, 0x02, 0xc3], // ASM: movups [rdx],xmm0; ret
+        ]
+        .concat();
+        let p = program64(&code);
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(expected), "missing `{expected}`\n{text}");
         replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     }
 }

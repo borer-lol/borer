@@ -178,6 +178,22 @@ impl Env {
 }
 
 impl Exec<'_, '_> {
+    /// Returns what a store of `ty` writes of a value: of a float stored over
+    /// 128 bits its bits, which C would convert to an integer.
+    ///
+    /// A float whose width nothing says stays as it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The store type.
+    /// * `v` - The stored value.
+    pub(super) fn stored_whole(&self, ty: Ty, v: Expr) -> Expr {
+        match self.float_width(&v).filter(|_| ty == Ty::U128) {
+            Some(bits) => bitcast(v, Ty::from_bits(bits)),
+            None => v,
+        }
+    }
+
     /// Records the scalar float type a vector register holds after `instr`.
     ///
     /// The first type seen becomes the register's declaration type.
