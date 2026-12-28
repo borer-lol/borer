@@ -1,7 +1,9 @@
 //! Choices a source wrote as `?:`: an `if`/`else` whose arms store two
 //! names in one variable ([`named_choice`]), or whose arms each only set
-//! one register temp ([`register_choice`]).
+//! one register temp ([`register_choice`]). Beside them, a test that takes a
+//! variable's value in its place ([`with_values`]).
 
+use super::super::super::conversions::{ALL_BITS, type_of};
 use super::super::super::ctext::{Ast, Base, Bin, CTy, Un, expression, named_type, tokens};
 use super::*;
 
@@ -296,6 +298,112 @@ fn spelled(lines: &[String], value: &str, ty: &str) -> String {
     } else {
         format!("({ty}){}", grouped(value))
     }
+}
+
+/// The largest literal C types `int`.
+const INT_LITERAL_MAX: u64 = 0x7fff_ffff;
+
+/// Puts the value each variable of a test was set to in the variable's place.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header first.
+/// * `test` - The test.
+/// * `held` - The variables and their values, none of which names another of
+///   them.
+/// * `word` - The machine word's type.
+///
+/// # Returns
+///
+/// The test, or `None` when the text does not type a variable.
+pub(super) fn with_values(
+    lines: &[String],
+    test: String,
+    held: &[(String, String)],
+    word: &str,
+) -> Option<String> {
+    let declared = Declared::read(
+        lines,
+        DataModel::unknown(integer_bits(word).unwrap_or(ALL_BITS)),
+    );
+    held.iter().try_fold(test, |test, (variable, value)| {
+        let simple = value
+            .replace("->", ".")
+            .chars()
+            .all(|c| is_ident_char(c) || c == '.');
+        let read = if holds(&declared, &test, variable, value)? {
+            value.clone()
+        } else {
+            let value = if simple { value } else { &grouped(value) };
+            format!("({}){value}", decl_type(lines, variable)?)
+        };
+        let whole = simple && read == *value;
+        let read = if whole { read } else { format!("({read})") };
+        Some(rename_word(&test, variable, &read))
+    })
+}
+
+/// Tells whether a test reads a value as it reads the variable that holds it.
+///
+/// It does when C gives both one type. A narrower unsigned value does too where
+/// the test only compares it with small literals: it is the same number, and
+/// each compare is of that number. A field the lifter named by its offset is
+/// a machine word where no layout line sizes it.
+///
+/// # Arguments
+///
+/// * `declared` - The function's types.
+/// * `test` - The test.
+/// * `variable` - The variable.
+/// * `value` - Its value.
+///
+/// # Returns
+///
+/// The answer, or `None` when the text does not type the variable.
+fn holds(declared: &Declared<'_>, test: &str, variable: &str, value: &str) -> Option<bool> {
+    let ty = declared.of(variable, ALL_BITS)?;
+    let named = |name: &str, field: Option<&str>| match field {
+        None => declared.of(name, ALL_BITS),
+        Some(field) => declared
+            .of(&format!("{name}->{field}"), ALL_BITS)
+            .or_else(|| {
+                let word = CTy::int(declared.word, false);
+                field.starts_with("field_").then_some(word)
+            }),
+    };
+    let own = read(value).and_then(|e| type_of(&e, declared.word, &named));
+    Some(own.is_some_and(|own| {
+        let sized = ty.is_ptr() || ty.base != Base::Opaque;
+        let narrower = !ty.is_ptr()
+            && !own.is_ptr()
+            && matches!((own.base, ty.base), (Base::Int(a, false), Base::Int(b, _)) if a < b);
+        own == ty && sized || narrower && compared_alone(test, variable)
+    }))
+}
+
+/// Tells whether a test only compares a variable, on the left, with literals of
+/// type `int`.
+///
+/// # Arguments
+///
+/// * `test` - The test, which calls nothing.
+/// * `variable` - The variable.
+fn compared_alone(test: &str, variable: &str) -> bool {
+    word_positions(test, variable).into_iter().all(|at| {
+        let head = test.get(..at).unwrap_or("");
+        let tail = test.get(at + variable.len()..).unwrap_or("");
+        let literal = [" == ", " != ", " < ", " <= ", " > ", " >= "]
+            .into_iter()
+            .find_map(|op| tail.strip_prefix(op));
+        let opens = head.is_empty() || ["(", "&& ", "|| "].iter().any(|o| head.ends_with(o));
+        opens
+            && literal.is_some_and(|rest| {
+                let (k, after) = rest.split_at(rest.find([')', ' ']).unwrap_or(rest.len()));
+                let ends =
+                    after.is_empty() || [")", " &&", " ||"].iter().any(|c| after.starts_with(c));
+                ends && parse_const(k).is_some_and(|k| k <= INT_LITERAL_MAX)
+            })
+    })
 }
 
 /// Reads one value of the text as an expression.

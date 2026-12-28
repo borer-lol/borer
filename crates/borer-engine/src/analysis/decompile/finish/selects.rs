@@ -255,7 +255,7 @@ const RULES: [Rule; 15] = [
     Rule {
         name: "and_chain",
         start: Start::Alone,
-        apply: |l, k, _, _| and_chain(l, k).then_some(Step::Stay),
+        apply: |l, k, word, _| and_chain(l, k, word).then_some(Step::Stay),
     },
     Rule {
         name: "redundant_if_return",
@@ -713,7 +713,8 @@ fn truth_diamond(lines: &mut Vec<String>, k: usize) -> bool {
 }
 
 /// Rewrites the `if (a) { t = e; if (b) { B } }` at line `k` as `if (a &&
-/// b) { B }`, with `e` put in for `t` in `b`.
+/// b) { B }`, with `e` put in for `t` in `b`, converted as `t` converts it
+/// ([`choices::with_values`]).
 ///
 /// A compiler lays out `a && b` and an `if` nested in an `if` alike, and a
 /// value only the second test reads is loaded between the two tests either
@@ -731,11 +732,12 @@ fn truth_diamond(lines: &mut Vec<String>, k: usize) -> bool {
 ///
 /// * `lines` - The body lines.
 /// * `k` - The line of the outer `if`.
+/// * `word` - The machine word's type.
 ///
 /// # Returns
 ///
 /// Whether the two tests became one.
-fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
+fn and_chain(lines: &mut Vec<String>, k: usize, word: &str) -> bool {
     let Some((pad, a)) = lines
         .get(k)
         .and_then(|l| Some((indent_of(l), if_opener(l.trim())?.to_owned())))
@@ -802,13 +804,9 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     if !only_here {
         return false;
     }
-    let b = temps.iter().rev().fold(b, |b, (v, r)| {
-        let simple = r
-            .replace("->", ".")
-            .chars()
-            .all(|c| is_ident_char(c) || c == '.');
-        rename_word(&b, v, &if simple { r.clone() } else { format!("({r})") })
-    });
+    let Some(b) = choices::with_values(lines, b, &temps, word) else {
+        return false;
+    };
     let pad_s = " ".repeat(pad);
     let [ta, tb] = [&a, &b].map(|c| {
         if c.contains(" || ") || c.contains(" ? ") {

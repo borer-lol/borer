@@ -260,6 +260,64 @@ fn nested_tests_are_one_chain() {
     assert_eq!(select_statements(&flag, "uint64_t", &[]), flag);
 }
 
+/// A value put into the test that reads its variable is converted as the
+/// variable converts it, unless it has that type or the test cannot tell.
+#[test]
+fn a_value_in_a_nested_test_is_read_as_its_variable() {
+    for (ty, value, test, want) in [
+        (
+            "uint32_t",
+            "*(uint32_t*)(a1 + 4)",
+            "var1 > 5",
+            "(*(uint32_t*)(a1 + 4)) > 5",
+        ),
+        (
+            "int32_t",
+            "*(uint32_t*)(a1 + 4)",
+            "var1 > 5",
+            "((int32_t)(*(uint32_t*)(a1 + 4))) > 5",
+        ),
+        (
+            "uint32_t",
+            "a1->kind",
+            "var1 > 5",
+            "((uint32_t)a1->kind) > 5",
+        ),
+        (
+            "uint32_t",
+            "(uint32_t)a1->kind",
+            "var1 > 5",
+            "((uint32_t)a1->kind) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1",
+            "var1 > 5",
+            "(*(uint8_t*)a1) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1",
+            "var1 - 5 < 3",
+            "((uint32_t)(*(uint8_t*)a1)) - 5 < 3",
+        ),
+        (
+            "uint8_t",
+            "*(uint32_t*)a1",
+            "var1 == 5",
+            "((uint8_t)(*(uint32_t*)a1)) == 5",
+        ),
+    ] {
+        let text = format!(
+            "{ty} var1;\n\nif (a2 != 0) {{\n  var1 = {value};\n  if ({test}) {{\n    sub_2();\n  }}\n}}\nreturn 0;\n"
+        );
+        assert_eq!(
+            select_statements(&text, "uint64_t", &[]),
+            format!("{ty} var1;\n\nif (a2 != 0 && {want}) {{\n  sub_2();\n}}\nreturn 0;\n")
+        );
+    }
+}
+
 /// A negated value written into a negation keeps its parentheses.
 #[test]
 fn a_negation_put_into_a_nested_test_is_no_decrement() {

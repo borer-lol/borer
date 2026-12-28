@@ -166,7 +166,7 @@ impl<'p> Declared<'p> {
     ///
     /// * `name` - The name.
     /// * `long` - The bits a `long` has.
-    fn of(&self, name: &str, long: u8) -> Option<CTy> {
+    pub(super) fn of(&self, name: &str, long: u8) -> Option<CTy> {
         let global = || header::global_name(name).map(|(_, ty)| ty);
         let word = || is_param_name(name).then(|| CTy::int(self.word, false));
         self.stated(name, long).or_else(global).or_else(word)
