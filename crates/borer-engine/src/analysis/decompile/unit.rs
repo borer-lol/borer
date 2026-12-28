@@ -12,7 +12,7 @@
 //!   typedef the text or its signature spells (`FILE`, `uLong`), a
 //!   `#define` for each constant it names (`SIGALRM`), and an `extern`
 //!   for each C library data object it reads (`stderr`, `optind`), from
-//!   the type library ([`crate::analysis::typelib::data_type`]);
+//!   the type library ([`typelib::data_type`]);
 //! - a prototype, `extern uint64_t h_is_odd(uint64_t);`, for each function
 //!   the binary exports, from its ABI facts alone
 //!   ([`prototype`](abi::function::prototype)), so two functions that call
@@ -582,7 +582,7 @@ fn library_items(
     }
     let objects: Vec<(&String, &'static str)> = used
         .iter()
-        .filter_map(|w| crate::analysis::typelib::data_type(w, format).map(|t| (w, t)))
+        .filter_map(|w| typelib::data_type(w, format).map(|t| (w, t)))
         .filter(|(w, _)| {
             *w != own
                 && !declared.contains(w.as_str())
@@ -645,10 +645,7 @@ fn library_items(
             .filter(|w| {
                 !declared.contains(w.as_str()) && !w.contains(|c: char| c.is_ascii_lowercase())
             })
-            .filter_map(|w| {
-                crate::analysis::typelib::value_of(w, format)
-                    .map(|v| Item::Constant(Name::of(w), v))
-            }),
+            .filter_map(|w| typelib::value_of(w, format).map(|v| Item::Constant(Name::of(w), v))),
     );
     items.extend(
         objects
@@ -932,9 +929,7 @@ fn stated_words(t: &crate::analysis::protos::CType, model: DataModel<'_>) -> Opt
 /// * `name` - The function's name.
 /// * `format` - The binary's format, which picks the platform.
 pub(super) fn implementation_named(name: &str, format: crate::program::BinaryFormat) -> bool {
-    name.starts_with('_')
-        || LIBC_NAMES.contains(name)
-        || crate::analysis::typelib::declared(name, format).is_some()
+    name.starts_with('_') || LIBC_NAMES.contains(name) || typelib::declared(name, format).is_some()
 }
 
 /// Returns the C library's prototype of a function, when the type library
@@ -945,7 +940,7 @@ pub(super) fn implementation_named(name: &str, format: crate::program::BinaryFor
 /// * `name` - The function's name.
 /// * `format` - The binary's format, which picks the platform.
 fn library(name: &str, format: crate::program::BinaryFormat) -> Option<Proto> {
-    library_in(name, format, crate::analysis::typelib::Os::C)
+    library_in(name, format, typelib::Os::C)
 }
 
 /// Returns a platform library's prototype of a function, when the type
@@ -956,12 +951,8 @@ fn library(name: &str, format: crate::program::BinaryFormat) -> Option<Proto> {
 /// * `name` - The function's name.
 /// * `format` - The binary's format, which picks the platform.
 /// * `os` - The library the declaration must come from.
-fn library_in(
-    name: &str,
-    format: crate::program::BinaryFormat,
-    os: crate::analysis::typelib::Os,
-) -> Option<Proto> {
-    let d = crate::analysis::typelib::declared(name, format).filter(|d| d.os == os)?;
+fn library_in(name: &str, format: crate::program::BinaryFormat, os: typelib::Os) -> Option<Proto> {
+    let d = typelib::declared(name, format).filter(|d| d.os == os)?;
     std::iter::once(d.ret)
         .chain(d.params.iter().map(|p| p.ty))
         .all(plain_type)
@@ -1311,7 +1302,7 @@ pub(super) fn platform_declarations(
     text: &str,
     format: crate::program::BinaryFormat,
 ) -> Vec<String> {
-    use crate::analysis::typelib::{Os, declared};
+    use typelib::{Os, declared};
     let calls = identifier_arities(text, |w| {
         declared(w, format).is_some_and(|d| d.os == Os::Posix)
     });

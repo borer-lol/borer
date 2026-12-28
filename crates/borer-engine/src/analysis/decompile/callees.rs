@@ -120,6 +120,10 @@ pub(super) struct Call<'t> {
     pub(super) args: Vec<Range<usize>>,
 }
 
+/// A bracket still open: the callee's name where it opens a call, where the
+/// argument being read starts, and the arguments before it.
+type Level<'t> = (Option<&'t str>, usize, Vec<Range<usize>>);
+
 /// Returns the calls a line makes of named callees, an inner one first.
 ///
 /// A member's (`p->f(a1)`) and one of a name after a template's or an
@@ -135,7 +139,7 @@ pub(super) fn calls(text: &str) -> Vec<Call<'_>> {
         return out;
     }
     let line = Line::of(text);
-    let mut levels: Vec<(Option<&str>, usize, Vec<Range<usize>>)> = Vec::new();
+    let mut levels: Vec<Level<'_>> = Vec::new();
     for (k, tok) in line.toks.iter().enumerate() {
         match line.punct(k) {
             "(" => levels.push((called(text, &line, k), tok.end, Vec::new())),
@@ -314,11 +318,14 @@ mod tests {
     use crate::analysis::typelib;
     use crate::program::BinaryFormat;
 
+    /// A callee's name and the text of its arguments.
+    type Read<'t> = (&'t str, &'t [&'t str]);
+
     /// A string, a comment and a nested call hide no argument, a namespace is
     /// part of the name, and a member or a cast is no named callee.
     #[test]
     fn calls_are_read_with_their_arguments() {
-        const CASES: &[(&str, &[(&str, &[&str])])] = &[
+        const CASES: &[(&str, &[Read<'_>])] = &[
             (r#"f("(,", a1);"#, &[("f", &[r#""(,""#, " a1"])]),
             (
                 "ns::Log(g(a1, 2), a3[b, c]);",
