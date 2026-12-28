@@ -85,20 +85,27 @@ fn a_double_stored_over_sixteen_bytes_is_its_bits() {
     }
 }
 
-/// A double stored over a sixteen byte local and to memory after that is not
-/// read back as the local's integer.
+/// A double kept in a sixteen byte local is compared as the number, the local's
+/// first lane.
 ///
-/// The second store writes the local out first, and the value it stores is then
-/// the local's first lane.
+/// `comisd` right after the store reads the value the local was just given. The
+/// text named the local alone, which is an integer in C.
 #[test]
-fn a_double_kept_in_a_sixteen_byte_local_is_no_integer_to_a_later_store() {
+fn a_double_kept_in_a_sixteen_byte_local_is_compared_by_its_lane() {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
-        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
         0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
-        0xf2, 0x0f, 0x11, 0x02, // ASM: movsd [rdx],xmm0
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x16, // ASM: je 0x140001027
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+        0x66, 0x0f, 0x2f, 0x02, // ASM: comisd xmm0,[rdx]
+        0x76, 0x03, // ASM: jbe 0x140001027
+        0x48, 0x89, 0x0a, // ASM: mov [rdx],rcx
         0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
-        0xe8, 0x25, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x140001040
         0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
         0xc3, // ASM: ret
     ];
@@ -108,8 +115,8 @@ fn a_double_kept_in_a_sixteen_byte_local_is_no_integer_to_a_later_store() {
         0xc3, // ASM: ret
     ]);
     let text = decompiled(&program64(&code), 0x1_4000_1000);
-    assert!(text.contains("uint128_t local_"), "{text}");
-    assert!(!text.contains("= local_"), "{text}");
+    let compare = "((f64x2)local_18)[0] > *(double*)a2";
+    assert!(text.contains(compare), "missing `{compare}`\n{text}");
 }
 
 /// A double stored over a sixteen byte local is stored as its bits too.
