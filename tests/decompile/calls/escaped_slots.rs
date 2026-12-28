@@ -221,3 +221,16 @@ fn an_earlier_load_through_a_loaded_pointer_is_kept_before_a_later_store() {
         ENTRY,
     );
 }
+
+/// An instruction the text has no words for writes there as well.
+#[test]
+fn a_store_to_an_escaped_local_is_written_before_an_unmodeled_one() {
+    let store = [
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x62, 0xd1, 0xfe, 0x28, 0x7f, 0x02, // ASM: vmovdqu64 [r10],ymm0
+    ];
+    let code = with_a_local(HAND_OUT, &[&store, &RETURN_LOCAL]);
+    let text = lifted(&program64(&code), ENTRY);
+    assert!(text.contains("local_8 = a1;"), "{text}");
+    assert!(text.contains("return local_8;"), "{text}");
+}

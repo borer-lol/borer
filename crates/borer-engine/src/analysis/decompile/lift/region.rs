@@ -1847,8 +1847,9 @@ impl Exec<'_, '_> {
     ) {
         if let Some(region) = self.region(addr, len, backward) {
             self.settle_region(region, writes);
-        } else if !writes && let Some(reach) = self.escaped(addr) {
-            self.settle_escaped(reach, Touch::Read, None, &mut []);
+        } else if let Some(reach) = self.escaped(addr) {
+            let touch = if writes { Touch::Write } else { Touch::Read };
+            self.settle_escaped(reach, touch, None, &mut []);
         }
     }
 
