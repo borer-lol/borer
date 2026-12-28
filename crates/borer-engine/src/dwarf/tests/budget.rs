@@ -450,8 +450,8 @@ fn a_reference_into_an_entry_names_no_type() {
     };
     let dies = [
         &b"\x01a\x01b\0\x04\x05"[..],
-        b"\x02f\0\x00\x10\0\0\0\0\0\0\x0d\0\0\0",
-        b"\x03\x0d\0\0\0\0",
+        b"\x02f\0\x00\x10\0\0\0\0\0\0\x0e\0\0\0",
+        b"\x03\x0e\0\0\0\0",
     ]
     .concat();
     let debug = read_in(&unit(&dies), &abbrev, &strings);
@@ -499,11 +499,11 @@ fn a_member_whose_type_had_no_room_is_read_again_or_its_struct_left_out() {
             }
             dies.push(0x00);
         }
-        dies.extend_from_slice(b"\x04s\0\x10\x05m\0\x0b\0\0\0\0\x05n\0");
-        let last = u32::try_from(11 + dies.len() + 6 + 399 * 5).expect("fits");
+        dies.extend_from_slice(b"\x04s\0\x10\x05m\0\x0c\0\0\0\0\x05n\0");
+        let last = u32::try_from(12 + dies.len() + 6 + 399 * 5).expect("fits");
         dies.extend_from_slice(&last.to_le_bytes());
         dies.extend_from_slice(&[8, 0x00]);
-        dies.extend([0x06, 0x0b, 0, 0, 0].repeat(400));
+        dies.extend([0x06, 0x0c, 0, 0, 0].repeat(400));
         let mut text = dwarf::Text::new(&strings, 8334);
         let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, &mut text);
         assert!(debug.skipped > 0);
