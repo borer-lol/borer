@@ -68,8 +68,9 @@ impl Exec<'_, '_> {
     /// later read of the register says it was made.
     ///
     /// The write may change what an address means (`mov cr3, rax`), so every
-    /// value read from memory is written out before it. A segment register has a
-    /// model besides, its selector, which the caller lifts.
+    /// value read from memory is written out before it, and so is every one that
+    /// names the register. A segment register has a model besides, its selector,
+    /// which the caller lifts.
     ///
     /// # Arguments
     ///
@@ -93,6 +94,7 @@ impl Exec<'_, '_> {
         if r.is_segment_register() {
             self.settle_reads(instr);
             self.show_reads(&reads, &kept);
+            self.clobber(Key::Reg(r));
             self.asm_line(|| assembly(instr), reads);
             return false;
         }

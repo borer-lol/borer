@@ -140,6 +140,34 @@ fn a_load_stays_before_a_write_that_changes_addresses() {
     }
 }
 
+/// A selector saved before a write of its segment register is the one it held
+/// before, in a register or on the stack.
+#[test]
+fn a_saved_selector_is_the_one_before_the_write() {
+    let cases: [&[u8]; 2] = [
+        &[
+            0x8c, 0xd8, // ASM: mov eax, ds
+            0x8e, 0xd9, // ASM: mov ds, ecx
+            0xc3, // ASM: ret
+        ],
+        &[
+            0x1e, // ASM: push ds
+            0x8e, 0xd9, // ASM: mov ds, ecx
+            0x8b, 0x02, // ASM: mov eax, [edx]
+            0x1f, // ASM: pop ds
+            0xc3, // ASM: ret
+        ],
+    ];
+    for code in cases {
+        let text = dc(code);
+        let (before, after) = text.split_once("/* asm: mov ds,").unwrap_or_default();
+        let saves = |line: &str| line.contains(" = ") && line.ends_with("ds;");
+        assert!(before.lines().any(saves), "{text}");
+        assert!(!after.lines().any(saves), "{text}");
+        assert!(!after.contains("return ds"), "{text}");
+    }
+}
+
 /// An instruction left as asm that reads memory through a stack pointer
 /// `alloca` moved leaves later moves of it tracked.
 #[test]
