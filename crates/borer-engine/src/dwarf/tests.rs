@@ -39,6 +39,42 @@ fn unit(dies: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The header of every kind of DWARF 5 unit is read to its end, in 32-bit and
+/// 64-bit DWARF, so the first entry reads.
+///
+/// Each kind stands with the bytes it adds after the abbreviation offset: 8 of a
+/// signature or an identifier, and an offset for a type.
+#[test]
+fn a_unit_header_ends_where_its_kind_says() {
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (kind, narrow, wide) in [
+        (0x01, 0, 0),
+        (0x02, 12, 16),
+        (0x03, 0, 0),
+        (0x04, 8, 8),
+        (0x05, 8, 8),
+        (0x06, 12, 16),
+    ] {
+        for (offset, added) in [(4, narrow), (8, wide)] {
+            let mut body = vec![5, 0, kind, 8];
+            body.resize(body.len() + offset, 0);
+            body.resize(body.len() + added, 0xee);
+            body.extend_from_slice(b"\x01f\0\0\x10\0\0\0\0\0\0\0");
+            let length = u8::try_from(body.len()).expect("fits");
+            let mut info = if offset == 8 { vec![0xff; 4] } else { vec![] };
+            info.push(length);
+            info.resize(info.len() + offset - 1, 0);
+            info.extend(body);
+            let found = read_in(&info, &abbrev(), &strings).subprograms;
+            let named: Vec<_> = found.iter().map(|f| (f.low_pc, f.name.as_str())).collect();
+            assert_eq!(named, [(0x1000, "f")], "kind {kind}, offsets of {offset}");
+        }
+    }
+}
+
 /// A named function with its parameters is read out of a unit.
 #[test]
 fn a_named_function_is_read() {
