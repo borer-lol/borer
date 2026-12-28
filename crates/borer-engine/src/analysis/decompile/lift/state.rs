@@ -1132,6 +1132,7 @@ impl<'a> Exec<'_, 'a> {
             self.note_escape(&v);
         }
         self.env.slot_bits.insert(k, bits);
+        self.env.last_stores.insert(k, ty);
         let v = self.bounded(v);
         let written = self.ctx.handler_slots.contains(&k) || v.shows_more_than(MAX_EXPR);
         self.set(Key::Slot(k), v);

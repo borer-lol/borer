@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::abi::{self, rv as rv_abi};
+use super::super::body_reads::BodyReads;
 use super::super::expr::{Expr, Key};
 use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
@@ -357,7 +358,7 @@ pub(in crate::analysis::decompile) fn shape(
         passed: u32::try_from(stack).ok(),
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
-        low_only: 0,
+        body: BodyReads::default(),
         float_mask: Some(float_mask(&regs)),
     }
 }

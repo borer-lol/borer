@@ -236,7 +236,8 @@ impl Lift<'_, '_> {
                 if !self.ex.env.fresh.contains(&k) {
                     break;
                 }
-                stack.push((ArgAt::Stack(n * word, 64), self.ex.env.get(k)));
+                let v = self.ex.stack_word(None, self.ex.env.get(k));
+                stack.push((ArgAt::Stack(n * word, 64), v));
             }
         }
         if let Some(at) = sig.result_at {

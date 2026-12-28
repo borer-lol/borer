@@ -64,7 +64,7 @@ pub(in crate::analysis::decompile) use pack::*;
 use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use refused::{Lifted, Noted};
-use region::{Asked, Escapes, StackWords, WideTail, raise};
+use region::{Asked, Escapes, StackWords, WideTail, agree, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
@@ -145,6 +145,9 @@ pub(super) struct Env {
     pub vals: BTreeMap<Key, Expr>,
     /// Width in bits of the last store to each slot whose value is known.
     pub slot_bits: BTreeMap<i64, u8>,
+    /// Type of the last store to each slot, where every path here agrees; one
+    /// of another width than [`Env::slot_bits`] is out of date.
+    pub last_stores: BTreeMap<i64, Ty>,
     /// How many bytes the widest load of each slot read on some path here,
     /// where that is more than [`Ty::U128`] says: a pending 128-bit read of
     /// the slot may be that load.
@@ -287,6 +290,7 @@ impl Env {
         Env {
             vals: BTreeMap::new(),
             slot_bits: BTreeMap::new(),
+            last_stores: BTreeMap::new(),
             wide_reads: BTreeMap::new(),
             wide_stores: BTreeMap::new(),
             sp: Some(0),
@@ -406,8 +410,8 @@ impl Env {
     ///
     /// * `other` - The state arriving over the other edge.
     pub(super) fn meet(mut self, other: &Env) -> Env {
-        self.slot_bits
-            .retain(|k, v| other.slot_bits.get(k) == Some(v));
+        agree(&mut self.slot_bits, &other.slot_bits);
+        agree(&mut self.last_stores, &other.last_stores);
         self.vals.retain(|k, v| {
             other.vals.get(k) == Some(v)
                 && match k {
@@ -426,8 +430,7 @@ impl Env {
         self.pointers.meet(&other.pointers);
         self.escapes = self.escapes.join(other.escapes);
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
-        self.slot_types
-            .retain(|k, v| other.slot_types.get(k) == Some(v));
+        agree(&mut self.slot_types, &other.slot_types);
         self.tls_arrays.retain(|k| other.tls_arrays.contains(k));
         self.tls_blocks.retain(|k| other.tls_blocks.contains(k));
         self.narrow.retain(|k, v| match (k, other.narrow.get(k)) {
