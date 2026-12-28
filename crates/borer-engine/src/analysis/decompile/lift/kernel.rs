@@ -252,10 +252,12 @@ impl Exec<'_, '_> {
     /// are the call's preserved registers ([`Exec::preserved`]); any
     /// other volatile value is forgotten, as after any call. The kernel sees
     /// the frame through an address it is handed as a callee does, in any of
-    /// the registers when the call has no name. The operands are read once
-    /// what it may see is written out ([`Exec::before_call`]), so each is
-    /// what the machine passes: `rdx = local_8; local_8 = 65; write(1,
-    /// &local_8, rdx)` for a count read back before the slot is set again.
+    /// the registers when the call has no name. An operand that reads memory
+    /// or a variable written out for it ([`Exec::before_call`]) is read again
+    /// from what is left, so each is what the machine passes: `rdx = local_8;
+    /// local_8 = 65; write(1, &local_8, rdx)` for a count read back before the
+    /// slot is set again. Any other shows its value, though the register it is
+    /// in is written out for a later read.
     ///
     /// Windows numbers its services anew in every build and borer holds no
     /// table of them, so a Windows `syscall` stays `syscall(nr, ...)`. Its
@@ -289,11 +291,17 @@ impl Exec<'_, '_> {
         let kept = self.keep_reads(operands.iter().copied());
         self.store_kernel_stack();
         self.release_reads(&kept);
-        self.before_call(Some(0), false, StackWords::default(), &[], &operands);
+        let mut values: Vec<Expr> = read.iter().map(|r| self.reg_read(*r)).collect();
+        let written = self.before_call(Some(0), false, StackWords::default(), &[], &operands);
+        for (v, r) in values.iter_mut().zip(&read) {
+            if v.mem_dependent() || written.iter().any(|k| v.mentions(*k)) {
+                *v = self.reg_read(*r);
+            }
+        }
         let n = self.names();
         let args = printed(self.emit, || {
-            let text = |r: &Register| self.reg_read(*r).render(&n);
-            read.iter().map(text).collect::<Vec<_>>().join(", ")
+            let text = |v: &Expr| v.render(&n);
+            values.iter().map(text).collect::<Vec<_>>().join(", ")
         });
         self.enter_call(false, &[]);
         self.clobber(raxk);
