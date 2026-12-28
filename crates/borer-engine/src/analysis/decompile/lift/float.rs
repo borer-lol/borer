@@ -2,6 +2,7 @@
 //! masks.
 
 use super::*;
+use crate::analysis::decompile::expr::CastKind;
 use crate::analysis::decompile::header::float_at;
 use crate::analysis::decompile::params::Shape;
 use crate::analysis::prototypes::Prototype;
@@ -702,6 +703,9 @@ impl Exec<'_, '_> {
     /// ([`Exec::float_read`]), and records the read
     /// ([`Exec::note_float_read`]).
     ///
+    /// The lane of a vector a `movq` cut ([`Exec::vector_qword`]) is the
+    /// vector's own.
+    ///
     /// # Arguments
     ///
     /// * `instr` - The operation.
@@ -716,6 +720,12 @@ impl Exec<'_, '_> {
         ty: Ty,
     ) -> Expr {
         self.note_float_read(instr, k, &v);
+        let v = match v {
+            Expr::Cast(whole, Ty::U64, CastKind::Int(IntCast::Trunc)) if named_floats(&whole) => {
+                *whole
+            }
+            v => v,
+        };
         let lane = if named_floats(&v) {
             first_lane(v, ty.bits())
         } else {

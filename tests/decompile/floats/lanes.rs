@@ -1294,6 +1294,10 @@ fn a_movq_of_a_named_vector_is_its_low_quadword() {
     assert!(whole.contains(cut), "{whole}");
     let low = ending(&[0x66, 0x0f, 0xd6, 0x09]); // ASM: movq [rcx],xmm1
     assert!(!low.contains("(uint64_t)sqrtps("), "{low}");
+    // ASM: addsd xmm1,xmm2; movaps [rcx],xmm1
+    let sum = ending(&[0xf2, 0x0f, 0x58, 0xca, 0x0f, 0x29, 0x09]);
+    assert!(sum.contains(")[0] + a3"), "{sum}");
+    assert!(!sum.contains("(uint64_t)sqrtps("), "{sum}");
 }
 
 /// The last `addsd` of a vector's sum is its lane alone, though the loop's
