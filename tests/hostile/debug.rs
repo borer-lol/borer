@@ -305,6 +305,53 @@ fn an_entry_of_many_names_does_not_multiply_the_walk() {
     assert!(left_out(&p), "{:?}", p.headers.lenient);
 }
 
+/// A type the heap refused is read again for a signature only as often as the
+/// file's size pays for.
+///
+/// The enums spend the heap, so the type that follows them, whose name of 4096
+/// bytes is no UTF-8, and most of the 15 pointers around it are refused. Each of
+/// the function's 900 parameters needs them: 37 MB of text out of this 75 KB
+/// file. Abbreviations: 1 an enum with children, 2 a value, 3 a base type, 4 a
+/// pointer, 5 a function with children, 6 a parameter without a name.
+#[test]
+fn a_type_read_again_for_a_signature_does_not_multiply_the_walk() {
+    let _one = serial();
+    /// Enums before the type.
+    const ENUMS: usize = 1200;
+    /// Pointers around the type.
+    const LINKS: usize = 15;
+    /// Parameters of the function.
+    const PARAMETERS: usize = 900;
+    let abbrev = [
+        0x01, 0x04, 0x01, 0x03, 0x08, 0x0b, 0x0b, 0x00, 0x00, 0x02, 0x28, 0x00, 0x03, 0x08, 0x1c,
+        0x0b, 0x00, 0x00, 0x03, 0x24, 0x00, 0x03, 0x0e, 0x00, 0x00, 0x04, 0x0f, 0x00, 0x49, 0x13,
+        0x00, 0x00, 0x05, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x06, 0x05, 0x00, 0x49,
+        0x13, 0x00, 0x00, 0x00,
+    ];
+    let mut dies =
+        b"\x01e\0\x04\x02a\0\0\x02b\0\x01\x02c\0\x02\x02d\0\x03\x02f\0\x04\0".repeat(ENUMS);
+    let here = |dies: &[u8]| u32::try_from(11 + dies.len()).expect("fits").to_le_bytes();
+    let mut inner = here(&dies);
+    dies.extend([0x03, 0, 0, 0, 0]);
+    for _ in 0..LINKS {
+        let pointer = here(&dies);
+        dies.push(0x04);
+        dies.extend(inner);
+        inner = pointer;
+    }
+    dies.extend_from_slice(b"\x05f\0\x00\x10\0\0\0\0\0\0");
+    let [a, b, c, d] = inner;
+    dies.extend([0x06, a, b, c, d].repeat(PARAMETERS));
+    dies.push(0x00);
+    let strings = [&[0xff; 4096][..], &[0; 36_000]].concat();
+    let p = load_counted(debug_elf(&abbrev, unit(&dies), &strings));
+    let read = p.debug_functions.iter().map(|f| f.parameters.len());
+    assert_eq!(read.collect::<Vec<_>>(), [PARAMETERS]);
+    let mut parameters = p.debug_functions.iter().flat_map(|f| &f.parameters);
+    assert!(parameters.all(|parameter| parameter.type_name.is_none()));
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
+}
+
 /// Entries inside other entries are held to the bar as functions and types
 /// are, and the load says some were left out.
 ///
