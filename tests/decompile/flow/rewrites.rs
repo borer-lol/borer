@@ -257,6 +257,43 @@ fn a_parameter_named_like_a_printed_global_is_told_apart() {
     told_apart(&global("x1"), &o, "\nx1_ = x1__;\n");
 }
 
+/// A name answers to the form the text prints it in, and is ambiguous where
+/// another symbol is stored so.
+#[test]
+fn a_printed_name_finds_its_symbol() {
+    use borer_engine::analysis::{ResolveError, resolve_name};
+    const FIRST: u64 = 0x1_4000_3000;
+    const SECOND: u64 = 0x1_4000_3008;
+    let found = |symbols: &[(&str, u64)], o: &Overlay, name: &str| {
+        let p = program64_with_globals(&READ_GLOBAL, false, symbols);
+        resolve_name(&p, &Analysis::compute(&p), o, name)
+    };
+    let o = Overlay::default();
+    let both = [("a1", FIRST), ("a1_", SECOND)];
+    for (symbols, name, at) in [
+        (&both[..1], "a1_", Some(FIRST)),
+        (&both[..], "a1", Some(FIRST)),
+        (&both[..], "a1__", Some(SECOND)),
+        (&both[..], "a1___", None),
+        (&[("counter.0", FIRST)][..], "counter_0", Some(FIRST)),
+    ] {
+        let got = found(symbols, &o, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(got, at, "{name}");
+    }
+    let mut user = Overlay::default();
+    user.names.insert(FIRST, "rax".to_owned());
+    assert_eq!(found(&[], &user, "rax_").ok().flatten(), Some(FIRST));
+    for (symbols, o) in [(&both[..], &o), (&[("rax_", SECOND)][..], &user)] {
+        let name = symbols.last().map_or("", |(name, _)| name);
+        let twice = found(symbols, o, name);
+        assert!(
+            matches!(&twice, Err(ResolveError::Ambiguous(why))
+                if why.contains("0x140003000") && why.contains("0x140003008")),
+            "{name}: {twice:?}"
+        );
+    }
+}
+
 /// An Objective-C class named like a register's variable is told apart from
 /// it.
 #[test]

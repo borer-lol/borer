@@ -4,9 +4,11 @@
 
 use std::fmt;
 
+use super::decompile::expr_render::bare as bare_spelling;
 use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
 use super::*;
 use crate::cancel::Cancel;
+use crate::program::Arch;
 use crate::search::demangled_or_raw;
 
 /// Parses an address as typed by an agent.
@@ -740,7 +742,8 @@ fn sort_rows(rows: &mut [NameRow]) -> bool {
 }
 
 /// Files a function or a symbol under each lowercased name it is matched by:
-/// its name, then its bare name and its demangled form where they differ.
+/// its name, then its bare name, its demangled form and the form the
+/// pseudo-C prints it in, where they differ.
 ///
 /// # Arguments
 ///
@@ -748,11 +751,15 @@ fn sort_rows(rows: &mut [NameRow]) -> bool {
 /// * `named` - The function or symbol.
 /// * `name` - The name as stored.
 /// * `shown` - Its demangled form, for a name matched by that too.
-fn file_names(rows: &mut Vec<NameRow>, named: Named, name: &str, shown: Option<&str>) {
+/// * `arch` - What the code runs on, for the form the pseudo-C prints.
+fn file_names(rows: &mut Vec<NameRow>, named: Named, name: &str, shown: Option<&str>, arch: Arch) {
     let bare = bare_name(name);
     let bare_differs = Some(bare).filter(|&bare| bare != name);
     let shown_differs = shown.filter(|&shown| shown != name && shown != bare);
-    let names = [Some(name), bare_differs, shown_differs];
+    let printed = bare_spelling(arch, shown.unwrap_or(name));
+    let printed_differs = Some(&*printed)
+        .filter(|&printed| printed != name && printed != bare && Some(printed) != shown);
+    let names = [Some(name), bare_differs, shown_differs, printed_differs];
     rows.extend(names.into_iter().flatten().map(|name| {
         let key = NameKey::of(name.to_lowercase());
         NameRow {
@@ -771,13 +778,14 @@ fn file_names(rows: &mut Vec<NameRow>, named: Named, name: &str, shown: Option<&
 /// * `rows` - Receives the rows.
 /// * `first` - The place of the run's first symbol in the table.
 /// * `symbols` - The run.
-fn file_symbols(rows: &mut Vec<NameRow>, first: usize, symbols: &[Symbol]) {
+/// * `arch` - What the code runs on.
+fn file_symbols(rows: &mut Vec<NameRow>, first: usize, symbols: &[Symbol], arch: Arch) {
     for (at, s) in (first..).zip(symbols).filter(|(_, s)| s.addr != 0) {
         if Cancel::raised() {
             return;
         }
         let shown = demangled_or_raw(&s.name);
-        file_names(rows, Named::Symbol(at), &s.name, Some(&shown));
+        file_names(rows, Named::Symbol(at), &s.name, Some(&shown), arch);
     }
 }
 
@@ -805,11 +813,17 @@ fn name_index(program: &Program, analysis: &Analysis) -> Arc<Option<NameIndex>> 
                 return None;
             }
             if let Some(name) = &f.name {
-                file_names(&mut rows, Named::Function(f.entry), name, None);
+                file_names(
+                    &mut rows,
+                    Named::Function(f.entry),
+                    name,
+                    None,
+                    program.arch,
+                );
             }
         }
         let (few, many) = split_decorated(&program.symbols);
-        file_symbols(&mut rows, 0, few);
+        file_symbols(&mut rows, 0, few, program.arch);
         let firsts = (few.len()..).step_by(NAME_BLOCK);
         let blocks: Vec<(usize, &[Symbol])> = firsts.zip(many.chunks(NAME_BLOCK)).collect();
         let filed = striped_with(
@@ -818,7 +832,7 @@ fn name_index(program: &Program, analysis: &Analysis) -> Arc<Option<NameIndex>> 
             || (),
             |(), &(first, symbols)| {
                 let mut rows = Vec::new();
-                file_symbols(&mut rows, first, symbols);
+                file_symbols(&mut rows, first, symbols, program.arch);
                 rows.shrink_to_fit();
                 rows
             },
@@ -846,6 +860,61 @@ fn lower_eq(name: &str, lower: &str) -> bool {
         name.eq_ignore_ascii_case(lower)
     } else {
         name.to_lowercase() == lower
+    }
+}
+
+/// Tells whether a name is `lower` as it is stored, bare or demangled, not
+/// only as the pseudo-C prints it.
+///
+/// # Arguments
+///
+/// * `name` - The name as stored.
+/// * `lower` - The lowercased text it is matched against.
+fn stored_as(name: &str, lower: &str) -> bool {
+    lower_eq(name, lower)
+        || lower_eq(bare_name(name), lower)
+        || lower_eq(&demangled_or_raw(name), lower)
+}
+
+/// Tells whether the pseudo-C prints a name of the user's as `lower`.
+///
+/// It reads every name of a project once per name looked up, so the first
+/// letter and the length turn away most before the spelling is worked out.
+///
+/// # Arguments
+///
+/// * `arch` - What the code runs on.
+/// * `name` - The name as stated.
+/// * `lower` - The lowercased text it is matched against.
+fn printed_as(arch: Arch, name: &str, lower: &str) -> bool {
+    let bare = bare_name(name).as_bytes();
+    bare.len() <= lower.len()
+        && bare
+            .first()
+            .zip(lower.as_bytes().first())
+            .is_some_and(|(a, b)| *b == b'_' || !a.is_ascii() || a.eq_ignore_ascii_case(b))
+        && lower_eq(&bare_spelling(arch, name), lower)
+}
+
+/// The addresses that answer to a name, each with what it is.
+type Hits = Vec<(u64, String)>;
+
+/// Keeps one hit an address, and of several addresses the functions, then
+/// those the file names itself.
+///
+/// # Arguments
+///
+/// * `analysis` - The functions.
+/// * `hits` - The hits, in any order.
+/// * `own` - The addresses a symbol that is no import gives the name.
+fn narrow(analysis: &Analysis, hits: &mut Hits, own: &BTreeSet<u64>) {
+    hits.sort();
+    hits.dedup_by_key(|h| h.0);
+    if hits.iter().any(|(va, _)| analysis.function(*va).is_some()) {
+        hits.retain(|(va, _)| analysis.function(*va).is_some());
+    }
+    if hits.len() > 1 && hits.iter().any(|(va, _)| own.contains(va)) {
+        hits.retain(|(va, _)| own.contains(va));
     }
 }
 
@@ -898,6 +967,11 @@ fn resolve_noting(
 /// name: `sub_<hex>`, an overlay name, a function, a symbol, or a class's
 /// `::instance` or `::vftable`.
 ///
+/// A name also answers to the form the pseudo-C prints it in. What is
+/// printed so and what is stored so are narrowed each on its own, so of two
+/// symbols `a1` and `a1_` the text `a1_`, which is `a1` printed, is
+/// ambiguous.
+///
 /// # Arguments
 ///
 /// * `program` - Supplies the symbol table.
@@ -926,10 +1000,13 @@ pub fn resolve_name(
     {
         return Ok(Some(va));
     }
-    let mut hits: Vec<(u64, String)> = Vec::new();
+    let mut hits: Hits = Vec::new();
+    let mut printed: Hits = Vec::new();
     for (va, n) in &overlay.names {
         if lower_eq(n, &want) {
             hits.push((*va, n.clone()));
+        } else if printed_as(program.arch, n, &want) {
+            printed.push((*va, n.clone()));
         }
     }
     let index = name_index(program, analysis);
@@ -939,18 +1016,31 @@ pub fn resolve_name(
             crate::text::quoted(text)
         )));
     };
-    let named = index.named(&want);
-    let symbols: Vec<&Symbol> = named
-        .iter()
-        .filter_map(|named| match *named {
-            Named::Symbol(i) => program.symbols.get(i),
-            Named::Function(_) => None,
-        })
-        .collect();
-    hits.extend(named.iter().filter_map(|named| match *named {
-        Named::Function(entry) => analysis.function(entry)?.name.clone().map(|n| (entry, n)),
-        Named::Symbol(_) => None,
-    }));
+    let mut own: BTreeSet<u64> = BTreeSet::new();
+    for named in index.named(&want) {
+        match *named {
+            Named::Function(entry) => {
+                let Some(name) = analysis.function(entry).and_then(|f| f.name.as_ref()) else {
+                    continue;
+                };
+                let stored = stored_as(name, &want);
+                let into = if stored { &mut hits } else { &mut printed };
+                into.push((entry, name.clone()));
+            }
+            Named::Symbol(i) => {
+                let Some(s) = program.symbols.get(i) else {
+                    continue;
+                };
+                let plain = lower_eq(&s.name, &want) || lower_eq(bare_name(&s.name), &want);
+                let stored = plain || stored_as(&s.name, &want);
+                if s.kind != SymbolKind::Import && (plain || !stored) {
+                    own.insert(s.addr);
+                }
+                let into = if stored { &mut hits } else { &mut printed };
+                into.push((s.addr, format!("{} {}", s.kind.name(), s.name)));
+            }
+        }
+    }
     if let Some(class) = want.strip_suffix("::instance") {
         for (addr, c) in &analysis.classes.global_hints {
             if c.to_lowercase() == class {
@@ -965,25 +1055,11 @@ pub fn resolve_name(
             }
         }
     }
-    hits.extend(
-        symbols
-            .iter()
-            .map(|s| (s.addr, format!("{} {}", s.kind.name(), s.name))),
-    );
+    narrow(analysis, &mut hits, &own);
+    narrow(analysis, &mut printed, &own);
+    hits.append(&mut printed);
     hits.sort();
     hits.dedup_by_key(|h| h.0);
-    if hits.iter().any(|(va, _)| analysis.function(*va).is_some()) {
-        hits.retain(|(va, _)| analysis.function(*va).is_some());
-    }
-    let own: BTreeSet<u64> = symbols
-        .iter()
-        .filter(|s| s.kind != SymbolKind::Import)
-        .filter(|s| lower_eq(&s.name, &want) || lower_eq(bare_name(&s.name), &want))
-        .map(|s| s.addr)
-        .collect();
-    if hits.len() > 1 && hits.iter().any(|(va, _)| own.contains(va)) {
-        hits.retain(|(va, _)| own.contains(va));
-    }
     match hits.len() {
         0 => Ok(None),
         1 => Ok(Some(hits[0].0)),
@@ -1089,7 +1165,7 @@ mod tests {
             let mut rows = Vec::new();
             for at in (0..1000).rev() {
                 let name = format!("n{}", at % 700);
-                file_names(&mut rows, Named::Symbol(at), &name, None);
+                file_names(&mut rows, Named::Symbol(at), &name, None, Arch::Unknown);
             }
             rows
         };
