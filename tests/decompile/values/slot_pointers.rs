@@ -157,7 +157,7 @@ fn a_store_through_a_parameter_a_slot_holds_writes_no_slot() {
 ///
 /// # Arguments
 ///
-/// * `fill` - Leaves eight in the slot.
+/// * `fill` - May leave eight in the slot.
 /// * `callee` - The code past the function, 0x24 bytes past `fill`.
 fn past_a_fill_of_a_pointer(fill: &[u8], callee: &[u8]) -> Vec<u8> {
     let start = [
@@ -192,7 +192,14 @@ fn a_wider_store_over_a_pointer_leaves_a_number() {
         0xb9, 0x02, 0x00, 0x00, 0x00, // ASM: mov ecx,2
         0xf3, 0x48, 0xa5, // ASM: rep movsq
     ];
-    for fill in [&vector[..], &copy] {
+    let copy_of_any_length = [
+        0x48, 0x8d, 0x7c, 0x24, 0x20, // ASM: lea rdi,[rsp+0x20]
+        0x48, 0x89, 0xd6, // ASM: mov rsi,rdx
+        0x4c, 0x89, 0xc1, // ASM: mov rcx,r8
+        0xf3, 0xa4, // ASM: rep movsb
+    ];
+    let atomic = [0xf0, 0x48, 0x01, 0x54, 0xcc, 0x20]; // ASM: lock add [rsp+rcx*8+0x20],rdx
+    for fill in [&vector[..], &copy, &copy_of_any_length, &atomic] {
         let text = lifted(
             &program64(&past_a_fill_of_a_pointer(fill, &[])),
             0x1_4000_1000,
@@ -200,6 +207,48 @@ fn a_wider_store_over_a_pointer_leaves_a_number() {
         ordered(&text, "local_8 = 1;", " = 2;");
         assert!(text.contains("return local_8;"), "{text}");
     }
+}
+
+/// Run on a copy that reaches the slot, the text returns what the machine does.
+#[test]
+fn a_copy_of_any_length_over_a_pointer_may_leave_a_number() {
+    let fill = [
+        0x48, 0xc7, 0x42, 0x08, 0x08, 0x00, 0x00, 0x00, // ASM: mov qword [rdx+8],8
+        0x48, 0x8d, 0x7c, 0x24, 0x20, // ASM: lea rdi,[rsp+0x20]
+        0x48, 0x89, 0xd6, // ASM: mov rsi,rdx
+        0x4c, 0x89, 0xc1, // ASM: mov rcx,r8
+        0x83, 0xe1, 0x10, // ASM: and ecx,0x10
+        0xf3, 0xa4, // ASM: rep movsb
+    ];
+    let p = program64(&past_a_fill_of_a_pointer(&fill, &[]));
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_8 = 1;", " = 2;");
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// The distance to a pointer that stepped down is a length, however far it
+/// went: used as an index it reaches no slot, so none is written for it.
+#[test]
+fn a_distance_to_a_pointer_that_steps_down_is_a_length() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0xb9, 0x02, 0x00, 0x00, 0x00, // ASM: mov ecx,2
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+        0x48, 0x83, 0xe8, 0x08, // ASM: sub rax,8
+        0x48, 0xff, 0xc9, // ASM: dec rcx
+        0x75, 0xf7, // ASM: jne 0x14000100e
+        0x48, 0x89, 0x54, 0x24, 0x38, // ASM: mov [rsp+0x38],rdx
+        0x4c, 0x8d, 0x4c, 0x24, 0x40, // ASM: lea r9,[rsp+0x40]
+        0x49, 0x29, 0xc1, // ASM: sub r9,rax
+        0x4b, 0xc7, 0x04, 0x08, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [r8+r9],5
+        0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("return a2;"), "{text}");
+    assert!(!text.contains("local_8"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
 }
 
 /// So may a callee that fills the slot.

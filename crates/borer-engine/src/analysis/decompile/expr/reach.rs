@@ -28,6 +28,9 @@ pub(in crate::analysis::decompile) struct FramePointer {
     /// The highest offset it may be based on: on one path the address of a
     /// local, on another that of a parameter.
     top: i64,
+    /// Another path, a callee or a store may have left a number instead, where
+    /// a missing floor alone is an address that steps down.
+    maybe_number: bool,
 }
 
 /// The registers, temporaries and stack slots whose text value is an address
@@ -103,7 +106,12 @@ impl FramePointers {
         };
         let floor = v.frame_floor(self).filter(|&lo| !steps_below(lo));
         let top = v.frame_ends(self).map_or(base, |(_, top)| top);
-        Some(FramePointer { base, floor, top })
+        Some(FramePointer {
+            base,
+            floor,
+            top,
+            maybe_number: v.may_be_number(self),
+        })
     }
 
     /// Tells whether a value may be an address into the frame that nothing
@@ -179,8 +187,8 @@ impl FramePointers {
     /// Adds what the variables hold on one more path to a join.
     ///
     /// Of a variable only one path says it points into the frame, the other
-    /// may leave an address of the frame it read back from memory, so it may
-    /// land anywhere.
+    /// may leave an address of the frame it read back from memory, or a number,
+    /// so it may land anywhere.
     ///
     /// # Arguments
     ///
@@ -225,16 +233,20 @@ impl FramePointers {
         }
     }
 
-    /// Lets the address a variable holds land anywhere in the frame.
+    /// Lets a variable that holds an address of the frame hold any other, or a
+    /// number.
     ///
     /// # Arguments
     ///
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn lose_floor(&mut self, k: Key) {
-        if self.get(k).is_some_and(|at| at.floor.is_some())
+        if self
+            .get(k)
+            .is_some_and(|at| at.floor.is_some() || !at.maybe_number)
             && let Some(at) = self.part_mut(k).get_mut(&k)
         {
             at.floor = None;
+            at.maybe_number = true;
         }
     }
 
@@ -259,6 +271,7 @@ impl FramePointers {
             base: held.base.min(at.base),
             floor: held.floor.zip(at.floor).map(|(a, b)| a.min(b)),
             top: held.top.max(at.top),
+            maybe_number: held.maybe_number || at.maybe_number,
         });
         if held != Some(joined) {
             self.part_mut(k).insert(k, joined);
@@ -290,8 +303,8 @@ impl FramePointers {
         }
     }
 
-    /// Lets the addresses some slots hold land anywhere in the frame
-    /// ([`FramePointers::lose_floor`]).
+    /// Lets some slots that hold an address of the frame hold any other, or a
+    /// number ([`FramePointers::lose_floor`]).
     ///
     /// # Arguments
     ///
@@ -519,14 +532,13 @@ impl Expr {
     }
 
     /// Tells whether a frame address may be a number instead: it reads a
-    /// variable whose address may land anywhere, where a callee or another path
-    /// may have left one.
+    /// variable that may hold one ([`FramePointers::lose_floor`]).
     ///
     /// # Arguments
     ///
     /// * `held` - The variables that hold a frame address.
     fn may_be_number(&self, held: &FramePointers) -> bool {
-        self.any_var(&|k| held.get(k).is_some_and(|at| at.floor.is_none()))
+        self.any_var(&|k| held.get(k).is_some_and(|at| at.maybe_number))
     }
 
     /// Returns the lowest frame offset a callee handed the value may reach:
@@ -948,6 +960,7 @@ mod tests {
                 base: -32,
                 floor,
                 top: -32,
+                maybe_number: false,
             };
             held.join(Key::Tmp(n), Some(at));
         }

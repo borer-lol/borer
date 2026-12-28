@@ -558,7 +558,8 @@ fn literals_compact() {
 /// A variable points where the value assigned to it does.
 ///
 /// The address stepped back by an index may land anywhere, one frame address
-/// less another is a length, and one rounded down is still an address.
+/// less another is a length, even of one that steps down until it may be a
+/// number, and one rounded down is still an address.
 ///
 /// # Panics
 ///
@@ -584,6 +585,9 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     held.join(key, held.of(&minus(&p, &bit)));
     assert_eq!(p.frame_base(&held), Some(-0x20));
     assert_eq!(p.frame_floor(&held), None);
+    assert_eq!(minus(&start, &p).frame_base(&held), None);
+    held.lose_floor(key);
+    assert_eq!(minus(&start, &p).frame_base(&held), Some(-0x20));
 }
 
 /// A slot that holds a frame address points where the address does, read a
