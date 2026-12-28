@@ -396,7 +396,7 @@ fn enclosed(text: &str) -> bool {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Callees, Open, calls, may_matter, widened};
+    use super::{Callees, Open, Rest, calls, may_matter, widened};
     use crate::analysis::decompile::data_model::DataModel;
     use crate::analysis::decompile::format::Format;
     use crate::analysis::typelib;
