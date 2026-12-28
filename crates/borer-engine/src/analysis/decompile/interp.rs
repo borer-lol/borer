@@ -43,7 +43,8 @@ use crate::isa::x86::Register;
 
 use super::conversions::type_of;
 use super::ctext::{
-    Ast, Base, Bin, CTy, Tok, Un, closing, expression, float_bits, float_of, split_top, tokens,
+    Ast, Base, Bin, CTy, Clause, Tok, Un, clauses, expression, float_bits, float_of, split_top,
+    tokens,
 };
 use super::expr::{Expr, Op, Sign, TEB_FIELDS, Ty, UnOp, abs_bits, fold, unary};
 use super::floats::integer_to_float;
@@ -419,45 +420,29 @@ pub(crate) struct Script<'p> {
 /// * `toks` - The line's tokens.
 /// * `word` - `if`, `while`, `switch` or `for`.
 fn group_after<'t>(toks: &'t [Tok], word: &str) -> Option<&'t [Tok]> {
-    let at = toks
-        .iter()
-        .position(|t| matches!(t, Tok::Name(n) if n == word))?;
-    let open = at + 1;
-    if toks.get(open) != Some(&Tok::Punct("(")) {
-        return None;
-    }
-    let close = closing(toks, open)?;
-    toks.get(open + 1..close)
+    clauses(toks)?.into_iter().find_map(|clause| match clause {
+        Clause::Group(keyword, group) => (keyword == word).then_some(group),
+        Clause::Statement(_) => None,
+    })
 }
 
-/// A statement's tokens without what structures it on its line: a leading
-/// `if (c)` whose arm it is, and the `case` and `default` labels of a
-/// switch arm it starts.
+/// The one statement of a line, without its `;`, the `if (c)` the line starts
+/// with and the labels of the switch arm it starts.
+///
+/// An `if` behind a label or an `else`, and the arm of an `else`, are refused:
+/// nothing else tests their condition.
 ///
 /// # Arguments
 ///
 /// * `toks` - The line's tokens.
-fn statement_part(toks: &[Tok]) -> &[Tok] {
-    let mut rest = toks;
-    if matches!(rest.first(), Some(Tok::Name(n)) if n == "if")
-        && let Some(close) = closing(rest, 1)
-    {
-        rest = rest.get(close + 1..).unwrap_or(&[]);
-    }
-    loop {
-        match rest.first() {
-            Some(Tok::Name(n)) if n == "case" => {
-                let colon = rest
-                    .iter()
-                    .position(|t| *t == Tok::Punct(":"))
-                    .unwrap_or(rest.len());
-                rest = rest.get(colon + 1..).unwrap_or(&[]);
-            }
-            Some(Tok::Name(n)) if n == "default" && rest.get(1) == Some(&Tok::Punct(":")) => {
-                rest = rest.get(2..).unwrap_or(&[]);
-            }
-            _ => return rest,
+fn statement(toks: &[Tok]) -> Option<&[Tok]> {
+    match (toks, clauses(toks)?.as_slice()) {
+        ([Tok::Name(word), ..], _) if matches!(word.as_str(), "else" | "do") => None,
+        (_, [Clause::Statement(only)]) => Some(*only),
+        ([Tok::Name(word), ..], [Clause::Group(..), Clause::Statement(only)]) if word == "if" => {
+            Some(*only)
         }
+        _ => None,
     }
 }
 

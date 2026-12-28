@@ -179,10 +179,7 @@ impl Compiler<'_> {
             }
             Stmt::Plain(line) => {
                 let step = self.line(*line).and_then(|toks| {
-                    let part = statement_part(toks);
-                    let body = part
-                        .strip_suffix(&[Tok::Punct(";")])
-                        .ok_or("a statement without its `;`")?;
+                    let body = statement(toks).ok_or("a line without one statement")?;
                     if body == [Tok::Name("__asm".to_owned())] {
                         return Err("an instruction left as asm".to_owned());
                     }
@@ -192,9 +189,7 @@ impl Compiler<'_> {
             }
             Stmt::Return(line) => {
                 let step = self.line(*line).and_then(|toks| {
-                    let part = statement_part(toks);
-                    let body = part
-                        .strip_suffix(&[Tok::Punct(";")])
+                    let body = statement(toks)
                         .and_then(|b| b.strip_prefix(&[Tok::Name("return".to_owned())]))
                         .ok_or("a return that does not read")?;
                     if body.is_empty() {
