@@ -1804,8 +1804,16 @@ pub(crate) fn from_elf(
         n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU" && !n.desc.is_empty()
     };
     if let Some(n) = held_notes(elf, bytes, Some(".note.gnu.build-id")).find(is_build_id) {
-        let hex: String = n.desc.iter().map(|b| format!("{b:02x}")).collect();
-        h.debug_id = Some(format!("build-id {hex}"));
+        /// Most bytes of the id shown: a SHA-256, the longest a linker writes itself.
+        const SHOWN: usize = 32;
+        let mut id = "build-id ".to_owned();
+        for b in n.desc.iter().take(SHOWN) {
+            let _ = write!(id, "{b:02x}");
+        }
+        if n.desc.len() > SHOWN {
+            let _ = write!(id, "... ({} bytes)", n.desc.len());
+        }
+        h.debug_id = Some(id);
     }
     h
 }

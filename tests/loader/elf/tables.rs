@@ -130,6 +130,23 @@ fn a_build_id_is_read_from_its_own_note() {
     }
 }
 
+/// An id of 32 bytes is shown whole, a longer one by its first 32 bytes and its
+/// length, so it cannot fill an answer.
+#[test]
+fn a_long_build_id_is_cut_and_states_its_length() {
+    /// `NT_GNU_BUILD_ID`.
+    const BUILD_ID: u32 = 3;
+    let head = "ab".repeat(32);
+    for (len, want) in [
+        (32, format!("build-id {head}")),
+        (33, format!("build-id {head}... (33 bytes)")),
+        (40_000, format!("build-id {head}... (40000 bytes)")),
+    ] {
+        let notes = note(b"GNU\0", BUILD_ID, &vec![0xab; len]);
+        assert_eq!(build_id(notes), Some(want), "{len} bytes");
+    }
+}
+
 /// Where [`symbols`] places its string table.
 const STRINGS: u64 = 0x3100;
 
