@@ -506,6 +506,10 @@ mod tests {
 
     /// Every way through the function counts, and one that leaves it with the
     /// parameter hands the parameter on.
+    ///
+    /// `comiss xmm1,[rcx]` and `movsd [rcx],xmm1` lie on one path, so the
+    /// parameter holds 64 bits there. That precision is given up: the width is
+    /// open wherever both widths are read.
     #[test]
     fn a_single_is_followed_through_branches() {
         let mut code = vec![
