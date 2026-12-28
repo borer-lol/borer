@@ -761,7 +761,8 @@ fn a_packed_value_points_where_its_lanes_do() {
     let less = Expr::Call("psubq".to_owned(), vec![high, Expr::Const(8)]);
     assert_eq!(less.frame_floor(&held), None);
     assert_eq!(less.frame_escape(&held, lowest), lowest);
-    let masked = |e: &Expr| bin(Op::And, e, &Expr::Const(0xffff_ffff));
+    let low_half = Box::new(Expr::Const(0xffff_ffff));
+    let masked = |e: &Expr| Expr::Bin(Op::And, Box::new(e.clone()), low_half.clone());
     assert_eq!(masked(&less).frame_escape(&held, lowest), lowest);
     let moved = masked(&pack([&low, &param]));
     assert_eq!(moved.frame_escape(&held, lowest), Some(-0x40));
