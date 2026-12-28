@@ -493,6 +493,22 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// The bits a `movd` or `movq` moves of a float into a general register: of a
+    /// computed `double` a `movd` takes the low half, which no `float` holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The float.
+    /// * `ty` - The type the register takes, [`Ty::U32`] or [`Ty::U64`].
+    pub(super) fn float_as_bits(&self, v: Expr, ty: Ty) -> Expr {
+        let computed = !matches!(v, Expr::Var(_)) && v.load_ty().is_none();
+        if ty == Ty::U32 && computed && self.float_width(&v) == Some(64) {
+            mask(bitcast(v, Ty::U64), 0xffff_ffff)
+        } else {
+            bitcast(v, ty)
+        }
+    }
+
     /// The value a store of an integer type writes: the bits of a single and the
     /// zeros above them, where a `movq` stores one as a quadword.
     ///
