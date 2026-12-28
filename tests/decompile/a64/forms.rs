@@ -234,3 +234,70 @@ fn a_pair_index_form_moves_the_base_past_both() {
         ),
     ]);
 }
+
+/// A bitfield move prints the shift and the mask it states.
+///
+/// Where the sign is only in the parameter's type, the header is part of
+/// what the text states.
+#[test]
+fn a_bitfield_move_states_its_field() {
+    states(&[
+        // ASM: ubfx x0, x0, #3, #6
+        (&[0xd343_2000], &["return (a1 >> 3) & 0x3f;"]),
+        // ASM: ubfiz x0, x0, #3, #6
+        (&[0xd37d_1400], &["return (a1 & 0x3f) << 3;"]),
+        // ASM: lsl x0, x0, #3
+        (&[0xd37d_f000], &["return a1 << 3;"]),
+        // ASM: lsr x0, x0, #3
+        (&[0xd343_fc00], &["(uint64_t a1)\n", "return a1 >> 3;"]),
+        // ASM: asr x0, x0, #3
+        (&[0x9343_fc00], &["(int64_t a1)\n", "return a1 >> 3;"]),
+        // ASM: sbfx x0, x0, #3, #8
+        (&[0x9343_2800], &["(int8_t)(a1 >> 3);"]),
+        // ASM: sbfx x0, x0, #3, #6
+        (&[0x9343_2000], &["(a1 >> 3) << 58) >> 58)"]),
+        // ASM: sbfiz x0, x0, #3, #6
+        (&[0x937d_1400], &["a1 << 58) >> 58)", " << 3;"]),
+        // ASM: sxtb x0, w0
+        (&[0x9340_1c00], &["(int8_t a1)\n", "return a1;"]),
+        // ASM: sxth x0, w0
+        (&[0x9340_3c00], &["(int16_t a1)\n", "return a1;"]),
+        // ASM: sxtw x0, w0
+        (&[0x9340_7c00], &["(int32_t a1)\n", "return a1;"]),
+    ]);
+}
+
+/// An insert keeps the bits around its field, and an extract joins two
+/// registers, a rotate when they are one.
+#[test]
+fn an_insert_and_an_extract_state_both_registers() {
+    states(&[
+        (
+            &[0xb37c_1420], // ASM: bfi x0, x1, #4, #6
+            &["return (a1 & ~0x3f0) | ((a2 & 0x3f) << 4);"],
+        ),
+        (
+            &[0xb343_2020], // ASM: bfxil x0, x1, #3, #6
+            &["return (a1 & ~0x3f) | ((a2 >> 3) & 0x3f);"],
+        ),
+        (
+            &[0x93c1_2000], // ASM: extr x0, x0, x1, #0x8
+            &["return (a2 >> 8) | (a1 << 0x38);"],
+        ),
+        // ASM: ror x0, x0, #0x8
+        (&[0x93c0_2000], &["return rotr64(a1, 8);"]),
+    ]);
+}
+
+/// The `w` forms clear the upper half of what they write.
+#[test]
+fn a_word_bitfield_move_agrees_with_the_machine() {
+    for word in [
+        0x5303_2000, // ASM: ubfx w0, w0, #3, #6
+        0x1303_2000, // ASM: sbfx w0, w0, #3, #6
+        0x331c_1420, // ASM: bfi w0, w1, #4, #6
+        0x1381_2000, // ASM: extr w0, w0, w1, #0x8
+    ] {
+        agrees(&[word, RET]);
+    }
+}
