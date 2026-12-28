@@ -1563,15 +1563,16 @@ fn slot_method(method: &str) -> &str {
 /// integer ([`integer_bits`]), as `movd` cuts its source: `mov [rsp+8],
 /// ecx` then `movss xmm0, [rsp+8]` loads the 32 bits of `ecx`, not the
 /// 64-bit value the lifter holds `rcx` as. An integer load of the width read
-/// is the float load ([`Expr::float_load_at`]). A double's integer is all 64
-/// bits already, and a value that may be a float stays as it is.
+/// is the float load, and a narrower one the float its zero extension encodes
+/// ([`Expr::float_lane_at`]). A double's other integer is all 64 bits already,
+/// and a value that may be a float stays as it is.
 ///
 /// # Arguments
 ///
 /// * `v` - The operand's value.
 /// * `ty` - The float type the instruction reads.
 fn float_bits(v: Expr, ty: Ty) -> Expr {
-    match (v.float_load_at(ty), ty) {
+    match (v.float_lane_at(ty), ty) {
         (Expr::Const(bits), Ty::F32 | Ty::F64) => Expr::FConst(bits, ty),
         (v, Ty::F32) if integer_bits(&v) => mask(v, 0xffff_ffff),
         (other, _) => other,
