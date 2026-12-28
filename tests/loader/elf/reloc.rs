@@ -246,6 +246,22 @@ fn a_hostile_table_is_refused_cleanly() {
     );
     Analysis::compute(&p);
 
+    let kept = pie(
+        &[
+            elfgen::rela(SLOT + 4, 0, R_RELATIVE, 0x1122_3344),
+            elfgen::rela(SLOT, 0, R_RELATIVE, i64::MAX),
+        ],
+        None,
+        &[],
+        0,
+    );
+    assert_eq!(kept.relocated_words(), vec![SLOT + 4]);
+    assert_eq!(
+        [word(&kept, SLOT), word(&kept, SLOT + 8)],
+        [0x1122_3344 << 32, 0],
+        "of two words that overlap the first stated is written, and no byte of the other"
+    );
+
     let bitmap = pie(&[], None, &[0x2030, u64::MAX], 16);
     assert_eq!(
         bitmap.relocated_words(),
