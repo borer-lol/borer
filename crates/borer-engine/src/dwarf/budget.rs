@@ -43,10 +43,9 @@ pub(super) const COUNT_HEAP: usize = 48;
 
 /// Heap bytes one parameter costs the walk at its highest.
 ///
-/// That is 48 for the [`Parameter`](super::Parameter), three times over while
-/// the list doubles, and 32 for the type it waits on, in a list up to half
-/// empty.
-pub(super) const PARAMETER_HEAP: usize = 208;
+/// That is 48 for the [`Parameter`](super::Parameter), 108 while the list grows
+/// by a quarter, and 32 for the type it waits on, in a list up to half empty.
+pub(super) const PARAMETER_HEAP: usize = 172;
 
 /// Heap bytes one struct or enum costs its unit: 88 for the
 /// [`Stated`](super::Stated), 198 while the list grows by a quarter, and its
