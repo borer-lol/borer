@@ -85,7 +85,7 @@ pub(in crate::analysis::decompile) fn lower_layouts(text: &str) -> String {
 /// # Arguments
 ///
 /// * `name` - The member name.
-fn field_offset(name: &str) -> Option<i64> {
+pub(in crate::analysis::decompile) fn field_offset(name: &str) -> Option<i64> {
     let (neg, hex) = match name.strip_prefix("field_neg0x") {
         Some(h) => (true, h),
         None => (false, name.strip_prefix("field_0x")?),

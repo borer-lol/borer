@@ -368,7 +368,7 @@ fn holds(declared: &Declared<'_>, test: &str, variable: &str, value: &str) -> Op
             .of(&format!("{name}->{field}"), ALL_BITS)
             .or_else(|| {
                 let word = CTy::int(declared.word, false);
-                field.starts_with("field_").then_some(word)
+                field_offset(field).map(|_| word)
             }),
     };
     let own = read(value).and_then(|e| type_of(&e, declared.word, &named));

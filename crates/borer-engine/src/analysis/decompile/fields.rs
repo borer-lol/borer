@@ -8,7 +8,7 @@ use super::*;
 mod lower;
 mod signs;
 
-pub(super) use lower::lower_layouts;
+pub(super) use lower::{field_offset, lower_layouts};
 use signs::{Naming, naming};
 pub(super) use signs::{drop_sign_casts, sign_casts};
 use std::ops::Range;

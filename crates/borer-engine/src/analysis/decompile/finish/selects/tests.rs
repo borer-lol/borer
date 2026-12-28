@@ -265,6 +265,13 @@ fn nested_tests_are_one_chain() {
 #[test]
 fn a_value_in_a_nested_test_is_read_as_its_variable() {
     for (ty, value, test, want) in [
+        ("uint64_t", "a1->field_0x8", "var1 > 5", "a1->field_0x8 > 5"),
+        (
+            "uint64_t",
+            "a1->field_8",
+            "var1 > 5",
+            "((uint64_t)a1->field_8) > 5",
+        ),
         (
             "uint32_t",
             "*(uint32_t*)(a1 + 4)",
