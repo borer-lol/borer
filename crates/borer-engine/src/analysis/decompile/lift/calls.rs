@@ -184,7 +184,7 @@ impl Exec<'_, '_> {
                 }
                 None if takes == Some(true) && self.later_argument_binds(i, floats) => {
                     self.declare(k, self.word_ty());
-                    out.push(name(k));
+                    out.push(self.named_argument(target, r).0);
                 }
                 None if self.names_register(k) => {
                     let (text, e) = self.named_argument(target, r);
