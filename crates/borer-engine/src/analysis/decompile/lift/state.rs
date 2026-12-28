@@ -1177,7 +1177,7 @@ impl<'a> Exec<'_, 'a> {
     /// constant stored as an integer of its width (a dword copy of a
     /// `float` slot) is its bits, not the number converted. A 128-bit load
     /// stored narrower is the load of the bytes stored, and a float stored
-    /// over 128 is its bits ([`Exec::stored_whole`]). A subnormal
+    /// over 128 is its bits ([`Exec::whole_bits`]). A subnormal
     /// stored as a float of its width is taken for an integer or an
     /// address copied through a float register, by the [`subnormal`]
     /// heuristic, and stored as the integer. A single stored as a quadword is
@@ -1205,8 +1205,7 @@ impl<'a> Exec<'_, 'a> {
             Expr::Sp(k) => self.slot_write(k, ty, bytes, v),
             other => {
                 let parked = self.park_timestamps();
-                let mut other = other;
-                let mut v = self.stored_whole(ty, v);
+                let (mut other, mut v) = (other, v);
                 for (from, to) in &parked {
                     other = other.subst(from, to);
                     v = v.subst(from, to);
@@ -1298,7 +1297,8 @@ impl<'a> Exec<'_, 'a> {
             Ty::U8 | Ty::U16 | Ty::U32 => {
                 crate::analysis::decompile::expr::low_bits_read(v.clone(), ty.bits())
             }
-            Ty::U64 | Ty::U128 | Ty::F32 | Ty::F64 => v.clone(),
+            Ty::U128 => self.whole_bits(v.clone()),
+            Ty::U64 | Ty::F32 | Ty::F64 => v.clone(),
         };
         let word = self.word_ty();
         self.protect_memory_around(&mut [(&mut addr, word), (&mut v, ty)]);
@@ -1448,14 +1448,8 @@ impl<'a> Exec<'_, 'a> {
             Key::Slot(_) | Key::Global(..) if bits < 64 && !val.is_float() => {
                 crate::analysis::decompile::expr::low_bits_read(val.clone(), bits)
             }
-            Key::Reg(_) => self.whole_bits(key, val.clone()),
-            Key::Slot(_) => self.stored_whole(Ty::from_bits(bits), val.clone()),
-            Key::Global(..)
-            | Key::Tmp(_)
-            | Key::Param(_)
-            | Key::A64(_)
-            | Key::A32(_)
-            | Key::Rv(_) => val.clone(),
+            _ if self.takes_whole(key, bits) => self.whole_bits(self.held_single(key, val.clone())),
+            _ => val.clone(),
         };
         let val = &self.written_float(key, val);
         self.record(EffectKind::Assign(key, val.clone(), bits));

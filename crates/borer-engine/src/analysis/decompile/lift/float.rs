@@ -337,29 +337,6 @@ fn moves_single(instr: &Instruction) -> bool {
 }
 
 impl Exec<'_, '_> {
-    /// Returns what a store of `ty` writes of a value: of a float stored over
-    /// 128 bits its bits, which C would convert to an integer.
-    ///
-    /// A float whose width nothing says stays as it is. The bits above a
-    /// parameter that may be a vector ([`Exec::vector_param`]) are the
-    /// register's, not zero, so the move of its lane into it is stored:
-    /// `movsd(a2, a2)`.
-    ///
-    /// # Arguments
-    ///
-    /// * `ty` - The store type.
-    /// * `v` - The stored value.
-    pub(super) fn stored_whole(&self, ty: Ty, v: Expr) -> Expr {
-        match self.float_width(&v).filter(|_| ty == Ty::U128) {
-            Some(bits) if self.vector_param(&v) => {
-                let name = if bits == 32 { "movss" } else { "movsd" };
-                Expr::Call(name.to_owned(), vec![v.clone(), v])
-            }
-            Some(bits) => bitcast(v, Ty::from_bits(bits)),
-            None => v,
-        }
-    }
-
     /// Returns the type noted for a register so far.
     ///
     /// # Arguments
@@ -413,25 +390,47 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Reads a float written to a register the text declares as a whole
-    /// vector as its bits, as a store of one does ([`Exec::stored_whole`]).
+    /// Tells whether a write-out fills a variable declared as a whole vector: a
+    /// register noted as one, or 128 bits of a slot or a global.
     ///
     /// # Arguments
     ///
-    /// * `key` - The register written.
-    /// * `v` - Its value.
-    pub(super) fn whole_bits(&self, key: Key, v: Expr) -> Expr {
-        if self.reg_type(key) != Some(Ty::U128) {
-            return v;
+    /// * `key` - The variable.
+    /// * `bits` - The width written.
+    pub(super) fn takes_whole(&self, key: Key, bits: u8) -> bool {
+        match key {
+            Key::Reg(_) => self.reg_type(key) == Some(Ty::U128),
+            Key::Slot(_) | Key::Global(..) => bits == Ty::U128.bits(),
+            Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => false,
         }
-        let v = self.held_single(key, v);
-        self.stored_whole(Ty::U128, v)
+    }
+
+    /// Reads a float written to 128 bits, a register or a slot declared as a
+    /// whole vector or memory, as its bits, which C would convert to an integer.
+    ///
+    /// A float whose width nothing says stays as it is. The bits above a
+    /// parameter that may be a vector ([`Exec::vector_param`]) are the
+    /// register's, not zero, so the move of its lane into it is stored:
+    /// `movsd(a2, a2)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value written, a single in a `double` read as one
+    ///   ([`Exec::held_single`]).
+    pub(super) fn whole_bits(&self, v: Expr) -> Expr {
+        match self.float_width(&v) {
+            Some(bits) if self.vector_param(&v) => {
+                let name = if bits == 32 { "movss" } else { "movsd" };
+                Expr::Call(name.to_owned(), vec![v.clone(), v])
+            }
+            Some(bits) => bitcast(v, Ty::from_bits(bits)),
+            None => v,
+        }
     }
 
     /// Returns what reads a value back from the variable it was written to: the
-    /// first lane of one that took a float as its bits ([`Exec::whole_bits`],
-    /// [`Exec::stored_whole`]), whose name alone is an integer in C, else the
-    /// variable.
+    /// first lane of one that took a float as its bits ([`Exec::whole_bits`]),
+    /// whose name alone is an integer in C, else the variable.
     ///
     /// # Arguments
     ///
@@ -439,17 +438,11 @@ impl Exec<'_, '_> {
     /// * `bits` - The width it is declared and written at.
     /// * `value` - The value.
     pub(super) fn written_lane(&self, key: Key, bits: u8, value: &Expr) -> Expr {
-        let whole = match key {
-            Key::Reg(_) => self.reg_type(key) == Some(Ty::U128),
-            Key::Slot(_) => bits == Ty::U128.bits(),
-            Key::Global(..)
-            | Key::Tmp(_)
-            | Key::Param(_)
-            | Key::A64(_)
-            | Key::A32(_)
-            | Key::Rv(_) => false,
-        };
-        match self.float_width(value).filter(|_| whole) {
+        let lane = self
+            .takes_whole(key, bits)
+            .then(|| self.float_width(&self.held_single(key, value.clone())))
+            .flatten();
+        match lane {
             Some(lane) => first_lane(Expr::Var(key), lane),
             None => Expr::Var(key),
         }
@@ -927,7 +920,7 @@ impl Exec<'_, '_> {
     ///
     /// * `from` - The register.
     /// * `v` - Its value.
-    fn held_single(&self, from: Key, v: Expr) -> Expr {
+    pub(super) fn held_single(&self, from: Key, v: Expr) -> Expr {
         if self.widened(from, &v) {
             FloatCast::Held.cast(v, Ty::F32)
         } else {

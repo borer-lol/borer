@@ -540,3 +540,21 @@ fn a_single_moved_beside_a_result_does_not_round_it() {
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(text.contains("double var1;"), "{text}");
 }
+
+/// A whole store of a register that holds a `float` stores its bits.
+///
+/// `uint128_t local = xmm0` had C convert the number, and the reload of the
+/// low 32 bits read an integer.
+#[test]
+fn a_whole_spill_of_a_float_stores_its_bits() {
+    let p = image(&framed(&[
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x0f, 0x29, 0x44, 0x24, 0x10, // ASM: movaps [rsp+0x10],xmm0
+        0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x10, // ASM: movss xmm1,[rsp+0x10]
+        0xf3, 0x0f, 0x11, 0x4b, 0x04, // ASM: movss [rbx+4],xmm1
+    ]));
+    let text = decompiled(&p, 0x1_4000_1000);
+    let bits = ["*(uint32_t*)&", "uint32_t to;"];
+    assert!(bits.iter().any(|b| text.contains(b)), "{text}");
+}
