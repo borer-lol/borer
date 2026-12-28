@@ -336,7 +336,8 @@ fn callee_declarations(
 ///
 /// The unit gives none for them, nor do the C library's headers: a variadic one
 /// past its fixed parameters, and one that stays undeclared. A call of a second
-/// result is one of the function it names ([`callees::first_result`]).
+/// result is one of the function it names ([`callees::first_result`]), unless a
+/// function has that name itself.
 ///
 /// A callee is declared as [`callee_declarations`] does it, without the bodies
 /// it defines, which state the same parameters. One the image holds and the unit
@@ -354,16 +355,22 @@ pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -
     let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
     let imports = lift::LiftImports::default();
     let known = |name: &str| ix.functions.contains_key(name) || ix.imports.contains_key(name);
-    let mut counts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut made: BTreeMap<&str, (Vec<usize>, BTreeSet<&str>)> = BTreeMap::new();
     let calls = text.lines().flat_map(callees::calls);
     for call in calls.filter(|call| asked(call.name)) {
         crate::analysis::reads::note_name(call.name);
         let first = callees::first_result(call.name).filter(|_| !known(call.name));
         let name = first.unwrap_or(call.name);
-        counts.entry(name).or_default().push(call.args.len());
+        let (counts, called) = made.entry(name).or_default();
+        counts.push(call.args.len());
+        called.insert(call.name);
     }
     let mut open = BTreeMap::new();
-    for (name, counts) in counts {
+    for (name, (counts, called)) in made {
+        let mut leave = |fixed, rest| {
+            let callee = Open { fixed, rest };
+            open.extend(called.iter().map(|spelled| ((*spelled).to_owned(), callee)));
+        };
         crate::analysis::reads::note_name(name);
         if !known(name) || name == own || Helper::parse(name).is_some() {
             continue;
@@ -387,14 +394,14 @@ pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -
                 } else {
                     Rest::Unstated
                 };
-                open.insert(name.to_owned(), Open { fixed: 0, rest });
+                leave(0, rest);
                 continue;
             }
         };
         if variadic {
             let format = library.filter(|d| d.params.len() == fixed);
             let rest = Rest::Listed(format.and_then(Format::of));
-            open.insert(name.to_owned(), Open { fixed, rest });
+            leave(fixed, rest);
         }
     }
     Callees::new(program.format, open)

@@ -140,27 +140,15 @@ impl Callees {
         self.open.values().any(|open| open.format().is_some())
     }
 
-    /// Returns the callee a call names, for its second result too
-    /// ([`first_result`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `callee` - The callee's name.
-    fn named(&self, callee: &str) -> Option<&Open> {
-        let first = || self.open.get(first_result(callee)?);
-        self.open.get(callee).or_else(first)
-    }
-
     /// Tells whether one of the callees has this last name: `Log` for
-    /// `ns::Log`, and `Log__rdx` for its second result.
+    /// `ns::Log`.
     ///
     /// # Arguments
     ///
     /// * `last` - The last name.
     pub(super) fn lists(&self, last: &str) -> bool {
-        let first = first_result(last).unwrap_or(last);
         let mut names = self.open.keys().filter_map(|name| name.rsplit("::").next());
-        names.any(|name| name == last || name == first)
+        names.any(|name| name == last)
     }
 
     /// Reads the format a call passes, or returns `None` where the callee's
@@ -175,7 +163,7 @@ impl Callees {
         callee: &str,
         argument: impl Fn(usize) -> Option<&'e Ast>,
     ) -> Option<CallReads> {
-        let open = self.named(callee)?;
+        let open = self.open.get(callee)?;
         let asked = open.format().and_then(|format| {
             let Some(Ast::Str(bytes)) = argument(format.at) else {
                 return None;
@@ -344,7 +332,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
     }
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for call in calls(line) {
-        let open = callees.named(call.name);
+        let open = callees.open.get(call.name);
         if open.is_none_or(|open| open.format().is_none()) {
             continue;
         }

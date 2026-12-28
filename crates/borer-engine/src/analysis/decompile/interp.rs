@@ -2445,7 +2445,7 @@ impl Running<'_, '_> {
             if let Some(base) = first_result(n) {
                 let callee = self.value(&Ast::Name(base.to_owned()))?;
                 let target = callee.bits & mask(self.word());
-                let (values, floats) = self.arg_values(args, target, base)?;
+                let (values, floats) = self.arg_values(args, target, n)?;
                 let rdx = if let Some((t, a, _, rdx)) = &self.call_memo
                     && *t == target
                     && *a == values

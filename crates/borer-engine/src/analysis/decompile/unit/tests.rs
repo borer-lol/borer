@@ -48,6 +48,37 @@ fn an_undeclared_function_of_the_image_converts_nothing() {
     }
 }
 
+/// A call of a second result is open as its function is, and one of a declared
+/// function that only has such a name is not.
+///
+/// # Panics
+///
+/// When a callee is listed, or left out, against that.
+#[test]
+fn a_function_named_as_a_second_result_is_its_own() {
+    let mut code = vec![
+        0xe8, 0x3b, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0xe8, 0x46, 0x00, 0x00, 0x00, // ASM: call 0x1050
+        0xc3, // ASM: ret
+    ];
+    for at in [0x40, 0x50] {
+        code.resize(at, 0xcc); // ASM: int3
+        code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
+    }
+    let p = Program::raw_x64(&code);
+    let a = Analysis::compute(&p);
+    let text =
+        "// signature: int64_t f(int a1, int a2)\n\ng(a1);\ng(a1, a2);\nreturn g__rdx(a1, a2);\n";
+    for (other, listed) in [("h", true), ("g__rdx", false)] {
+        let mut o = Overlay::default();
+        o.names.insert(0x1040, "g".to_owned());
+        o.names.insert(0x1050, other.to_owned());
+        let callees = unconverted(text, (&p, &a, &o, 0x1000), &|_| true);
+        let found = (callees.lists("g"), callees.lists("g__rdx"));
+        assert_eq!(found, (true, listed), "{other}");
+    }
+}
+
 /// A `clock_t` the debug information defines otherwise than the C library is
 /// defined by it, and one it defines twice not at all.
 ///

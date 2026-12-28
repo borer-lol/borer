@@ -253,6 +253,36 @@ fn a_parameter_handed_on_as_it_came_is_not_held_to_the_input_s_sign() {
     }
 }
 
+/// An argument of a function named as another's second result is the one its own
+/// declaration converts.
+///
+/// # Panics
+///
+/// When the verdict is another.
+#[test]
+fn a_function_named_as_a_second_result_converts_its_own_arguments() {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0xe8, 0x3a, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx,2
+        0xe8, 0x30, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0x48, 0xc7, 0xc2, 0xfb, 0xff, 0xff, 0xff, // ASM: mov rdx,-5
+        0xe8, 0x34, 0x00, 0x00, 0x00, // ASM: call 0x1050
+        0x5b, 0xc3, // ASM: pop rbx; ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
+    code.resize(0x50, 0xcc); // ASM: int3
+    code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
+    let mut o = Overlay::default();
+    o.names.insert(0x1040, "g".to_owned());
+    o.names.insert(0x1050, "g__rdx".to_owned());
+    let text = "// signature: int64_t f(int a1)\n\ng(a1);\ng(a1, 2);\nreturn g__rdx(a1, -5);\n";
+    let run = ran(&Program::raw_x64(&code), &o, text, &[Arg::Int(1)]);
+    let whole = 5_u64.wrapping_neg();
+    assert_eq!((run.value, run.verdict), (Some(whole), Verdict::Agrees));
+}
+
 /// A sign extension the text drops is a difference where the unit declares the
 /// callee nowhere and its code reads 64 bits, for its name or for two counts.
 ///
