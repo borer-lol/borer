@@ -18,8 +18,9 @@
 //! them.
 //!
 //! Applied are `RELATIVE` (`B + A`), the absolute word (`R_X86_64_64`,
-//! `R_386_32`, `R_AARCH64_ABS64`: `S + A`) and the GOT binds (`GLOB_DAT`,
-//! `JUMP_SLOT`: `S`, or `S + A` on arm64) of x86-64, i386 and arm64. A word
+//! `R_386_32`, `R_AARCH64_ABS64`, `R_RISCV_64`: `S + A`) and the GOT binds
+//! (`GLOB_DAT`, `JUMP_SLOT`: `S`, or `S + A` on arm64) of x86-64, i386, arm64
+//! and RISC-V, which binds a GOT slot with the absolute word. A word
 //! bound to a symbol the image imports keeps what the file holds, and its
 //! slot is handed back to be named after the import. Every other type
 //! (`COPY`, the TLS and `IRELATIVE` types) is left alone. Entries whose slot
@@ -65,22 +66,33 @@ enum Kind {
 /// # Arguments
 ///
 /// * `machine` - The ELF `e_machine`.
+/// * `word` - The width of an address in bytes.
 /// * `r_type` - The relocation type.
 ///
 /// # Returns
 ///
-/// The kind, or `None` for a type this does not apply.
-fn kind(machine: u16, r_type: u32) -> Option<Kind> {
+/// The kind, or `None` for a type this does not apply. What a thread-local one, a
+/// `COPY` and an `IRELATIVE` leave in the slot is not in the file: a module or an
+/// offset in its block, another file's data, and what a resolver returns.
+fn kind(machine: u16, word: u64, r_type: u32) -> Option<Kind> {
     /// `EM_386`.
     const EM_386: u16 = 3;
     /// `EM_X86_64`.
     const EM_X86_64: u16 = 62;
     /// `EM_AARCH64`.
     const EM_AARCH64: u16 = 183;
+    /// `EM_RISCV`.
+    const EM_RISCV: u16 = 243;
+    /// `R_RISCV_32`.
+    const R_RISCV_32: u32 = 1;
+    /// `R_RISCV_64`.
+    const R_RISCV_64: u32 = 2;
+    let riscv_word = if word == 8 { R_RISCV_64 } else { R_RISCV_32 };
     match (machine, r_type) {
-        (EM_X86_64 | EM_386, 8) | (EM_AARCH64, 1027) => Some(Kind::Relative),
+        (EM_X86_64 | EM_386, 8) | (EM_AARCH64, 1027) | (EM_RISCV, 3) => Some(Kind::Relative),
         (EM_X86_64 | EM_386, 1) | (EM_AARCH64, 257) => Some(Kind::Absolute),
-        (EM_X86_64 | EM_386, 6 | 7) | (EM_AARCH64, 1025 | 1026) => Some(Kind::Bind),
+        (EM_X86_64 | EM_386, 6 | 7) | (EM_AARCH64, 1025 | 1026) | (EM_RISCV, 5) => Some(Kind::Bind),
+        (EM_RISCV, t) if t == riscv_word => Some(Kind::Absolute),
         _ => None,
     }
 }
@@ -429,7 +441,7 @@ fn plt_inside(elf: &goblin::elf::Elf<'_>) -> bool {
 /// with no dynamic relocations.
 pub(crate) fn read_elf(elf: &goblin::elf::Elf<'_>, bytes: &[u8], sections: &[Section]) -> Applied {
     let machine = elf.header.e_machine;
-    let word = if elf.is_64 { 8 } else { 4 };
+    let word: u64 = if elf.is_64 { 8 } else { 4 };
     let pic = elf.header.e_type == goblin::elf::header::ET_DYN;
     let mut out = Applied::default();
     let mut claims = Claims::new(bytes, sections, word, pic);
@@ -444,7 +456,7 @@ pub(crate) fn read_elf(elf: &goblin::elf::Elf<'_>, bytes: &[u8], sections: &[Sec
         tables()
             .flat_map(|t| t.iter())
             .take(most)
-            .filter_map(|r| Some((kind(machine, r.r_type)?, r)))
+            .filter_map(|r| Some((kind(machine, word, r.r_type)?, r)))
     };
     let (mut sites, mut bound) = (0, 0);
     for (kind, _) in entries() {

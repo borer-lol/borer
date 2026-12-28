@@ -19,6 +19,7 @@ use crate::elfgen::{
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::xrefs_tsv;
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::num::from_usize;
 use borer_engine::program::{Program, SymbolKind};
 
 /// The entry: `xor eax,eax; ret`.
@@ -467,4 +468,157 @@ fn a_value_search_reads_the_relocated_slot() {
         hits.iter().filter_map(|h| h.va).collect::<Vec<_>>(),
         vec![SLOT]
     );
+}
+
+/// How a machine states the dynamic relocations of [`tabled`].
+struct Machine {
+    /// `e_machine`.
+    machine: u16,
+    /// Bytes of an address.
+    word: usize,
+    /// The types of a relative word, an absolute one and a bound slot.
+    types: [u32; 3],
+    /// Whether an entry holds its addend, not the slot.
+    addends: bool,
+    /// The code at [`ENTRY`], [`TABLED`] and [`HELPER`], two instructions each.
+    code: [[u32; 2]; 3],
+}
+
+impl Machine {
+    /// Lays out addresses one after the other.
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The addresses.
+    fn words(&self, values: &[u64]) -> Vec<u8> {
+        let bytes = |v: &u64| v.to_le_bytes().into_iter().take(self.word);
+        values.iter().flat_map(bytes).collect()
+    }
+}
+
+/// The three functions of a RISC-V image.
+const RISCV: [[u32; 2]; 3] = [
+    [0x0000_8067, 0],           // ASM: ret
+    [0x02a0_0513, 0x0000_8067], // ASM: li a0, 42; ret
+    [0x0070_0513, 0x0000_8067], // ASM: li a0, 7; ret
+];
+
+/// Builds a PIE with a table of three words: [`TABLED`] by a relative relocation,
+/// `helper` by an absolute one, and a slot bound to the import `puts`.
+///
+/// # Arguments
+///
+/// * `m` - The machine.
+/// * `packed` - Whether a `DT_RELR` table states the relative word, which then
+///   holds its address in the file.
+fn tabled(m: &Machine, packed: bool) -> Program {
+    let wide = m.word == 8;
+    let word = from_usize(m.word);
+    let mut text = vec![0u8; 0x30];
+    for (at, pair) in (0..).step_by(0x10).zip(m.code) {
+        text[at..at + 8].copy_from_slice(&pair.map(u32::to_le_bytes).concat());
+    }
+    let table = m.words(&[if packed || !m.addends { TABLED } else { 0 }, 0, 0]);
+    let [relative, absolute, bound] = m.types;
+    let entry = |slot: u64, sym: u64, ty: u32, addend: u64| {
+        let info = (sym << if wide { 32 } else { 8 }) | u64::from(ty);
+        m.words(&[SLOT + slot * word, info, addend][..2 + usize::from(m.addends)])
+    };
+    let mut entries = entry(1, 2, absolute, 0);
+    entries.extend(entry(2, 1, bound, 0));
+    if !packed {
+        entries.extend(entry(0, 0, relative, TABLED));
+    }
+    let symbol = |name: u32, shndx: u16, value: u64| {
+        let mut wide_one = elfgen::sym(name, 0x12, shndx, value);
+        if !wide {
+            wide_one.drain(20..);
+            wide_one.drain(12..16);
+            wide_one[4..].rotate_left(4);
+        }
+        wide_one
+    };
+    let dynstr = b"\0puts\0helper\0".to_vec();
+    let symbols = [symbol(0, 0, 0), symbol(1, 0, 0), symbol(6, 1, HELPER)];
+    let [at, size, each] = if m.addends { [7, 8, 9] } else { [17, 18, 19] };
+    let mut dynamic = vec![
+        [at, 0x3000],
+        [size, from_usize(entries.len())],
+        [each, word * if m.addends { 3 } else { 2 }],
+        [6, 0x3200],
+        [5, 0x3300],
+        [10, from_usize(dynstr.len())],
+        [11, from_usize(symbols[0].len())],
+    ];
+    if packed {
+        dynamic.extend([[36, 0x3100], [35, word], [37, word]]);
+    }
+    dynamic.push([0, 0]);
+    let secs = [
+        Sec::new(".text", PROGBITS, AX, ENTRY, text),
+        Sec::new(".data.rel.ro", PROGBITS, WA, SLOT, table),
+        Sec::new(".rel.dyn", PROGBITS, A, 0x3000, entries),
+        Sec::new(".relr.dyn", PROGBITS, A, 0x3100, m.words(&[SLOT])),
+        Sec::new(".dynsym", PROGBITS, A, 0x3200, symbols.concat()),
+        Sec::new(".dynstr", PROGBITS, A, 0x3300, dynstr),
+        Sec::new(".dynamic", DYNAMIC, WA, 0x3400, m.words(&dynamic.concat())),
+    ];
+    let bytes = elfgen::build_sized(m.word, ET_DYN, m.machine, ENTRY, &secs);
+    Program::from_bytes(std::path::PathBuf::from("tabled.so"), bytes).expect("the PIE loads")
+}
+
+/// Loads a PIE with plain and with packed relocations ([`tabled`]) and checks that
+/// both read alike.
+///
+/// # Arguments
+///
+/// * `m` - The machine.
+///
+/// # Returns
+///
+/// The entries of the functions found.
+///
+/// # Panics
+///
+/// When a word is not the address the loader writes, or the two differ.
+fn read_alike(m: &Machine) -> Vec<u64> {
+    let [plain, packed] = [false, true].map(|packed| {
+        let p = tabled(m, packed);
+        let slot = |k: u64| SLOT + k * from_usize(m.word);
+        assert_eq!(p.relocated_words(), [slot(0), slot(1)], "packed {packed}");
+        for (k, target) in [(0, TABLED), (1, HELPER)] {
+            let held = p.read_va_upto(slot(k), m.word);
+            assert_eq!(held, Some(&m.words(&[target])[..]), "packed {packed}, {k}");
+        }
+        let import = p.symbols.iter().find(|s| s.addr == slot(2));
+        let import = import.map(|s| (s.name.as_str(), s.kind));
+        assert_eq!(import, Some(("puts", SymbolKind::Import)));
+        let a = Analysis::compute(&p);
+        a.functions.iter().map(|f| f.entry).collect::<Vec<_>>()
+    });
+    assert_eq!(plain, packed);
+    plain
+}
+
+/// A RISC-V PIE's plain relocations are applied as its packed ones are, and a
+/// function only a relative word names is found.
+///
+/// The types are those `ld.lld` writes for a table of callbacks: `R_RISCV_RELATIVE`,
+/// `R_RISCV_64` or `R_RISCV_32` for a symbol, and `R_RISCV_JUMP_SLOT`. The one of
+/// the other width writes no address.
+#[test]
+fn riscv_relocations_read_alike_plain_and_packed() {
+    for (word, absolute, other) in [(8, 2, 1), (4, 1, 2)] {
+        let machine = |absolute| Machine {
+            machine: 243,
+            word,
+            types: [3, absolute, 5],
+            addends: true,
+            code: RISCV,
+        };
+        let functions = read_alike(&machine(absolute));
+        assert_eq!(functions, [ENTRY, TABLED, HELPER], "{word} byte words");
+        let p = tabled(&machine(other), false);
+        assert_eq!(p.relocated_words(), [SLOT], "{word} byte words");
+    }
 }
