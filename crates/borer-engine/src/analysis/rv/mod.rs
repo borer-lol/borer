@@ -35,7 +35,7 @@ use super::{
     read_word, seeds,
 };
 use crate::isa::rv::{self, Alu, FOp, Flow, Insn, Op, RA, Reg, T0, Xlen, ZERO};
-use crate::program::{Program, SymbolKind};
+use crate::program::{Program, Spans, SymbolKind};
 
 /// Most instructions one walk decodes.
 const WALK_MAX: usize = 1 << 18;
@@ -773,9 +773,10 @@ fn local_label(w: &Walked, at: u64) -> bool {
 ///
 /// Only in an image that relocates, where such a word is surely a pointer,
 /// and only a target no walked instruction sits at and no walk jumps to: a
-/// label inside a function, a computed `goto`'s, is no function. The walk
-/// of one that is another target's own label ([`local_label`]) is dropped
-/// for the same reason.
+/// label inside a function, a computed `goto`'s, is no function, and neither
+/// is any other inside an extent the file declares, whose start is walked
+/// before. The walk of one that is another target's own label
+/// ([`local_label`]) is dropped for the same reason.
 ///
 /// # Arguments
 ///
@@ -792,12 +793,14 @@ fn pointed(program: &Program, walks: &Walks) -> Vec<u64> {
         .flat_map(|w| w.seen.keys().chain(&w.followed))
         .copied()
         .collect();
+    let declared = Spans::of(program.function_ranges.iter().copied());
     let mut out: Vec<u64> = program
         .relocated_words()
         .into_iter()
         .filter(|&site| !super::is_executable_va(program, site))
         .filter_map(|site| read_word(program, site))
-        .filter(|&t| t % 2 == 0 && super::is_executable_va(program, t) && !reached.contains(&t))
+        .filter(|&t| t % 2 == 0 && super::is_executable_va(program, t))
+        .filter(|t| !reached.contains(t) && !declared.holds(*t))
         .collect();
     dedup_sorted(&mut out);
     out
