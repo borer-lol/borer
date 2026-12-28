@@ -2383,7 +2383,9 @@ fn debug_section<'a>(sections: &[&Section], bytes: &'a [u8], want: &str) -> &'a 
     for &s in sections.iter().filter(|s| s.name.starts_with('/')) {
         match crate::headers::sniff_section(body(s)) {
             Some(guess) if guess == want => return body(s),
-            Some(guess) if guess.contains(want) && fallback.is_none() => fallback = Some(s),
+            Some(guess) if guess.split(" or ").any(|g| g == want) && fallback.is_none() => {
+                fallback = Some(s);
+            }
             _ => {}
         }
     }

@@ -461,3 +461,70 @@ fn a_program_past_the_limit_is_refused_in_engine_words() {
         "{said}"
     );
 }
+
+/// The string offsets of a DWARF 5 unit are found by their header when the
+/// section names are gone, though a names index before them opens as they do.
+///
+/// The unit is a compiler's own ([`crate::dwarf5_unit`]). Its address table
+/// opens as a range or location list does, so nothing says which section it
+/// is, and the function and the variable are left out rather than misplaced.
+#[test]
+fn string_offsets_without_a_section_name_are_read() {
+    use crate::dwarf5_unit::{ABBREV, ADDR, INFO, STR, STR_OFFSETS, TEXT};
+    use crate::pegen::{self, CODE, DATA, Sec};
+    let debug = |name, rva, bytes: &[u8]| Sec::sound(name, rva, bytes.to_vec(), DATA);
+    let header = [0xbcu32, 5, 1, 0, 0, 5, 5, 0x21, 8];
+    let header: Vec<u8> = header.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let names = [&*header, b"LLVM0700", &[0; 148]].concat();
+    let bytes = pegen::pe(
+        &[
+            Sec::sound(".text", 0x1000, TEXT.to_vec(), CODE),
+            debug("/77", 0x2000, &names),
+            debug("/4", 0x3000, &ABBREV),
+            debug("/18", 0x4000, &INFO),
+            debug("/30", 0x5000, &STR_OFFSETS),
+            debug("/49", 0x6000, STR),
+            debug("/60", 0x7000, &ADDR),
+        ],
+        &[],
+    );
+    let p = borer_engine::program::Program::from_bytes("scale.exe".into(), bytes).expect("loads");
+    assert_eq!(
+        p.debug_typedefs,
+        [("width_t".to_owned(), "unsigned int".to_owned())].into()
+    );
+    assert!(p.debug_functions.is_empty(), "{:?}", p.debug_functions);
+    assert!(p.debug_globals.is_empty(), "{:?}", p.debug_globals);
+}
+
+/// A table of string offsets is not taken for the strings when the file has no
+/// section of those.
+///
+/// The DWARF 4 function's name is at offset 8 of `.debug_str`, where the table's
+/// first entry spells `leak`, as the strings do that name it in the second file.
+#[test]
+fn string_offsets_are_not_read_as_strings() {
+    use crate::pegen::{self, CODE, DATA, Sec};
+    let abbrev = vec![1, 0x2e, 0, 0x03, 0x0e, 0x11, 0x01, 0, 0, 0];
+    let info = [
+        20, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8, 1, 8, 0, 0, 0, 0, 0x10, 0, 0x40, 1, 0, 0, 0,
+    ];
+    for (table, expected) in [
+        (&b"\x0c\0\0\0\x05\0\0\0leak\0\0\0\0"[..], &[][..]),
+        (b"padding\0leak\0", &["leak"]),
+    ] {
+        let bytes = pegen::pe(
+            &[
+                Sec::sound(".text", 0x1000, vec![0xc3; 16], CODE),
+                Sec::sound("/4", 0x2000, abbrev.clone(), DATA),
+                Sec::sound("/18", 0x3000, info.to_vec(), DATA),
+                Sec::sound("/30", 0x4000, table.to_vec(), DATA),
+            ],
+            &[],
+        );
+        let p =
+            borer_engine::program::Program::from_bytes("leak.exe".into(), bytes).expect("loads");
+        let names: Vec<&str> = p.debug_functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, expected);
+    }
+}
