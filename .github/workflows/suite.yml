@@ -1,0 +1,55 @@
+name: suite
+
+# Clippy and every test on Linux for one branch, by hand and before its pull
+# request, so many branches are checked side by side in minutes. It replaces
+# no check: what lands has passed ci.yml.
+
+run-name: suite ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to check
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  suite:
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: clippy
+            run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+          - check: test
+            run: cargo test --workspace --lib --bins --tests --no-fail-fast
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+
+      - name: ${{ matrix.check }}
+        run: ${{ matrix.run }}
