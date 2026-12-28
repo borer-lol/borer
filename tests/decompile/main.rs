@@ -16,7 +16,9 @@ use borer_engine::analysis::{
     },
 };
 use common::fixture;
-use decompiled::{decompiled, program64, program64_with_data, replays_clean, runs_agree};
+use decompiled::{
+    decompiled, program64, program64_with_data, replays_clean, runs_agree, runs_agree_under,
+};
 use fixture_pack::fixture_pack;
 use support::{
     a32_image, common, decompiled, elfgen, fixture_pack, gotos, lsda_image, raw, rv_image,

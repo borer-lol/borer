@@ -536,7 +536,7 @@ fn a_dword_a_format_reads_whole_is_zero_extended() {
         data.extend(format.bytes());
         data.extend(b"\n\0");
         let p = program64_with_imports(&code, &data, &[(0x1_4000_2000, "msvcrt.dll!printf")]);
-        let text = decompiled(&p, ENTRY);
+        let text = runs_agree(&p, ENTRY);
         let call = format!(r#"printf("{format}\n", {argument});"#);
         assert!(text.contains(&call), "{call}: {text}");
     }
@@ -561,7 +561,6 @@ fn a_sign_extension_handed_to_a_variable_argument_stays() {
         0xc3, // ASM: ret
     ]);
     let p = program64(&code);
-    let a = Analysis::compute(&p);
     for (callee, argument) in [
         ("int64_t g(int a1, ...)", "(int64_t)a2"),
         ("int64_t g(int a1, int64_t a2)", "a2"),
@@ -571,7 +570,7 @@ fn a_sign_extension_handed_to_a_variable_argument_stays() {
             let proto = Proto::parse(proto).expect("a prototype");
             o.prototypes.insert(entry, proto);
         }
-        let text = decompile(&p, &a, &o, ENTRY).expect("decompiles");
+        let text = runs_agree_under(&p, &o, ENTRY);
         let call = format!("sub_140001040(a1, {argument})");
         assert!(text.contains(&call), "{call}: {text}");
     }

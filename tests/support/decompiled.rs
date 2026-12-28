@@ -113,10 +113,29 @@ pub(crate) fn replays_clean(p: &Program, a: &Analysis, entries: &[u64]) {
 ///
 /// When a run of the text differs from the binary, or none agrees.
 pub(crate) fn runs_agree(p: &Program, entry: u64) -> String {
+    runs_agree_under(p, &Overlay::default(), entry)
+}
+
+/// Runs a function's final text beside the binary as [`runs_agree`] does, under
+/// names and prototypes a user gave.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `o` - The names and prototypes.
+/// * `entry` - The function.
+///
+/// # Returns
+///
+/// The final text, for the caller's own assertions.
+///
+/// # Panics
+///
+/// When a run of the text differs from the binary, or none agrees.
+pub(crate) fn runs_agree_under(p: &Program, o: &Overlay, entry: u64) -> String {
     let a = Analysis::compute(p);
-    let o = Overlay::default();
-    let text = decompile_named(p, &a, &o, entry).unwrap_or_default();
-    let runs = check_generated(p, &a, &o, entry, 64, 1, 20_000).unwrap_or_default();
+    let text = decompile_named(p, &a, o, entry).unwrap_or_default();
+    let runs = check_generated(p, &a, o, entry, 64, 1, 20_000).unwrap_or_default();
     let differ: Vec<String> = runs
         .iter()
         .filter_map(|(args, v)| match v {
