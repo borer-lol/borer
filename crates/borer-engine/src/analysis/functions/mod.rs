@@ -106,7 +106,7 @@ const FINALLY_REACH: u64 = 0x80;
 /// whole budget, and 1,795 real functions were never reached. No function
 /// a compiler emits comes near this many.
 pub(super) const GUESS_WALK_MAX: u64 = 1 << 16;
-/// Most instructions and jump table cases one walk from a fact takes: a
+/// Most instructions one walk decodes and jump table entries it reads: a
 /// quarter of a million, past any function a compiler emits, so a walk
 /// through a sled of hostile bytes ends.
 pub(in crate::analysis) const WALK_MAX: u64 = 1 << 18;

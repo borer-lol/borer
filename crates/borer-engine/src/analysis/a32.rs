@@ -598,27 +598,27 @@ struct Walked {
 
 impl Walked {
     /// Counts the instructions the walk holds and the jump table entries it
-    /// read, which its caps are counted in.
+    /// read, which [`WALK_MAX`] bounds.
     fn cost(&self) -> usize {
         self.seen.len().saturating_add(self.cases)
     }
 
-    /// Tells whether the walk is at its cap.
+    /// Tells whether the walk is at a cap, its own or [`WALK_MAX`].
     ///
     /// # Arguments
     ///
-    /// * `limit` - The cap.
+    /// * `limit` - The most instructions it may hold.
     fn full(&self, limit: usize) -> bool {
-        self.cost() >= limit
+        self.seen.len() >= limit || self.cost() >= WALK_MAX
     }
 
     /// Follows the cases of a jump table, unless reading it took the walk to
-    /// its cap: the table is then left out, and the walk ends.
+    /// a cap: the table is then left out, and the walk ends.
     ///
     /// # Arguments
     ///
     /// * `table` - The table.
-    /// * `limit` - The walk's cap.
+    /// * `limit` - The most instructions the walk may hold.
     /// * `pending` - Takes the cases.
     fn follow_table(&mut self, table: Table, limit: usize, pending: &mut Vec<(u64, ItState)>) {
         if !self.full(limit) {
@@ -645,7 +645,7 @@ impl Walked {
 /// * `guess` - The bytes already covered ([`Walks::covered`]) when
 ///   nothing says code starts at `entry`: the walk then stops at the first
 ///   word that decodes to no instruction or lies in them, and after
-///   [`GUESS_MAX`] of what it costs, which rejects the guess: a function cut
+///   [`GUESS_MAX`] instructions, which rejects the guess: a function cut
 ///   short would leave reachable code out.
 ///
 /// A call never runs on into the literals the function itself loads: those

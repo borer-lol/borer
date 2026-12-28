@@ -1465,10 +1465,10 @@ pub(super) struct Known<'a> {
     pub(super) guessed: &'a FxHashSet<u64>,
 }
 
-/// [`walk_function`] held to a cap: a guessed entry to [`GUESS_WALK_MAX`]
-/// instructions, any other to [`WALK_MAX`].
+/// [`walk_function`] held to caps: [`WALK_MAX`] instructions and jump table
+/// entries, and of a guessed entry [`GUESS_WALK_MAX`] instructions.
 ///
-/// A walk that reaches it is marked [`Walked::overlong`], and only what it
+/// A walk that reaches one is marked [`Walked::overlong`], and only what it
 /// took is charged to the worker's budget. A guess that does is always
 /// rejected ([`WalkState::commit`]), so what it found is dropped here.
 ///
@@ -1485,12 +1485,13 @@ pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>
     let guessed = known.guessed.contains(&entry);
     let most = if guessed { GUESS_WALK_MAX } else { WALK_MAX };
     let budget = worker.fuel;
-    let allowed = budget.min(most);
+    let allowed = budget.min(WALK_MAX);
     worker.fuel = allowed;
-    let mut walked = walk_function(worker, entry, known, extra);
+    let mut walked = walk_function(worker, entry, known, extra, most);
     let left = worker.fuel;
     worker.fuel = budget - (allowed - left);
-    walked.overlong = left == 0 && allowed == most;
+    let full = from_usize(walked.recs.len()) >= most;
+    walked.overlong = full || left == 0 && allowed == WALK_MAX;
     if guessed && walked.overlong {
         walked = walked.emptied();
     }
@@ -1792,11 +1793,13 @@ fn past_bad(cursors: &mut Cursors<'_>, instr: &Instruction, pending: &mut Vec<(u
 ///   slots that never return, and the relocation sites.
 /// * `extra_roots` - Code this function owns that its instructions do not
 ///   reach.
+/// * `most` - Most instructions the walk keeps.
 pub(super) fn walk_function(
     worker: &mut Worker<'_>,
     entry: u64,
     known: &Known<'_>,
     extra_roots: &[u64],
+    most: u64,
 ) -> Walked {
     let Known {
         starts,
@@ -1856,7 +1859,7 @@ pub(super) fn walk_function(
     loop {
         while let Some((addr, via)) = pending.pop().or_else(|| recorded.reopen(&mut ended)) {
             recorded.arrive(addr, via);
-            if visited.contains(&addr) || !spend(fuel) {
+            if visited.contains(&addr) || from_usize(recs.len()) >= most || !spend(fuel) {
                 continue;
             }
             let linear = via == Via::Fall;
