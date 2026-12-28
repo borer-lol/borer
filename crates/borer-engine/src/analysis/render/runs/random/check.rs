@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::super::blame::BLAME_STEPS;
+use super::super::held::{with_half, with_shift};
 use super::super::vectors::{Drawn, cut};
 use super::super::{
     Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, lay_out,
-    run_machine, with_half, with_shift,
+    run_machine,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
 use crate::analysis::decompile::interp::{Mode, Undefined};

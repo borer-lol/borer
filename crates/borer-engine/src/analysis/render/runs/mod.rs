@@ -29,7 +29,7 @@ pub(in crate::analysis) mod vectors;
 pub use blame::blame_tsv;
 pub use certify::certify_tsv;
 pub use diff::run_diff_tsv;
-use held::{with_half, with_shift};
+use held::{Fault, held};
 pub use repair::{
     Budget, Evidence, Repair, Tried, answered, answered_flagged, repair_iso, repaired,
 };
@@ -679,8 +679,8 @@ struct Outcome {
     writes: Vec<(usize, Vec<u8>, usize)>,
     /// The text against the binary.
     verdict: Verdict,
-    /// The text differs in nothing but a shift C does not define.
-    shift_alone: bool,
+    /// What C does not define in the text, when nothing else differs.
+    faults: Vec<Fault>,
     /// Statements the text ran, its callees' steps included.
     text_steps: usize,
     /// The imports and syscalls the binary's run serviced, each rendered
@@ -696,6 +696,7 @@ impl Outcome {
     /// Bytes the outcome holds, for the memo's budget.
     fn bytes(&self) -> usize {
         self.reached.capacity() * size_of::<u64>()
+            + self.faults.capacity() * size_of::<Fault>()
             + self
                 .defaulted
                 .iter()
@@ -1082,7 +1083,7 @@ fn run_one(
             value: None,
             writes: Vec::new(),
             verdict: Verdict::Unchecked(None, "nothing ran".to_owned()),
-            shift_alone: false,
+            faults: Vec::new(),
             text_steps: 0,
             call_lines: Vec::new(),
             defaulted: Vec::new(),
@@ -1090,15 +1091,12 @@ fn run_one(
         };
     };
     let writes = buffer_writes(input, &m.buffers);
-    let (verdict, shift_alone, text_steps) = match &shared.script {
-        Err(why) => (Verdict::Unchecked(None, why.clone()), false, 0),
+    let unchecked = |why: String| ((Verdict::Unchecked(None, why), Vec::new()), 0);
+    let ((verdict, faults), text_steps) = match &shared.script {
+        Err(why) => unchecked(why.clone()),
         Ok(script) => match script.run(&layout.values, &layout.pokes, budget) {
-            None => (Verdict::Unchecked(None, "nothing ran".to_owned()), false, 0),
-            Some(t) => {
-                let verdict = with_half(judge(&m, &t, &layout.at, ret), t.half.as_ref());
-                let alone = t.undefined.is_some() && !matches!(verdict, Verdict::Differs(..));
-                (with_shift(verdict, t.undefined), alone, t.steps)
-            }
+            None => unchecked("nothing ran".to_owned()),
+            Some(t) => (held(judge(&m, &t, &layout.at, ret), &t), t.steps),
         },
     };
     Outcome {
@@ -1107,7 +1105,7 @@ fn run_one(
         value: m.value,
         writes,
         verdict,
-        shift_alone,
+        faults,
         text_steps,
         call_lines: m.call_lines,
         defaulted: m.defaulted,

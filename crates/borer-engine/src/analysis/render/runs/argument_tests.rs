@@ -1,6 +1,7 @@
 //! Runs of a text that hands a callee an argument in 32 bits, where the binary
 //! sets 64.
 
+use super::held::Fault;
 use super::stopped_tests::ran;
 use super::{Arg, Verdict};
 use crate::analysis::Overlay;
@@ -40,6 +41,7 @@ fn printing(code: &[u8], format: &str) -> Program {
 
 /// A value C hands `printf` in 32 bits is a difference where the format reads
 /// 64, unchecked where the format is no literal, and nothing where it reads 32.
+/// The difference is told as the text's own fault.
 ///
 /// # Panics
 ///
@@ -71,7 +73,11 @@ fn a_format_that_reads_more_than_c_hands_over_is_a_difference() {
         let p = printing(&code, format);
         let text = format!("// signature: void f(uint32_t a1)\n\nprintf({passed}, {argument});\n");
         let run = ran(&p, &Overlay::default(), &text, &[Arg::Int(7)]);
-        assert_eq!(run.verdict, verdict, "{text}");
+        let faults: &[Fault] = match verdict {
+            Verdict::Differs(..) => &[Fault::Argument],
+            Verdict::Agrees | Verdict::Unchecked(..) => &[],
+        };
+        assert_eq!((run.verdict, &*run.faults), (verdict, faults), "{text}");
     }
 }
 

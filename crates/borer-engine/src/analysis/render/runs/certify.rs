@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 
 use super::blame::{BLAME_STEPS, function_count_steps, run_option};
+use super::held::Fault;
 use super::vectors::{VERIFY_SEED, generated_in};
 use super::{
     Grade, NOT_MODELED_SHOWN, Outcome, Verdict, commonest, not_modeled, unchecked_rows,
@@ -44,7 +45,7 @@ const NOTE_MAX: usize = 100;
 /// beside the binary on inputs drawn from its signature, each input
 /// agreeing, differing, or unchecked with a reason, counted apart so an
 /// unchecked input never reads as agreement. The grade is `differs` when
-/// either check is contradicted or the text shifts further than C defines,
+/// either check is contradicted or the text does what C does not define,
 /// `agrees` when at least one input was
 /// checked and nothing was contradicted, else `unchecked`. An agreement is
 /// only as wide as the inputs went, so the answer says how many of the
@@ -146,11 +147,13 @@ struct Tally<'r> {
     unchecked: usize,
     /// Inputs that differ.
     differ: usize,
-    /// Those of them that differ in nothing but a shift C does not define.
-    shifts: usize,
+    /// Those of them that differ in nothing but what C does not define.
+    undefined: usize,
+    /// What C does not define in those.
+    faults: BTreeSet<Fault>,
     /// Why inputs went unchecked, with how many, most first.
     reasons: Vec<(&'r str, usize)>,
-    /// The first input that differs in more than a shift C does not define,
+    /// The first input that differs in more than what C does not define,
     /// else the first that differs: its arguments, the line and what differs.
     first: Option<(&'r str, usize, &'r str)>,
     /// The function's blocks.
@@ -180,11 +183,12 @@ impl<'r> Tally<'r> {
                     *why.entry(reason.as_str()).or_default() += 1;
                 }
                 Verdict::Differs(line, what) => {
-                    if t.first.is_none() || !x.shift_alone && t.shifts == t.differ {
+                    if t.first.is_none() || x.faults.is_empty() && t.undefined == t.differ {
                         t.first = Some((input.as_str(), *line, what.as_str()));
                     }
                     t.differ += 1;
-                    t.shifts += usize::from(x.shift_alone);
+                    t.undefined += usize::from(!x.faults.is_empty());
+                    t.faults.extend(&x.faults);
                 }
             }
         }
@@ -226,18 +230,24 @@ impl<'r> Tally<'r> {
     /// An agreement over inputs that left blocks unreached says how many
     /// they reached.
     ///
-    /// Where every difference is a shift C does not define, the binary
-    /// contradicts nothing, and the meaning says so.
+    /// Where every difference is something C does not define, the binary
+    /// contradicts nothing, and the meaning says what it is.
     ///
     /// # Arguments
     ///
     /// * `lift_wrong` - Whether the binary contradicts a lifted block.
     fn grade(&self, lift_wrong: bool) -> (&'static str, String) {
         match Grade::of(self.agree, self.differ + usize::from(lift_wrong)) {
-            Grade::Differs if !lift_wrong && self.shifts == self.differ => (
-                "differs",
-                "the text shifts further than C defines where the lines above say; the binary contradicts nothing that was checked".to_owned(),
-            ),
+            Grade::Differs if !lift_wrong && self.undefined == self.differ => {
+                let faults: Vec<String> = self.faults.iter().map(Fault::to_string).collect();
+                (
+                    "differs",
+                    format!(
+                        "the text {} where the lines above say; the binary contradicts nothing that was checked",
+                        faults.join(" and ")
+                    ),
+                )
+            }
             Grade::Differs => (
                 "differs",
                 "the binary contradicts the decompilation where the lines above say".to_owned(),
@@ -444,25 +454,25 @@ mod tests {
     use super::*;
     use crate::analysis::decompile::signature::{passing, printed};
 
-    /// A text whose one fault is a shift C does not define is not called
-    /// contradicted by the binary.
+    /// A text whose one fault is something C does not define is not called
+    /// contradicted by the binary, and the meaning says what the fault is.
     ///
     /// One that differs otherwise, or whose lift is wrong, is. The difference
-    /// shown is the first that contradicts it, else the first shift.
+    /// shown is the first that contradicts it, else the first fault.
     ///
     /// # Panics
     ///
     /// When a grade or its meaning is another.
     #[test]
-    fn a_shift_alone_is_not_a_contradiction() {
-        let run = |line: usize, shift_alone: bool| {
+    fn what_c_does_not_define_is_not_a_contradiction() {
+        let run = |line: usize, faults: &[Fault]| {
             let outcome = Outcome {
                 stop: "returned".to_owned(),
                 steps: 1,
                 value: Some(1),
                 writes: Vec::new(),
                 verdict: Verdict::Differs(line, "a difference".to_owned()),
-                shift_alone,
+                faults: faults.to_vec(),
                 text_steps: 1,
                 call_lines: Vec::new(),
                 defaulted: Vec::new(),
@@ -471,17 +481,42 @@ mod tests {
             (String::new(), outcome)
         };
         let shift = "the text shifts further than C defines where the lines above say; the binary contradicts nothing that was checked";
+        let argument = "the text hands over fewer bits than the format reads where the lines above say; the binary contradicts nothing that was checked";
+        let both = "the text shifts further than C defines and hands over fewer bits than the format reads where the lines above say; the binary contradicts nothing that was checked";
         let wrong = "the binary contradicts the decompilation where the lines above say";
         for (runs, lift_wrong, meaning, shown) in [
-            (vec![run(4, true), run(5, true)], false, shift, Some(4)),
             (
-                vec![run(4, true), run(5, false), run(6, false)],
+                vec![run(4, &[Fault::Shift]), run(5, &[Fault::Shift])],
+                false,
+                shift,
+                Some(4),
+            ),
+            (vec![run(4, &[Fault::Argument])], false, argument, Some(4)),
+            (
+                vec![run(4, &[Fault::Argument]), run(5, &[Fault::Shift])],
+                false,
+                both,
+                Some(4),
+            ),
+            (
+                vec![run(4, &[Fault::Argument]), run(5, &[])],
                 false,
                 wrong,
                 Some(5),
             ),
-            (vec![run(4, false), run(5, true)], false, wrong, Some(4)),
-            (vec![run(4, true)], true, wrong, Some(4)),
+            (
+                vec![run(4, &[Fault::Shift]), run(5, &[]), run(6, &[])],
+                false,
+                wrong,
+                Some(5),
+            ),
+            (
+                vec![run(4, &[]), run(5, &[Fault::Shift])],
+                false,
+                wrong,
+                Some(4),
+            ),
+            (vec![run(4, &[Fault::Shift])], true, wrong, Some(4)),
             (Vec::new(), true, wrong, None),
         ] {
             let tally = Tally::of(&runs, &[]);

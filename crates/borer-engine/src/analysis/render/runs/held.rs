@@ -2,7 +2,49 @@
 //! verdict.
 
 use super::Verdict;
-use crate::analysis::decompile::interp::{HalfArgument, HalfUse, UndefinedShift};
+use crate::analysis::decompile::interp::{HalfArgument, HalfUse, TextRun, UndefinedShift};
+
+/// What a text does that C does not define, though the binary contradicts
+/// nothing of its run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Fault {
+    /// It shifts by the width of the value or more.
+    Shift,
+    /// It hands over 32 bits of an argument a format reads whole.
+    Argument,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Shift => "shifts further than C defines",
+            Self::Argument => "hands over fewer bits than the format reads",
+        })
+    }
+}
+
+/// Holds what a run notes against the verdict on it.
+///
+/// # Arguments
+///
+/// * `verdict` - What [`judge`](super::judge) says of the run.
+/// * `run` - The text's run.
+///
+/// # Returns
+///
+/// The verdict, and the faults that alone make it a difference, none where the
+/// binary contradicts the run too.
+pub(super) fn held(verdict: Verdict, run: &TextRun<'_>) -> (Verdict, Vec<Fault>) {
+    let mut faults = Vec::new();
+    if !matches!(verdict, Verdict::Differs(..)) {
+        let half = run.half.as_ref();
+        let read = half.is_some_and(|half| half.used == HalfUse::Read);
+        faults.extend(run.undefined.map(|_| Fault::Shift));
+        faults.extend(read.then_some(Fault::Argument));
+    }
+    let verdict = with_shift(with_half(verdict, run.half.as_ref()), run.undefined);
+    (verdict, faults)
+}
 
 /// Holds a shift C does not define against a text, whatever else it does and
 /// however the binary's run ended.
