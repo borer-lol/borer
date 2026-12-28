@@ -1497,7 +1497,7 @@ fn stack_value(instr: &Instruction) -> Option<(i64, Ty)> {
 ///
 /// * `target` - The pointer value; parenthesized unless a plain name or constant.
 /// * `n` - Name resolution.
-fn call_through(target: &Expr, n: &Names<'_>) -> String {
+pub(super) fn call_through(target: &Expr, n: &Names<'_>) -> String {
     match target {
         Expr::Var(_) | Expr::Const(_) => format!("(*{})", target.render(n)),
         _ => format!("(*({}))", target.render(n)),

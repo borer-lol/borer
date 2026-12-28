@@ -441,7 +441,7 @@ impl Exec<'_, '_> {
                 (self.callee_text(*t), reached.or(Some(*t)))
             }
             Callee::Through(e) => {
-                let text = printed(self.emit, || format!("(*{})", e.render(&self.names())));
+                let text = printed(self.emit, || call_through(e, &self.names()));
                 (text, None)
             }
             Callee::Builtin(..) => (String::new(), None),
