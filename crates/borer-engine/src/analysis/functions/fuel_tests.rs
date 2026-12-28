@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 
 use super::room::{block_records, code_bytes};
 use super::sets::AddrSet;
-use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Walked, Worker, walk_capped};
+use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Worker, walk_capped};
 use super::{
     Analysis, BlockTerm, Cursors, GUESS_WALK_MAX, Lanes, OPEN_CURSORS_MAX, WALK_MAX, decode_at,
     decode_block, discover,
@@ -423,35 +423,40 @@ fn with_known(p: &Program, test: impl FnOnce(&Known<'_>)) {
 }
 
 /// A walk under a raised flag ends within [`CANCEL_STEPS`] instructions and
-/// spends its budget, on the pass's own thread and on a lane.
+/// spends its budget, and a lane hands in none of the walks it cuts.
+///
+/// The lanes' budget covers both leaves, which they walk whole under no flag.
 ///
 /// # Panics
 ///
-/// When a walk runs on.
+/// When a walk runs on, or a lane hands in one cut short.
 #[test]
 fn a_raised_flag_ends_a_walk_under_way() {
     let p = sled(2, 100_000);
     let budget = 10 * CANCEL_STEPS + 100;
     let flag = Cancel::new();
-    flag.raise();
-    let cut = |(walked, spent): (Walked, u64)| {
-        assert_eq!((walked.func.instr_count, spent), (100, budget));
-    };
     with_known(&p, |known| {
-        flag.within(|| {
-            let mut worker = Worker::new(&p, 64, budget);
-            let walked = walk_capped(&mut worker, 0x100b, known);
-            cut((walked, budget - worker.fuel));
+        let on_lanes = || {
             Handle::scope(|here| {
                 std::thread::scope(|scope| {
                     let lanes = Lanes::start(scope, 2, here, &p, 64, known);
-                    let sent = lanes.send(&[0x100b, 0x1010], 2, budget);
+                    let sent = lanes.send(&[0x100b, 0x1010], 2, 100 * budget);
                     let walks = lanes.recv(2, 2, &sent);
-                    assert_eq!(walks.iter().flatten().count(), 2);
-                    walks.into_iter().flatten().for_each(cut);
                     lanes.stop();
-                });
-            });
+                    walks
+                        .iter()
+                        .map(|w| w.as_ref().map(|(_, spent)| *spent))
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        assert_eq!(flag.within(on_lanes), [Some(100_002), Some(100_002)]);
+        flag.raise();
+        assert_eq!(flag.within(on_lanes), [None, None]);
+        flag.within(|| {
+            let mut worker = Worker::new(&p, 64, budget);
+            let walked = walk_capped(&mut worker, 0x100b, known);
+            assert_eq!((walked.func.instr_count, worker.fuel), (100, 0));
         });
     });
 }
