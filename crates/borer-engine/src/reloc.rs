@@ -33,6 +33,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 
 use goblin::elf::reloc::RelocSection;
 
@@ -779,8 +780,9 @@ fn relr(elf: &goblin::elf::Elf<'_>, bytes: &[u8], claims: &mut Claims<'_>) {
             (next, e >> 1, word * 8 - 1)
         };
         next = first.wrapping_add(reach * word);
-        let set = (0..reach).filter(move |i| (bits >> i) & 1 == 1);
-        set.map(move |i| first.wrapping_add(i * word))
+        let rest = |b: &NonZeroU64| NonZeroU64::new(b.get() & (b.get() - 1));
+        let set = std::iter::successors(NonZeroU64::new(bits), rest);
+        set.map(move |b| first.wrapping_add(u64::from(b.trailing_zeros()) * word))
     });
     for va in named.take(most) {
         claims.claim(va, None, true);
