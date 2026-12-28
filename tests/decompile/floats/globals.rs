@@ -218,3 +218,17 @@ fn a_quadword_of_a_single_is_its_bits() {
     assert!(text.contains("*(uint64_t*)a2 = "), "{text}");
     assert!(text.contains("*(uint32_t*)a1"), "{text}");
 }
+
+/// `movd eax,xmm0` of a sum of two `double` parameters is the low half of the
+/// `double`, not the bits of the sum rounded to a `float`.
+#[test]
+fn a_double_moved_to_a_dword_register_is_its_low_half() {
+    let p = with_a_global(&[
+        0xf2, 0x0f, 0x58, 0xc1, // ASM: addsd xmm0,xmm1
+        0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("double from; uint64_t to;"), "{text}");
+    assert!(!text.contains("float"), "{text}");
+}
