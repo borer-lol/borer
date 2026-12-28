@@ -3,17 +3,15 @@ lane_locals	agrees	534
 lane_locals	cut value	148
 lane_locals	not comparable	93
 lane_locals	reads above its type	3
-type_locals	agrees	138
-type_locals	cut value	50
-type_locals	not comparable	4
-type_parameters	agrees	642
+type_locals	agrees	184
+type_locals	cut value	51
+type_locals	not comparable	3
+type_parameters	agrees	644
 type_parameters	not comparable	3
 type_parameters	reads above its type	2
 text	4	type_locals	differs, other text
-x64	155	type_parameters	differs, other text
 x64	550	lane_locals	differs, cut address
 x64	1033	lane_locals	differs, cut address
 x64	1663	lane_locals	differs, cut address
 x64	1824	lane_locals	differs, same text
-x64	1845	type_parameters	differs, other text
 x86	1888	type_parameters	differs, other text
