@@ -178,3 +178,46 @@ fn a_store_to_an_escaped_parameter_is_written_before_one_through_a_loaded_pointe
     assert!(!text.contains("return a1;"), "{text}");
     runs_agree(&p, ENTRY);
 }
+
+/// A load through what `[rdx]` holds.
+const LOAD_THROUGH_LOADED: [u8; 6] = [
+    0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+    0x49, 0x8b, 0x02, // ASM: mov rax,[r10]
+];
+
+/// A load through an address handed out reads the store before it, and one that
+/// cannot reach the local needs no line.
+#[test]
+fn a_store_to_an_escaped_local_is_written_before_a_load_through_a_loaded_pointer() {
+    let p = program64(&with_a_local(HAND_OUT, &[&LOAD_THROUGH_LOADED]));
+    let text = lifted(&p, ENTRY);
+    ordered(&text, "local_8 = a1;", " = 0;");
+    runs_agree(&p, ENTRY);
+    let apart = with_a_local(KEEP, &[&LOAD_THROUGH_LOADED, &RETURN_LOCAL]);
+    let text = lifted(&program64(&apart), ENTRY);
+    assert!(text.contains("return a1;"), "{text}");
+}
+
+/// What an earlier load through the address read is kept before a later store
+/// to the local is written, an operand of the instruction that loads again
+/// among it.
+#[test]
+fn an_earlier_load_through_a_loaded_pointer_is_kept_before_a_later_store() {
+    let twice = [
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x49, 0x8b, 0x02, // ASM: mov rax,[r10]
+        0x4c, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8
+        0x49, 0x2b, 0x02, // ASM: sub rax,[r10]
+    ];
+    runs_agree(&program64(&with_a_local(HAND_OUT, &[&twice])), ENTRY);
+    let copied = [
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x4d, 0x8b, 0x1a, // ASM: mov r11,[r10]
+        0x4c, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8
+        0x4d, 0x89, 0x1a, // ASM: mov [r10],r11
+    ];
+    runs_agree(
+        &program64(&with_a_local(HAND_OUT, &[&copied, &RETURN_LOCAL])),
+        ENTRY,
+    );
+}

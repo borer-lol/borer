@@ -1390,8 +1390,14 @@ impl Exec<'_, '_> {
     pub(super) fn settle_computed(&mut self, addr: Expr, stored: Option<(&mut Expr, Ty)>) -> Expr {
         let Some(region) = self.region(&addr, None, false) else {
             let mut addr = addr;
-            if let Some((v, ty)) = stored {
-                self.settle_escaped(&mut addr, &mut [(v, ty)]);
+            match (self.escaped(&addr), stored) {
+                (Some(reach), Some((v, ty))) => {
+                    self.settle_escaped(reach, Touch::Write, Some(&mut addr), &mut [(v, ty)]);
+                }
+                (Some(reach), None) => {
+                    self.settle_escaped(reach, Touch::Read, Some(&mut addr), &mut []);
+                }
+                (None, _) => {}
             }
             return addr;
         };
@@ -1467,6 +1473,11 @@ impl Exec<'_, '_> {
         mut at: Vec<Expr>,
         ty: Ty,
     ) -> Vec<Expr> {
+        if let Some(reach) = at.iter().find_map(|a| self.escaped(a)) {
+            let word = self.word_ty();
+            let mut held: Vec<_> = at.iter_mut().map(|a| (a, word)).collect();
+            self.settle_escaped(reach, Touch::Read, None, &mut held);
+        }
         let regions = self.element_regions(&at, ty);
         let computed =
             |(a, region): (&Expr, &Option<Region>)| !matches!(a, Expr::Sp(_)) && region.is_some();
@@ -1524,6 +1535,7 @@ impl Exec<'_, '_> {
     fn settle_regions(&mut self, at: &[Expr], regions: &[Option<Region>], ty: Ty) {
         for (a, region) in at.iter().zip(regions) {
             let Some(region) = *region else {
+                self.settle_load(a, None);
                 continue;
             };
             let Expr::Sp(k) = *a else {
@@ -1578,11 +1590,65 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The instruction about to be lifted.
     pub(super) fn settle_operand_read(&mut self, instr: &Instruction) {
+        self.settle_pointed(instr);
         for _ in 0..SETTLE_ROUNDS {
             if !self.settle_operand_round(instr) {
                 return;
             }
         }
+    }
+
+    /// Writes out the stores an instruction may read through an address handed
+    /// out ([`Exec::settle_escaped`]), ahead of its registers as
+    /// [`Exec::settle_operand_read`] does those of the frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction about to be lifted.
+    fn settle_pointed(&mut self, instr: &Instruction) {
+        if self.env.slot_bits.is_empty() || self.env.escapes == Escapes::default() {
+            return;
+        }
+        let pointed = self
+            .touched(instr)
+            .into_iter()
+            .filter(|&(_, access)| access_reads(access))
+            .find_map(|(place, _)| self.escaped(&place?.0));
+        if let Some(reach) = pointed {
+            let flags = instr.rflags_read() & !RflagsBits::DF;
+            self.keeping_operands(instr, flags, |ex| {
+                ex.settle_escaped(reach, Touch::Read, None, &mut []);
+            });
+        }
+    }
+
+    /// Settles the frame with every register and flag an instruction reads
+    /// kept, so that what is written out leaves them right.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction about to be lifted.
+    /// * `flags` - The flags it reads.
+    /// * `settle` - Writes out what the instruction reads.
+    fn keeping_operands(
+        &mut self,
+        instr: &Instruction,
+        flags: u32,
+        settle: impl FnOnce(&mut Self),
+    ) {
+        let bitness = self.ctx.bitness;
+        let used = self.info.info(instr).used_registers();
+        let read: Vec<Key> = used
+            .iter()
+            .filter(|r| access_reads(r.access()))
+            .map(|r| Key::Reg(canon(r.register(), bitness)))
+            .collect();
+        let kept = self.keep_reads(read);
+        let flags_needed = self.flags_needed;
+        self.flags_needed |= flags;
+        settle(self);
+        self.flags_needed = flags_needed;
+        self.release_reads(&kept);
     }
 
     /// Runs one round of [`Exec::settle_operand_read`].
@@ -1633,25 +1699,15 @@ impl Exec<'_, '_> {
         if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
             return false;
         }
-        let bitness = self.ctx.bitness;
-        let used = self.info.info(instr).used_registers();
-        let read: Vec<Key> = used
-            .iter()
-            .filter(|r| access_reads(r.access()))
-            .map(|r| Key::Reg(canon(r.register(), bitness)))
-            .collect();
-        let kept = self.keep_reads(read);
-        let flags_needed = self.flags_needed;
-        self.flags_needed |= flags;
-        if let Some(at @ Expr::Sp(_)) = addr {
-            self.read_operand(at, ty, operand_bytes(instr));
-        } else {
-            for region in regions {
-                self.write_out_slots(region);
+        self.keeping_operands(instr, flags, |ex| {
+            if let Some(at @ Expr::Sp(_)) = addr {
+                ex.read_operand(at, ty, operand_bytes(instr));
+            } else {
+                for region in regions {
+                    ex.write_out_slots(region);
+                }
             }
-        }
-        self.flags_needed = flags_needed;
-        self.release_reads(&kept);
+        });
         true
     }
 
@@ -1699,8 +1755,10 @@ impl Exec<'_, '_> {
         let len = u32::try_from(bytes_of(ty.bits())).ok();
         let bytes = len.map(|n| Expr::Const(u64::from(n)));
         let Some(region) = self.region(addr, bytes.as_ref(), false) else {
-            let mut operands: Vec<_> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
-            self.settle_escaped(addr, &mut operands);
+            if let Some(reach) = self.escaped(addr) {
+                let mut operands: Vec<_> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
+                self.settle_escaped(reach, Touch::Update, Some(addr), &mut operands);
+            }
             return;
         };
         let word = self.ctx.conv.word;
@@ -1789,6 +1847,8 @@ impl Exec<'_, '_> {
     ) {
         if let Some(region) = self.region(addr, len, backward) {
             self.settle_region(region, writes);
+        } else if !writes && let Some(reach) = self.escaped(addr) {
+            self.settle_escaped(reach, Touch::Read, None, &mut []);
         }
     }
 
@@ -1816,7 +1876,9 @@ impl Exec<'_, '_> {
         flight: &mut [(&mut Expr, Ty)],
     ) {
         let Some(region) = self.region(addr, len, backward) else {
-            self.settle_escaped(addr, flight);
+            if let Some(reach) = self.escaped(addr) {
+                self.settle_escaped(reach, Touch::Write, Some(addr), flight);
+            }
             return;
         };
         let pending = |k: Key| self.env.vals.contains_key(&k);
@@ -1846,35 +1908,68 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Writes out the pending stores and reads of the slots whose address
-    /// escaped, the caller's among them, before a store through an address that may be one handed out.
-    ///
-    /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
-    /// what `x` held before the store, and `x` what it left there. An address
-    /// made of what the caller passed is none of this frame
-    /// ([`Expr::never_frame`]). A register's save and the guard slot's cookie
-    /// stay pending: only the return reads them.
-    ///
-    /// PERF: a store costs the pending stores and reads of the frame, as one to
-    /// a slot does ([`Exec::frame_readers`]), and leaves none of the stores.
+    /// Returns the escaped bytes of the frame an access may touch whose address
+    /// is none of the frame by itself.
     ///
     /// # Arguments
     ///
-    /// * `addr` - The store's address, no frame address by itself, whose index
-    ///   may be copied out.
-    /// * `flight` - The other operands, each with the type of a temporary
-    ///   that holds it.
-    fn settle_escaped(&mut self, addr: &mut Expr, flight: &mut [(&mut Expr, Ty)]) {
-        if self.ctx.symbolic_only || addr.never_frame() {
-            return;
-        }
+    /// * `addr` - The address.
+    ///
+    /// # Returns
+    ///
+    /// `None` when nothing escaped, or the address is made of what the caller
+    /// passed alone ([`Expr::never_frame`]).
+    fn escaped(&self, addr: &Expr) -> Option<CalleeReach> {
         let reach = CalleeReach {
             escapes: self.env.escapes,
             passed: None,
             word: self.ctx.conv.word,
         };
-        if reach.regions().next().is_none() {
-            return;
+        let open = !self.ctx.symbolic_only
+            && reach.regions().next().is_some()
+            && addr.frame_base(&self.env.pointers).is_none()
+            && !addr.never_frame();
+        open.then_some(reach)
+    }
+
+    /// Writes out the pending stores of the slots whose address escaped, the
+    /// caller's among them, before an access through an address that may be one
+    /// handed out ([`Exec::escaped`]). A write also writes out the pending reads
+    /// of those slots.
+    ///
+    /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
+    /// what `x` held before the store, and `x` what it left there. A store
+    /// written out changes what an earlier load through such an address reads
+    /// too, so that load goes first. A register's save and the guard slot's
+    /// cookie stay pending: only the return reads them.
+    ///
+    /// PERF: an access costs the pending stores and reads of the frame, as one
+    /// to a slot does ([`Exec::frame_readers`]), and leaves none of the stores.
+    ///
+    /// # Arguments
+    ///
+    /// * `reach` - Those slots.
+    /// * `touch` - What the access does.
+    /// * `addr` - Its address, whose index may be copied out; `None` when the
+    ///   caller holds none.
+    /// * `flight` - The other operands, each with the type of a temporary
+    ///   that holds it.
+    fn settle_escaped(
+        &mut self,
+        reach: CalleeReach,
+        touch: Touch,
+        mut addr: Option<&mut Expr>,
+        flight: &mut [(&mut Expr, Ty)],
+    ) {
+        let (seen, writes) = match touch {
+            Touch::Read => (true, false),
+            Touch::Write => (false, true),
+            Touch::Update => (true, true),
+        };
+        if seen {
+            for part in reach.regions() {
+                self.note_frame_read(part.seen());
+            }
         }
         let left = |o: &i64| {
             let slot = Key::Slot(*o);
@@ -1888,23 +1983,65 @@ impl Exec<'_, '_> {
             .flat_map(|part| self.pending_stores(part.first(), part))
             .filter(left)
             .collect();
+        if stores.is_empty() && !writes {
+            return;
+        }
         let wide = std::mem::take(&mut self.env.wide_reads);
         let held = self.env.pointers.clone();
-        let reads = |e: &Expr| reach.read_by(e, &held, &wide);
+        let reads = |e: &Expr| writes && reach.read_by(e, &held, &wide);
+        let handed_back = |read: &Expr| {
+            matches!(read, Expr::Deref(a, _)
+                if a.frame_base(&held).is_none() && !a.never_frame())
+        };
+        let loads = |e: &Expr| !stores.is_empty() && e.any_read(&handed_back);
+        let loaded: Vec<Key> = self
+            .env
+            .vals
+            .iter()
+            .filter(|(_, v)| loads(v))
+            .map(|(k, _)| *k)
+            .collect();
         let readers = self.frame_readers(&|_, v| reads(v));
-        if !(readers.is_empty() && stores.is_empty()) {
+        if !(loaded.is_empty() && readers.is_empty() && stores.is_empty()) {
             let written = self.written_with(&|k, _| {
-                readers.binary_search(&k).is_ok()
+                loaded.binary_search(&k).is_ok()
+                    || readers.binary_search(&k).is_ok()
                     || matches!(k, Key::Slot(o) if stores.contains(&o))
             });
-            self.hold_operands(&written, Some(addr), flight);
+            self.hold_operands(&written, addr.as_deref_mut(), flight);
+            let word = self.word_ty();
+            let operands = flight.iter_mut().map(|(e, ty)| (&mut **e, *ty));
+            for (e, ty) in operands.chain(addr.map(|a| (a, word))) {
+                if loads(e) {
+                    *e = self.kept_load(&loaded, e, ty);
+                }
+            }
         }
-        for o in stores {
+        self.write_out_readers(loaded);
+        for &o in &stores {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
         }
         self.write_out_readers(readers);
-        self.protect_flags(&reads);
+        self.protect_flags(&|e: &Expr| reads(e) || loads(e));
         self.env.wide_reads = wide;
+    }
+
+    /// Returns what an operand that loads memory about to change is read by
+    /// instead: a register about to be written out with its value, or a
+    /// temporary.
+    ///
+    /// # Arguments
+    ///
+    /// * `written` - The variables about to be written out.
+    /// * `e` - The operand.
+    /// * `ty` - Its type.
+    fn kept_load(&mut self, written: &[Key], e: &Expr, ty: Ty) -> Expr {
+        let holds =
+            |k: &&Key| is_register(**k) && !self.dead_reg(**k) && self.env.vals.get(*k) == Some(e);
+        match written.iter().find(holds) {
+            Some(&k) => Expr::Var(k),
+            None => self.tmp_of(e, ty),
+        }
     }
 
     /// Settles the stores of a region of the frame, as

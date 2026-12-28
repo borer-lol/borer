@@ -448,29 +448,38 @@ impl Expr {
         held: &FramePointers,
         pred: &dyn Fn(FrameRead) -> bool,
     ) -> bool {
-        match self {
-            Expr::Deref(a, ty) => match **a {
+        self.any_read(&|read| {
+            let Expr::Deref(a, ty) = read else {
+                return matches!(read, Expr::Var(Key::Slot(o)) if pred(FrameRead::Named(*o)));
+            };
+            match **a {
                 Expr::Sp(o) => pred(FrameRead::At(o, *ty)),
-                _ => {
-                    a.frame_read_from(held)
-                        .is_some_and(|b| pred(FrameRead::From(b)))
-                        || a.reads_frame(held, pred)
-                }
-            },
-            Expr::Var(Key::Slot(o)) => pred(FrameRead::Named(*o)),
-            Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => false,
-            Expr::Bin(_, l, r) => l.reads_frame(held, pred) || r.reads_frame(held, pred),
+                _ => a
+                    .frame_read_from(held)
+                    .is_some_and(|b| pred(FrameRead::From(b))),
+            }
+        })
+    }
+
+    /// Tells whether a load or a variable the expression reads satisfies
+    /// `pred`, in one walk.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - Predicate over the load or the variable.
+    pub(in crate::analysis::decompile) fn any_read(&self, pred: &dyn Fn(&Expr) -> bool) -> bool {
+        match self {
+            Expr::Deref(a, _) => pred(self) || a.any_read(pred),
+            Expr::Var(_) => pred(self),
+            Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => false,
+            Expr::Bin(_, l, r) => l.any_read(pred) || r.any_read(pred),
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.reads_frame(held, pred)
+                e.any_read(pred)
             }
-            Expr::Call(_, args) | Expr::Helper(_, args) => {
-                args.iter().any(|a| a.reads_frame(held, pred))
-            }
-            Expr::Cond(c) => c.flags.any_operand(&|e| e.reads_frame(held, pred)),
+            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(|a| a.any_read(pred)),
+            Expr::Cond(c) => c.flags.any_operand(&|e| e.any_read(pred)),
             Expr::Ternary(c, a, b) => {
-                c.flags.any_operand(&|e| e.reads_frame(held, pred))
-                    || a.reads_frame(held, pred)
-                    || b.reads_frame(held, pred)
+                c.flags.any_operand(&|e| e.any_read(pred)) || a.any_read(pred) || b.any_read(pred)
             }
         }
     }
