@@ -28,7 +28,8 @@ const FILINGS: ItemKind<u64, Filed> = ItemKind::new("swept_text");
 /// make that 3.2 KB each if all ran then.
 const INSTRUCTION_BYTES: usize = 3 << 10;
 
-/// Most bytes the large functions running at once are charged ([`charge`]).
+/// Bytes the large functions running at once are charged ([`charge`]) before the
+/// next one is held back.
 ///
 /// An index of shell32 holds about 170 MiB as its sweep starts and 340 MiB
 /// as it ends, with every text and posting list. This keeps the sweep's
@@ -39,6 +40,16 @@ const IN_FLIGHT_BYTES: usize = 128 << 20;
 /// Most bytes one function is charged, so that four of any size run side
 /// by side: a file of huge functions would else be read one at a time.
 const TURN_BYTES_MAX: usize = IN_FLIGHT_BYTES / 4;
+
+/// How many times longer an instruction of a large function takes than one of the
+/// rest.
+///
+/// The largest function of notepad took 135 microseconds for each of its 11,304,
+/// the load of the file counted in, and an index of shell32 43 for each of its 1.5
+/// million. A lower value may
+/// start a large function so late that the sweep ends with it, a higher one gives
+/// up the budget sooner.
+const LARGE_COST: usize = 3;
 
 /// What a swept callee files for its callers: all a caller's text reads.
 ///
@@ -125,7 +136,8 @@ impl Body {
 /// finds no function ready starts one whose callees are all taken: its
 /// raw decompile overlaps theirs, and it waits for them before it reads
 /// them. The large functions running at once share a budget of bytes
-/// ([`IN_FLIGHT_BYTES`]), and small ones run beside them.
+/// ([`IN_FLIGHT_BYTES`]), and small ones run beside them, as long as holding a
+/// large one back costs the sweep no time.
 ///
 /// Each worker has a decompile's stack and runs the decompile it renders
 /// and that function's warning line in place ([`stack::worker`]), one
@@ -170,7 +182,7 @@ pub(super) fn render_all<T: Send + Clone>(
     render: fn(&Program, &Analysis, &Overlay, u64, &Turn<'_>) -> Option<T>,
 ) -> Vec<Option<T>> {
     let workers = crate::progress::cores().min(entries.len());
-    let ready = Ready::new(program, analysis, overlay, entries);
+    let ready = Ready::new(program, analysis, overlay, entries, workers);
     let sweep = crate::progress::Sweep::start(entries.len());
     let take = || {
         let (mut done, mut tally) = (Vec::new(), sweep.tally());
@@ -379,14 +391,14 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 ///
 /// A large function ([`charge`]) waits for room in the budget, set aside
 /// while the workers take small ones. Those set aside go strictly by rank,
-/// so none is passed over for a smaller one that fits, and a worker idles
-/// only when no small one is left. No caller waits for a large function, so
-/// among them the rank is the size.
+/// so none is passed over for a smaller one that fits. No caller waits for a
+/// large function, so among them the rank is the size.
 ///
-/// The wait for room ends: whoever waits holds no turn of this sweep, only
-/// running turns are charged, and each gives its bytes back as it ends. The
-/// callees a running turn waits for are taken already and need no room.
-/// With nothing charged every function fits.
+/// The budget only orders the work and never idles a worker. One set aside goes
+/// without room once the rest of the sweep, spread over the workers, takes no
+/// longer than it does ([`Queue::urgent`]), and when no small function is left.
+/// A file of little but large functions so holds as many at once as it has
+/// workers.
 #[derive(Debug)]
 struct Ready<'a> {
     /// The loaded binary.
@@ -401,7 +413,7 @@ struct Ready<'a> {
     names: u64,
     /// What the workers take and release.
     queue: Mutex<Queue>,
-    /// Woken when a turn releases its callers and when a large one ends.
+    /// Woken when a turn releases its callers.
     releases: Condvar,
     /// Per position, the positions of the callers waiting for it.
     waiters: Vec<Vec<usize>>,
@@ -422,8 +434,8 @@ struct Rank {
     entry: Reverse<u64>,
     /// Its position in the sweep's entries, the lower first.
     at: Reverse<usize>,
-    /// Bytes its turn is charged ([`charge`]); its position decides first.
-    charge: usize,
+    /// How many instructions it has; its position decides first.
+    instructions: usize,
 }
 
 /// The part of [`Ready`] the workers change.
@@ -437,8 +449,12 @@ struct Queue {
     /// The large functions set aside until they fit, none of them taken: a
     /// set, as one started comes again once it is ready.
     large: BTreeSet<Rank>,
-    /// Bytes the running turns are charged, at most [`IN_FLIGHT_BYTES`].
+    /// Bytes the running turns are charged.
     in_flight: usize,
+    /// Instructions of the functions no worker took.
+    left: usize,
+    /// How many workers take functions.
+    workers: usize,
     /// Per position, the callees that have not released it.
     waits: Vec<usize>,
     /// Per position, the callees it waits for that no worker took.
@@ -479,11 +495,13 @@ impl<'a> Ready<'a> {
     /// * `analysis` - The functions, their sizes and instruction counts.
     /// * `overlay` - The names in force.
     /// * `entries` - The sweep's function entries.
+    /// * `workers` - How many workers take them.
     fn new(
         program: &'a Program,
         analysis: &'a Analysis,
         overlay: &'a Overlay,
         entries: &'a [u64],
+        workers: usize,
     ) -> Self {
         let calls = calls(analysis, entries);
         let component = components(&calls);
@@ -517,7 +535,7 @@ impl<'a> Ready<'a> {
                 work: work[i],
                 entry: Reverse(e),
                 at: Reverse(i),
-                charge: function(i).map_or(0, |f| charge(f.instr_count)),
+                instructions: function(i).map_or(0, |f| f.instr_count),
             })
             .collect();
         let waits: Vec<usize> = awaited.iter().map(Vec::len).collect();
@@ -537,6 +555,10 @@ impl<'a> Ready<'a> {
                 started: BinaryHeap::new(),
                 large: BTreeSet::new(),
                 in_flight: 0,
+                left: ranks
+                    .iter()
+                    .fold(0, |sum, rank| sum.saturating_add(rank.instructions)),
+                workers,
                 untaken: waits.clone(),
                 waits,
                 readers: waiters.iter().map(Vec::len).collect(),
@@ -550,11 +572,8 @@ impl<'a> Ready<'a> {
         }
     }
 
-    /// Takes the function the queue admits ([`Queue::admit`]), waiting while
-    /// only large ones without room are left; a caller whose last untaken
-    /// callee this is becomes started.
-    ///
-    /// A cancel ends such a wait once a running turn ends on it.
+    /// Takes the function the queue admits ([`Queue::admit`]); a caller whose
+    /// last untaken callee this is becomes started.
     ///
     /// # Returns
     ///
@@ -562,25 +581,15 @@ impl<'a> Ready<'a> {
     /// raised, or when every function was taken.
     fn take(&self) -> Option<Turn<'_>> {
         let mut guard = self.lock();
-        let rank = loop {
-            if crate::cancel::Cancel::raised() {
-                return None;
-            }
-            if let Some(rank) = guard.admit() {
-                break rank;
-            }
-            if guard.large.is_empty() {
-                return None;
-            }
-            guard = self
-                .releases
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
-        };
+        if crate::cancel::Cancel::raised() {
+            return None;
+        }
         let queue = &mut *guard;
-        let at = rank.at.0;
+        let rank = queue.admit()?;
+        let (at, charge) = (rank.at.0, charge(rank.instructions));
         queue.taken[at] = true;
-        queue.in_flight = queue.in_flight.saturating_add(rank.charge);
+        queue.in_flight = queue.in_flight.saturating_add(charge);
+        queue.left = queue.left.saturating_sub(rank.instructions);
         for &i in self.waiters.get(at).into_iter().flatten() {
             let Some(left) = queue.untaken.get_mut(i) else {
                 continue;
@@ -596,7 +605,7 @@ impl<'a> Ready<'a> {
         Some(Turn {
             ready: self,
             at,
-            charge: rank.charge,
+            charge,
             released: Cell::new(false),
         })
     }
@@ -652,19 +661,41 @@ impl Queue {
     ///
     /// # Returns
     ///
-    /// Its rank; `None` when no small function is left and the highest
-    /// large one does not fit, or none is left.
+    /// Its rank; `None` when none is left.
     fn admit(&mut self) -> Option<Rank> {
         let room = IN_FLIGHT_BYTES.saturating_sub(self.in_flight);
-        while self.large.last().is_none_or(|rank| rank.charge > room) {
-            let next = untaken(&mut self.ready, &self.taken)
-                .or_else(|| untaken(&mut self.started, &self.taken))?;
-            if next.charge == 0 {
+        let held = |rank: &Rank| charge(rank.instructions) > room;
+        while self
+            .large
+            .last()
+            .is_none_or(|rank| held(rank) && !self.urgent(rank))
+        {
+            let Some(next) = untaken(&mut self.ready, &self.taken)
+                .or_else(|| untaken(&mut self.started, &self.taken))
+            else {
+                break;
+            };
+            if charge(next.instructions) == 0 {
                 return Some(next);
             }
             self.large.insert(next);
         }
         self.large.pop_last()
+    }
+
+    /// Tells whether the sweep would end later if a large function waited longer.
+    ///
+    /// # Arguments
+    ///
+    /// * `rank` - The function's rank.
+    ///
+    /// # Returns
+    ///
+    /// Whether it takes as long alone ([`LARGE_COST`]) as all functions no worker
+    /// took do spread over the workers.
+    fn urgent(&self, rank: &Rank) -> bool {
+        let alone = rank.instructions.saturating_mul(LARGE_COST);
+        alone.saturating_mul(self.workers) >= self.left
     }
 }
 
@@ -807,9 +838,6 @@ impl Drop for Turn<'_> {
             }
             ready.take_filed(&mut queue, done)
         };
-        if self.charge > 0 {
-            ready.releases.notify_all();
-        }
         ready.give_up(held);
     }
 }
@@ -1804,69 +1832,47 @@ mod tests {
         (p, a, entries)
     }
 
-    /// Four functions run side by side whatever their size, a small one
-    /// beside them, and those without room go by size though a smaller one
-    /// fits.
+    /// Four functions run side by side whatever their size, and those without room
+    /// go by size though a smaller one fits.
+    ///
+    /// Small ones go before them until the rest of the sweep takes no longer than the
+    /// largest of them.
     ///
     /// # Panics
     ///
     /// When a turn was given out of order or not at all.
     #[test]
     fn large_functions_wait_for_room_in_the_order_of_their_size() {
-        ended(|| {
-            let (p, a, entries) = unlinked(&[200, 100, 25, 20, 15, 5, 0]);
-            let names = Overlay::default();
-            let ready = Ready::new(&p, &a, &names, &entries);
-            let take = |at: usize| ready.take().filter(|turn| turn.at == at).expect("in order");
-            let first = take(0);
-            let _beside = [1, 2, 3, 6].map(take);
-            assert!(ready.lock().admit().is_none(), "one went out of order");
-            drop(first);
-            let _last = [4, 5].map(take);
-            assert!(ready.take().is_none());
-        });
+        let (p, a, entries) = unlinked(&[200, 100, 25, 20, 15, 15, 15, 15, 5, 0, 0]);
+        let names = Overlay::default();
+        let ready = Ready::new(&p, &a, &names, &entries, 1);
+        let take = |at: usize| ready.take().filter(|turn| turn.at == at).expect("in order");
+        let first = take(0);
+        let _beside = [1, 2, 3, 9].map(take);
+        drop(first);
+        let _fit = [4, 5].map(take);
+        let _urgent = [6, 7, 8].map(take);
+        let _last = take(10);
+        assert!(ready.take().is_none());
     }
 
-    /// A wait for room ends when a turn gives its bytes back, also one that
-    /// released its callers long before, and when a turn ends on a cut.
+    /// Large functions start on every worker once no small one is left, and at
+    /// once where they are most of the sweep.
     ///
     /// # Panics
     ///
-    /// When the waiter took another function than the fifth, or one after
-    /// the cut, or it still waits.
+    /// When one was held back.
     #[test]
-    fn a_wait_for_room_ends_with_a_turn() {
-        let settle = || (0..SETTLE_SPINS).for_each(|_| std::thread::yield_now());
-        let got = ended(move || {
-            let (p, a, entries) = unlinked(&[25; 6]);
+    fn no_worker_idles_for_want_of_room() {
+        for (small, workers, fifth) in [(0, 1, 4), (1, 1, 12), (1, 4, 4)] {
+            let mut percent = vec![25; 12];
+            percent.resize(12 + small, 0);
+            let (p, a, entries) = unlinked(&percent);
             let names = Overlay::default();
-            let ready = Ready::new(&p, &a, &names, &entries);
-            let (cut, waits) = (crate::cancel::Cancel::new(), AtomicBool::new(false));
-            let mut turns: Vec<Turn<'_>> = (0..4).map_while(|_| ready.take()).collect();
-            std::thread::scope(|scope| {
-                let waiter = scope.spawn(|| {
-                    cut.within(|| {
-                        waits.store(true, Ordering::Release);
-                        let fifth = ready.take();
-                        let after = ready.take().map(|turn| turn.at);
-                        (fifth.map(|turn| turn.at), after)
-                    })
-                });
-                turns[0].release();
-                while !waits.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                settle();
-                drop(turns.remove(0));
-                while !ready.lock().taken[4] {
-                    std::thread::yield_now();
-                }
-                settle();
-                cut.raise();
-                turns.clear();
-                waiter.join().expect("the waiter ends")
-            })
-        });
-        assert_eq!(got, (Some(4), None));
+            let ready = Ready::new(&p, &a, &names, &entries, workers);
+            let turns: Vec<Turn<'_>> = std::iter::from_fn(|| ready.take()).collect();
+            assert_eq!(turns.len(), entries.len(), "{workers} workers");
+            assert_eq!(turns[4].at, fifth, "{workers} workers");
+        }
     }
 }
