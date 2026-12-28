@@ -1809,7 +1809,7 @@ fn prefixed(op: UnOp, (text, prec): (String, u8)) -> String {
 /// * `e` - The operand.
 /// * `n` - Name resolution.
 /// * `prec` - Precedence of the operator `e` becomes an operand of.
-fn paren_compared(e: &Expr, n: &Names<'_>, prec: u8) -> String {
+pub(super) fn paren_compared(e: &Expr, n: &Names<'_>, prec: u8) -> String {
     let (s, p) = match e {
         Expr::Const(v) => (
             n.const_name(*v, false)

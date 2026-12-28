@@ -15,7 +15,7 @@
 use super::super::expr::{
     Cc, Cond, Expr, Flags, IntCast, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
 };
-use super::super::expr_render::extended;
+use super::super::expr_render::{extended, paren_compared};
 use super::super::helper::Helper;
 use super::super::lift::bits::{subtrahend, whole};
 use super::flags::{self, holds, next_reader};
@@ -423,7 +423,7 @@ impl Lift<'_, '_> {
         };
         if self.ex.emit {
             let names = self.ex.names();
-            let shown = nr.render(&names);
+            let shown = paren_compared(&nr, &names, 7);
             self.ex
                 .lines
                 .push(format!("if ({shown} == 93 || {shown} == 94) {{"));

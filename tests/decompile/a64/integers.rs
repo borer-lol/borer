@@ -293,6 +293,25 @@ fn system_registers_are_the_thread_pointer_and_the_flags() {
     assert!(other.contains("/* asm: svc"), "{other}");
 }
 
+/// A call number the code computes is compared whole: `==` binds tighter than
+/// the `&` that makes it.
+#[test]
+fn a_computed_call_number_is_compared_whole() {
+    let (_, _, text) = decompiled_as(
+        BinaryFormat::Elf,
+        &[
+            // ASM: and x8, x0, #0x7f
+            0x9240_1808,
+            // ASM: svc #0
+            0xd400_0001,
+            // ASM: ret
+            0xd65f_03c0,
+        ],
+    );
+    let test = "if ((a1 & 0x7f) == 93 || (a1 & 0x7f) == 94) {";
+    assert!(text.contains(test), "{text}");
+}
+
 /// `svc #0` in a PE, a Mach-O or code of no format is no Linux call: it
 /// stays its assembly, and `x0` is no longer the argument.
 #[test]
