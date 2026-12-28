@@ -160,24 +160,6 @@ fn full_replay_samples_every_state_after_a_proof() {
     assert!(run.disagreements.is_empty(), "{:?}", run.disagreements);
 }
 
-/// A byte write defines only the lane later code reads.
-///
-/// The chain in `PC` renders as plain byte stores with no `rax` merge or
-/// declaration, while `PW`, whose join reads `eax` after the byte writes,
-/// keeps the `0x100` the upper bits carry.
-#[test]
-fn byte_writes_take_only_the_lane_that_is_read() {
-    let pc = dc(0x16b0);
-    assert!(pc.contains("*(uint8_t*)a2 = *(uint8_t*)a1;"), "{pc}");
-    assert!(
-        pc.contains("*(uint8_t*)(a2 + 1) = *(uint8_t*)(a1 + 1);"),
-        "{pc}"
-    );
-    assert!(!pc.contains("rax"), "{pc}");
-    let pw = dc(0x1690);
-    assert!(pw.contains("0x100"), "{pw}");
-}
-
 /// A function whose every path to `ret` ends with a byte write of `rax`
 /// returns that lane.
 ///
@@ -1488,28 +1470,54 @@ fn merged(scalar: u8) -> [u8; 25] {
     ]
 }
 
+/// Multiplies `xmm1` where `rdx` is not zero and stores its low lane.
+const PRODUCT: [u8; 14] = [
+    0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+    0x74, 0x04, // ASM: je 0x140001022
+    0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
+    0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
+];
+
+/// Masks `xmm1` where `rdx` is not zero and stores it whole.
+const NEGATED: [u8; 17] = [
+    0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+    0x74, 0x08, // ASM: je 0x140001026
+    0x66, 0x0f, 0x57, 0x0d, 0xda, 0x0f, 0x00, 0x00, // ASM: xorpd xmm1,[0x140002000]
+    0x0f, 0x29, 0x49, 0x10, // ASM: movaps [rcx+0x10],xmm1
+];
+
+/// Compares the product just written to `xmm1`, where `rdx` is not zero.
+const COMPARED: [u8; 24] = [
+    0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+    0x74, 0x0e, // ASM: je 0x14000102c
+    0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
+    0x66, 0x0f, 0x2f, 0x0a, // ASM: comisd xmm1,[rdx]
+    0x76, 0x04, // ASM: jbe 0x14000102c
+    0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
+    0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
+];
+
+/// Stores the sum just written to `xmm1` where `rdx` is not zero.
+const STORED: [u8; 20] = [
+    0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+    0x74, 0x0a, // ASM: je 0x140001028
+    0xf2, 0x0f, 0x58, 0x4a, 0x20, // ASM: addsd xmm1,[rdx+0x20]
+    0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
+    0xf2, 0x0f, 0x11, 0x49, 0x18, // ASM: movsd [rcx+0x18],xmm1
+];
+
 /// A register declared whole hands a callee that takes a scalar its lowest
 /// lane, holds a float's bits, and is masked whole.
 ///
 /// Its bare name converted the 128-bit integer to the parameter's `double`,
 /// a product with an operand of no width of its own was converted to the
-/// integer, and a sign mask left `-` over the integer. The lane is as
-/// wide as the callee's declaration, the type stated for its parameter or its
-/// code certainly takes, else as the scalar the caller moved into the register.
+/// integer, and a sign mask left `-` over the integer. A compare or a store of
+/// a value the text had written to the register took the integer for the number.
+/// The lane is as wide as the callee's declaration, the type stated for its
+/// parameter or its code certainly takes, else as the scalar the caller moved
+/// into the register.
 #[test]
 fn a_register_declared_whole_is_read_and_written_by_its_bits() {
-    let product = [
-        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
-        0x74, 0x04, // ASM: je 0x140001022
-        0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
-        0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
-    ];
-    let negated = [
-        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
-        0x74, 0x08, // ASM: je 0x140001026
-        0x66, 0x0f, 0x57, 0x0d, 0xda, 0x0f, 0x00, 0x00, // ASM: xorpd xmm1,[0x140002000]
-        0x0f, 0x29, 0x49, 0x10, // ASM: movaps [rcx+0x10],xmm1
-    ];
     // ASM: mulsd xmm1,xmm1; movsd [rcx],xmm1; ret
     let double = [0xf2, 0x0f, 0x59, 0xc9, 0xf2, 0x0f, 0x11, 0x09, 0xc3];
     // ASM: mulss xmm1,xmm1; movss [rcx],xmm1; ret
@@ -1564,7 +1572,7 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     ];
     let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
     let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
-    let cases: [(u8, &[u8], &[u8], &str, &str); 15] = [
+    let cases: [(u8, &[u8], &[u8], &str, &str); 17] = [
         (0xf2, &MOVED_ON, &double, whole, "a1, xmm1)"),
         (0xf3, &CALL, &either, handed, "f64x2"),
         (0xf3, &CALL, &single, handed, "f64x2"),
@@ -1580,12 +1588,26 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         (0xf2, &CALL, &MASKED, whole, "f32x4"),
         (
             0xf2,
-            &product,
+            &PRODUCT,
             &double,
             ".from = ((f64x2)xmm1)[0] * a3 }).to;",
             "xmm1 = ((f64x2)xmm1)[0]",
         ),
-        (0xf2, &negated, &double, " ^ ", "-xmm1"),
+        (0xf2, &NEGATED, &double, " ^ ", "-xmm1"),
+        (
+            0xf2,
+            &COMPARED,
+            &double,
+            "((f64x2)xmm1)[0] > *(double*)a2",
+            "xmm1 > *(double*)a2",
+        ),
+        (
+            0xf2,
+            &STORED,
+            &double,
+            "*(double*)(a1 + 0x10) = ((f64x2)xmm1)[0];",
+            "*(double*)(a1 + 0x10) = xmm1;",
+        ),
     ];
     for (scalar, tail, callee, right, wrong) in cases {
         let code = [&merged(scalar)[..], tail].concat();
@@ -1777,34 +1799,4 @@ fn calling(code: &[u8], callee: &[u8], overlay: &Overlay) -> String {
     let signs = [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2);
     let p = program64_with_data(&bytes, &signs);
     decompile(&p, &Analysis::compute(&p), overlay, 0x1_4000_1000).unwrap_or_default()
-}
-
-/// A masked register the text never sets is an operand, so the text still
-/// reads as C and a strict run names what is unset.
-///
-/// `mov rax,rcx; xor dl,dl; add eax,edx; ret` adds the caller's `rdx` with
-/// its low byte cleared, `(rdx & ~0xff)`, which once opened a cast.
-#[test]
-fn a_masked_register_nothing_sets_reads_as_an_operand() {
-    use borer_engine::analysis::render::{Verdict, check_generated_iso};
-    let code = [
-        0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
-        0x32, 0xd2, // ASM: xor dl,dl
-        0x03, 0xc2, // ASM: add eax,edx
-        0xc3, // ASM: ret
-    ];
-    let p = program64(&code);
-    let text = decompiled(&p, 0x1_4000_1000);
-    assert!(text.contains("(rdx & ~0xff)"), "{text}");
-    let a = Analysis::compute(&p);
-    let o = Overlay::default();
-    let rows =
-        check_generated_iso(&p, &a, &o, 0x1_4000_1000, 4, 1, 20_000).expect("the text reads");
-    assert!(
-        !rows.is_empty()
-            && rows.iter().all(
-                |(_, v)| matches!(v, Verdict::Differs(_, what) if what.contains("`rdx` is read"))
-            ),
-        "{text}\n{rows:?}"
-    );
 }

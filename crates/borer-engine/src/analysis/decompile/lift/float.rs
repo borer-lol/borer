@@ -395,6 +395,33 @@ impl Exec<'_, '_> {
         self.stored_whole(Ty::U128, v)
     }
 
+    /// Returns what reads a value back from the variable it was written to: the
+    /// first lane of one that took a float as its bits ([`Exec::whole_bits`],
+    /// [`Exec::stored_whole`]), whose name alone is an integer in C, else the
+    /// variable.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    /// * `bits` - The width it is declared and written at.
+    /// * `value` - The value.
+    pub(super) fn written_lane(&self, key: Key, bits: u8, value: &Expr) -> Expr {
+        let whole = match key {
+            Key::Reg(_) => self.reg_type(key) == Some(Ty::U128),
+            Key::Slot(_) => bits == Ty::U128.bits(),
+            Key::Global(..)
+            | Key::Tmp(_)
+            | Key::Param(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_) => false,
+        };
+        match self.float_width(value).filter(|_| whole) {
+            Some(lane) => first_lane(Expr::Var(key), lane),
+            None => Expr::Var(key),
+        }
+    }
+
     /// Records the scalar float type a vector register holds after `instr`.
     ///
     /// The first type seen becomes the register's declaration type.
@@ -1273,7 +1300,8 @@ impl Exec<'_, '_> {
 
     /// The read of a stack slot that is the value just stored there: the slot's
     /// name, or its bits where the slot is declared a float and the value is an
-    /// integer, or the other way round.
+    /// integer, or the other way round. A float in a sixteen byte slot is its
+    /// first lane ([`Exec::written_lane`]).
     ///
     /// # Arguments
     ///
@@ -1285,7 +1313,7 @@ impl Exec<'_, '_> {
         let float = self.declared_float(key);
         match self.text_ty(value, bits) {
             Some(ty) if ty.is_float() != float => Expr::deref(Expr::Sp(o), ty),
-            Some(_) | None => Expr::Var(key),
+            Some(_) | None => self.written_lane(key, bits, value),
         }
     }
 

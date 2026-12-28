@@ -1960,7 +1960,8 @@ impl Exec<'_, '_> {
     /// of them stored. A slot declared wider than a word is named bare at
     /// every width ([`Names::slot_at`]), so no read of it is spelled at the
     /// store's. A register's name keeps the bits its last write did
-    /// ([`Exec::kept_bits`]).
+    /// ([`Exec::kept_bits`]). One declared as a whole vector holds a float's
+    /// bits, so its first lane is the value ([`Exec::written_lane`]).
     ///
     /// # Arguments
     ///
@@ -1992,7 +1993,7 @@ impl Exec<'_, '_> {
             Key::Global(_, ty) => (ty.bits(), ty.bits()),
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
                 match self.kept_bits(key) {
-                    WHOLE => return Some(Expr::Var(key)),
+                    WHOLE => return Some(self.written_lane(key, self.ty_of(key).bits(), value)),
                     kept => (kept, kept),
                 }
             }
@@ -2012,7 +2013,7 @@ impl Exec<'_, '_> {
         }
         let read = stored == declared && (same || seen <= stored);
         let Key::Slot(o) = key else {
-            return read.then_some(Expr::Var(key));
+            return read.then(|| self.written_lane(key, declared, value));
         };
         if read {
             return Some(self.slot_read_back(o, value, stored));

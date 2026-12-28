@@ -215,3 +215,51 @@ fn a_byte_written_over_a_vectors_mask_keeps_the_width() {
         assert!(text.contains("& 0xffffff00) | 5)"), "{text}");
     }
 }
+
+/// A byte write defines only the lane later code reads.
+///
+/// The chain in `PC` renders as plain byte stores with no `rax` merge or
+/// declaration, while `PW`, whose join reads `eax` after the byte writes,
+/// keeps the `0x100` the upper bits carry.
+#[test]
+fn byte_writes_take_only_the_lane_that_is_read() {
+    let pc = dc(0x16b0);
+    assert!(pc.contains("*(uint8_t*)a2 = *(uint8_t*)a1;"), "{pc}");
+    assert!(
+        pc.contains("*(uint8_t*)(a2 + 1) = *(uint8_t*)(a1 + 1);"),
+        "{pc}"
+    );
+    assert!(!pc.contains("rax"), "{pc}");
+    let pw = dc(0x1690);
+    assert!(pw.contains("0x100"), "{pw}");
+}
+
+/// A masked register the text never sets is an operand, so the text still
+/// reads as C and a strict run names what is unset.
+///
+/// `mov rax,rcx; xor dl,dl; add eax,edx; ret` adds the caller's `rdx` with
+/// its low byte cleared, `(rdx & ~0xff)`, which once opened a cast.
+#[test]
+fn a_masked_register_nothing_sets_reads_as_an_operand() {
+    use borer_engine::analysis::render::{Verdict, check_generated_iso};
+    let code = [
+        0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+        0x32, 0xd2, // ASM: xor dl,dl
+        0x03, 0xc2, // ASM: add eax,edx
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&code);
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("(rdx & ~0xff)"), "{text}");
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let rows =
+        check_generated_iso(&p, &a, &o, 0x1_4000_1000, 4, 1, 20_000).expect("the text reads");
+    assert!(
+        !rows.is_empty()
+            && rows.iter().all(
+                |(_, v)| matches!(v, Verdict::Differs(_, what) if what.contains("`rdx` is read"))
+            ),
+        "{text}\n{rows:?}"
+    );
+}
