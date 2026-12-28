@@ -25,10 +25,11 @@ pub(in crate::analysis::decompile) fn types(text: &str, word: u8) -> Result<Type
     let (all, body) = lines(text);
     let head = all.get(..body).unwrap_or_default();
     let mut out = Types::new();
-    let read = header(head, word)?;
-    for (name, ty, _) in &read.declared {
-        let array = read.arrays.contains(name);
-        out.insert(name.clone(), if array { ty.to() } else { *ty });
+    let mut read = Header::default();
+    read.declare(head, word)?;
+    for (name, ty, _) in read.declared {
+        let array = read.arrays.contains(&name);
+        out.insert(name, if array { ty.to() } else { ty });
     }
     for (base, fields) in read_layouts(head) {
         for (off, width) in fields {
@@ -77,15 +78,8 @@ pub(in crate::analysis::decompile) struct Header {
 }
 
 /// Reads the header of a decompiled function beside its signature: its
-/// layout lines and its declarations, the lines before the first blank.
-///
-/// A storage word (`static`, `extern`, `inline`) is no type, an
-/// initializer declares nothing, and a function defined in the header
-/// (`static inline uint64_t op_add(...) { ... }`) is no variable. A table
-/// of function pointers (`static uint32_t (*const g64_2000[2])(uint64_t)
-/// = {...}`) declares its name as an array of `void *`. A global named by
-/// its address (`g32_d68`) is at that address when no `// @` comment
-/// places it.
+/// layout lines and its declarations ([`Header::declare`]), the lines before
+/// the first blank.
 ///
 /// # Arguments
 ///
@@ -106,54 +100,80 @@ pub(in crate::analysis::decompile) fn header(lines: &[&str], word: u8) -> Result
             h.layouts.insert(base, fields);
         }
     }
-    for raw in lines {
-        let t = raw.trim();
-        if t.starts_with("//") || t.is_empty() {
-            continue;
-        }
-        let at = t
-            .split_once("// @ ")
-            .and_then(|(_, a)| crate::analysis::parse_addr(a.trim()));
-        let toks = tokens(t)?;
-        let storage = toks
-            .iter()
-            .take_while(|t| matches!(t, Tok::Name(n) if matches!(n.as_str(), "static" | "extern" | "inline")))
-            .count();
-        let init = toks.iter().position(|t| *t == Tok::Punct("="));
-        if init.is_none() && toks.contains(&Tok::Punct("{")) {
-            continue;
-        }
-        let toks = toks.get(storage..init.unwrap_or(toks.len())).unwrap_or(&[]);
-        let Some((base, used)) = crate::analysis::decompile::ctext::leading_type(toks, word) else {
-            continue;
-        };
-        for decl in split_top(toks.get(used..).unwrap_or(&[]), ",") {
-            let code = matches!(decl, [Tok::Punct("("), Tok::Punct("*"), ..]);
-            let lead = if code {
-                let consts = decl.iter().skip(2);
-                2 + consts
-                    .take_while(|t| matches!(t, Tok::Name(c) if c == "const"))
-                    .count()
-            } else {
-                decl.iter()
-                    .take_while(|t| matches!(t, Tok::Punct("*")))
-                    .count()
+    h.declare(lines, word)?;
+    Ok(h)
+}
+
+impl Header {
+    /// Takes the declarations of a header, its layout lines left out.
+    ///
+    /// A storage word (`static`, `extern`, `inline`) is no type, an
+    /// initializer declares nothing, and a function defined in the header
+    /// (`static inline uint64_t op_add(...) { ... }`) is no variable. A table
+    /// of function pointers (`static uint32_t (*const g64_2000[2])(uint64_t)
+    /// = {...}`) declares its name as an array of `void *`. A global named by
+    /// its address (`g32_d68`) is at that address when no `// @` comment
+    /// places it.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The header's lines.
+    /// * `word` - The machine word in bits.
+    ///
+    /// # Errors
+    ///
+    /// When a declaration does not tokenize.
+    fn declare(&mut self, lines: &[&str], word: u8) -> Result<(), String> {
+        for raw in lines {
+            let t = raw.trim();
+            if t.starts_with("//") || t.is_empty() {
+                continue;
+            }
+            let at = t
+                .split_once("// @ ")
+                .and_then(|(_, a)| crate::analysis::parse_addr(a.trim()));
+            let toks = tokens(t)?;
+            let storage = toks
+                .iter()
+                .take_while(|t| matches!(t, Tok::Name(n) if matches!(n.as_str(), "static" | "extern" | "inline")))
+                .count();
+            let init = toks.iter().position(|t| *t == Tok::Punct("="));
+            if init.is_none() && toks.contains(&Tok::Punct("{")) {
+                continue;
+            }
+            let toks = toks.get(storage..init.unwrap_or(toks.len())).unwrap_or(&[]);
+            let Some((base, used)) = crate::analysis::decompile::ctext::leading_type(toks, word)
+            else {
+                continue;
             };
-            if let Some(Tok::Name(n)) = decl.get(lead) {
-                let ty = if code {
-                    CTy::of(Base::Void).to()
+            for decl in split_top(toks.get(used..).unwrap_or(&[]), ",") {
+                let code = matches!(decl, [Tok::Punct("("), Tok::Punct("*"), ..]);
+                let lead = if code {
+                    let consts = decl.iter().skip(2);
+                    2 + consts
+                        .take_while(|t| matches!(t, Tok::Name(c) if c == "const"))
+                        .count()
                 } else {
-                    (0..lead).fold(base, |t, _| t.to())
+                    decl.iter()
+                        .take_while(|t| matches!(t, Tok::Punct("*")))
+                        .count()
                 };
-                if matches!(decl.get(lead + 1), Some(Tok::Punct("["))) {
-                    h.arrays.insert(n.clone());
+                if let Some(Tok::Name(n)) = decl.get(lead) {
+                    let ty = if code {
+                        CTy::of(Base::Void).to()
+                    } else {
+                        (0..lead).fold(base, |t, _| t.to())
+                    };
+                    if matches!(decl.get(lead + 1), Some(Tok::Punct("["))) {
+                        self.arrays.insert(n.clone());
+                    }
+                    let at = at.or_else(|| global_name(n).map(|(addr, _)| addr));
+                    self.declared.push((n.clone(), ty, at));
                 }
-                let at = at.or_else(|| global_name(n).map(|(addr, _)| addr));
-                h.declared.push((n.clone(), ty, at));
             }
         }
+        Ok(())
     }
-    Ok(h)
 }
 
 /// The address and type a global's generated name spells: `g32_1800c1230`
