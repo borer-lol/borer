@@ -21,6 +21,7 @@ use crate::text::{Names, head};
 
 mod arch;
 mod arm;
+mod elf;
 pub(crate) mod file;
 mod owners;
 pub(crate) mod pe;
@@ -30,11 +31,11 @@ pub(crate) use arm::{exception_vectors, vector_table};
 pub use file::{
     FileShown, Parent, TooLarge, checked_metadata, open_regular, read_regular, unusable_path,
 };
-use file::{Take, magic_name, parse_object, read_program_bytes};
+use file::{Take, loosen, magic_name, parse_object, read_program_bytes};
 pub(crate) use owners::Owners;
 use pe::{
-    SANE_MAX, base_reloc_blocks, base_relocations, loosen_pe, name_imports, note_unread,
-    pe_symbols, rva_to_va, sound_section_table,
+    SANE_MAX, base_reloc_blocks, base_relocations, name_imports, note_unread, pe_symbols,
+    rva_to_va, sound_section_table,
 };
 
 /// Container format of the loaded file.
@@ -1247,7 +1248,7 @@ impl Program {
             })?;
             return Ok(dump);
         }
-        let (loosened, mut lenient) = loosen_pe(&mut bytes);
+        let (loosened, mut lenient) = loosen(&mut bytes);
         let mut own = loosened.original(&bytes);
         let (obj, strict) = parse_object(&bytes, &own, &loosened).map_err(|e| {
             match magic_name(&bytes) {

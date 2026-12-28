@@ -310,6 +310,79 @@ fn relocated(
     load(elfgen::build(ET_DYN, machine, TEXT, &secs))
 }
 
+/// A dynamic table whose address the file maps nowhere gives nothing, says so, and
+/// costs no other table: the header at the start of the file is not read for it.
+#[test]
+fn an_unmapped_dynamic_table_is_not_read() {
+    /// `R_X86_64_64`, `R_X86_64_RELATIVE` and `R_X86_64_JUMP_SLOT`.
+    const TYPES: [u32; 3] = [1, 8, 7];
+    /// `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_REL` and `DT_JMPREL`.
+    const PLACES: [u64; 5] = [5, 6, 7, 17, 23];
+    let table = [
+        elfgen::rela(DATA, 0, TYPES[1], 0x1010),
+        elfgen::rela(DATA + 8, 2, TYPES[0], 0),
+        elfgen::rela(DATA + 0x10, 1, TYPES[2], 0),
+    ]
+    .concat();
+    let read = |unmapped: Option<u64>| {
+        let mut rows = vec![(1, 1), (7, TABLE), (8, 72), (9, 24)];
+        if let Some(tag @ (17 | 23)) = unmapped {
+            rows.extend([
+                (tag, NOWHERE),
+                (if tag == 17 { 18 } else { 2 }, 0x40),
+                (20, 7),
+            ]);
+        } else if let Some(tag) = unmapped {
+            rows.push((tag, NOWHERE));
+        }
+        let p = relocated(EM_X86_64, &[], &rows, (RELA, table.clone()));
+        let notes = p.headers.lenient.iter();
+        let notes = notes.filter(|n| n.starts_with("the dynamic section's"));
+        let notes: Vec<String> = notes.cloned().collect();
+        let named = p.symbols.iter().map(|s| s.name.clone());
+        let mut named: Vec<String> = named.collect();
+        named.sort();
+        (
+            p.headers.libraries.clone(),
+            named,
+            p.relocated_words(),
+            notes,
+        )
+    };
+    let note = |name: &str| {
+        vec![format!(
+            "the dynamic section's {name} lies at no address the file maps: it is not read"
+        )]
+    };
+    let libraries = vec!["puts".to_owned()];
+    let symbols = vec!["helper".to_owned(), "puts".to_owned()];
+    let words = vec![DATA, DATA + 8];
+    let whole = (libraries.clone(), symbols.clone(), words.clone(), vec![]);
+    assert_eq!(read(None), whole);
+    let [strings, named, rela, rel, plt] = PLACES.map(|tag| read(Some(tag)));
+    assert_eq!(
+        strings,
+        (vec![], vec![], words.clone(), note("string table"))
+    );
+    assert_eq!(
+        named,
+        (libraries.clone(), vec![], vec![DATA], note("symbol table"))
+    );
+    assert_eq!(rela.0, libraries);
+    assert_eq!(rela.2, Vec::<u64>::new());
+    assert_eq!(rela.3, note("table of relocations with addends"));
+    let kept = |name| {
+        (
+            libraries.clone(),
+            symbols.clone(),
+            words.clone(),
+            note(name),
+        )
+    };
+    assert_eq!(rel, kept("table of relocations without addends"));
+    assert_eq!(plt, kept("table of PLT relocations"));
+}
+
 /// Returns the word the image holds at `va`.
 fn word(p: &Program, va: u64) -> u64 {
     let held = p.read_va(va, 8).expect("the word is mapped");

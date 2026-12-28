@@ -314,9 +314,9 @@ fn copies(entries: &[Option<Entry>]) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub(in crate::program) struct Patch {
     /// File offset of the first byte.
-    pub(super) at: usize,
+    pub(in crate::program) at: usize,
     /// What the file held there before any change.
-    pub(super) saved: [u8; 4],
+    pub(in crate::program) saved: [u8; 4],
 }
 
 /// What [`loosen_pe`] changed in the file for the length of a parse, each
@@ -335,6 +335,20 @@ pub(in crate::program) struct Loosened {
 }
 
 impl Loosened {
+    /// Returns what a parse of a file that is no PE changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `patches` - The patches, none where a reader of the file's own bytes
+    ///   lands before they are put back.
+    pub(in crate::program) fn patched(patches: Vec<Patch>) -> Self {
+        Loosened {
+            patches,
+            entries: std::array::from_fn(|_| None),
+            copy: false,
+        }
+    }
+
     /// Returns the data directory entries zeroed for the parse, in slot
     /// order.
     pub(super) fn hidden(&self) -> impl Iterator<Item = &Entry> {

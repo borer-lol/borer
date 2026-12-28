@@ -6,10 +6,8 @@
 
 mod loosen;
 
-#[cfg(test)]
-pub(super) use loosen::Patch;
 use loosen::Tangle;
-pub(super) use loosen::{Loosened, give_back, loosen_pe};
+pub(super) use loosen::{Loosened, Patch, give_back, loosen_pe};
 pub(crate) use loosen::{raw_rows, section_count, section_table};
 
 use super::{BinaryFormat, Program, Symbol, SymbolKind, caught};
