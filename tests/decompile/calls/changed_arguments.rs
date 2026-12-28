@@ -1,8 +1,11 @@
 //! Stack arguments read again after the call that took them: the word is the
 //! callee's own, and holds what the callee left in it.
 
+use borer_engine::analysis::decompile::decompile_named;
+use borer_engine::analysis::protos::Proto;
+use borer_engine::analysis::{Analysis, EnumSource, Overlay};
 use borer_engine::num::{from_usize, lo8};
-use borer_engine::program::{Arch, Program};
+use borer_engine::program::{Arch, Program, Symbol, SymbolKind};
 
 use crate::decompiled::{decompiled, program64, runs_agree};
 use crate::raw;
@@ -257,6 +260,51 @@ fn a_changed_argument_is_searched_for_in_sixteen_functions() {
     assert!(!tells_of_target(16, &[]));
     assert!(tells_of_target(14, &[&WORKS]));
     assert!(!tells_of_target(15, &[&WORKS]));
+}
+
+/// A prototype stated for the import that the second function calls says where
+/// its stack pointer stands after, so the caller's text built before is not
+/// kept.
+#[test]
+fn an_edit_past_a_tail_jump_reaches_the_callers_text() {
+    let mut callee = vec![
+        0xe9, 0x0b, 0x00, 0x00, 0x00, // ASM: jmp 0x401030
+    ];
+    callee.resize(0x10, 0xcc);
+    callee.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x6a, 0x00, // ASM: push 0
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x83, 0x44, 0x24, 0x04, 0x01, // ASM: add dword [esp+4],1
+        0xc3, // ASM: ret
+    ]);
+    let mut p = raw::image(Arch::X86, &pops_its_argument(&callee), &[0; 4]);
+    p.function_ranges = vec![
+        (0x40_1000, 0x40_1013),
+        (0x40_1020, 0x40_1025),
+        (0x40_1030, 0x40_1042),
+    ];
+    p.symbols = vec![Symbol {
+        name: "fake.dll!Foo".to_owned(),
+        addr: 0x40_2000,
+        kind: SymbolKind::Import,
+    }];
+    let before = Overlay {
+        enum_source: EnumSource::Binary,
+        ..Overlay::default()
+    };
+    let mut after = before.clone();
+    let proto = Proto::parse("void __stdcall Foo(int a)").expect("a prototype");
+    after.prototypes.insert(0x40_2000, proto);
+    let text =
+        |a: &Analysis, o: &Overlay| decompile_named(&p, a, o, 0x40_1000).expect("decompiles");
+    let a = Analysis::compute(&p);
+    let unstated = text(&a, &before);
+    assert!(!unstated.contains("arg_after_call"), "{unstated}");
+    a.derived.moved(&a, &before, &after);
+    let stated = text(&a, &after);
+    assert!(stated.contains("arg_after_call(0x401009, 0)"), "{stated}");
+    assert_eq!(stated, text(&Analysis::compute(&p), &after));
 }
 
 /// Two functions that jump to each other end the search for what changes the
