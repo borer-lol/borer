@@ -38,28 +38,36 @@ pub(super) fn segments(bytes: &[u8]) -> Option<(Header, Ctx, Vec<ProgramHeader>)
     Some((header, ctx, segments))
 }
 
-/// Tells whether the file holds the byte at an address: the segment goblin reads it
+/// Tells whether the file holds the bytes at an address: the segment goblin reads them
 /// through is the first that maps it, and may run on past the bytes the file has.
 ///
 /// # Arguments
 ///
 /// * `segments` - The program headers.
-/// * `va` - The address.
-fn held(segments: &[ProgramHeader], va: u64) -> bool {
+/// * `va` - The address of the first.
+/// * `len` - How many.
+fn held(segments: &[ProgramHeader], va: u64, len: u64) -> bool {
     segments
         .iter()
         .filter(|s| s.p_type == PT_LOAD)
         .find_map(|s| {
             let at = va.checked_sub(s.p_vaddr)?;
-            (at < s.p_memsz).then_some(at < s.p_filesz)
+            let end = at.checked_add(len);
+            (at < s.p_memsz).then_some(end.is_some_and(|end| end <= s.p_filesz))
         })
         .unwrap_or(false)
 }
 
-/// A dynamic table whose address the file holds no byte of.
+/// Bytes of a symbol, a GNU hash table's header and a hash table's: the least a table
+/// that states no size has.
+const LEAST: [u64; 3] = [16, 16, 8];
+
+/// A dynamic table the file does not hold whole.
 struct Unmapped {
     /// What the table holds.
     name: &'static str,
+    /// Whether the file holds its first byte.
+    begins: bool,
     /// What an answer lacks for it beside the table itself.
     lost: &'static str,
     /// The file offsets of the four-byte parts of the dynamic section that lead the
@@ -69,8 +77,8 @@ struct Unmapped {
     during: [u8; 4],
 }
 
-/// Finds the dynamic tables whose address the file holds no byte of, or that state a
-/// size and no address.
+/// Finds the dynamic tables the file does not hold whole, or that state a size and no
+/// address.
 ///
 /// # Arguments
 ///
@@ -91,7 +99,8 @@ fn unmapped(bytes: &[u8]) -> Option<Vec<Unmapped>> {
     };
     let last = |tag: u64| dynamic.dyns.iter().rposition(|d| d.d_tag == tag);
     let value = |tag: u64| Some(dynamic.dyns.get(last(tag)?)?.d_val);
-    let gone = |tag: u64| !value(tag).is_some_and(|va| held(&segments, va));
+    let whole = |tag: u64, len: u64| value(tag).is_some_and(|va| held(&segments, va, len));
+    let [symbol, gnu, hash] = LEAST;
     let mut found = Vec::new();
     for (name, at, size) in [
         ("string table", DT_STRTAB, DT_STRSZ),
@@ -99,34 +108,41 @@ fn unmapped(bytes: &[u8]) -> Option<Vec<Unmapped>> {
         ("table of relocations without addends", DT_REL, DT_RELSZ),
         ("table of PLT relocations", DT_JMPREL, DT_PLTRELSZ),
     ] {
-        if gone(at) && value(size).is_some_and(|len| len != 0) {
+        if value(size).is_some_and(|len| len != 0 && !whole(at, len)) {
             found.push(Unmapped {
                 name,
+                begins: whole(at, 1),
                 lost: "",
                 parts: last(size).and_then(|row| parts(row, 1))?.collect(),
                 during: [0; 4],
             });
         }
     }
-    if value(DT_SYMTAB).is_some() && gone(DT_SYMTAB) {
+    if value(DT_SYMTAB).is_some() && !whole(DT_SYMTAB, symbol) {
         found.push(Unmapped {
             name: "symbol table",
+            begins: whole(DT_SYMTAB, 1),
             lost: "",
             parts: Vec::new(),
             during: [0; 4],
         });
     }
-    for (name, at) in [("GNU hash table", DT_GNU_HASH), ("hash table", DT_HASH)] {
-        if value(at).is_some() && gone(at) {
+    for (name, at, len) in [
+        ("GNU hash table", DT_GNU_HASH, gnu),
+        ("hash table", DT_HASH, hash),
+    ] {
+        if value(at).is_some() && !whole(at, len) {
             let rows = dynamic.dyns.iter().enumerate();
             let rows = rows.filter(|(_, d)| d.d_tag == at);
+            let tags = rows
+                .filter_map(|(row, _)| parts(row, 0))
+                .flatten()
+                .collect();
             found.push(Unmapped {
                 name,
+                begins: whole(at, 1),
                 lost: ", and an export that no relocation names may be missing",
-                parts: rows
-                    .filter_map(|(row, _)| parts(row, 0))
-                    .flatten()
-                    .collect(),
+                parts: tags,
                 during: [0xff; 4],
             });
         }
@@ -145,18 +161,26 @@ fn unmapped(bytes: &[u8]) -> Option<Vec<Unmapped>> {
 ///
 /// What was changed, and a note for each such table.
 pub(super) fn loosen_elf(bytes: &mut [u8]) -> (Loosened, Vec<String>) {
-    let found = caught(|| unmapped(bytes)).ok().flatten();
+    let found = caught(|| unmapped(bytes))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let mut patches = Vec::new();
     let mut notes = Vec::new();
-    for table in found.unwrap_or_default() {
+    for table in found {
         for at in table.parts {
             if let Some(part) = bytes.get_mut(at..).and_then(|b| b.first_chunk_mut::<4>()) {
                 patches.push(Patch { at, saved: *part });
                 *part = table.during;
             }
         }
+        let why = if table.begins {
+            "runs past the bytes its segment has in the file"
+        } else {
+            "lies at no address the file maps"
+        };
         notes.push(format!(
-            "the dynamic section's {} lies at no address the file maps: it is not read{}",
+            "the dynamic section's {} {why}: it is not read{}",
             table.name, table.lost
         ));
     }
@@ -173,7 +197,7 @@ pub(super) fn drop_unmapped_symbols(elf: &mut Elf<'_>) {
         .dynamic
         .as_ref()
         .and_then(|d| d.dyns.iter().rfind(|d| d.d_tag == DT_SYMTAB));
-    if !stated.is_some_and(|d| held(&elf.program_headers, d.d_val)) {
+    if !stated.is_some_and(|d| held(&elf.program_headers, d.d_val, LEAST[0])) {
         elf.dynsyms = goblin::elf::Symtab::default();
     }
 }

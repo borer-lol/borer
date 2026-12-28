@@ -345,9 +345,6 @@ fn an_unmapped_dynamic_table_is_not_read() {
             rows.push((tag, nowhere));
         }
         let p = relocated(EM_X86_64, &[], &rows, (RELA, table.clone()));
-        let notes = p.headers.lenient.iter();
-        let notes = notes.filter(|n| n.starts_with("the dynamic section's"));
-        let notes: Vec<String> = notes.cloned().collect();
         let named = p.symbols.iter().map(|s| s.name.clone());
         let mut named: Vec<String> = named.collect();
         named.sort();
@@ -355,7 +352,7 @@ fn an_unmapped_dynamic_table_is_not_read() {
             p.headers.libraries.clone(),
             named,
             p.relocated_words(),
-            notes,
+            table_notes(&p),
         )
     };
     let note = |name: &str| {
@@ -400,6 +397,35 @@ fn an_unmapped_dynamic_table_is_not_read() {
         assert_eq!(gnu, counts("GNU hash table"));
         assert_eq!(hash, counts("hash table"));
     }
+}
+
+/// Returns the notes on the tables the dynamic section of `p` names.
+fn table_notes(p: &Program) -> Vec<String> {
+    let notes = p.headers.lenient.iter();
+    let notes = notes.filter(|n| n.starts_with("the dynamic section's"));
+    notes.cloned().collect()
+}
+
+/// A dynamic table that starts in its segment's bytes and states a size that runs past
+/// them is not read, and says so.
+#[test]
+fn a_dynamic_table_past_the_bytes_of_its_segment_is_not_read() {
+    let read = |size: Option<u64>| {
+        let table = elfgen::rela(DATA, 0, 8, 0x1010);
+        let mut rows = vec![(7, TABLE), (8, 24), (9, 24)];
+        rows.extend(size.map(|tag| (tag, 0x8000)));
+        let p = relocated(EM_X86_64, &[], &rows, (RELA, table));
+        (p.symbols.len(), p.relocated_words(), table_notes(&p))
+    };
+    let note = |name: &str| {
+        vec![format!(
+            "the dynamic section's {name} runs past the bytes its segment has in the file: it is not read"
+        )]
+    };
+    assert_eq!(read(None), (2, vec![DATA], vec![]));
+    assert_eq!(read(Some(10)), (0, vec![DATA], note("string table")));
+    let relocations = note("table of relocations with addends");
+    assert_eq!(read(Some(8)), (2, vec![], relocations));
 }
 
 /// Returns the word the image holds at `va`.
