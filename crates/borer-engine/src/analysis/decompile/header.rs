@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::analysis::Signature;
+use crate::analysis::protos::CType;
 use crate::analysis::typelib::{self, Decl};
 use crate::program::{BinaryFormat, SymbolKind};
 
@@ -188,16 +189,37 @@ fn param_list(
                 (None, None, Some(ty)) => ty,
                 (None, None, None) => plain.to_owned(),
             };
-            let float = match ty.as_str() {
-                "float" => Some(Ty::F32),
-                "double" => Some(Ty::F64),
-                _ => None,
-            };
+            let float = float_named(ctx, &ty);
             let sep = if ty.ends_with(['*', '&']) { "" } else { " " };
             (format!("{ty}{sep}{key}"), u8::try_from(i).ok().zip(float))
         })
         .unzip();
     (params, floated.into_iter().flatten().collect())
+}
+
+/// Returns the float a parameter's type is, whatever name spells it: `FLOAT`
+/// is a `float`, and so is an agent's typedef of one.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state.
+/// * `ty` - The type as the header spells it.
+///
+/// # Returns
+///
+/// [`Ty::F32`] or [`Ty::F64`], or `None` for a type that is no such float.
+fn float_named(ctx: &Ctx<'_>, ty: &str) -> Option<Ty> {
+    let word = u8::try_from(ctx.bitness).unwrap_or(64);
+    let format = ctx.program.format;
+    let stated = || {
+        CType::parse(ty)
+            .ok()?
+            .pass(&ctx.overlay.types, word, format)
+    };
+    match typelib::pass_of(ty, word, format).or_else(stated)? {
+        typelib::Pass::Float(bits) => Some(Ty::from_size(usize::from(bits / 8), true)),
+        typelib::Pass::Void | typelib::Pass::Int { .. } | typelib::Pass::Pointer => None,
+    }
 }
 
 /// The library prototype a function follows ([`library`]).

@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 
 use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::protos::{Var, VarKey};
 use borer_engine::analysis::render::check_generated;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
@@ -1007,4 +1008,33 @@ fn a_double_moved_to_the_stack_by_its_bits_reaches_an_import_as_one() {
     }];
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(text.contains(", *(double*)a1"), "{text}");
+}
+
+/// Decompiles a function with its callee's fifth parameter typed by an agent.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `callee` - The entry of the function whose parameter is typed.
+/// * `declaration` - The parameter's type and name.
+/// * `entry` - The entry of the function decompiled.
+fn with_a_typed_fifth(p: &Program, callee: u64, declaration: &str, entry: u64) -> String {
+    let mut overlay = Overlay::default();
+    let stated = Var::parse(declaration).expect("a declaration");
+    let vars = overlay.vars.entry(callee).or_default();
+    vars.insert(VarKey::Param(4), stated);
+    decompile(p, &Analysis::compute(p), &overlay, entry).unwrap_or_default()
+}
+
+/// A parameter typed `FLOAT` is a `float`, so an integer read of it takes its
+/// bits.
+#[test]
+fn a_parameter_typed_by_another_name_of_float_is_read_by_its_bits() {
+    let p = program64(&[
+        0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+        0xc3, // ASM: ret
+    ]);
+    let text = with_a_typed_fifth(&p, 0x1_4000_1000, "FLOAT x", 0x1_4000_1000);
+    assert!(text.contains("FLOAT x)"), "{text}");
+    assert!(text.contains("*(uint32_t*)&x"), "{text}");
 }
