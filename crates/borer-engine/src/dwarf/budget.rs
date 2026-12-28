@@ -2,7 +2,7 @@
 //! size of the file.
 
 use super::{
-    STRING_MAX, Stated, Strings, TAG_ENUMERATOR, TAG_MEMBER, TEXT_MAX, TYPES_MAX, Walked, lays_out,
+    STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, TYPES_MAX, Walked, is_type, lays_out,
     string_at, take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
@@ -131,10 +131,10 @@ const HEAP_MIN: usize = 32 * (SUBPROGRAM_HEAP + PARAMETER_HEAP);
 /// The text one file's walk reads and copies, within its budgets.
 ///
 /// A string-section string is read once per offset and shared by every
-/// entry that names it, but for members ([`Text::at`]); the distinct strings read cost at most twice the
-/// string sections' size (an offset into the middle of a string reads
-/// its tail, so offsets alone could read the section over and over), and
-/// what the walk copies into its answer at most [`TEXT_MAX`].
+/// type or function it names ([`Text::at`]); the distinct ones cost at most
+/// twice the string sections' size (an offset into the middle of a string
+/// reads its tail, so offsets alone could read the section over and over),
+/// and what the walk copies into its answer at most [`TEXT_MAX`].
 pub(super) struct Text {
     /// The strings read, by section (`true` for `.debug_line_str`) and
     /// offset.
@@ -471,11 +471,12 @@ impl Text {
         self.heap_left = self.heap_left.saturating_add(freed);
     }
 
-    /// Reads the string at an offset of a string section, once unless it names a
-    /// part of a type.
+    /// Reads the string at an offset of a string section, once when it names a
+    /// type or a function.
     ///
-    /// A member's name is copied into its type and seldom another's, so it is
-    /// not kept here, where it would take 80 bytes beside its text.
+    /// Any other name, as a member's or a parameter's, is copied into what it is
+    /// a part of, so it is not kept here, where it would take 80 bytes beside its
+    /// text.
     ///
     /// # Arguments
     ///
@@ -508,7 +509,7 @@ impl Text {
             return None;
         }
         let found = found?;
-        if matches!(tag, TAG_MEMBER | TAG_ENUMERATOR) {
+        if tag != TAG_SUBPROGRAM && !is_type(tag) {
             return Some(Arc::from(found));
         }
         let left = self.intern_left.checked_sub(found.len())?;
