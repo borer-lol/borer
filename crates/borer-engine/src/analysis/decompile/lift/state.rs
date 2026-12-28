@@ -1175,7 +1175,8 @@ impl<'a> Exec<'_, 'a> {
     /// its base up, so their pending stores are written out first and
     /// their values forgotten ([`Exec::settle_computed`]). A float
     /// constant stored as an integer of its width (a dword copy of a
-    /// `float` slot) is its bits, not the number converted. A subnormal
+    /// `float` slot) is its bits, not the number converted. A 128-bit load
+    /// stored narrower is the load of the bytes stored. A subnormal
     /// stored as a float of its width is taken for an integer or an
     /// address copied through a float register, by the [`subnormal`]
     /// heuristic, and stored as the integer. A single stored as a quadword is
@@ -1196,6 +1197,7 @@ impl<'a> Exec<'_, 'a> {
             {
                 (Ty::from_bits(ty.bits()), Expr::Const(bits))
             }
+            Expr::Deref(at, Ty::U128) => (ty, Expr::Deref(at, ty)),
             other => (ty, self.stored_quadword(other, ty)),
         };
         match addr {

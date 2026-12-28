@@ -547,14 +547,15 @@ fn a_reloaded_double_a_later_block_stores_whole_is_reported() {
 /// shift does not, so the upper half a `movq` through a slot cleared is
 /// still claimed where the machine reads 64 bits alone.
 #[test]
-fn a_whole_load_kept_past_a_qword_reload_is_reported() {
+fn a_whole_sum_kept_past_a_qword_reload_is_reported() {
     let p = program64(&[
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+        0x66, 0x0f, 0xfe, 0xc0, // ASM: paddd xmm0,xmm0
         0x66, 0x0f, 0xd6, 0x44, 0x24, 0x28, // ASM: movq [rsp+0x28],xmm0
         0xf3, 0x0f, 0x7e, 0x4c, 0x24, 0x28, // ASM: movq xmm1,[rsp+0x28]
         0x48, 0x85, 0xd2, // ASM: test rdx,rdx
-        0x74, 0x0c, // ASM: je 0x140001025
+        0x74, 0x0c, // ASM: je 0x140001029
         0x66, 0x48, 0x0f, 0x7e, 0xc8, // ASM: movq rax,xmm1
         0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,0x20
         0x48, 0x89, 0x02, // ASM: mov [rdx],rax

@@ -1163,6 +1163,53 @@ fn a_lane_is_read_only_out_of_vector_code() {
     assert!(!text.contains(")movlps("), "{text}");
 }
 
+/// A 128-bit load stored narrower is the load of the bytes stored, through a slot
+/// or not: C shifts no bits the store dropped, and converts no integer where the
+/// machine copies a double.
+#[test]
+fn a_wide_load_stored_narrow_is_the_bytes_stored() {
+    const LOADED: [u8; 8] = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,38h
+        0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+    ];
+    const LEFT: [u8; 5] = [0x48, 0x83, 0xc4, 0x38, 0xc3]; // ASM: add rsp,38h; ret
+    const COPIED: [u8; 12] = [
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x28, // ASM: movsd [rsp+28h],xmm0
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+28h]
+    ];
+    let shifted = [
+        0x66, 0x0f, 0xd6, 0x44, 0x24, 0x28, // ASM: movq [rsp+28h],xmm0
+        0xf3, 0x0f, 0x7e, 0x4c, 0x24, 0x28, // ASM: movq xmm1,[rsp+28h]
+        0x66, 0x48, 0x0f, 0x7e, 0xc8, // ASM: movq rax,xmm1
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,20h
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+    ];
+    let widened = [
+        0x66, 0x0f, 0xd6, 0x44, 0x24, 0x28, // ASM: movq [rsp+28h],xmm0
+        0xf3, 0x0f, 0x7e, 0x4c, 0x24, 0x28, // ASM: movq xmm1,[rsp+28h]
+        0x0f, 0x11, 0x0a, // ASM: movups [rdx],xmm1
+    ];
+    let direct = [0xf2, 0x0f, 0x11, 0x02]; // ASM: movsd [rdx],xmm0
+    let call = [0xe8, 0x27, 0x00, 0x00, 0x00]; // ASM: call 0x140001040
+    let handed = [&COPIED[..], &call].concat();
+    let cases: [(&[u8], &str); 5] = [
+        (&shifted, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 0x20;"),
+        (&widened, "*(uint128_t*)a2 = *(uint64_t*)a1;"),
+        (&direct, "*(double*)a2 = *(double*)a1;"),
+        (&COPIED, "return *(double*)a1;"),
+        (&handed, "sub_140001040(*(double*)a1)"),
+    ];
+    for (body, expected) in cases {
+        let mut code = [&LOADED[..], body, &LEFT].concat();
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend([0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
+        let p = program64(&code);
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(expected), "{expected}: {text}");
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
+}
+
 /// A masked register the text never sets is an operand, so the text still
 /// reads as C and a strict run names what is unset.
 ///
