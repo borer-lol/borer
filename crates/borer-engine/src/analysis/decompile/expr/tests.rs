@@ -586,6 +586,44 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     assert_eq!(p.frame_floor(&held), None);
 }
 
+/// A slot that holds a frame address points where the address does, read a
+/// word at a time.
+///
+/// Loaded and handed to a callee it adds nothing to what escaped as it was
+/// stored, moved it does.
+///
+/// # Panics
+///
+/// When a base, a floor or what escapes is another.
+#[test]
+fn a_slot_that_holds_a_frame_address_points_there() {
+    let bin = |op, l: &Expr, r: &Expr| Expr::Bin(op, Box::new(l.clone()), Box::new(r.clone()));
+    let (slot, lowest) = (Key::Slot(-0x10), Some(-0x78));
+    let read = |ty| Expr::deref(Expr::Sp(-0x10), ty);
+    let (loaded, param) = (read(super::Ty::U64), Expr::Var(Key::Param(0)));
+    let mut held = super::reach::FramePointers::default();
+    assert_eq!(loaded.frame_base(&held), None);
+    held.join(slot, held.of(&Expr::Sp(-0x20)));
+    for whole in [&loaded, &read(super::Ty::U32), &Expr::Var(slot)] {
+        assert_eq!(whole.frame_base(&held), Some(-0x20), "{whole:?}");
+        assert_eq!(whole.frame_floor(&held), Some(-0x20), "{whole:?}");
+    }
+    assert_eq!(read(super::Ty::U8).frame_base(&held), None);
+    let through = Expr::deref(loaded.clone(), super::Ty::U64);
+    assert_eq!(through.frame_base(&held), None);
+    assert!(through.may_read(Key::Slot(-0x18), &held));
+    assert!(!through.may_read(Key::Slot(-0x28), &held));
+    let back = bin(Op::Sub, &loaded, &super::mask(param.clone(), 1));
+    assert_eq!(loaded.frame_escape(&held, lowest), None);
+    assert_eq!(back.frame_escape(&held, lowest), Some(-0x21));
+    held.lose_floor(slot);
+    assert_eq!(loaded.frame_floor(&held), None);
+    let indexed = bin(Op::Add, &loaded, &param);
+    assert_eq!(indexed.frame_escape(&held, lowest), Some(-0x20));
+    held.forget(slot);
+    assert_eq!(loaded.frame_base(&held), None);
+}
+
 /// An index of no known bound has no floor, yet starts at the array it is
 /// added to.
 ///

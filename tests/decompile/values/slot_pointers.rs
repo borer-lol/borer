@@ -1,0 +1,150 @@
+//! Accesses through a frame address a stack slot holds: the slots they may
+//! touch are written out before them, and no other.
+
+use borer_engine::analysis::Analysis;
+use borer_engine::program::Arch;
+
+use super::overlaps::{lifted, ordered};
+use crate::decompiled::{program64, replays_clean, runs_agree};
+use crate::raw;
+
+/// Returns an x64 function that stores one at `[rsp+at]`, two through a
+/// pointer kept at `[rsp+0x28]`, which each path gives another frame address,
+/// and returns the first slot.
+///
+/// # Arguments
+///
+/// * `at` - The slot's displacement: `0x20` is one the pointer may name,
+///   `0x08` one below both.
+fn past_a_store_through_a_slot(at: u8) -> Vec<u8> {
+    vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, at, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+at],1
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x0a, // ASM: je 0x140001026
+        0x48, 0x8d, 0x44, 0x24, 0x10, // ASM: lea rax,[rsp+0x10]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0x8b, 0x44, 0x24, at, // ASM: mov rax,[rsp+at]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]
+}
+
+/// A slot the pointer may name is written before the store and read after it.
+#[test]
+fn a_store_through_a_pointer_a_slot_holds_is_seen_by_a_later_read() {
+    let p = program64(&past_a_store_through_a_slot(0x20));
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_10 = 1;", " = 2;");
+    assert!(text.contains("return local_10;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// A slot below both addresses is out of the pointer's reach, so its value
+/// needs no line.
+#[test]
+fn a_slot_below_the_pointer_a_slot_holds_is_not_written_for_it() {
+    let p = program64(&past_a_store_through_a_slot(0x08));
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("return 1;"), "{text}");
+    assert!(!text.contains("local_28"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// So it is in 32-bit code.
+#[test]
+fn a_32_bit_store_through_a_pointer_a_slot_holds_is_seen() {
+    let code = [
+        0x83, 0xec, 0x20, // ASM: sub esp,0x20
+        0xc7, 0x44, 0x24, 0x10, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [esp+0x10],1
+        0x8d, 0x44, 0x24, 0x10, // ASM: lea eax,[esp+0x10]
+        0x89, 0x44, 0x24, 0x14, // ASM: mov [esp+0x14],eax
+        0x83, 0x7c, 0x24, 0x24, 0x00, // ASM: cmp dword [esp+0x24],0
+        0x74, 0x08, // ASM: je 0x401022
+        0x8d, 0x44, 0x24, 0x08, // ASM: lea eax,[esp+8]
+        0x89, 0x44, 0x24, 0x14, // ASM: mov [esp+0x14],eax
+        0x8b, 0x44, 0x24, 0x14, // ASM: mov eax,[esp+0x14]
+        0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov dword [eax],2
+        0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[esp+0x10]
+        0x83, 0xc4, 0x20, // ASM: add esp,0x20
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&raw::image(Arch::X86, &code, &[]), 0x40_1000);
+    ordered(&text, "local_c = 1;", " = 2;");
+    assert!(text.contains("return local_c;"), "{text}");
+}
+
+/// A load through the pointer reads the stores made since it was set.
+#[test]
+fn a_store_is_written_out_before_a_load_through_a_pointer_a_slot_holds() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x0a, // ASM: je 0x14000101d
+        0x48, 0x8d, 0x44, 0x24, 0x10, // ASM: lea rax,[rsp+0x10]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x4c, 0x89, 0x44, 0x24, 0x10, // ASM: mov [rsp+0x10],r8
+        0x48, 0x89, 0x54, 0x24, 0x20, // ASM: mov [rsp+0x20],rdx
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_20 = a3;", "return ");
+    ordered(&text, "local_10 = a2;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// A slot that holds a pointer a loop steps holds it still after a store
+/// through it, so the second turn's store is seen as the first is.
+#[test]
+fn a_pointer_a_slot_holds_outlives_the_store_through_it() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x44, 0x24, 0x10, // ASM: lea rax,[rsp+0x10]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0xc7, 0x44, 0x24, 0x18, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x18],1
+        0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx,2
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x08, // ASM: mov [rax],rcx
+        0x48, 0x83, 0x44, 0x24, 0x28, 0x08, // ASM: add qword [rsp+0x28],8
+        0x48, 0xff, 0xca, // ASM: dec rdx
+        0x75, 0xed, // ASM: jne 0x14000101c
+        0x48, 0x8b, 0x44, 0x24, 0x18, // ASM: mov rax,[rsp+0x18]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("return local_18;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// A pointer the caller passed names no slot, so keeping it in one costs the
+/// pending store beside it no line.
+#[test]
+fn a_store_through_a_parameter_a_slot_holds_writes_no_slot() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
+        0x48, 0x89, 0x4c, 0x24, 0x28, // ASM: mov [rsp+0x28],rcx
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x05, // ASM: je 0x14000101c
+        0x48, 0x89, 0x54, 0x24, 0x28, // ASM: mov [rsp+0x28],rdx
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("return 1;"), "{text}");
+    assert!(!text.contains("local_10"), "{text}");
+}

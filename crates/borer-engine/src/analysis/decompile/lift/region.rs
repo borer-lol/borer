@@ -1794,6 +1794,9 @@ impl Exec<'_, '_> {
     /// [`Exec::settle_frame_region`] does for the one an address names. A
     /// write ends the rooms it may fill ([`Env::rooms`]).
     ///
+    /// A slot a write may touch keeps the frame address it may hold: a loop
+    /// that stores through the pointer a slot holds seldom writes that slot.
+    ///
     /// # Arguments
     ///
     /// * `region` - The region.
@@ -1844,8 +1847,11 @@ impl Exec<'_, '_> {
         self.protect_flags(&reads);
         self.env.wide_reads = wide;
         for o in stores {
-            self.env.vals.remove(&Key::Slot(o));
-            self.env.forget_object(Key::Slot(o));
+            let slot = Key::Slot(o);
+            let pointer = self.env.pointers.of(&Expr::Var(slot));
+            self.env.vals.remove(&slot);
+            self.env.forget_object(slot);
+            self.env.pointers.join(slot, pointer);
             self.env.slot_bits.remove(&o);
         }
     }

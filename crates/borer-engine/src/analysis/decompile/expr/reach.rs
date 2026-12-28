@@ -27,11 +27,11 @@ pub(in crate::analysis::decompile) struct FramePointer {
     floor: Option<i64>,
 }
 
-/// The registers and temporaries whose text value is an address into the
-/// stack frame, once a statement assigned it: the name alone does not say so.
+/// The registers, temporaries and stack slots whose text value is an address
+/// into the stack frame, once a statement assigned it: the name alone does not
+/// say so.
 ///
-/// A slot is none of them, since a read of one is a load and names no
-/// variable.
+/// A slot is read as a load of a word at its offset ([`Expr::holder`]).
 ///
 /// PERF: the state that holds this is copied for every block, so a copy
 /// shares the map until one of the two changes.
@@ -77,6 +77,16 @@ impl FramePointers {
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn holds(&self, k: Key) -> bool {
         self.0.contains_key(&k)
+    }
+
+    /// Returns where the variable an expression reads whole points, `None`
+    /// when it is no such read or holds no address into the frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The expression.
+    fn held_in(&self, v: &Expr) -> Option<FramePointer> {
+        self.0.get(&v.holder()?).copied()
     }
 
     /// Adds what the variables hold on one more path to a join.
@@ -133,8 +143,8 @@ impl FramePointers {
             return;
         };
         match k {
-            Key::Slot(_) | Key::Global(..) | Key::Param(_) => return,
-            Key::Reg(_) | Key::Tmp(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {}
+            Key::Global(..) | Key::Param(_) => return,
+            Key::Reg(_) | Key::Tmp(_) | Key::Slot(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {}
         }
         let held = self.0.get(&k).copied();
         let joined = held.map_or(at, |held| FramePointer {
@@ -172,6 +182,19 @@ impl Flags {
 }
 
 impl Expr {
+    /// Returns the variable an expression reads whole: the one it names, or
+    /// the slot it loads a word of.
+    fn holder(&self) -> Option<Key> {
+        match self {
+            Expr::Var(k) => Some(*k),
+            Expr::Deref(at, Ty::U32 | Ty::U64) => match **at {
+                Expr::Sp(o) => Some(Key::Slot(o)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Tells whether the expression may read text variable `k`: it reads
     /// it, or, for a stack slot, reads through a computed frame address at
     /// or below the slot (`*(&local_14 + ebx * 4)` may read any slot from
@@ -305,8 +328,8 @@ impl Expr {
     /// (eax >> 5) * 4`) or less one (`&local_8 - r2 * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
     /// null), or an address with a tag set in its low bits (`&local_28 | 1`)
-    /// or rounded down (`&local_28 & ~15`), never a stack
-    /// address read out of memory.
+    /// or rounded down (`&local_28 & ~15`), or a slot that holds one, never
+    /// one read out of other memory.
     ///
     /// The address may land below it ([`Expr::frame_floor`]). One frame
     /// address less another is a length (`p - &local_28`), and no address.
@@ -317,7 +340,7 @@ impl Expr {
     pub(in crate::analysis::decompile) fn frame_base(&self, held: &FramePointers) -> Option<i64> {
         match self {
             Expr::Sp(k) => Some(*k),
-            Expr::Var(k) => held.0.get(k).map(|at| at.base),
+            Expr::Var(_) | Expr::Deref(..) => held.held_in(self).map(|at| at.base),
             Expr::Bin(Op::Add | Op::Or, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
             Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
             Expr::Bin(Op::And, l, r) => rounded_down(l, r)?.0.frame_base(held),
@@ -338,6 +361,9 @@ impl Expr {
     /// ([`Expr::frame_address`]): the callee may take it apart again. A value
     /// too small to be an address (`p & 7`) hands none on.
     ///
+    /// An address loaded from a slot escaped when it was stored there, so the
+    /// load alone hands none on, and a slot's missing floor says nothing more.
+    ///
     /// PERF: a value with no frame address has no floor either, so the walk
     /// for one is left out: most values a call or a store names are such.
     ///
@@ -355,11 +381,15 @@ impl Expr {
         held: &FramePointers,
         lowest: Option<i64>,
     ) -> Option<i64> {
+        if matches!(self, Expr::Deref(..)) {
+            return None;
+        }
         let Some(at) = self.frame_address(held) else {
             return self.min_sp();
         };
         let base = (bound(self) > SMALL).then_some(at);
-        let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
+        let named = |k: Key| !matches!(k, Key::Slot(_)) && held.holds(k);
+        let sinks = || self.steps_down(held) || self.any_var(&named);
         let floor = match self.frame_floor(held) {
             None if base.is_some() && sinks() => lowest,
             floor => floor,
@@ -410,7 +440,7 @@ impl Expr {
 
     /// The lowest frame offset the expression's value can point at, as an
     /// address: `k` for `&local_k + x`, never through a value loaded from
-    /// memory.
+    /// memory other than a slot that holds one.
     ///
     /// # Arguments
     ///
@@ -418,7 +448,7 @@ impl Expr {
     fn frame_address(&self, held: &FramePointers) -> Option<i64> {
         match self {
             Expr::Sp(k) => Some(*k),
-            Expr::Var(k) => held.0.get(k).map(|at| at.base),
+            Expr::Var(_) | Expr::Deref(..) => held.held_in(self).map(|at| at.base),
             Expr::Bin(op, l, r) => match (op, l.frame_address(held), r.frame_address(held)) {
                 (Op::Sub, Some(_), Some(_)) => None,
                 (_, l, r) => min_opt(l, r),
@@ -430,7 +460,6 @@ impl Expr {
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
-            | Expr::Deref(..)
             | Expr::Call(..)
             | Expr::Helper(..)
             | Expr::Cond(_) => None,
@@ -540,7 +569,7 @@ impl Expr {
     pub(in crate::analysis::decompile) fn frame_floor(&self, held: &FramePointers) -> Option<i64> {
         match self {
             Expr::Sp(k) => Some(*k),
-            Expr::Var(k) => held.0.get(k)?.floor,
+            Expr::Var(_) | Expr::Deref(..) => held.held_in(self)?.floor,
             Expr::Bin(Op::Add | Op::Or, l, r) => match (index(l, held), index(r, held)) {
                 (None, Some(_)) => l.frame_floor(held),
                 (Some(_), None) => r.frame_floor(held),
@@ -564,7 +593,6 @@ impl Expr {
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
-            | Expr::Deref(..)
             | Expr::Bin(..)
             | Expr::Un(..)
             | Expr::Sext(..)
