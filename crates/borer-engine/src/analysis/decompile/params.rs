@@ -523,7 +523,7 @@ fn drop_clobbered(
 /// # Arguments
 ///
 /// * `instr` - The instruction.
-pub(super) fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
+fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
     let to_general = instr.op1_kind() == OpKind::Register
         && instr.op1_register().is_vector_register()
         && instr.op0_kind() == OpKind::Register
@@ -1477,6 +1477,34 @@ pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<
     Some(abi::callee(ctx, f))
 }
 
+/// Decodes a function by itself, its context built as its own decompilation
+/// builds it, before its [`Shape`] is read.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results.
+/// * `overlay` - User names.
+/// * `f` - The function.
+/// * `bitness` - Decoder bitness.
+///
+/// # Returns
+///
+/// The context, the instructions of each block and the successor block
+/// indices of each.
+pub(super) fn decoded_alone<'a>(
+    program: &'a Program,
+    analysis: &'a Analysis,
+    overlay: &'a Overlay,
+    f: &Function,
+    bitness: u32,
+) -> (Ctx<'a>, Vec<Vec<Instruction>>, Vec<Vec<usize>>) {
+    let starts = f.blocks.iter().map(|b| b.start).collect();
+    let ctx = new_ctx(program, analysis, overlay, f, bitness, starts, &[]);
+    let code = decode_blocks(&ctx, f);
+    (ctx, code, lift::edges(f).0)
+}
+
 /// Reads a function's [`Shape`] afresh: its blocks decoded, its context
 /// built as its own decompilation builds it.
 ///
@@ -1494,33 +1522,8 @@ pub(super) fn shape_built(
     f: &Function,
     bitness: u32,
 ) -> Shape {
-    let idx: BTreeMap<u64, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let succs: Vec<Vec<usize>> = f
-        .blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
-    let mut ctx = new_ctx(
-        program,
-        analysis,
-        overlay,
-        f,
-        bitness,
-        idx.keys().copied().collect(),
-        &[],
-    );
-    let code = decode_blocks(&ctx, f);
-    let entry = idx.get(&f.entry).copied().unwrap_or(0);
+    let (mut ctx, code, succs) = decoded_alone(program, analysis, overlay, f, bitness);
+    let entry = ctx.entry_block;
     let mut shape = shape_of(&mut ctx, f, &code, &succs, entry);
     shape.low_only = low_reads::low_only(&ctx, f, &code, &succs);
     shape.passed_types = header::passed_types(&mut ctx, f, &shape, &code, &succs);

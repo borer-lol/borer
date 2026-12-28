@@ -1408,32 +1408,45 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         0x66, 0x0f, 0x57, 0x0d, 0xda, 0x0f, 0x00, 0x00, // ASM: xorpd xmm1,[0x140002000]
         0x0f, 0x29, 0x49, 0x10, // ASM: movaps [rcx+0x10],xmm1
     ];
-    let cases: [(u8, &[u8], &str, &str); 4] = [
-        (0xf3, &call, "sub_140001080(a1, ((f32x4)xmm1)[0]);", "f64x2"),
+    // ASM: mulsd xmm1,xmm1; movsd [rcx],xmm1; ret
+    let double = [0xf2, 0x0f, 0x59, 0xc9, 0xf2, 0x0f, 0x11, 0x09, 0xc3];
+    // ASM: mulss xmm1,xmm1; movss [rcx],xmm1; ret
+    let single = [0xf3, 0x0f, 0x59, 0xc9, 0xf3, 0x0f, 0x11, 0x09, 0xc3];
+    let copied = [
+        0x0f, 0x28, 0xd1, // ASM: movaps xmm2,xmm1
+        0xf3, 0x0f, 0x59, 0xd2, // ASM: mulss xmm2,xmm2
+        0xf3, 0x0f, 0x11, 0x11, // ASM: movss [rcx],xmm2
+        0xc3, // ASM: ret
+    ];
+    // ASM: vmulss xmm1,xmm1,xmm1; vmovss [rcx],xmm1; ret
+    let rewritten = [0xc5, 0xf2, 0x59, 0xc9, 0xc5, 0xfa, 0x11, 0x09, 0xc3];
+    let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
+    let cases: [(u8, &[u8], &[u8], &str, &str); 6] = [
+        (0xf3, &call, &single, handed, "f64x2"),
+        (0xf3, &call, &copied, handed, "f64x2"),
+        (0xf3, &call, &rewritten, handed, "f64x2"),
         (
             0xf2,
             &call,
+            &double,
             "sub_140001080(a1, ((f64x2)xmm1)[0]);",
             "a1, xmm1)",
         ),
         (
             0xf2,
             &product,
+            &double,
             ".from = ((f64x2)xmm1)[0] * a3 }).to;",
             "xmm1 = ((f64x2)xmm1)[0]",
         ),
-        (0xf2, &negated, " ^ ", "-xmm1"),
+        (0xf2, &negated, &double, " ^ ", "-xmm1"),
     ];
     let signs = [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2);
-    for (scalar, tail, right, wrong) in cases {
+    for (scalar, tail, callee, right, wrong) in cases {
         // ASM: add rsp,0x28; ret
         let mut code = [&merge(scalar)[..], tail, &[0x48, 0x83, 0xc4, 0x28, 0xc3]].concat();
         code.resize(0x80, 0xcc);
-        code.extend([
-            scalar, 0x0f, 0x59, 0xc9, // ASM: mulsd xmm1,xmm1 (or mulss)
-            scalar, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1 (or movss)
-            0xc3, // ASM: ret
-        ]);
+        code.extend(callee);
         let text = decompiled(&program64_with_data(&code, &signs), 0x1_4000_1000);
         for part in ["uint128_t xmm1", right] {
             assert!(text.contains(part), "missing `{part}`\n{text}");

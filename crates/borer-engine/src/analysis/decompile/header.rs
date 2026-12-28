@@ -111,6 +111,39 @@ pub(super) fn params<L: Lifter>(
     }
 }
 
+/// Returns the float type the header of an x86 callee declares the parameter
+/// passed in a vector register with, by the rule its own text goes by
+/// ([`param_list`]).
+///
+/// The callee is decoded again at each ask, so only a printed call asks.
+///
+/// # Arguments
+///
+/// * `ctx` - The calling function's context.
+/// * `target` - The callee's entry.
+/// * `r` - The vector register.
+///
+/// # Returns
+///
+/// The type, or `None` for no function, a register it takes nothing in or a
+/// parameter declared no `float` or `double`.
+pub(super) fn callee_float(ctx: &Ctx<'_>, target: u64, r: Register) -> Option<Ty> {
+    let shape = callee_shape(ctx, target)?;
+    let f = ctx.analysis.function(target)?;
+    let (mut own, code, succs) =
+        decoded_alone(ctx.program, ctx.analysis, ctx.overlay, f, ctx.bitness);
+    own.take_shape(&shape);
+    own.library = library(&own, f, &shape);
+    let at = match vector_params(&own).iter().find(|(held, _)| *held == r) {
+        Some(&(_, at)) => at,
+        None if own.params.contains(&r) => own.conv.param_pos(r, &own.params)?,
+        None => return None,
+    };
+    let typed = param_types(&own, &code, &succs, own.entry_block);
+    let (_, floats) = param_list(&own, f, &shape, &typed);
+    floats.get(&u8::try_from(at).ok()?).copied()
+}
+
 /// Returns each parameter's declaration in position order, as [`head`]
 /// types it, the type of each one declared `float` or `double`, and a bit per
 /// position declared `float` only because nothing tells its width.

@@ -35,8 +35,8 @@
 use std::borrow::Cow;
 
 use super::*;
+use crate::analysis::decompile::header;
 use crate::analysis::decompile::literal::spelled_guid;
-use crate::analysis::decompile::params::vector_read_bytes;
 use crate::analysis::decompile::unit::implementation_named;
 use crate::analysis::protos::{CallConv, Proto};
 use crate::analysis::prototypes::{Pops, Prototype};
@@ -1182,47 +1182,19 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The lane, a double unless the callee's declaration or body takes a
-    /// single, or `None` for any other value.
+    /// The lane, a double unless the callee's declaration or its own header
+    /// ([`header::callee_float`]) takes a single, or `None` for any other
+    /// value and in the dataflow, which prints nothing.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
-        (r.is_vector_register() && self.declared_whole(e)).then(|| {
+        (self.emit && r.is_vector_register() && self.declared_whole(e)).then(|| {
+            let own_header = || target.and_then(|t| header::callee_float(self.ctx, t, r));
             let bits = match self.declared_take(target, r) {
                 Some(Take::Bits(bits @ ..=32)) => bits,
-                None if self.reads_single(target, r) => 32,
+                None if own_header() == Some(Ty::F32) => 32,
                 Some(Take::Bits(_) | Take::Truth) | None => 64,
             };
             self.whole_lane(e.clone(), bits)
         })
-    }
-
-    /// Tells whether the first instruction of a callee's body that names a
-    /// vector register, in address order, reads a single there.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The callee's entry when the call is direct.
-    /// * `r` - The register.
-    fn reads_single(&self, target: Option<u64>, r: Register) -> bool {
-        let ctx = &*self.ctx;
-        let Some(f) = target.and_then(|t| ctx.analysis.function(t).filter(|f| f.entry == t)) else {
-            return false;
-        };
-        let mut info = InstructionInfoFactory::new();
-        f.blocks
-            .iter()
-            .flat_map(|b| {
-                let end = b.end;
-                let at = move |va: u64| (va < end).then(|| ctx.decode(va)).flatten();
-                std::iter::successors(at(b.start), move |i| at(i.next_ip()))
-            })
-            .find_map(|i| {
-                let used = info.info(&i).used_registers();
-                let named = used
-                    .iter()
-                    .find(|u| self.canon(u.register()) == self.canon(r))?;
-                Some(named.access() != OpAccess::Write && vector_read_bytes(&i) == Some(4))
-            })
-            .unwrap_or(false)
     }
 
     /// Returns what a call hands over of the value a register holds: a
@@ -1260,9 +1232,7 @@ impl Exec<'_, '_> {
         let Key::Reg(register) = held else {
             return Passed::Whole;
         };
-        if self.emit
-            && let Some(lane) = self.handed_lane(target, e, register)
-        {
+        if let Some(lane) = self.handed_lane(target, e, register) {
             return Passed::Cut(lane);
         }
         let low = self.emit
