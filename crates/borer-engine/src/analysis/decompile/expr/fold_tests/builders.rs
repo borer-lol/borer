@@ -432,7 +432,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
         "width {w}: {mixed:?} {arithmetic:?} {calling:?}"
     );
     let cnt = b(Op::And, &X, &top);
-    let rest = b(Op::Sub, &top, &cnt);
+    let rest = b(Op::And, &u(X), &top);
     let spun = fold(
         Op::Or,
         b(Op::Shl, &yl, &cnt),
@@ -496,7 +496,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let unmasked = fold(
         Op::Or,
         b(Op::Shl, &yl, &xl),
-        b(Op::Shr(w), &b(shr, &yl, &k(1)), &b(Op::Sub, &top, &xl)),
+        b(Op::Shr(w), &b(shr, &yl, &k(1)), &rest),
         w,
     );
     let other = fold(

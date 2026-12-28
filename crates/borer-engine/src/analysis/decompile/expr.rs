@@ -17,7 +17,7 @@ use crate::num::{lo16, lo32};
 
 mod cast;
 pub(super) mod reach;
-mod rotate;
+pub(super) mod rotate;
 mod select;
 
 use rotate::rotate_idiom;

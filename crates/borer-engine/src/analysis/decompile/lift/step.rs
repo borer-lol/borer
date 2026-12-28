@@ -2,6 +2,7 @@
 //! instructions left unmodeled.
 
 use super::region::Touch;
+use super::shifts::at_width;
 use super::*;
 use crate::analysis::decompile::Site;
 
@@ -746,7 +747,6 @@ impl Exec<'_, '_> {
                 }
                 let l = self.val(instr, 0);
                 let l = match (op, bits) {
-                    (Op::Shr(_), b) if b < 64 => mask(l, (1u64 << b) - 1),
                     (Op::Sar, b) if b < 64 => sign_extend(l, b),
                     _ => l,
                 };
@@ -761,7 +761,7 @@ impl Exec<'_, '_> {
                 } else {
                     (l, r)
                 };
-                let v = fold(op, l.clone(), r.clone(), bits);
+                let v = at_width(op, l.clone(), r.clone(), bits);
                 let needed = self.flags_needed;
                 let reads_overflow = needed & RflagsBits::OF != 0;
                 self.flags = match (mn, &r) {
@@ -1008,7 +1008,7 @@ impl Exec<'_, '_> {
                         fold(
                             Op::Or,
                             fold(Op::Shl, cf, top, bits),
-                            fold(Op::Shr(bits), x.clone(), Expr::Const(1), bits),
+                            shift_right(x.clone(), Expr::Const(1), bits),
                             bits,
                         ),
                         fold(Op::And, x, Expr::Const(1), bits),
