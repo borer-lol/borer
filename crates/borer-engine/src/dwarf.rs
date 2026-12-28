@@ -2337,6 +2337,24 @@ fn collect_user_types(
     }
 }
 
+/// Tells whether a section's name is a debug section's in its file format.
+///
+/// A Mach-O keeps `.debug_info` as `__debug_info` in its `__DWARF` segment, and
+/// a section name to 16 bytes: `.debug_str_offsets` is `__debug_str_offs`.
+///
+/// # Arguments
+///
+/// * `name` - The section's name, a Mach-O's behind its segment's.
+/// * `want` - The name an ELF or a PE gives the debug section.
+fn named_debug(name: &str, want: &str) -> bool {
+    /// Bytes a Mach-O section name has past its two underscores.
+    const NAME_MAX: usize = 14;
+    name == want
+        || name
+            .strip_prefix("__DWARF,__")
+            .is_some_and(|n| n.bytes().eq(want.bytes().skip(1).take(NAME_MAX)))
+}
+
 /// Finds a debug section by name, or by the shape of its bytes.
 ///
 /// A stripped image loses the long section names, so `.debug_info` arrives as
@@ -2358,7 +2376,7 @@ fn debug_section<'a>(sections: &[&Section], bytes: &'a [u8], want: &str) -> &'a 
         let end = usize::try_from(s.file_off.0.saturating_add(s.file_size)).unwrap_or(usize::MAX);
         bytes.get(start..end.min(bytes.len())).unwrap_or(&[])
     };
-    if let Some(s) = sections.iter().find(|s| s.name == want) {
+    if let Some(s) = sections.iter().find(|s| named_debug(&s.name, want)) {
         return body(s);
     }
     let mut fallback: Option<&Section> = None;
