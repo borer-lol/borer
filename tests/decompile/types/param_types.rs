@@ -911,7 +911,7 @@ fn unread_typedefs() -> Typedefs {
         Section::mapped(".debug_info", 0, 0, 20, false, false),
         Section::mapped(".debug_abbrev", 0, 20, 17, false, false),
     ];
-    dwarf::read(&sections, &[], &[&info[..], &abbrev].concat()).typedefs
+    dwarf::read(&sections, &[], &[&info[..], &abbrev].concat(), Arch::X64).typedefs
 }
 
 /// A file whose typedefs have names the reader cannot reach keeps the C

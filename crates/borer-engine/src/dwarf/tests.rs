@@ -507,7 +507,7 @@ fn a_name_past_the_end_of_the_walk_is_unread() {
     let read = |info: &[u8], budget: Option<usize>| {
         let mut text = super::Text::new(&strings, info.len());
         text.copy_left = budget.unwrap_or(text.copy_left);
-        super::read_in(info, &abbrev, &strings, &mut text).typedefs
+        super::read_in(info, &abbrev, &strings, X64_PUSHED, &mut text).typedefs
     };
     let padded = [&*whole, &[0; 32]].concat();
     for info in [&whole, &padded] {

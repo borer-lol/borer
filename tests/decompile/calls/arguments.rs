@@ -472,7 +472,7 @@ fn a_lone_lea_after_a_call_proves_no_variable_list() {
         0xc3, // ASM: ret
     ];
     let p = sysv(&code);
-    let text = crate::decompiled::decompiled(&p, 0x401000);
+    let text = decompiled(&p, 0x401000);
     let signature = text
         .lines()
         .find(|l| l.starts_with("// signature:"))
@@ -512,7 +512,7 @@ fn a_spill_in_order_and_a_test_of_al_prove_no_variable_list() {
         0xc3, // ASM: ret
     ]);
     let p = sysv(&code);
-    let text = crate::decompiled::decompiled(&p, 0x401000);
+    let text = decompiled(&p, 0x401000);
     let signature = text
         .lines()
         .find(|l| l.starts_with("// signature:"))
@@ -543,7 +543,7 @@ fn a_spill_beside_a_parameter_s_address_is_no_variable_list() {
         0xc3, // ASM: ret
     ];
     let p = sysv(&code);
-    let text = crate::decompiled::decompiled(&p, 0x401000);
+    let text = decompiled(&p, 0x401000);
     let signature = text
         .lines()
         .find(|l| l.starts_with("// signature:"))
@@ -585,7 +585,7 @@ fn a_callee_clears_a_local_nothing_set() {
         0x31, 0xc0, // ASM: xor eax,eax
         0xc3, // ASM: ret
     ]);
-    let text = iso_agrees(&crate::decompiled::program64(&code), 0x1_4000_1000);
+    let text = iso_agrees(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("sub_140001040("), "{text}");
 }
 

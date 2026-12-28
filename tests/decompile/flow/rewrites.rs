@@ -1,6 +1,7 @@
 //! Structured control flow after moving or rewriting statements.
 
 use crate::*;
+use borer_engine::program::Program;
 
 /// When the call in the other arm falls through, the run must follow.
 /// The loop after the run keeps the shared tail from being copied.
