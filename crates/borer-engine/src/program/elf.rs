@@ -133,12 +133,9 @@ fn unmapped(bytes: &[u8]) -> Option<Vec<Unmapped>> {
         ("hash table", DT_HASH, hash),
     ] {
         if value(at).is_some() && !whole(at, len) {
-            let rows = dynamic.dyns.iter().enumerate();
-            let rows = rows.filter(|(_, d)| d.d_tag == at);
-            let tags = rows
-                .filter_map(|(row, _)| parts(row, 0))
-                .flatten()
-                .collect();
+            let rows = || (0..).zip(&dynamic.dyns).filter(|(_, d)| d.d_tag == at);
+            let mut tags = Vec::with_capacity(rows().count() * (word / 4));
+            tags.extend(rows().filter_map(|(row, _)| parts(row, 0)).flatten());
             found.push(Unmapped {
                 name,
                 begins: whole(at, 1),
@@ -170,7 +167,7 @@ pub(super) fn loosen_elf(bytes: &mut [u8]) -> (Loosened, Vec<String>) {
         .ok()
         .flatten()
         .unwrap_or_default();
-    let mut patches = Vec::new();
+    let mut patches = Vec::with_capacity(found.iter().map(|t| t.parts.len()).sum());
     let mut notes = Vec::new();
     for table in found {
         for at in table.parts {
