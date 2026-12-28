@@ -87,7 +87,7 @@ fn build_id(notes: Vec<u8>) -> Option<String> {
 }
 
 /// The build id is the GNU note of its kind, found past other notes, and a
-/// note whose stated sizes the file cannot hold names none.
+/// note whose stated sizes its section cannot hold, or of no id, names none.
 #[test]
 fn a_build_id_is_read_from_its_own_note() {
     /// `NT_GNU_BUILD_ID`.
@@ -117,6 +117,13 @@ fn a_build_id_is_read_from_its_own_note() {
         ("a name of all ones", sized(0, u32::MAX), None),
         ("a descriptor of all ones", sized(4, u32::MAX), None),
         ("a descriptor past the file", sized(4, 0x10_0000), None),
+        ("a descriptor past its section", sized(4, 21), None),
+        ("a descriptor of no size", sized(4, 0), None),
+        (
+            "after one of no size",
+            [note(b"GNU\0", BUILD_ID, &[]), id.clone()].concat(),
+            stated,
+        ),
         ("nothing", Vec::new(), None),
     ] {
         assert_eq!(build_id(notes).as_deref(), want, "{what}");
