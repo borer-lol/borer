@@ -1762,3 +1762,20 @@ fn a_walk_that_stops_early_says_so() {
         assert_eq!(debug.note().is_some(), unread);
     }
 }
+
+/// The sizes the budgets charge, the same on every host, are not below what
+/// this one takes.
+#[test]
+fn the_charged_sizes_cover_the_real_ones() {
+    use super::budget::{CHILDREN_SIZE, FIELD_SIZE, LOCAL_SIZE, TYPE_EXPR_SIZE};
+    use crate::analysis::utypes::{TypeExpr, UserField};
+    let sizes = [
+        (TYPE_EXPR_SIZE, size_of::<TypeExpr>()),
+        (FIELD_SIZE, size_of::<(u64, UserField)>()),
+        (LOCAL_SIZE, size_of::<(i64, String)>()),
+        (CHILDREN_SIZE, size_of::<super::Children>()),
+    ];
+    for (charged, real) in sizes {
+        assert!(charged >= real, "{sizes:?}");
+    }
+}

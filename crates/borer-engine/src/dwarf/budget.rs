@@ -1,8 +1,8 @@
 //! What a walk over debug information may read again, copy and hold, by the
 //! size of the file.
 
-use super::{Children, STRING_MAX, Stated, Strings, TEXT_MAX, Walked, string_at, take_local};
-use crate::analysis::utypes::{TypeExpr, UserField, UserType};
+use super::{STRING_MAX, Stated, Strings, TEXT_MAX, Walked, string_at, take_local};
+use crate::analysis::utypes::{TypeExpr, UserType};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 /// Heap bytes the walk may hold per byte of the file, in the functions, types
@@ -38,9 +38,11 @@ pub(super) const NODE_HEAP: usize = 144;
 /// order.
 pub(super) const COUNT_HEAP: usize = 48;
 
-/// Heap bytes one parameter costs the walk at its highest: 48 for the
-/// [`Parameter`](super::Parameter), three times over while the list doubles, and 32 for the
-/// type it waits on, in a list up to half empty.
+/// Heap bytes one parameter costs the walk at its highest.
+///
+/// That is 48 for the [`Parameter`](super::Parameter), three times over while
+/// the list doubles, and 32 for the type it waits on, in a list up to half
+/// empty.
 pub(super) const PARAMETER_HEAP: usize = 208;
 
 /// Heap bytes one struct or enum costs its unit: 88 for the
@@ -79,6 +81,22 @@ const NODE_ENTRIES: usize = 11;
 /// Fewest entries a map filled in any order holds per node, with the one between
 /// two nodes.
 const NODE_ENTRIES_MIN: usize = 6;
+
+/// Bytes of a pointer. This and the sizes below are those of a 64-bit host, so
+/// every host keeps the same entries of a file.
+const POINTER_SIZE: usize = 8;
+
+/// Bytes of a [`TypeExpr`].
+pub(super) const TYPE_EXPR_SIZE: usize = 24;
+
+/// Bytes of a [`UserField`](crate::analysis::utypes::UserField) and its offset.
+pub(super) const FIELD_SIZE: usize = 56;
+
+/// Bytes of a local's name and its slot.
+pub(super) const LOCAL_SIZE: usize = 32;
+
+/// Bytes of a function's [`Children`](super::Children).
+pub(super) const CHILDREN_SIZE: usize = 56;
 
 /// Share of the walk's heap kept for the functions still to come, as one part
 /// of so many.
@@ -543,7 +561,7 @@ fn tree_heap(leaves: usize, entry: usize) -> usize {
     /// Bytes of a node beside its entries.
     const NODE: usize = 16;
     /// Bytes of the links a node above the bottom has beside those.
-    const LINKS: usize = (NODE_ENTRIES + 1) * size_of::<usize>();
+    const LINKS: usize = (NODE_ENTRIES + 1) * POINTER_SIZE;
     let node = NODE_ENTRIES * entry + NODE;
     let mut heap = leaves * node;
     let mut level = leaves;
@@ -566,7 +584,7 @@ fn locals_heap(locals: usize) -> usize {
         1..=NODE_ENTRIES => 1,
         _ => (locals + 1) / NODE_ENTRIES_MIN,
     };
-    size_of::<Children>() + tree_heap(leaves, size_of::<(i64, String)>())
+    CHILDREN_SIZE + tree_heap(leaves, LOCAL_SIZE)
 }
 
 /// Returns the heap bytes a type of the language takes beside itself: a box
@@ -578,7 +596,7 @@ fn locals_heap(locals: usize) -> usize {
 pub(super) fn boxes_heap(mut ty: &TypeExpr) -> usize {
     let mut heap = 0;
     while let TypeExpr::Ptr(inner) | TypeExpr::Array(inner, _) = ty {
-        heap += size_of::<TypeExpr>();
+        heap += TYPE_EXPR_SIZE;
         ty = inner;
     }
     heap
@@ -597,7 +615,7 @@ fn type_heap(ty: &UserType) -> usize {
             UserType::Struct(s) => {
                 let leaves = (s.fields.len() + 1).div_ceil(NODE_ENTRIES + 1);
                 let boxes: usize = s.fields.values().map(|f| boxes_heap(&f.ty)).sum();
-                tree_heap(leaves, size_of::<(u64, UserField)>()) + boxes
+                tree_heap(leaves, FIELD_SIZE) + boxes
             }
             UserType::Enum(e) => e.values.len() * VALUE_HEAP,
             UserType::Alias(to) => boxes_heap(to),
