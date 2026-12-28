@@ -3,6 +3,7 @@
 
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::program::Program;
 
 use crate::decompiled::{
     decompiled, program64, program64_with_data, replays_clean, runs_agree, runs_agree_under,
@@ -16,16 +17,26 @@ use crate::decompiled::{
 ///
 /// * `body` - The function's code, at most 0x60 bytes.
 ///
-/// # Returns
-///
-/// Its text, once a run of it and the replay agree with the machine.
-fn checked(body: &[u8]) -> String {
+fn image(body: &[u8]) -> Program {
     let mut code = body.to_vec();
     code.resize(0x60, 0xcc);
     code.extend([0xf2, 0x48, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2sd xmm0,rcx; ret
     code.resize(0x70, 0xcc);
     code.extend([0xf3, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2ss xmm0,ecx; ret
-    let p = program64_with_data(&code, &[0, 0, 0, 0x80].repeat(4));
+    program64_with_data(&code, &[0, 0, 0, 0x80].repeat(4))
+}
+
+/// Decompiles the function `body` is in its [`image`].
+///
+/// # Arguments
+///
+/// * `body` - The function's code, at most 0x60 bytes.
+///
+/// # Returns
+///
+/// Its text, once a run of it and the replay agree with the machine.
+fn checked(body: &[u8]) -> String {
+    let p = image(body);
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     runs_agree(&p, 0x1_4000_1000)
 }
@@ -337,6 +348,116 @@ fn a_register_of_singles_stays_a_float() {
     ]);
     assert!(text.contains("float var1;"), "{text}");
     assert!(!text.contains("(float)"), "{text}");
+}
+
+/// A copy of a single keeps its bits after the register it was copied from
+/// takes another value: the copy's own note tells, not the variable's.
+///
+/// The text names `xmm0` for the copy until `xmm0` is written out. The copy is
+/// a whole or a scalar move, or a reload of the stack.
+#[test]
+fn a_copy_of_a_single_outlives_the_register_it_names() {
+    let copies: [&[u8]; 3] = [
+        &[0x0f, 0x28, 0xc8],       // ASM: movaps xmm1,xmm0
+        &[0xf3, 0x0f, 0x10, 0xc8], // ASM: movss xmm1,xmm0
+        &[
+            0xf3, 0x0f, 0x11, 0x44, 0x24, 0x10, // ASM: movss [rsp+0x10],xmm0
+            0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x10, // ASM: movss xmm1,[rsp+0x10]
+        ],
+    ];
+    let ends: [&[u8]; 2] = [
+        &[],
+        &[0xf3, 0x0f, 0x10, 0x4b, 0x04], // ASM: movss xmm1,[rbx+4]
+    ];
+    for copy in copies {
+        for end in ends {
+            let mut body = vec![
+                0x8b, 0x0b, // ASM: mov ecx,[rbx]
+                0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+            ];
+            body.extend(copy);
+            body.extend([
+                0xf2, 0x0f, 0x10, 0x43, 0x08, // ASM: movsd xmm0,[rbx+8]
+                0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
+                0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+            ]);
+            body.extend(end);
+            let text = checked(&framed(&body));
+            assert!(text.contains(".from = (float)"), "{text}");
+            assert!(!text.contains("*(uint32_t*)&"), "{text}");
+        }
+    }
+}
+
+/// A single spilled to the stack is read back as its bits after its register
+/// takes another value.
+#[test]
+fn a_spilled_single_outlives_its_register() {
+    let text = checked(&framed(&[
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x10, // ASM: movss [rsp+0x10],xmm0
+        0xf2, 0x0f, 0x10, 0x43, 0x08, // ASM: movsd xmm0,[rbx+8]
+        0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[rsp+0x10]
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+    ]));
+    assert!(text.contains(".from = (float)"), "{text}");
+    assert!(!text.contains("*(uint32_t*)&"), "{text}");
+}
+
+/// A product with a copy of a single is one of singles after the register it
+/// was copied from takes a double.
+#[test]
+fn a_product_with_a_copy_of_a_single_is_one_of_singles() {
+    let text = checked(&framed(&[
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+        0xf2, 0x0f, 0x10, 0x43, 0x08, // ASM: movsd xmm0,[rbx+8]
+        0xf3, 0x0f, 0x59, 0xc9, // ASM: mulss xmm1,xmm1
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+        0xf3, 0x0f, 0x11, 0x4b, 0x04, // ASM: movss [rbx+4],xmm1
+    ]));
+    assert!(text.contains("(float)var1 * (float)var1"), "{text}");
+}
+
+/// A `float` parameter copied whole into a register declared `double` is a
+/// single there, as one loaded on the other path is.
+#[test]
+fn a_float_parameter_copied_into_a_double_is_a_single() {
+    let text = checked(&[
+        0xf3, 0x0f, 0x10, 0x0a, // ASM: movss xmm1,[rdx]
+        0xf3, 0x0f, 0x58, 0xc8, // ASM: addss xmm1,xmm0
+        0xf3, 0x0f, 0x11, 0x0a, // ASM: movss [rdx],xmm1
+        0xf2, 0x0f, 0x10, 0x4a, 0x08, // ASM: movsd xmm1,[rdx+8]
+        0xf2, 0x0f, 0x11, 0x4a, 0x10, // ASM: movsd [rdx+0x10],xmm1
+        0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+        0x83, 0x7a, 0x18, 0x00, // ASM: cmp dword [rdx+0x18],0
+        0x74, 0x05, // ASM: je 0x140001024
+        0xf3, 0x0f, 0x10, 0x4a, 0x1c, // ASM: movss xmm1,[rdx+0x1c]
+        0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains(".from = (float)"), "{text}");
+}
+
+/// A packed operation reads a single in a `double` as the single, in the
+/// lowest of four lanes.
+///
+/// The run of the text leaves vectors out, so the text is what is checked.
+#[test]
+fn a_packed_operation_reads_a_single_in_a_double_as_one() {
+    let p = image(&framed(&[
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x0f, 0x14, 0xc0, // ASM: unpcklps xmm0,xmm0
+        0x0f, 0x5a, 0xc0, // ASM: cvtps2pd xmm0,xmm0
+        0xf2, 0x0f, 0x58, 0x43, 0x08, // ASM: addsd xmm0,[rbx+8]
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+    ]));
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("(f32x4)(f32x4){(float)var1}"), "{text}");
+    assert!(!text.contains("(f32x4)var1"), "{text}");
 }
 
 /// A `movd` after a call to an unknown function says that its result is a
