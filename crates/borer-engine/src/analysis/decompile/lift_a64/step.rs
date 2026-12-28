@@ -143,7 +143,7 @@ pub(super) fn imm(i: &Insn, k: usize) -> Option<u64> {
 fn ubfm(src: Expr, r: u32, s: u32, width: u32) -> Expr {
     if s >= r {
         mask(
-            fold(Op::Shr, src, Expr::Const(u64::from(r)), 64),
+            fold(Op::Shr(64), src, Expr::Const(u64::from(r)), 64),
             ones(s - r + 1),
         )
     } else if s + 1 == r {
@@ -175,7 +175,7 @@ fn sbfm(src: Expr, r: u32, s: u32, width: u32) -> Expr {
     } else if s + 1 == width {
         fold(Op::Sar, sign_extend(src, bits(width)), at(r), 64)
     } else if s >= r {
-        sign_extend(fold(Op::Shr, src, at(r), 64), bits(s - r + 1))
+        sign_extend(fold(Op::Shr(64), src, at(r), 64), bits(s - r + 1))
     } else {
         fold(Op::Shl, sign_extend(src, bits(s + 1)), at(width - r), 64)
     }
@@ -640,7 +640,7 @@ impl Lift<'_, '_> {
         } else {
             fold(
                 Op::Or,
-                fold(Op::Shr, low(lo, bits), at(lsb), 64),
+                fold(Op::Shr(64), low(lo, bits), at(lsb), 64),
                 fold(Op::Shl, hi, at(width - lsb), 64),
                 64,
             )
@@ -661,7 +661,7 @@ impl Lift<'_, '_> {
             let by = fold(Op::And, y, Expr::Const(u64::from(w) - 1), 64);
             match kind {
                 ShiftBy::Left => fold(Op::Shl, x, by, 64),
-                ShiftBy::Right => fold(Op::Shr, low(x, w), by, 64),
+                ShiftBy::Right => fold(Op::Shr(64), low(x, w), by, 64),
                 ShiftBy::Arith if w >= 64 => fold(Op::Sar, x, by, 64),
                 ShiftBy::Arith => fold(Op::Sar, sign_extend(x, width8(w)), by, 64),
                 ShiftBy::Rotate => fold(Op::Ror(width8(w)), low(x, w), by, 64),

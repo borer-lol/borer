@@ -2,7 +2,22 @@
 //! x86 shifts, and the flags of the bit scans and counts.
 
 use super::*;
-use crate::analysis::decompile::expr::rotate::joined_shifts;
+
+/// Returns one bit of a value, as 1 or 0.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+/// * `at` - The bit's index.
+/// * `bits` - The value's width.
+pub(super) fn bit_at(v: Expr, at: Expr, bits: u8) -> Expr {
+    fold(
+        Op::And,
+        fold(Op::Shr(bits), v, at, bits),
+        Expr::Const(1),
+        bits,
+    )
+}
 
 /// The bits of its count a shift, a rotate or a double shift takes.
 ///
@@ -70,8 +85,7 @@ pub(super) fn shift_flags(
             } else {
                 u64::from(bits) - n
             };
-            let out = fold(Op::Shr, l, Expr::Const(pos), bits);
-            Flags::Shift(v.clone(), bits, fold(Op::And, out, Expr::Const(1), bits))
+            Flags::Shift(v.clone(), bits, bit_at(l, Expr::Const(pos), bits))
         }
         _ => Flags::Result(v.clone(), bits),
     }
@@ -145,14 +159,15 @@ pub(super) fn double_shift_value(
 ) -> Expr {
     let left = mn == Mnemonic::Shld;
     let (near, far) = if left {
-        (Op::Shl, Op::Shr)
+        (Op::Shl, Op::Shr(bits))
     } else {
-        (Op::Shr, Op::Shl)
+        (Op::Shr(bits), Op::Shl)
     };
     match (bits, cnt) {
         (_, Expr::Const(0)) => dst.clone(),
         (16, Expr::Const(16)) => mask(src, 0xffff),
-        (_, &Expr::Const(n)) => joined_shifts(
+        (_, &Expr::Const(n)) => fold(
+            Op::Or,
             fold(near, dst.clone(), Expr::Const(n), bits),
             fold(
                 far,
@@ -171,15 +186,21 @@ pub(super) fn double_shift_value(
             let wide = fold(Op::Or, fold(Op::Shl, hi, Expr::Const(16), 32), lo, 32);
             let raw = if left {
                 let sh = IntCast::Trunc.cast(fold(Op::Shl, wide, cnt.clone(), 32), Ty::U32);
-                fold(Op::Shr, sh, Expr::Const(16), 32)
+                fold(Op::Shr(32), sh, Expr::Const(16), 32)
             } else {
-                fold(Op::Shr, IntCast::Trunc.cast(wide, Ty::U32), cnt.clone(), 32)
+                fold(
+                    Op::Shr(32),
+                    IntCast::Trunc.cast(wide, Ty::U32),
+                    cnt.clone(),
+                    32,
+                )
             };
             mask(raw, 0xffff)
         }
         _ => {
             let rest = fold(Op::Sub, Expr::Const(u64::from(bits) - 1), cnt.clone(), bits);
-            joined_shifts(
+            fold(
+                Op::Or,
                 fold(near, dst.clone(), cnt.clone(), bits),
                 fold(far, fold(far, src, Expr::Const(1), bits), rest, bits),
                 bits,

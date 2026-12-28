@@ -5,6 +5,7 @@ use crate::calls::arguments::iso_agrees;
 
 mod atomics;
 mod cpuid;
+mod divisions;
 mod emptystr;
 mod flags;
 mod idioms;

@@ -317,7 +317,7 @@ fn shifted(raw: Expr, bits: u16, shift: Shift, amount: u8, width: u16) -> Expr {
     match shift {
         Shift::Lsl | Shift::Uxtx | Shift::Sxtx if bits >= width => shl(raw),
         Shift::Lsl | Shift::Uxtx | Shift::Sxtx => shl(low(raw, bits)),
-        Shift::Lsr => fold(Op::Shr, low(raw, bits), by, 64),
+        Shift::Lsr => fold(Op::Shr(64), low(raw, bits), by, 64),
         Shift::Asr if bits >= 64 => fold(Op::Sar, raw, by, 64),
         Shift::Asr => fold(Op::Sar, sign_extend(raw, width8(bits)), by, 64),
         Shift::Ror if amount == 0 => low(raw, bits),

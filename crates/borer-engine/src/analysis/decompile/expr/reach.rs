@@ -697,7 +697,7 @@ mod tests {
             Op::And,
             Op::Mul,
             Op::Shl,
-            Op::Shr,
+            Op::Shr(64),
             Op::Sar,
             Op::Xor,
         ];

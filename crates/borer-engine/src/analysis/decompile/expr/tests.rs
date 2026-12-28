@@ -45,11 +45,11 @@ fn a_shift_wider_than_the_or_is_no_rotate() {
     let rest = shift(Op::Sub, count.clone(), &by(31));
     for (x, narrow) in [(&x, false), (&low, true)] {
         assert_eq!(
-            is_rotate(x, by(5), shift(Op::Shr, by(27), x)),
+            is_rotate(x, by(5), shift(Op::Shr(64), by(27), x)),
             narrow,
             "{x:?}"
         );
-        let far = shift(Op::Shr, rest.clone(), &shift(Op::Shr, by(1), x));
+        let far = shift(Op::Shr(64), rest.clone(), &shift(Op::Shr(64), by(1), x));
         assert_eq!(is_rotate(x, count.clone(), far), narrow, "{x:?}");
     }
 }
@@ -203,7 +203,7 @@ fn a_magic_that_misses_a_dividend_is_no_division() {
     let x = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
     let shifted = |m: u64, s: u64| {
         let hi = Expr::Bin(Op::MulHi(32), Box::new(Expr::Const(m)), Box::new(x.clone()));
-        super::fold(Op::Shr, hi, Expr::Const(s), 32)
+        super::fold(Op::Shr(32), hi, Expr::Const(s), 32)
     };
     assert!(
         !matches!(shifted(0x9249_2493, 2), Expr::Bin(Op::Div, ..)),
@@ -261,7 +261,7 @@ fn a_signed_magic_that_misses_a_dividend_is_no_division() {
             Box::new(x.clone()),
         );
         let q = super::fold(Op::Sar, hi, Expr::Const(s), 32);
-        let sign = super::fold(Op::Shr, q.clone(), Expr::Const(31), 32);
+        let sign = super::fold(Op::Shr(32), q.clone(), Expr::Const(31), 32);
         super::fold(Op::Add, q, sign, 32)
     };
     for (m, s) in [(0x9249_2493, 2), (0x4000_0000, 0)] {
@@ -292,7 +292,7 @@ fn a_signed_magic_that_misses_a_dividend_is_no_division() {
 fn a_halving_through_another_widths_sign_is_no_division() {
     let x = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
     let halved = |bits: u8| {
-        let sign = Expr::Bin(Op::Shr, Box::new(x.clone()), Box::new(Expr::Const(63)));
+        let sign = Expr::Bin(Op::Shr(64), Box::new(x.clone()), Box::new(Expr::Const(63)));
         let sum = Expr::Bin(Op::Add, Box::new(x.clone()), Box::new(sign));
         super::fold(Op::Sar, sum, Expr::Const(1), bits)
     };
@@ -305,6 +305,56 @@ fn a_halving_through_another_widths_sign_is_no_division() {
         halved(64),
         Expr::Bin(Op::SDiv, Box::new(x), Box::new(Expr::Const(2)))
     );
+}
+
+/// A quotient's logical shift counts only at the quotient's width.
+///
+/// A 64-bit `x >> 31`, and a 64-bit `(x - hi) >> 1`, move the upper half of
+/// `x` into the low 32 bits, so neither rounds a 32-bit quotient. The 32-bit
+/// shift does, and so does the 64-bit one of a value cut to 32 bits.
+#[test]
+fn a_quotient_reads_shifts_of_its_own_width() {
+    let x = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
+    let bin = |op, l: &Expr, r: Expr| Expr::Bin(op, Box::new(l.clone()), Box::new(r));
+    let cut = |e: Expr| super::mask(e, 0xffff_ffff);
+    let halved = |sign: Expr| super::fold(Op::Sar, bin(Op::Add, &x, sign), Expr::Const(1), 32);
+    let fifth = |sign: Expr| {
+        let hi = bin(Op::SMulHi(32), &x, Expr::Const(0x6666_6667));
+        let q = bin(Op::Sar, &super::sign_extend(hi, 32), Expr::Const(1));
+        super::fold(Op::Add, q, sign, 32)
+    };
+    let hi = bin(Op::MulHi(32), &x, Expr::Const(0x2492_4925));
+    let seventh = |half: Expr| {
+        super::fold(
+            Op::Shr(32),
+            bin(Op::Add, &half, hi.clone()),
+            Expr::Const(2),
+            32,
+        )
+    };
+    let difference = bin(Op::Sub, &x, hi.clone());
+    let sign = |width, e: &Expr| bin(Op::Shr(width), e, Expr::Const(31));
+    for (width, e, divides) in [
+        (64, x.clone(), false),
+        (32, x.clone(), true),
+        (64, cut(x.clone()), true),
+    ] {
+        for out in [halved(sign(width, &e)), fifth(sign(width, &e))] {
+            assert_eq!(
+                matches!(out, Expr::Bin(Op::SDiv, ..)),
+                divides,
+                "{width}: {out:?}"
+            );
+        }
+    }
+    for (width, divides) in [(64, false), (32, true)] {
+        let out = seventh(bin(Op::Shr(width), &difference, Expr::Const(1)));
+        assert_eq!(
+            matches!(out, Expr::Bin(Op::Div, ..)),
+            divides,
+            "{width}: {out:?}"
+        );
+    }
 }
 
 /// A 32-bit shift by 31 through the sign is no division by `2^31`.

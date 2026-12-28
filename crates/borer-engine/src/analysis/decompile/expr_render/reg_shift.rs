@@ -52,7 +52,9 @@ pub(super) fn call(c: &Cond, a: &Expr, b: &Expr, program: &Program) -> Option<Ex
     }
     let (h, x) = match (a, b) {
         (Expr::Bin(Op::Shl, x, n), Expr::Const(0)) if **n == *by => (Helper::Lsl32, (**x).clone()),
-        (Expr::Bin(Op::Shr, x, n), Expr::Const(0)) if **n == *by => (Helper::Lsr32, (**x).clone()),
+        (Expr::Bin(Op::Shr(_), x, n), Expr::Const(0)) if **n == *by => {
+            (Helper::Lsr32, (**x).clone())
+        }
         (Expr::Bin(Op::Sar, s, n), fill)
             if **n == *by && *fill == fold(Op::Sar, (**s).clone(), Expr::Const(31), 32) =>
         {
@@ -287,7 +289,7 @@ mod tests {
         let by = Expr::Bin(Op::And, Box::new(rs.clone()), Box::new(Expr::Const(0xff)));
         let s = Expr::Sext(Box::new(x.clone()), 32);
         let shl = fold(Op::Shl, x.clone(), by.clone(), 32);
-        let shr = fold(Op::Shr, x.clone(), by.clone(), 32);
+        let shr = fold(Op::Shr(32), x.clone(), by.clone(), 32);
         let sar = fold(Op::Sar, s.clone(), by.clone(), 32);
         let sign = fold(Op::Sar, s, Expr::Const(31), 32);
         let below = ConditionCode::b;

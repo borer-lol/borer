@@ -190,7 +190,7 @@ pub(super) fn float_arith(op: Op, l: f64, r: f64, bits: u8) -> Option<u64> {
                 | Op::Or
                 | Op::Xor
                 | Op::Shl
-                | Op::Shr
+                | Op::Shr(_)
                 | Op::Sar
                 | Op::Rol(_)
                 | Op::Ror(_)
