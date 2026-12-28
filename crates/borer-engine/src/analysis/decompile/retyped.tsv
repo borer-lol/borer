@@ -3,10 +3,10 @@ lane_locals	agrees	534
 lane_locals	cut value	148
 lane_locals	not comparable	93
 lane_locals	reads above its type	3
-type_locals	agrees	145
+type_locals	agrees	138
 type_locals	cut value	50
 type_locals	not comparable	4
-type_parameters	agrees	643
+type_parameters	agrees	642
 type_parameters	not comparable	3
 type_parameters	reads above its type	2
 text	4	type_locals	differs, other text
