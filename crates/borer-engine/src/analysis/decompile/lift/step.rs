@@ -242,10 +242,7 @@ impl Exec<'_, '_> {
                     }
                     other => (line, other),
                 };
-                self.declare(rdx, self.word_ty());
-                let n = self.names();
-                emit_line!(self, format!("{} = {};", n.key(rdx), second.render(&n)));
-                self.record(EffectKind::Assign(rdx, second, 64));
+                self.set_second(rdx, &second);
                 (line, value)
             }
             Some(_) | None => (line, value),

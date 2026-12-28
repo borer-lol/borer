@@ -272,6 +272,32 @@ fn a_shared_test_does_not_read_a_dword_copy_of_its_register() {
     runs_agree(&p, 0x1_4000_1000);
 }
 
+/// A second result a 32-bit write left is handed back with its upper half
+/// clear.
+///
+/// `movsxd rax,ecx; mov edx,eax; ret`, whose caller adds the two: for `ecx` of
+/// -1 the binary returns 0xfffffffe, and the text, which set `rdx` to the
+/// sign-extended value, returned -2.
+///
+/// # Panics
+///
+/// When the caller's text disagrees with its binary.
+#[test]
+fn a_dword_second_result_is_handed_back_zero_extended() {
+    let mut code = vec![
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+        0x48, 0x03, 0xc2, // ASM: add rax,rdx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x10, 0xcc);
+    code.extend([
+        0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+        0x89, 0xc2, // ASM: mov edx,eax
+        0xc3, // ASM: ret
+    ]);
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
 /// A switch on a register compared at 32 bits reads the name of the
 /// register that keeps its low dword.
 ///

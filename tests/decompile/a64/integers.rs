@@ -862,3 +862,27 @@ fn a_sign_extended_compare_outlives_the_copy_of_its_low_word() {
         0xd65f_03c0, // ASM: ret
     ]);
 }
+
+/// A second result a `w1` write left is set with its upper half clear.
+///
+/// `add x0,x0,#1; mov w1,w0; ret`, whose caller adds `x1` to the result: the
+/// text set `x1` to all 64 bits of the sum.
+#[test]
+fn an_arm64_dword_second_result_is_cut_to_its_width() {
+    let words: [u32; 8] = [
+        0xa9bf_7bfd, // ASM: stp x29, x30, [sp, #-0x10]!
+        0x9400_0004, // ASM: bl +0x10
+        0x8b01_0000, // ASM: add x0, x0, x1
+        0xa8c1_7bfd, // ASM: ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ASM: ret
+        0x9100_0400, // ASM: add x0, x0, #0x1
+        0x2a00_03e1, // ASM: mov w1, w0
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (p, a, _) = decompiled_words(&words);
+    let entry = p.entry.expect("entry") + 0x14;
+    let text = decompile(&p, &a, &Overlay::default(), entry).expect("decompiles");
+    let set = text.lines().find(|l| l.trim_start().starts_with("x1 = "));
+    let cut = |l: &str| l.contains("& 0xffffffff") || l.contains("(uint32_t)(");
+    assert!(set.is_some_and(cut), "{text}");
+}
