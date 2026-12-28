@@ -1786,11 +1786,11 @@ fn smart_deref_call_type<'t>(expr: &[Tok<'t>]) -> Option<&'t str> {
         }
     }
     let head = expr.get(..open?)?;
-    if let [(_, op_name, _), (_, "->", _)] | [(_, "::", _), (_, op_name, _), (_, "->", _)] = head {
-        let cls = op_name.strip_suffix("::operator")?;
-        return classes::smart_pointee(cls);
-    }
-    None
+    let ([(_, name, _)] | [(_, "::", _), (_, name, _)]) = head else {
+        return None;
+    };
+    let operator = name.strip_suffix("->")?.trim_end();
+    classes::smart_pointee(operator.strip_suffix("::operator")?)
 }
 
 /// Extracts the `{ ... }` body of a one-line `static inline` definition with

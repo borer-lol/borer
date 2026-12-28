@@ -450,8 +450,8 @@ pub(super) fn tokens(text: &str) -> Result<Vec<Tok>, String> {
 ///
 /// That is an identifier, its `::` scopes, an anonymous namespace's
 /// included, and template argument lists ([`template_end`]), the word after
-/// `operator new` or `operator delete`, and the `()` of a class's call
-/// operator.
+/// `operator new` or `operator delete`, and the symbol of a class's operator,
+/// a comma only where the name's `(` or the end of the text follows it.
 ///
 /// # Arguments
 ///
@@ -491,9 +491,20 @@ pub(super) fn name_end(rest: &str) -> usize {
             end += 1 + word.len();
         }
     }
-    for symbol in ["()", " ()"] {
-        if rest[..end].ends_with("::operator") && rest[end..].starts_with(symbol) {
-            end += symbol.len();
+    if rest[..end].ends_with("::operator") {
+        let tail = rest[end..].trim_start();
+        let symbol = if tail.starts_with("()") {
+            2
+        } else if tail == "," || tail.starts_with(",(") {
+            1
+        } else {
+            tail.find(|c: char| !"+-*/%^&|~!=<>[]".contains(c))
+                .unwrap_or(tail.len())
+        };
+        let next = tail[symbol..].trim_start();
+        let ends = next.is_empty() || next.starts_with(['(', ')', ',', ';']);
+        if symbol > 0 && (ends || tail.starts_with("()")) {
+            end = rest.len() - tail.len() + symbol;
         }
     }
     end
