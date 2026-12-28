@@ -672,3 +672,42 @@ fn an_integer_stored_to_a_double_slot_stores_its_bits() {
         assert!(text.lines().any(stores), "{text}");
     }
 }
+
+/// A spilled `double` moved to a vector register through a general one is the
+/// `double`, not its bits as a number.
+#[test]
+fn a_spilled_double_reloaded_through_a_general_register_stays_a_double() {
+    let text = spilled_past_a_call(&[
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x03, // ASM: movsd [rbx],xmm0
+    ]);
+    assert!(text.contains("local_10 + local_10"), "{text}");
+}
+
+/// A `double` loaded into a general register and moved to a vector one is the
+/// `double` where an operation or a callee takes it.
+#[test]
+fn a_double_loaded_through_a_general_register_stays_a_double() {
+    let sum = [
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&sum), 0x1_4000_1000);
+    assert!(text.contains("*(double*)a1 + *(double*)a1"), "{text}");
+    let mut call = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    call.resize(0x20, 0xcc);
+    call.extend_from_slice(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
+    let text = runs_agree(&program64(&call), 0x1_4000_1000);
+    assert!(text.contains("sub_140001020(*(double*)a1)"), "{text}");
+}
