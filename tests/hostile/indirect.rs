@@ -805,8 +805,8 @@ fn thunks_sharing_a_func_info_read_it_within_a_bound() {
 /// A function with a handler the loader kept no record of may still catch, so
 /// its callers go on after the call.
 ///
-/// Its unwind info is of version 3 and names a handler, then continues
-/// another entry's, which has its own.
+/// Its unwind info is of version 3 and names a handler, then continues an
+/// entry the table does not hold, then one it does.
 #[test]
 fn a_function_whose_handler_was_not_kept_may_return() {
     let _held = serial();
@@ -816,13 +816,43 @@ fn a_function_whose_handler_was_not_kept_may_return() {
         let mut p = scoped(&bytes);
         throwing(&mut p, 0x40);
         p.headers.exception_table = Some((0x10_0000, 12));
-        if unread {
-            goes_on(&p, 0x40, true);
-        } else {
-            let a = Analysis::compute(&p);
-            assert!(a.unread_tables.is_empty(), "{:x?}", a.unread_tables);
-        }
+        goes_on(&p, 0x40, unread);
     }
+    let head = [0x1000u32, 0x1010, 0x10_0018];
+    let own = [0x1040, 0x1050, 0x10_001c];
+    let words = head.into_iter().chain(own).chain([1, 0x21]).chain(head);
+    let bytes: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
+    let mut p = scoped(&bytes);
+    throwing(&mut p, 0x40);
+    p.headers.exception_table = Some((0x10_0000, 24));
+    let a = Analysis::compute(&p);
+    assert!(a.unread_tables.is_empty(), "{:x?}", a.unread_tables);
+    assert!(a.noreturn.contains(&0x1040), "{:x?}", a.noreturn);
+}
+
+/// An exception table that states more than the file holds is read from one
+/// section, however many map the same bytes after it.
+///
+/// Two thousand sections of 200 KB side by side gave 33 million entries.
+#[test]
+fn an_exception_table_longer_than_the_file_is_read_once() {
+    const ENTRIES: usize = 16_384;
+    const TABLE: u64 = 0x10_0000;
+    let _held = serial();
+    let mut bytes = vec![0; 12];
+    bytes[0] = 0x09;
+    for word in [0x1000u32, 0x1010, 0x10_0000].repeat(ENTRIES) {
+        bytes.extend(word.to_le_bytes());
+    }
+    let size = u64::try_from(bytes.len()).expect("fits");
+    let sections = (0..2_000)
+        .map(|k| Section::mapped(".pdata", TABLE + size * k, 0, size, false, false))
+        .collect();
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, None, sections);
+    p.headers.exception_table = Some((TABLE, u32::MAX.into()));
+    let (a, heap) = measured(|| Analysis::compute(&p));
+    assert_eq!(a.unread_tables.iter().collect::<Vec<_>>(), [&0x1000]);
+    assert!(heap < 64 << 20, "{heap} bytes");
 }
 
 /// Every function the compact unwind table of a Mach-O file names has its
