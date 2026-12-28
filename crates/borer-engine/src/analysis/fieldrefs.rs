@@ -153,8 +153,8 @@ pub(crate) fn refs_in(program: &Program, f: &Function, bitness: u32, offset: i64
 ///
 /// # Returns
 ///
-/// The sites in address order; empty on an architecture the decoder does not
-/// cover.
+/// The sites in address order, each once for every function that runs it;
+/// empty on an architecture the decoder does not cover.
 #[must_use]
 pub fn field_refs(program: &Program, analysis: &Analysis, offset: i64) -> Vec<FieldRef> {
     let Some(bitness) = program.arch.bitness() else {
@@ -164,8 +164,8 @@ pub fn field_refs(program: &Program, analysis: &Analysis, offset: i64) -> Vec<Fi
         refs_in(program, f, bitness, offset)
     });
     let mut out: Vec<FieldRef> = per_function.into_iter().flatten().collect();
-    out.sort_by_key(|r| r.va);
-    out.dedup_by_key(|r| r.va);
+    out.sort_by_key(|r| (r.va, r.entry));
+    out.dedup_by_key(|r| (r.va, r.entry));
     out
 }
 
@@ -348,6 +348,37 @@ mod tests {
             Window::first(100),
         );
         assert!(none.starts_with("# 0 sites touch"));
+    }
+
+    /// An access two functions jump to is listed for each of them.
+    ///
+    /// # Panics
+    ///
+    /// When a function is lost or the text names only one.
+    #[test]
+    fn an_access_in_shared_code_is_listed_for_each_function() {
+        let p = Program::raw_x64(&[
+            0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x100b
+            0xe8, 0x08, 0x00, 0x00, 0x00, // ASM: call 0x1012
+            0xc3, // ASM: ret
+            0x31, 0xc0, // ASM: 0x100b: xor eax, eax
+            0xe9, 0x08, 0x00, 0x00, 0x00, // ASM: jmp 0x101a
+            0xff, 0xc2, // ASM: 0x1012: inc edx
+            0xe9, 0x01, 0x00, 0x00, 0x00, // ASM: jmp 0x101a
+            0xcc, // ASM: int3
+            0x8b, 0x81, 0x51, 0x05, 0x00, 0x00, // ASM: 0x101a: mov eax, [rcx+0x551]
+            0xc3, // ASM: ret
+        ]);
+        let a = Analysis::compute(&p);
+        let refs = field_refs(&p, &a, 0x551);
+        let places: Vec<(u64, u64)> = refs.iter().map(|r| (r.va, r.entry)).collect();
+        assert_eq!(places, [(0x101a, 0x100b), (0x101a, 0x1012)]);
+        let window = Window::first(100);
+        let text = field_refs_tsv(&p, &a, &Overlay::default(), 0x551, "sub_1012", window);
+        assert!(
+            text.contains("0x101a\tsub_1012\tmov\trcx\t4\tr\t\n"),
+            "{text}"
+        );
     }
 
     /// A negative offset prints with its sign, not as a two's-complement word.
