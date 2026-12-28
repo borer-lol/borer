@@ -38,6 +38,7 @@ use crate::isa::x86::{
 };
 use crate::num::from_usize;
 use crate::program::{BinaryFormat, Program};
+use crate::unwind::Read;
 
 mod frame;
 mod guess;
@@ -449,6 +450,33 @@ pub(super) fn fuel_for(program: &Program) -> u64 {
         .clamp(FUEL_MIN, FUEL_MAX)
 }
 
+/// Returns the code of each function that only the runtime enters, which
+/// its exception table names: where a handler goes on, and the landing pads.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `throw_sites` - The call sites of the Itanium tables.
+///
+/// # Returns
+///
+/// The addresses by the function's entry.
+fn resumed_at(
+    program: &Program,
+    throw_sites: &BTreeMap<u64, Vec<super::ThrowSite>>,
+) -> FxHashMap<u64, Vec<u64>> {
+    let mut roots: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+    for (parent, at) in crate::unwind::continuations(program) {
+        roots.entry(parent).or_default().push(at);
+    }
+    for (parent, sites) in throw_sites {
+        for at in sites.iter().filter_map(|s| s.landing_pad) {
+            roots.entry(*parent).or_default().push(at);
+        }
+    }
+    roots
+}
+
 /// Runs the four discovery phases and assembles the [`Analysis`].
 ///
 /// Phase 1 walks the entry point, the symbols and the declared function
@@ -546,16 +574,11 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         program,
         RelocWords::new(program.relocated_words()),
     ));
-    let mut extra_roots: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
-    for (parent, at) in crate::unwind::continuations(program) {
-        extra_roots.entry(parent).or_default().push(at);
-    }
-    let throw_sites = crate::lsda::throw_sites(program);
-    for (parent, sites) in &throw_sites {
-        for at in sites.iter().filter_map(|s| s.landing_pad) {
-            extra_roots.entry(*parent).or_default().push(at);
-        }
-    }
+    let Read {
+        found: throw_sites,
+        unread,
+    } = crate::lsda::throw_sites(program);
+    let extra_roots = resumed_at(program, &throw_sites);
     let mut st = WalkState {
         worker: Worker::new(program, bitness, fuel_for(program)),
         room: Room::of(program),
@@ -576,7 +599,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         frame_helpers: BTreeSet::new(),
         followed: BTreeMap::new(),
         followed_calls: BTreeMap::new(),
-        split: SplitWatch::of(program),
+        split: SplitWatch::of(program, unread),
         returning: FxHashSet::default(),
         covered: None,
         followed_anywhere: BTreeSet::new(),
@@ -701,7 +724,8 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     analysis.throw_sites = throw_sites;
     analysis.classes.ids = st.class_ids;
     (analysis.param_values, analysis.wide_args) = agreed_values(program, &analysis.xrefs, st.calls);
-    analysis.incomplete = incomplete;
+    analysis.incomplete = incomplete || !st.split.unread.is_empty();
+    analysis.unread_tables = st.split.unread;
     phases.mark("discover collect");
 
     analysis.functions.sort_by_key(|f| f.entry);

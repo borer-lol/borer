@@ -412,13 +412,17 @@ pub(super) fn each_instruction(
     }
 }
 
-/// Warns that the function walk ran out of its budget: the instructions it
-/// may decode, or what it may keep.
+/// Warns that discovery ran out of a budget: the instructions its walks may
+/// decode, what they may keep, or the exception tables it may read.
 ///
 /// An answer built on the walk carries it when [`Analysis::incomplete`]
 /// is set: functions past it were never found, so a list, a caller count
 /// or an xref may be short.
-pub const INCOMPLETE_NOTE: &str = "# warning: analysis incomplete, discovery budget exhausted: functions past it were not discovered, so lists, callers and xrefs may be short";
+pub const INCOMPLETE_NOTE: &str = "# warning: analysis incomplete, a discovery budget ran out: functions and exception tables past it were not read, so lists, callers and xrefs may be short";
+
+/// Warns, under a function's first line, that its exception table was not
+/// read, so the text may lack a `try` and the code of its handlers.
+pub const UNREAD_TABLE_NOTE: &str = "// warning: the exception table of this function was not read, too many functions share theirs: a try, its handlers and where they go on may be missing";
 
 /// Returns [`INCOMPLETE_NOTE`] followed by a newline when `incomplete` is set,
 /// or an empty string when the walk finished within its budget.

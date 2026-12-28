@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use borer_engine::analysis::decompile::decompile;
-use borer_engine::analysis::render::{CANDIDATES_MAX, Census, Form, census};
+use borer_engine::analysis::decompile::{answer_header, decompile};
+use borer_engine::analysis::render::{CANDIDATES_MAX, Census, Form, UNREAD_TABLE_NOTE, census};
 use borer_engine::analysis::vtables::ClassInfo;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::headers::ExceptionHandler;
@@ -496,22 +496,16 @@ fn functions_sharing_an_exception_table_stay_within_a_bound() {
     assert!(heap < 64 << 20, "{heap} bytes");
 }
 
-/// Functions that all name one scope table keep no more funclets of it than
-/// the file has room for.
+/// Builds an image of `ret`s from 0x1000 to 0x4000, the last of which are
+/// `__C_specific_handler`, and scope tables from 0x100000.
 ///
-/// Ten thousand handlers of one table of 4,096 scopes named forty million.
-#[test]
-fn functions_sharing_a_scope_table_stay_within_a_bound() {
-    const SCOPES: usize = 4_096;
-    let _held = serial();
+/// # Arguments
+///
+/// * `scopes` - The tables' bytes.
+fn scoped(scopes: &[u8]) -> Program {
     let mut bytes = vec![0xc3; 0x3000]; // ASM: ret
-    bytes.extend(4_096u32.to_le_bytes());
-    for _ in 0..SCOPES {
-        for word in [0x1000u32, 0x1010, 0x2000, 0] {
-            bytes.extend(word.to_le_bytes());
-        }
-    }
-    let size = u64::try_from(bytes.len() - 0x3000).expect("fits");
+    bytes.extend(scopes);
+    let size = u64::try_from(scopes.len()).expect("fits");
     let sections = vec![
         Section::mapped(".text", 0x1000, 0, 0x3000, false, true),
         Section::mapped(".xdata", 0x10_0000, 0x3000, size, false, false),
@@ -522,6 +516,22 @@ fn functions_sharing_a_scope_table_stay_within_a_bound() {
         addr: 0x3000,
         kind: SymbolKind::Local,
     });
+    p
+}
+
+/// Functions that all name one scope table keep no more funclets of it than
+/// the file has room for.
+///
+/// Ten thousand handlers of one table of 4,096 scopes named forty million.
+#[test]
+fn functions_sharing_a_scope_table_stay_within_a_bound() {
+    const SCOPES: usize = 4_096;
+    let _held = serial();
+    let mut scopes = 4_096u32.to_le_bytes().to_vec();
+    for word in [0x1000u32, 0x1010, 0x2000, 0].repeat(SCOPES) {
+        scopes.extend(word.to_le_bytes());
+    }
+    let mut p = scoped(&scopes);
     p.headers.exception_handlers = (0..10_000)
         .map(|k| ExceptionHandler {
             function: 0x1000 + k,
@@ -533,4 +543,131 @@ fn functions_sharing_a_scope_table_stay_within_a_bound() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].parent, 0x1000);
     assert!(heap < 64 << 20, "{heap} bytes");
+}
+
+/// Puts a function that only its handler lets go on at 0x1000 plus `at`, and
+/// one that calls it and goes on after it.
+///
+/// The first is `ud2`, with the image's `ret`s after it for its table to name.
+/// The second is made the entry, which is what finds both.
+///
+/// # Arguments
+///
+/// * `p` - The image, whose code starts the file.
+/// * `at` - Where the first goes; the second goes sixteen bytes on.
+fn throwing(p: &mut Program, at: usize) {
+    p.bytes[at..at + 2].copy_from_slice(&[0x0f, 0x0b]); // ASM: ud2
+    p.bytes[at + 0x10..at + 0x15].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff]); // ASM: call -0x15
+    p.bytes[at + 0x15..at + 0x1a].copy_from_slice(&[0xb8, 1, 0, 0, 0]); // ASM: mov eax, 1
+    p.entry = Some(0x1010 + u64::try_from(at).expect("fits"));
+}
+
+/// Checks that the function [`throwing`] puts at `at` is not taken for one
+/// that never returns, and that what was not read is told.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `at` - Where it is.
+/// * `unread` - Whether its exception table was left unread.
+fn goes_on(p: &Program, at: u64, unread: bool) {
+    let (thrower, caller) = (0x1000 + at, 0x1010 + at);
+    let a = Analysis::compute(p);
+    assert_eq!(a.incomplete, unread);
+    assert_eq!(a.unread_tables.contains(&thrower), unread);
+    assert!(!a.noreturn.contains(&thrower), "{:?}", a.noreturn);
+    let instructions = a.function(caller).map(|f| f.instr_count);
+    assert_eq!(instructions, Some(3), "call, mov, ret");
+    let header = answer_header(p, &a, &Overlay::default(), thrower, None).unwrap_or_default();
+    assert_eq!(header.contains(UNREAD_TABLE_NOTE), unread, "{header}");
+}
+
+/// A function whose call-site table there was no room left to read may still
+/// catch what it throws, so its callers go on after the call.
+///
+/// Every table names a landing pad ten bytes into its function. With a few
+/// sites each is read, and with 16,384 the first four fill the room.
+#[test]
+fn a_function_whose_call_sites_were_not_read_may_return() {
+    let _held = serial();
+    for (sites, unread) in [(4, false), (16_384, true)] {
+        let mut table = vec![0xff, 0xff, 0x01];
+        uleb(&mut table, sites * 4);
+        table.extend([0, 2, 10, 0].repeat(sites));
+        let mut p = sharing(6, &table);
+        throwing(&mut p, 0x40);
+        goes_on(&p, 0x40, unread);
+    }
+}
+
+/// An arm64 function whose call-site table there was no room left to read is
+/// not one that never returns, though another function's start follows a call
+/// of it.
+///
+/// The function at 0x1040 is `brk` with its landing pad on the `ret` eight
+/// bytes in. The one at 0x1050 ends in a call of it, and the one at 0x1060
+/// goes on after such a call.
+#[test]
+fn an_arm64_function_whose_call_sites_were_not_read_may_return() {
+    let _held = serial();
+    for (sites, unread) in [(4, false), (16_384, true)] {
+        let mut table = vec![0xff, 0xff, 0x01];
+        uleb(&mut table, sites * 4);
+        table.extend([0, 4, 8, 0].repeat(sites));
+        let mut p = sharing(7, &table);
+        p.arch = Arch::Arm64;
+        let mut words = [0xd65f_03c0u32; 7 * 4]; // ASM: ret
+        words[16] = 0xd420_0020; // ASM: brk #1
+        words[20..23].fill(0xd503_201f); // ASM: nop
+        words[23] = 0x97ff_fff9; // ASM: bl 0x1040
+        words[24] = 0x97ff_fff8; // ASM: bl 0x1040
+        words[25] = 0x5280_0020; // ASM: mov w0, #1
+        for (at, word) in p.bytes.chunks_exact_mut(4).zip(words) {
+            at.copy_from_slice(&word.to_le_bytes());
+        }
+        p.symbols = [0x1050, 0x1060]
+            .map(|addr| Symbol {
+                name: format!("caller_{addr:x}"),
+                addr,
+                kind: SymbolKind::Local,
+            })
+            .to_vec();
+        let a = Analysis::compute(&p);
+        assert_eq!(a.incomplete, unread);
+        assert_eq!(a.unread_tables.contains(&0x1040), unread);
+        let instructions = a.function(0x1060).map(|f| f.instr_count);
+        assert_eq!(instructions, Some(3), "bl, mov, ret");
+    }
+}
+
+/// A function whose scope table there was no room left to read may still
+/// have an `__except`, so its callers go on after the call.
+///
+/// The one scope guards the `ud2` and goes on eight bytes into the function.
+/// Sixteen functions before it with 4,096 scopes each fill the room.
+#[test]
+fn a_function_whose_scopes_were_not_read_may_return() {
+    let _held = serial();
+    let mut scopes = 4_096u32.to_le_bytes().to_vec();
+    for word in [0x1000u32, 0x1010, 0x2000, 0].repeat(4_096) {
+        scopes.extend(word.to_le_bytes());
+    }
+    let own = u32::try_from(scopes.len()).expect("fits");
+    for word in [1u32, 0x1040, 0x1042, 1, 0x1048] {
+        scopes.extend(word.to_le_bytes());
+    }
+    for (before, unread) in [(0, false), (16, true)] {
+        let mut p = scoped(&scopes);
+        throwing(&mut p, 0x40);
+        let handler = |function, data: u32| ExceptionHandler {
+            function,
+            handler: 0x3000,
+            data: 0x10_0000 + u64::from(data),
+        };
+        p.headers.exception_handlers = (0..before)
+            .map(|k| handler(0x1100 + k, 0))
+            .chain([handler(0x1040, own)])
+            .collect();
+        goes_on(&p, 0x40, unread);
+    }
 }
