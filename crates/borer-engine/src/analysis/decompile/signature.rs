@@ -621,6 +621,7 @@ mod tests {
     #[test]
     fn a_type_of_no_certain_width_is_read_at_the_word() {
         let (pe, elf, raw) = (BinaryFormat::Pe, BinaryFormat::Elf, BinaryFormat::Raw);
+        let macho = BinaryFormat::MachO;
         for (ty, format, expected) in [
             ("long", raw, Kind::Int(64, true)),
             ("DWORD", raw, Kind::Int(64, false)),
@@ -632,6 +633,12 @@ mod tests {
             ("wchar_t", pe, Kind::Int(16, false)),
             ("int", raw, Kind::Int(32, true)),
             ("DWORD *", elf, Kind::Pointer),
+            ("u_long", macho, Kind::Int(64, false)),
+            ("clock_t", macho, Kind::Int(64, true)),
+            ("RVA", elf, Kind::Int(64, false)),
+            ("u_int", elf, Kind::Int(32, false)),
+            ("u_long *", macho, Kind::Pointer),
+            ("Player", elf, Kind::Other),
         ] {
             let mut p = Program::raw(vec![0xc3], Arch::X86_64, 0, None, Vec::new());
             p.format = format;

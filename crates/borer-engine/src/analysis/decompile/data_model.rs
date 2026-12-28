@@ -5,7 +5,9 @@
 use super::ctext::{Base, CTy};
 use super::expr::{Ty, signed_ty};
 use crate::analysis::Overlay;
-use crate::analysis::typelib::{Pass, base_of, settled_pass, stated_pass, type_definition};
+use crate::analysis::typelib::{
+    Pass, base_of, pass_of, settled_pass, stated_pass, type_definition,
+};
 use crate::analysis::utypes::{TypeExpr, UserType};
 use crate::dwarf::{Meaning, Typedefs};
 use crate::program::{BinaryFormat, Program};
@@ -102,7 +104,8 @@ impl<'p> DataModel<'p> {
     /// An integer narrower than the word that the file does not settle is as
     /// wide as the lifting takes it ([`stated_pass`]), and the whole word where
     /// that is not known either. Read at the width of another system, a wrong
-    /// upper half would count as agreeing.
+    /// upper half would count as agreeing. A name only another system has is
+    /// such an integer too, unless the user or the file says what it means.
     ///
     /// # Arguments
     ///
@@ -112,15 +115,37 @@ impl<'p> DataModel<'p> {
         if let Some(known) = self.integer(ty) {
             return known;
         }
-        match printed.base {
-            Base::Int(narrow, signed) if !printed.is_ptr() && narrow < self.word => {
-                let bits = match stated_pass(ty, self.word, self.format) {
-                    Some(Pass::Int { bits, .. }) => bits,
-                    Some(Pass::Void | Pass::Float(_) | Pass::Pointer) | None => self.word,
-                };
-                CTy::int(bits, signed)
-            }
-            Base::Int(..) | Base::Float(_) | Base::Void | Base::Opaque | Base::Wide => printed,
+        let signed = match printed.base {
+            Base::Int(narrow, signed) if narrow < self.word => Some(signed),
+            Base::Opaque => self.foreign_sign(ty),
+            Base::Int(..) | Base::Float(_) | Base::Void | Base::Wide => None,
+        };
+        let Some(signed) = signed.filter(|_| !printed.is_ptr()) else {
+            return printed;
+        };
+        let bits = match stated_pass(ty, self.word, self.format) {
+            Some(Pass::Int { bits, .. }) => bits,
+            Some(Pass::Void | Pass::Float(_) | Pass::Pointer) | None => self.word,
+        };
+        CTy::int(bits, signed)
+    }
+
+    /// Returns whether an integer some system names so is signed, or `None` for
+    /// a name no system has and one the user or the file defines.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type as a declaration spells it.
+    fn foreign_sign(self, ty: &str) -> Option<bool> {
+        let (base, _) = base_of(ty);
+        let user = self.overlay.is_some_and(|o| o.types.contains_key(&base));
+        let file = self.typedefs.map(|t| t.meaning(&base));
+        if user || matches!(file, Some(Meaning::Type(_) | Meaning::Unsettled)) {
+            return None;
+        }
+        match pass_of(ty, self.word, self.format)? {
+            Pass::Int { signed, .. } => Some(signed),
+            Pass::Void | Pass::Float(_) | Pass::Pointer => None,
         }
     }
 
