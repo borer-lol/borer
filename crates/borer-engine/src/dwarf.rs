@@ -29,13 +29,12 @@ use crate::num::from_usize;
 use crate::program::{Arch, Section};
 use crate::text::OUTSIDE_MAX;
 use budget::{
-    ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, MEMBER_HEAP, NODE_HEAP, PARAMETER_HEAP,
-    STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text, UNPARSED_HEAP,
-    boxes_heap, keep,
+    ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, MEMBER_HEAP, Missed, NODE_HEAP,
+    PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
+    UNPARSED_HEAP, boxes_heap, keep,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 /// Longest string a name is read from, in bytes. A longer one names
@@ -1315,10 +1314,10 @@ type ReadAt<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
 
 /// What reads a unit's entries again.
 struct Reread<'r, 'a> {
-    /// Section offsets the unit's entries stand in.
-    span: Range<u64>,
-    /// Reads one of them.
-    entry: &'r ReadAt<'a>,
+    /// Which of them it reads.
+    missed: Missed,
+    /// Reads the one at an offset.
+    at: &'r ReadAt<'a>,
 }
 
 /// What a type is read again for ([`fetch_type`]).
@@ -1336,7 +1335,7 @@ enum Need {
 }
 
 /// Adds the types a signature or a member is made of to the unit's map, when
-/// the walk had no room for them as it passed or did not reach them.
+/// the walk had no room for them as it passed ([`Missed`]).
 ///
 /// # Arguments
 ///
@@ -1363,15 +1362,15 @@ fn fetch_type(
     };
     let mut next = at;
     for _ in 0..TYPE_DEPTH {
-        let Some(at) = next.filter(|at| read.span.contains(at)) else {
+        let Some(at) = next.filter(|&at| read.missed.place(at).is_some()) else {
             return true;
         };
-        if !nodes.contains_key(&at) {
+        if !nodes.contains_key(&at) && read.missed.starts_at(at) {
             let room = match need {
                 Need::Signature => text.frees_type(),
                 Need::Member => text.has_type_room(),
             };
-            if let Some((tag, entry)) = room.then(|| (read.entry)(at, text)).flatten() {
+            if let Some((tag, entry)) = room.then(|| (read.at)(at, text)).flatten() {
                 record_type_node(nodes, text, at, tag, &entry);
             }
         }
@@ -1848,7 +1847,7 @@ fn read_in(
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
         let mut type_scopes: Vec<Option<usize>> = Vec::new();
-        let (span, unit_bytes) = (from_usize(c.at)..from_usize(end), c.bytes);
+        let (mut missed, unit_bytes) = (Missed::new(c.at..end), c.bytes);
         let mut nodes: BTreeMap<u64, TypeNode> = BTreeMap::new();
         let mut unresolved_params: Vec<(usize, usize, Option<u64>)> = Vec::new();
         let mut unit_globals: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
@@ -1876,7 +1875,7 @@ fn read_in(
             let Some((abbreviation, entry)) = read else {
                 break;
             };
-            record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
+            missed.record(&mut nodes, text, here, abbreviation.tag, &entry);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && text.copy_above(name.len(), reserve)
@@ -1988,7 +1987,7 @@ fn read_in(
             let paid = text.works(c.at.saturating_sub(at));
             shape.map(|shape| shape.tag).zip(entry).filter(|_| paid)
         };
-        let read = Reread { span, entry: &read };
+        let read = Reread { missed, at: &read };
         let read = partial.then_some(&read);
         resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);

@@ -433,7 +433,8 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
 }
 
 /// A reference into the middle of an entry names no type, in a unit whose
-/// entries were all taken.
+/// entries were all taken and in one the walk leaves at an entry of no
+/// abbreviation.
 ///
 /// The bytes from the third of the only type on read as a type named `b`.
 /// Abbreviations: 1 a base type, 2 a function with children, 3 a parameter
@@ -454,14 +455,60 @@ fn a_reference_into_an_entry_names_no_type() {
         b"\x03\x0e\0\0\0\0",
     ]
     .concat();
+    for (after, left) in [(&[][..], false), (&[0x07, 0, 0, 0][..], true)] {
+        let debug = read_in(&unit(&[&dies[..], after].concat()), &abbrev, &strings);
+        let f = &debug.subprograms[0];
+        assert_eq!(
+            (f.extent, f.parameters.len()),
+            (dwarf::Extent::ReturnUnread, 1)
+        );
+        assert_eq!((&f.return_type, &f.parameters[0].type_name), (&None, &None));
+        assert_eq!(debug.note().is_some(), left);
+    }
+}
+
+/// A type the walk had no room for is named by a reference to its start, and by
+/// none into it. One past the entry the walk stops at is named by neither.
+///
+/// The heap is 11,648 bytes, the least of any file. The functions take 576, the
+/// enum 4936 once it ends, and the pointers what is left, so the type after them
+/// is refused. The enum's 95 values give back 4560, enough to read it. The bytes
+/// from its third on read as a type named `b`. Abbreviations: 1 a base type, 2 a
+/// function, 3 an enum with children, 4 a value, 5 a pointer to nothing.
+#[test]
+fn a_type_without_room_is_named_only_by_its_start() {
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03,
+        0x08, 0x11, 0x01, 0x49, 0x13, 0x00, 0x00, 0x03, 0x04, 0x01, 0x03, 0x08, 0x0b, 0x0b, 0x00,
+        0x00, 0x04, 0x28, 0x00, 0x03, 0x08, 0x1c, 0x0b, 0x00, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut types = b"\x03e\0\x04".to_vec();
+    types.extend((0..95u8).flat_map(|value| [0x04, b'v', 0, value]));
+    types.push(0x00);
+    types.extend([0x05; 50]);
+    let refused = 12 + 3 * 15 + types.len();
+    types.extend_from_slice(b"\x01a\x01b\0\x04\x05\x07");
+    let past = 12 + 3 * 15 + types.len();
+    types.extend_from_slice(b"\x01int\0\x04\x05");
+    let mut dies = Vec::new();
+    for (name, at) in [(b'f', refused), (b'g', refused + 2), (b'h', past)] {
+        dies.extend_from_slice(&[0x02, name, 0, name, 0x10, 0, 0, 0, 0, 0, 0]);
+        dies.extend_from_slice(&u32::try_from(at).expect("fits").to_le_bytes());
+    }
+    dies.extend(types);
     let debug = read_in(&unit(&dies), &abbrev, &strings);
-    let f = &debug.subprograms[0];
-    assert_eq!(
-        (f.extent, f.parameters.len()),
-        (dwarf::Extent::ReturnUnread, 1)
-    );
-    assert_eq!((&f.return_type, &f.parameters[0].type_name), (&None, &None));
-    assert_eq!(debug.note(), None);
+    let returned: Vec<_> = debug
+        .subprograms
+        .iter()
+        .map(|f| (f.name.as_str(), f.return_type.as_deref()))
+        .collect();
+    assert_eq!(returned, [("f", Some("a\x01b")), ("g", None), ("h", None)]);
+    assert!(debug.skipped > 0 && debug.unparsed);
 }
 
 /// A struct whose member's type had no room is kept with that member when there
