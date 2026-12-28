@@ -42,8 +42,8 @@ use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
 use crate::analysis::functions::room::{Room, block_records, charge, merged};
 use crate::analysis::functions::{
-    GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, build_callers_and_names, fuel_for,
-    mix, push_site,
+    GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, WALK_MAX, build_callers_and_names,
+    fuel_for, mix, push_site,
 };
 use crate::analysis::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, ThrowSite, bare_name,
@@ -60,10 +60,6 @@ const STEP: u64 = 4;
 /// Most instructions read back from a call for the status it passes
 /// ([`Known::exits_with_status`]).
 const STATUS_RUN_MAX: usize = 32;
-/// Most instructions and jump table cases one walk from a fact takes: a
-/// quarter of a million, past any function a compiler emits, so a walk
-/// through a sled of hostile words ends.
-const WALK_MAX: u64 = 1 << 18;
 /// Most rounds of jump-table resolution one walk makes: each resolves the
 /// `br`s the code walked so far reaches, and walks their cases, which may
 /// reach a nested switch's `br`.
