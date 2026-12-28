@@ -697,7 +697,8 @@ pub(in crate::analysis::decompile) fn library_prototype(
 /// ([`passed`]), its types read with the overlay's user types.
 ///
 /// Who pops is the stated convention's (the caller for a variadic list),
-/// else `base`'s, else [`Pops::Unstated`]: a convention nobody states
+/// else `base`'s, whose [`Pops::Unstated`] is a callee that pops a class of
+/// unknown size, else [`Pops::Unstated`]: a convention nobody states
 /// stays unknown. A callee that pops states how much only when every
 /// parameter's size is known: one passed by a value borer cannot size (a
 /// structure or union, whose pass is `None`) leaves the pop
@@ -734,7 +735,10 @@ pub(in crate::analysis::decompile) fn stated_prototype(
         Some(CallConv::Stdcall) => Pops::Caller,
         None if base.is_some_and(|b| b.registers > 0) => return base,
         None if stated.variadic => Pops::Caller,
-        None => base.map_or(Pops::Unstated, |b| b.pops),
+        None => base.map_or(Pops::Unstated, |b| match b.pops {
+            Pops::Callee | Pops::Unstated => Pops::Callee,
+            Pops::Caller => Pops::Caller,
+        }),
     };
     let word = u8::try_from(bitness).unwrap_or(64);
     let passes = stated_places(stated, types, word, format);
@@ -1599,7 +1603,11 @@ mod many_thunks;
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Returns, arg_value, negative, param_positions};
+    use std::collections::BTreeMap;
+
+    use super::{Returns, arg_value, negative, param_positions, stated_prototype};
+    use crate::analysis::protos::Proto;
+    use crate::analysis::prototypes::{Pops, msvc_prototype};
     use crate::analysis::typelib::{self, Pass};
     use crate::program::{Arch, BinaryFormat};
 
@@ -1625,6 +1633,20 @@ mod tests {
             .into_iter()
             .map(|(at, _)| at)
             .collect()
+    }
+
+    /// The sizes stated for a class passed by value say what a callee whose
+    /// mangled name pops it pops.
+    #[test]
+    fn a_stated_class_by_value_says_how_much_the_callee_pops() {
+        let base = msvc_prototype("?bar@@YGXUtag@@@Z", 32);
+        assert_eq!(base.map(|p| p.pops), Some(Pops::Unstated));
+        let stated = Proto::parse("void bar(int lo, int hi)").expect("a prototype");
+        let p = stated_prototype(&stated, &BTreeMap::new(), 32, BinaryFormat::Pe, base);
+        assert_eq!(
+            p.map(|p| (p.pops, p.stack_params())),
+            Some((Pops::Callee, 2))
+        );
     }
 
     /// On Microsoft x64 a structure by value takes one slot like any other
