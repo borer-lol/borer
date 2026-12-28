@@ -307,7 +307,8 @@ impl Pass {
     /// Always true for a pass that has to read the text to tell.
     /// [`Passes::apply`] hands a text that holds nothing the pass needs back
     /// unread, and in a debug build runs the pass there to check that it
-    /// agrees.
+    /// agrees. It hands on a text whose last line does not end in a line
+    /// break, which a pass that joins its lines adds.
     ///
     /// # Arguments
     ///
@@ -321,6 +322,9 @@ impl Pass {
             Self::DecidedLoops | Self::GuardedLoops => holds(&["do {"]),
             Self::NormalizeTemps => holds(&["tmp_"]),
             Self::SpellIndex => holds(&[")[", "int8_t*)"]),
+            Self::QuietZeroTests => {
+                holds(&["== 0", "!= 0"]) && holds(&["int32_t)", "int16_t)", "int8_t)"])
+            }
             Self::StoreStrings => stores::may_spell(text),
             Self::CopyRuns => stores::may_copy(text),
             Self::StackArrays => holds(&["&local_"]),
@@ -364,7 +368,6 @@ impl Pass {
             | Self::SignedWords
             | Self::ByteArithmetic
             | Self::NameVars
-            | Self::QuietZeroTests
             | Self::GuardedCompares
             | Self::DropRepeatedAssignments
             | Self::SelectStatements
@@ -485,7 +488,7 @@ impl Passes {
         }
         #[cfg(test)]
         super::retyped::enter(pass, &text);
-        if pass.may_change(&text) {
+        if pass.may_change(&text) || !text.ends_with('\n') {
             return text.map(rewrite);
         }
         debug_assert!(
