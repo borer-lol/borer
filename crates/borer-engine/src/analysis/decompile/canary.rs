@@ -13,7 +13,9 @@
 
 use std::borrow::Cow;
 
-use super::line::{if_opener, indent_of, is_global_name, is_ident_char, mentions_ident};
+use super::line::{
+    if_opener, indent_of, is_global_name, is_ident_char, is_scratch_slot, mentions_ident,
+};
 
 /// The checking calls `/GS` makes, by the names a binary or the analysis
 /// gives the checker.
@@ -89,7 +91,7 @@ fn is_cookie(v: &str) -> bool {
 /// * `t` - The line without indentation.
 fn slot_store(t: &str) -> Option<(&str, &str)> {
     let (slot, value) = t.strip_suffix(';')?.split_once(" = ")?;
-    slot.starts_with("local_").then_some((slot, value))
+    is_scratch_slot(slot).then_some((slot, value))
 }
 
 /// Tells whether a line inside a failed check only fails: the call to
@@ -160,8 +162,8 @@ pub(super) fn compared<'l>(cond: &'l str, op: &str) -> Option<(&'l str, Option<&
     };
     match (is_guard(a), is_guard(b)) {
         (true, _) if a == b => Some((a, None)),
-        (true, false) => b.starts_with("local_").then_some((a, Some(b))),
-        (false, true) => a.starts_with("local_").then_some((b, Some(a))),
+        (true, false) => is_scratch_slot(b).then_some((a, Some(b))),
+        (false, true) => is_scratch_slot(a).then_some((b, Some(a))),
         (true, true) | (false, false) => None,
     }
 }
@@ -483,6 +485,20 @@ mod tests {
             folded.note(),
             "stack canary in local_10, 1 check; calls to __stack_chk_fail are left out (still replayed)"
         );
+    }
+
+    /// A global whose name starts as a slot's does is no canary's slot.
+    #[test]
+    fn a_global_named_like_a_slot_folds_nothing() {
+        for body in [
+            "local_x = *(uint64_t*)(fs + 0x28);\n",
+            "if (*(uint64_t*)(fs + 0x28) != local_x) {\n  __stack_chk_fail();\n}\nreturn 0;\n",
+            "if (local_x == *(uint64_t*)(fs + 0x28)) {\n  return 0;\n}\n__stack_chk_fail();\n",
+        ] {
+            let (out, folded) = fold(body);
+            assert!(folded.is_none(), "{body}");
+            assert_eq!(out, body);
+        }
     }
 
     /// GCC's check subtracts the guard from its copy and tests the

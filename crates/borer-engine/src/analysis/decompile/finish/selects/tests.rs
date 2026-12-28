@@ -243,6 +243,10 @@ fn a_noted_address_keeps_no_default_store_in_front() {
     );
     let taken = text.replace("return local_8;", "sub_2(&local_8);");
     assert_eq!(select_statements(&taken, "uint64_t", &[]), taken);
+    let global = text
+        .replace("local_8;\n\n", "local_8; // @ 0x140003000\n\n")
+        .replace("local_8", "local_time");
+    assert_eq!(select_statements(&global, "uint64_t", &[]), global);
 }
 
 /// An `if` nested alone in an `if`, behind values only its test reads,
@@ -384,6 +388,8 @@ fn an_or_of_two_stores_is_one_test() {
     assert_eq!(select_statements(&called, "uint64_t", &[]), called);
     let global = text.replace("local_c", "g32_10");
     assert_eq!(select_statements(&global, "uint64_t", &[]), global);
+    let named = text.replace("local_c", "local_time");
+    assert_eq!(select_statements(&named, "uint64_t", &[]), named);
     let noted =
         format!("// note: &local_c escapes; locals from there up are reloaded after calls\n{text}");
     let noted_out = format!(
