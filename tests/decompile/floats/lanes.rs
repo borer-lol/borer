@@ -1381,6 +1381,15 @@ const CALL: [u8; 5] = [
     0xe8, 0x62, 0x00, 0x00, 0x00, // ASM: call 0x140001080
 ];
 
+/// Moves the lowest lane of `xmm1` into another vector and calls the function at
+/// 0x140001080 with that one, from offset 0x19.
+const MOVED_ON: [u8; 15] = [
+    0x0f, 0x28, 0x1a, // ASM: movaps xmm3,[rdx]
+    0xf2, 0x0f, 0x10, 0xd9, // ASM: movsd xmm3,xmm1
+    0x0f, 0x28, 0xcb, // ASM: movaps xmm1,xmm3
+    0xe8, 0x58, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+];
+
 /// A callee that reads its float's bits: a move no operation says the width of.
 const BITS: [u8; 7] = [
     0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
@@ -1490,7 +1499,8 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     ];
     let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
     let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
-    let cases: [(u8, &[u8], &[u8], &str, &str); 14] = [
+    let cases: [(u8, &[u8], &[u8], &str, &str); 15] = [
+        (0xf2, &MOVED_ON, &double, whole, "a1, xmm1)"),
         (0xf3, &CALL, &either, handed, "f64x2"),
         (0xf3, &CALL, &single, handed, "f64x2"),
         (0xf2, &CALL, &branched, handed, "f64x2"),

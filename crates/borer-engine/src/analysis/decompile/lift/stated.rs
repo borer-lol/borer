@@ -1205,8 +1205,12 @@ impl Exec<'_, '_> {
             Some(Take::Bits(_)) => 64,
             Some(Take::Truth) | None => self.taken_width(target, r).or(moved)?,
         };
-        let lane = float::moved_lane(e, bits);
-        Some(lane.unwrap_or_else(|| float::first_lane(e.clone(), bits)))
+        let held = match float::moved_into(e) {
+            Some((lane, width)) if bits <= width && self.declared_whole(lane) => lane,
+            _ => e,
+        };
+        let lane = float::moved_lane(held, bits);
+        Some(lane.unwrap_or_else(|| float::first_lane(held.clone(), bits)))
     }
 
     /// Returns the width of the scalar a callee certainly takes in a vector
