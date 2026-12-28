@@ -18,18 +18,19 @@
 //! of more than a million entries is read to its last word, a block whose
 //! stated size runs past the table keeps what the table holds on any host,
 //! and a table of millions of distinct words costs discovery less than four
-//! bytes of heap per byte of file.
+//! bytes of heap per byte of file. Functions that share one long run of
+//! blocks are kept only while they hold no more than the file's code can say.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::Program;
+use borer_engine::program::{Arch, Program, Section};
 use borer_engine::progress::Workers;
 
 use super::{
     BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, comparable, elfgen,
-    load, pe, pe32, put16, put32, put64, serial, text,
+    load, measured, pe, pe32, put16, put32, put64, serial, text,
 };
 
 /// The exception directory's slot.
@@ -674,4 +675,40 @@ fn a_relocated_operand_in_a_data_entry_section_names_its_target() {
     let a = Analysis::compute(&p);
     let sites: Vec<u64> = a.xrefs_to(0x40_3000).iter().map(|r| r.va).collect();
     assert_eq!(sites, vec![0x40_1000]);
+}
+
+/// Hundreds of functions that jump into one long run of branches cost the
+/// heap of a few, however many sections map the code.
+///
+/// The entry calls 400 leaves, each one `jmp` into 20,000 `je` to the next
+/// instruction, and nine sections map the 44 KB. Every leaf kept its own
+/// 20,000 blocks of 48 bytes, and every section added to the instructions
+/// discovery may decode: over 300 `MB`.
+#[test]
+fn functions_sharing_a_run_of_blocks_cost_the_heap_of_a_few() {
+    let _held = serial();
+    const LEAVES: u32 = 400;
+    const BASE: u32 = 0x1000;
+    let (first, run) = (5 * LEAVES + 1, 10 * LEAVES + 1);
+    let near = |op: u8, at: u32, to: u32| {
+        let rel = to.wrapping_sub(at + 5).to_le_bytes();
+        [op, rel[0], rel[1], rel[2], rel[3]]
+    };
+    let calls = (0..LEAVES).flat_map(|k| near(0xe8, 5 * k, first + 5 * k)); // ASM: call leaf
+    let jumps = (0..LEAVES).flat_map(|k| near(0xe9, first + 5 * k, run)); // ASM: jmp run
+    let mut code: Vec<u8> = calls.chain([0xc3]).chain(jumps).collect(); // ASM: ret after the calls
+    code.extend([0x74, 0x00].repeat(20_000)); // ASM: je next
+    code.push(0xc3); // ASM: ret
+    let size = u64::try_from(code.len()).expect("fits");
+    let sections = (0..9)
+        .map(|k| {
+            let va = u64::from(BASE) + 0x10_0000 * k;
+            Section::mapped(".text", va, 0, size, false, true)
+        })
+        .collect();
+    let p = Program::raw(code, Arch::X86_64, 0, Some(BASE.into()), sections);
+    let (a, heap) = measured(|| Analysis::compute(&p));
+    assert!(a.incomplete, "the cut is told");
+    assert!(a.function(BASE.into()).is_some(), "the entry is kept");
+    assert!(heap < 100_000_000, "{heap} bytes for {size} of code");
 }

@@ -29,6 +29,7 @@ mod switch;
 pub(crate) use returns::infer as infer_returns;
 
 use super::functions::helpers::is_noreturn_name;
+use super::functions::room::Room;
 use super::functions::{build_callers_and_names, fuel_for, mix, push_site};
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
@@ -678,7 +679,10 @@ struct Walks {
     walked: BTreeMap<u64, Walked>,
     /// Instructions left to decode.
     fuel: u64,
-    /// Whether the fuel ran out, or the cancel flag in force was raised.
+    /// What the walks may still keep.
+    room: Room,
+    /// Whether the fuel or the room ran out, or the cancel flag in force was
+    /// raised.
     incomplete: bool,
 }
 
@@ -702,6 +706,11 @@ impl Walks {
             let w = walk(cx, e);
             self.incomplete |= w.capped;
             self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
+            if !self.room.keep(e, w.seen.len()) {
+                self.fuel = 0;
+                self.incomplete = true;
+                break;
+            }
             for &c in &w.callees {
                 if cx.starts.insert(c) || !self.walked.contains_key(&c) {
                     queue.push(c);
@@ -841,6 +850,7 @@ pub(crate) fn discover(program: &Program, xlen: Xlen) -> Analysis {
     let mut walks = Walks {
         walked: BTreeMap::new(),
         fuel: fuel_for(program),
+        room: Room::of(program),
         incomplete: false,
     };
     walk_named(&mut cx, &mut walks, seeds);

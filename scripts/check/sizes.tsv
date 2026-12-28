@@ -75,9 +75,9 @@ crates/borer-engine/src/analysis/decompile/verify.rs::stores#1	118
 crates/borer-engine/src/analysis/decompile/verify_lanes.rs::packed#1	102
 crates/borer-engine/src/analysis/encode/mod.rs::writes_of#1	136
 crates/borer-engine/src/analysis/functions/mod.rs::build_blocks#1	105
-crates/borer-engine/src/analysis/functions/mod.rs::discover#1	245
+crates/borer-engine/src/analysis/functions/mod.rs::discover#1	242
 crates/borer-engine/src/analysis/functions/tables.rs::read_jump_table#1	121
-crates/borer-engine/src/analysis/functions/walk.rs::commit#1	124
+crates/borer-engine/src/analysis/functions/walk.rs::commit#1	114
 crates/borer-engine/src/analysis/functions/walk.rs::walk_function#1	459
 crates/borer-engine/src/analysis/libnames.rs::find_with#1	177
 crates/borer-engine/src/analysis/ports.rs::routes#1	123

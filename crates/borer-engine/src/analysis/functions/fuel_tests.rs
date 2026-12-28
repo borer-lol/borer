@@ -6,6 +6,7 @@
 //! [`VISITED_KEPT`] entries between walks, few decoders open, and
 //! reads overlapping sections as every other lane does.
 
+use super::room::{block_records, code_bytes};
 use super::sets::AddrSet;
 use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Walked, Worker, walk_capped};
 use super::{
@@ -47,6 +48,65 @@ fn sled(leaves: u32, nops: usize) -> Program {
     let size = u64::try_from(bytes.len() - 0x1000).expect("a small image");
     let text = Section::mapped(".text", 0x1000, 0x1000, size, false, true);
     Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), vec![text])
+}
+
+/// Functions that share one long run stop being kept once they hold more
+/// than the code can say unshared, and the analysis says it is incomplete.
+///
+/// Each of 200 functions jumps into one run of 20,000 conditional branches,
+/// every one to the instruction after it. 84 KB of code allow 1,048,576
+/// records. On arm and RISC-V one is an instruction, here a block with two
+/// successors at most.
+///
+/// # Panics
+///
+/// When more is kept, or the cut is not told.
+#[test]
+fn functions_sharing_a_run_stop_at_the_room_there_is() {
+    const LEAVES: u32 = 200;
+    let arm64: fn(u32) -> u32 = |off| 0x1400_0000 | (off / 4); // ASM: b run
+    let arm: fn(u32) -> u32 = |off| 0xea00_0000 | (off / 4 - 2); // ASM: b run
+    let riscv: fn(u32) -> u32 = |off| (off << 20) | 0x6f; // ASM: j run
+    for (arch, jump, next, ret) in [
+        (Arch::Arm64, arm64, 0x5400_0020, 0xd65f_03c0), // ASM: b.eq next; ret
+        (Arch::Arm, arm, 0x0aff_ffff, 0xe12f_ff1e),     // ASM: beq next; bx lr
+        (Arch::RiscV64, riscv, 0x0005_0263, 0x0000_8067), // ASM: beqz a0, next; ret
+    ] {
+        let bytes: Vec<u8> = (0..LEAVES)
+            .map(|k| jump(4 * (LEAVES - k)))
+            .chain(std::iter::repeat_n(next, 20_000))
+            .chain([ret])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let size = u64::try_from(bytes.len()).expect("a small image");
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let mut p = Program::raw(bytes, arch, 0, Some(0x1000), vec![text]);
+        p.symbols = (0..u64::from(LEAVES))
+            .map(|k| Symbol {
+                name: format!("leaf_{k}"),
+                addr: 0x1000 + 4 * k,
+                kind: SymbolKind::Export,
+            })
+            .collect();
+        let a = Analysis::compute(&p);
+        let kept: usize = a.functions.iter().map(block_records).sum();
+        assert!(a.incomplete && a.function(0x1000).is_some(), "{arch:?}");
+        assert!(kept <= 3 << 20, "{arch:?}: {kept}");
+    }
+}
+
+/// Sections that map one stretch of the file count its bytes once.
+#[test]
+fn code_mapped_twice_is_counted_once() {
+    let sections = vec![
+        Section::mapped(".a", 0x1000, 0, 0x100, false, true),
+        Section::mapped(".b", 0x2000, 0, 0x100, false, true),
+        Section::mapped(".c", 0x3000, 0x80, 0x100, false, true),
+        Section::mapped(".d", 0x4000, 0x200, 0x1000, false, true),
+        Section::mapped(".data", 0x6000, 0x180, 0x40, true, false),
+    ];
+    let p = Program::raw(vec![0xc3; 0x300], Arch::X86_64, 0, None, sections); // ASM: ret
+    assert_eq!(code_bytes(&p), 0x180 + 0x100);
 }
 
 /// Discovery finds the same functions, cut at the same instruction, on one
