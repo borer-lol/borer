@@ -1439,7 +1439,7 @@ impl<'a> Exec<'_, 'a> {
                 self.ty_of(key).bits()
             }
         };
-        let val = &match key {
+        let val = match key {
             Key::Slot(_) | Key::Global(..) if bits < 64 && !val.is_float() => {
                 crate::analysis::decompile::expr::low_bits_read(val.clone(), bits)
             }
@@ -1452,6 +1452,7 @@ impl<'a> Exec<'_, 'a> {
             | Key::A32(_)
             | Key::Rv(_) => val.clone(),
         };
+        let val = &self.written_float(key, val);
         self.record(EffectKind::Assign(key, val.clone(), bits));
         let n = self.names();
         let name = match key {

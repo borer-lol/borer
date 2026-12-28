@@ -686,6 +686,30 @@ fn a_spilled_double_reloaded_through_a_general_register_stays_a_double() {
     assert!(text.contains("local_10 + local_10"), "{text}");
 }
 
+/// A copy of a `double` slot into another slot or a register declared `double`
+/// is an assignment of its name, also through a general register.
+#[test]
+fn a_double_slot_copied_through_a_general_register_is_assigned_by_name() {
+    let to_a_slot = spilled_past_a_call(&[
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x28, // ASM: movsd [rsp+0x28],xmm0
+        0x48, 0x83, 0x3b, 0x00, // ASM: cmp qword [rbx],0
+        0x74, 0x0a, // ASM: je past the copy
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+    ]);
+    assert!(to_a_slot.contains("local_8 = local_10;"), "{to_a_slot}");
+    let to_a_register = spilled_past_a_call(&[
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0x48, 0x83, 0x3b, 0x00, // ASM: cmp qword [rbx],0
+        0x74, 0x04, // ASM: je past the sum
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x03, // ASM: movsd [rbx],xmm0
+    ]);
+    assert!(to_a_register.contains(" = local_10;"), "{to_a_register}");
+}
+
 /// A `double` loaded into a general register and moved to a vector one is the
 /// `double` where an operation or a callee takes it.
 #[test]

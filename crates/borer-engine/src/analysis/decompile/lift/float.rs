@@ -507,6 +507,27 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// The value written to a variable declared a float, an integer load of its
+    /// width read as that float: the write moves the bits, as `local_30 =
+    /// local_18;` does.
+    ///
+    /// Any other value is itself, and so is one written to a stack parameter,
+    /// whose declaration is the signature's.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    /// * `val` - The value.
+    pub(super) fn written_float(&self, key: Key, val: Expr) -> Expr {
+        let ty = self.declared_ty(key);
+        let parameter = || matches!(key, Key::Slot(o) if self.names().stack_param(o).is_some());
+        if !ty.is_float() || parameter() {
+            val
+        } else {
+            val.float_load_at(ty)
+        }
+    }
+
     /// The value a float `return` hands back, an integer load read as the float
     /// the function returns ([`Ctx::ret_width`]).
     ///
