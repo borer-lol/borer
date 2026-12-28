@@ -3546,26 +3546,22 @@ pub(super) fn mask(e: Expr, m: u64) -> Expr {
     if known & m == 0 {
         return Expr::Const(0);
     }
-    match &e {
+    match e {
         Expr::Const(c) => Expr::Const(c & m),
         Expr::Cond(_) => e,
-        Expr::Un(UnOp::Neg, x) if m == 1 && known_bits(x) <= 1 => (**x).clone(),
-        Expr::Bin(Op::And, a, c) => {
-            if let Expr::Const(c) = **c {
-                if c & m == 0 {
-                    Expr::Const(0)
-                } else if c & m == m {
-                    mask((**a).clone(), m)
-                } else {
-                    Expr::Bin(Op::And, a.clone(), Box::new(Expr::Const(c & m)))
-                }
+        Expr::Un(UnOp::Neg, x) if m == 1 && known_bits(&x) <= 1 => *x,
+        Expr::Bin(Op::And, a, c) if let Some(c) = const_of(&c) => {
+            if c & m == 0 {
+                Expr::Const(0)
+            } else if c & m == m {
+                mask(*a, m)
             } else {
-                Expr::Bin(Op::And, Box::new(e), Box::new(Expr::Const(m)))
+                Expr::Bin(Op::And, a, Box::new(Expr::Const(c & m)))
             }
         }
         Expr::Bin(Op::Or, a, b) => {
-            let a = mask((**a).clone(), m);
-            let b = mask((**b).clone(), m);
+            let a = mask(*a, m);
+            let b = mask(*b, m);
             if a.is_zero() {
                 b
             } else if b.is_zero() {
@@ -3574,15 +3570,8 @@ pub(super) fn mask(e: Expr, m: u64) -> Expr {
                 Expr::Bin(Op::Or, Box::new(a), Box::new(b))
             }
         }
-        Expr::Bin(Op::Shl, a, s) => {
-            if let Expr::Const(s) = **s
-                && s < 64
-                && (m >> s) == 0
-            {
-                return Expr::Const(0);
-            }
-            let _ = a;
-            Expr::Bin(Op::And, Box::new(e), Box::new(Expr::Const(m)))
+        Expr::Bin(Op::Shl, _, s) if matches!(*s, Expr::Const(s @ ..64) if m >> s == 0) => {
+            Expr::Const(0)
         }
         Expr::Var(_)
         | Expr::Str(_)
@@ -3699,7 +3688,10 @@ pub(super) fn sign_extend(e: Expr, from_bits: u8) -> Expr {
 pub(super) fn low_bits_read(e: Expr, bits: u8) -> Expr {
     let keep = mask_bits(bits);
     let kept = |m: &Expr| const_of(m).is_some_and(|c| c & keep == keep);
-    let go = |x: Box<Expr>| Box::new(low_bits_read(*x, bits));
+    let go = |mut x: Box<Expr>| {
+        *x = low_bits_read(std::mem::replace(&mut *x, Expr::Const(0)), bits);
+        x
+    };
     match e {
         Expr::Bin(Op::And, x, m) if !x.is_float() && kept(&m) => low_bits_read(*x, bits),
         Expr::Cast(x, Ty::U64, CastKind::Int(IntCast::Zext)) if bits <= 32 && !x.is_float() => {
@@ -3709,7 +3701,7 @@ pub(super) fn low_bits_read(e: Expr, bits: u8) -> Expr {
             Expr::Bin(op, go(a), go(b))
         }
         Expr::Bin(Op::Shl, a, s) => Expr::Bin(Op::Shl, go(a), s),
-        Expr::Un(op @ (UnOp::Neg | UnOp::Not), a) => cancelled(op, *go(a)),
+        Expr::Un(op @ (UnOp::Neg | UnOp::Not), a) => cancelled(op, low_bits_read(*a, bits)),
         Expr::Sext(x, b) if b >= bits => low_bits_read(*x, bits),
         other => other,
     }
