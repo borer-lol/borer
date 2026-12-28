@@ -24,10 +24,7 @@ pub(super) fn render_cast(e: &Expr, ty: Ty, kind: CastKind, n: &Names<'_>) -> (S
             integer_operand(e, sign, operand(e, Ty::U64, n, true))
         }
         CastKind::Float(FloatCast::Encoding) if !float_cut(e) => {
-            return match signed_cast(e).filter(|from| from.bits() < ty.bits()) {
-                Some(_) => render_bitcast(&IntCast::Zext.cast(e.clone(), Ty::U64), ty, n),
-                None => render_bitcast(e, ty, n),
-            };
+            return render_bitcast(e, ty, n);
         }
         CastKind::Int(IntCast::Zext | IntCast::Trunc) => {
             operand(&bits_of(e, n), ty, n, ty.bits() > 32)
