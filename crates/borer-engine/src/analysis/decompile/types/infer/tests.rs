@@ -1,7 +1,7 @@
 //! The types parameters and locals take from hand-written text.
 
 use super::{
-    Casts, Declared, Slot, Text, Typing, api_pointer, declared_scalar, global_words,
+    Casts, DataModel, Declared, Slot, Text, Typing, api_pointer, declared_scalar, global_words,
     inferred_type_on, integer_bits, is_declaration, known_slot, parameter_typing, pointed_at,
     refine_locals, retype, rewrites, signature_result, slot_at, var_reads_are_byte,
     without_field_zero,
@@ -33,6 +33,15 @@ fn declared_params(text: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Returns the data model of a text of no known file.
+///
+/// # Arguments
+///
+/// * `word` - The machine word's type.
+fn model_of(word: &str) -> DataModel<'static> {
+    DataModel::unknown(integer_bits(word).unwrap_or(64))
+}
+
 /// Returns `text` typed one parameter at a time, as a plain reference
 /// for [`super::type_parameters`]: the casts read afresh for every
 /// parameter, and every line that holds its name read for each.
@@ -42,10 +51,11 @@ fn declared_params(text: &[String]) -> Vec<(String, String)> {
 /// * `text` - A function, its signature first, with no notes.
 /// * `word` - The machine word's type.
 fn typed_per_parameter(text: &str, word: &str) -> String {
+    let model = model_of(word);
     let mut lines = lines(text);
-    let mut types = Declared::read(&lines, integer_bits(word).unwrap_or(64));
+    let mut types = Declared::read(&lines, model);
     for (declared, param) in declared_params(&lines) {
-        let Some(typing) = parameter_typing(&Casts::of(&lines), word, &declared, &param, false)
+        let Some(typing) = parameter_typing(&Casts::of(&lines), model, &declared, &param, false)
         else {
             continue;
         };
@@ -105,7 +115,7 @@ return strlen(a2) + (uint64_t)a10;
         for text in texts {
             let text = text.replace("uint64_t a", &format!("{word} a"));
             assert_eq!(
-                super::type_parameters(&text, word, &BTreeSet::new()),
+                super::type_parameters(&text, model_of(word), &BTreeSet::new()),
                 typed_per_parameter(&text, word),
                 "{word}: {text}"
             );
@@ -220,12 +230,13 @@ return x + a3;
     for (word, text) in cases {
         let all = lines(text);
         let casts = Casts::of(&all);
-        let types = Declared::read(&all, integer_bits(word).unwrap_or(64));
+        let model = model_of(word);
+        let types = Declared::read(&all, model);
         for (declared, param) in declared_params(&all) {
-            let typing = parameter_typing(&casts, word, &declared, &param, false);
+            let typing = parameter_typing(&casts, model, &declared, &param, false);
             assert!(
                 match &typing {
-                    Some(Typing::Narrowed(ty)) => *ty == declared,
+                    Some(Typing::Narrowed { declared: ty, .. }) => *ty == declared,
                     other => matches!(other, Some(Typing::WordCastsDropped)),
                 },
                 "{word}: {param} gives {typing:?}"
@@ -653,10 +664,10 @@ printf(format, a1);",
     );
     assert_eq!(pointer_of(&text, "a1"), None);
     let plain = "// signature: void f(char *a1, uint64_t a2)\nformat = gettext(a1);\nerror(0, 0, format, a2);\n";
-    let typed = super::type_parameters(plain, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(plain, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(char *a1, uint64_t a2)"), "{typed}");
     let noted = "// signature: void f(char *a1, uint64_t a2)\n// formats a1: \"missing operand after '%s'\" \"too many file label options\"\nformat = gettext(a1);\nerror(0, 0, format, a2);\n";
-    let typed = super::type_parameters(noted, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(noted, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(char *a1, char *a2)"), "{typed}");
     assert!(!typed.contains("// formats"), "{typed}");
 }
@@ -688,12 +699,12 @@ if ((int32_t)(int64_t)(int8_t)a1 < 0 && (int32_t)(a2 & 0xff) > 200) {
 }
 return 0;
 ";
-    let typed = super::type_parameters(text, "uint32_t", &BTreeSet::new());
+    let typed = super::type_parameters(text, DataModel::unknown(32), &BTreeSet::new());
     assert!(typed.contains("if (a1 < 0 && a2 > 200) {"), "{typed}");
     let text = "// signature: uint32_t f(uint8_t a1)
 return (uint32_t)a1;
 ";
-    let typed = super::type_parameters(text, "uint32_t", &BTreeSet::new());
+    let typed = super::type_parameters(text, DataModel::unknown(32), &BTreeSet::new());
     assert!(typed.contains("return (uint32_t)a1;"), "{typed}");
 }
 
@@ -786,22 +797,22 @@ fn copies_type_the_parameter_they_hold() {
     let text = lines("local_10 = a1;\nlocal_10 = 0;\nputs(local_10);");
     assert_eq!(pointer_of(&text, "a1"), None);
     let text = "// signature: uint32_t f(void *a1)\nvar2 = a1;\nwhile (*(uint8_t*)var2 != 0) {\n  var2 += 1;\n}\n";
-    let typed = super::type_parameters(text, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(text, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(uint8_t *a1)"), "{typed}");
     let arm_byte = "// signature: void f(uint32_t a1, uint32_t a2)\nuint8_t local_5;\nlocal_5 = a1;\ng(local_5, a2);\n";
-    let typed = super::type_parameters(arm_byte, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(arm_byte, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(uint8_t a1, uint32_t a2)"), "{typed}");
     let arm_ptr = "// signature: void f(uint32_t a1, uint32_t a2)\nuint32_t local_8;\nlocal_8 = a2;\ng(*(uint8_t*)local_8);\n";
-    let typed = super::type_parameters(arm_ptr, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(arm_ptr, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(uint32_t a1, uint8_t *a2)"), "{typed}");
     let argv = "// signature: uint32_t f(uint64_t a1, void *a2)\n// layout a2: 0x0 u64, 0x8 u64\nuint32_t g32_10; // @ 0x10\ng32_10 = a1 - 1;\nstrrchr(a2->field_0x0, 47);\nif ((int32_t)a1 > 1 && strcmp(a2->field_0x8, \"--help\") == 0) {\n  return 0;\n}\nreturn 1;\n";
-    let typed = super::type_parameters(argv, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(argv, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(int32_t a1, char **a2)"), "{typed}");
     let mixed_struct = "// signature: uint32_t f(void *a2)\n// layout a2: 0x0 u32, 0x8 u64\nif (strcmp(a2->field_0x8, \"--help\") == 0) {\n  return 0;\n}\nreturn 1;\n";
-    let typed = super::type_parameters(mixed_struct, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(mixed_struct, DataModel::unknown(64), &BTreeSet::new());
     assert!(typed.contains("f(void *a2)"), "{typed}");
     let call_only_field = "// signature: uint32_t f(void *a2)\n// layout a2: 0x0 u64, 0x8 u64\nfclose(a2->field_0x8);\nif (strcmp(a2->field_0x0, \"x\") == 0) {\n  return 0;\n}\nreturn 1;\n";
-    let typed = super::type_parameters(call_only_field, "uint64_t", &BTreeSet::new());
+    let typed = super::type_parameters(call_only_field, DataModel::unknown(64), &BTreeSet::new());
     assert!(!typed.contains("char **a2"), "{typed}");
 }
 
@@ -814,7 +825,7 @@ fn a_wide_place_is_counted_past_a_template_name() {
         "*(uint32_t*)0x1000 = a1;\n",
         "*(uint32_t*)0x1004 = a2;\n",
     );
-    let typed = super::type_parameters(text, "uint64_t", &BTreeSet::from([1]));
+    let typed = super::type_parameters(text, DataModel::unknown(64), &BTreeSet::from([1]));
     assert!(typed.contains("f(uint32_t a1, uint64_t a2)"), "{typed}");
 }
 
@@ -827,7 +838,7 @@ fn a_wide_place_survives_a_dropped_high_half() {
         "*(uint8_t*)0x1000 = a3;\n",
         "*(uint8_t*)0x1004 = a4;\n",
     );
-    let typed = super::type_parameters(text, "uint32_t", &BTreeSet::from([2]));
+    let typed = super::type_parameters(text, DataModel::unknown(32), &BTreeSet::from([2]));
     assert!(
         typed.contains("f(double a1, uint32_t a3, uint8_t a4)"),
         "{typed}"

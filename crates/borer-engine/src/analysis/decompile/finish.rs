@@ -150,6 +150,8 @@ pub(super) fn polish_skipping(
     let streams = packs.list("types", "stream");
     let word = word_type(bitness);
     let word_bits = u8::try_from(bitness).unwrap_or(64);
+    let unknown = DataModel::unknown(word_bits);
+    let model = callers.map_or(unknown, |(program, ..)| DataModel::of(program));
     let text = skip.apply(Pass::SplitReturns, text, split_returns);
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
@@ -164,16 +166,16 @@ pub(super) fn polish_skipping(
     let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
     let text = skip.apply(Pass::LaneLocals, text, |t| {
-        lane_locals(t, word_bits, &shown.seen)
+        lane_locals(t, model, &shown.seen)
     });
     let text = if skip.runs(Pass::TypeParameters) {
         let t = skip.apply(Pass::CalleeTypes, text, |t| callee::noted(t, word, callers));
         let callers = callers.map(|(program, analysis, _, entry)| (program, analysis, entry));
-        t.map(|t| type_parameters(&callfmt::noted(t, callers), word, &shown.wide))
+        t.map(|t| type_parameters(&callfmt::noted(t, callers), model, &shown.wide))
     } else {
         text
     };
-    let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, word_bits));
+    let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, model));
     let text = skip.apply(Pass::SignedWords, text, |t| {
         words::signed_words(t, stated_types(callers), word)
     });

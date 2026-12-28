@@ -1,4 +1,4 @@
-use super::type_locals;
+use super::{DataModel, type_locals};
 
 /// A masked value written to a narrow local the mask covers loses the
 /// mask; a narrower mask, a mask under `|`, and a wider local keep it.
@@ -32,7 +32,7 @@ fn a_narrow_local_drops_the_mask_of_what_it_stores() {
         "return local_dc + local_d0 + local_8a + local_c0;
 ",
     );
-    let out = type_locals(text, 64);
+    let out = type_locals(text, DataModel::unknown(64));
     assert!(out.contains("local_dc = a1;"), "{out}");
     assert!(out.contains("local_d0 = a2 + a1;"), "{out}");
     assert!(out.contains("local_8a = a2 >> 3;"), "{out}");
@@ -72,7 +72,7 @@ fn a_name_declared_at_the_cast_width_drops_the_cast() {
         "  return 4;\n",
         "}\n",
     );
-    let out = type_locals(text, 64);
+    let out = type_locals(text, DataModel::unknown(64));
     assert!(out.contains("if (var1 < 5) {"), "{out}");
     assert!(out.contains("if (var1 != 0) {"), "{out}");
     assert!(!out.contains("(uint32_t)var1"), "{out}");
@@ -104,7 +104,7 @@ fn a_mask_over_unsigned_int_arithmetic_goes() {
         "var1 = ((var2 + var1) & 0xffffffff);\n",
         "return ((a2 - var1) & 0xffffffff) + ((var1 ^ 0x80000000) & 0xffffffff);\n",
     );
-    let out = type_locals(text, 64);
+    let out = type_locals(text, DataModel::unknown(64));
     assert!(out.contains("var1 = (var2 - var1) >> 1;"), "{out}");
     assert!(out.contains("var2 = a1[var1 + 1];"), "{out}");
     assert!(out.contains("var1 = var2 + var1;"), "{out}");
@@ -135,7 +135,7 @@ fn a_narrow_local_takes_the_bits_of_a_float() {
         "local_14 = a1 & 0xffffffff;\n",
         "return local_8 + local_a + local_c + local_10 + local_14;\n",
     );
-    let out = type_locals(text, 64);
+    let out = type_locals(text, DataModel::unknown(64));
     assert!(out.contains("local_8 = *(uint16_t*)&local_58;"), "{out}");
     assert!(out.contains("local_a = *(double*)a2 & 0xffff;"), "{out}");
     assert!(out.contains("local_c = (int32_t)local_58;"), "{out}");
@@ -159,7 +159,7 @@ fn a_mask_over_what_parentheses_lead_to_stays() {
         "local_8 = (f(local_10 + 4) & 0xffffffff) + a2;\n",
         "return ((local_10 + 4) & 0xffffffff) + local_8;\n",
     );
-    let out = type_locals(text, 64);
+    let out = type_locals(text, DataModel::unknown(64));
     assert!(
         out.contains("(*(int16_t*)(local_10 + 4) & 0xffffffff) + a2"),
         "{out}"
@@ -450,7 +450,7 @@ fn a_mask_over_32_bit_loads_goes() {
             let text = format!(
                 "// signature: uint64_t f(uint64_t *a1, uint64_t a2, uint32_t *a3, ssize_t a4)\n// layout a1: 0x8 u32, 0x10 u64\nint32_t g32_140003000;\n\n{line}\n"
             );
-            let out = type_locals(&text, word);
+            let out = type_locals(&text, DataModel::unknown(word));
             assert!(out.contains(expected), "{line}, {word} bits: {out}");
         }
     }
@@ -469,7 +469,7 @@ fn a_masked_sum_is_widened_only_for_what_takes_64_bits() {
         let text = format!(
             "// signature: uint64_t f(uint64_t *a1, uint64_t a2)\n// layout a1: 0x8 u32, 0x10 u64\nuint32_t var1, var3;\nuint8_t var4;\nuint64_t local_8;\n\n{line}\n"
         );
-        let out = type_locals(&text, 64);
+        let out = type_locals(&text, DataModel::unknown(64));
         assert!(out.contains(expected), "{line}: {out}");
     }
 }
@@ -488,7 +488,7 @@ fn a_masked_value_keeps_its_parentheses_beside_a_comparison() {
             "a1 ^ a3",
         ),
     ] {
-        let typed = |line: &str| type_locals(&format!("{head}\n{line}\n"), 64);
+        let typed = |line: &str| type_locals(&format!("{head}\n{line}\n"), DataModel::unknown(64));
         for op in ["==", "!=", "<=", ">=", "<", ">"] {
             let out = typed(&format!("return a2 {op} (({value}) & 0xffffffff);"));
             let kept = format!("return a2 {op} ({value});");
@@ -529,7 +529,7 @@ fn a_long_is_not_taken_for_32_bits() {
         ),
     ] {
         let text = format!("// signature: {ty} f({ty} n)\nuint32_t var1;\n\n{line}\n");
-        let out = type_locals(&text, word);
+        let out = type_locals(&text, DataModel::unknown(word));
         assert!(out.contains(expected), "{ty}, {word} bits: {out}");
     }
 }
@@ -598,7 +598,7 @@ fn a_masked_sum_in_32_bit_code_is_widened_for_a_wider_type_alone() {
         let text = format!(
             "// signature: {result} f(uint32_t *a1, uint32_t a2)\nuint32_t var1, var2, var3, var4, local_4;\nuint64_t local_10;\ndouble local_18;\n\n{line}\n"
         );
-        let out = type_locals(&text, 32);
+        let out = type_locals(&text, DataModel::unknown(32));
         assert!(out.contains(expected), "{line}: {out}");
     }
 }

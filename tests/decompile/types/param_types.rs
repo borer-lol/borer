@@ -9,9 +9,10 @@
 use crate::decompiled;
 use borer_engine::analysis::decompile::{decompile, decompile_all};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::program::{Arch, Program, Symbol, SymbolKind};
+use borer_engine::dwarf::{Extent, Parameter, Subprogram};
+use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 use borer_engine::progress::Workers;
-use decompiled::{program64, program64_with_data, replays_clean};
+use decompiled::{program64, program64_with_data, replays_clean, runs_agree};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
@@ -683,4 +684,76 @@ fn a_callee_pushed_a_word_it_does_not_read_is_decompiled_once() {
         1,
         "f did not read g's types"
     );
+}
+
+/// Returns the text of `mov eax, <n>; shl rax, 8; ret`, whose one parameter
+/// the debug information names `n`, after a run of it beside the machine.
+///
+/// # Arguments
+///
+/// * `format` - The file's format, which picks the register `n` is in.
+/// * `ty` - The type the debug information gives `n`.
+fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
+    let first = if format == BinaryFormat::Pe {
+        0xc8 // ASM: mov eax, ecx
+    } else {
+        0xf8 // ASM: mov eax, edi
+    };
+    let mut p = program64(&[
+        0x89, first, // ASM: mov eax, ecx or mov eax, edi
+        0x48, 0xc1, 0xe0, 0x08, // ASM: shl rax, 8
+        0xc3, // ASM: ret
+    ]);
+    p.format = format;
+    for (name, to) in [("uInt", "unsigned int"), ("uLong", "unsigned long")] {
+        p.debug_typedefs.insert(name.to_owned(), to.to_owned());
+    }
+    p.debug_functions.push(Subprogram {
+        low_pc: super::ENTRY,
+        name: "shifted".to_owned(),
+        extent: Extent::Whole,
+        parameters: vec![Parameter {
+            name: "n".to_owned(),
+            type_name: Some(ty.to_owned()),
+        }],
+        return_type: Some("uint64_t".to_owned()),
+        locals: BTreeMap::new(),
+    });
+    p.symbols.push(Symbol {
+        name: "shifted".to_owned(),
+        addr: super::ENTRY,
+        kind: SymbolKind::Export,
+    });
+    let text = runs_agree(&p, super::ENTRY);
+    assert!(text.contains(&format!("({ty} n)")), "{text}");
+    text
+}
+
+/// A parameter the debug information names with a type of 32 bits is cast
+/// where the machine shifts it in 64, whatever the type is called.
+///
+/// `n & 0xffffffff` of an `unsigned int` is one too, so `<< 8` of it dropped
+/// the bits the machine keeps.
+#[test]
+fn a_named_parameter_of_32_bits_is_shifted_in_64() {
+    for ty in ["unsigned int", "const unsigned int", "uInt", "const uInt"] {
+        let text = shifted_parameter(BinaryFormat::Elf, ty);
+        assert!(text.contains("return (uint64_t)n << 8;"), "{ty}: {text}");
+    }
+}
+
+/// An `unsigned long` has 32 bits in a Windows file and 64 in an ELF one, so
+/// the first is cast and the second keeps the mask that cuts it, under a
+/// typedef too.
+#[test]
+fn a_named_long_is_as_wide_as_its_system_makes_it() {
+    for ty in ["unsigned long", "uLong"] {
+        let text = shifted_parameter(BinaryFormat::Pe, ty);
+        assert!(text.contains("return (uint64_t)n << 8;"), "{ty}: {text}");
+        let text = shifted_parameter(BinaryFormat::Elf, ty);
+        assert!(
+            text.contains("return (n & 0xffffffff) << 8;"),
+            "{ty}: {text}"
+        );
+    }
 }

@@ -1,4 +1,4 @@
-use super::quiet_zero_tests;
+use super::{DataModel, quiet_zero_tests};
 
 /// A zero test of a call drops the register cast. A `uint64_t` the
 /// function also uses whole keeps it, and a store of a parameter at 32
@@ -22,8 +22,12 @@ fn a_zero_test_of_a_call_drops_its_cast() {
         "}\n",
         "return 0;\n",
     );
-    let out = super::type_parameters(text, "uint64_t", &std::collections::BTreeSet::new());
-    let out = quiet_zero_tests(&super::type_locals(&out, 64));
+    let out = super::type_parameters(
+        text,
+        DataModel::unknown(64),
+        &std::collections::BTreeSet::new(),
+    );
+    let out = quiet_zero_tests(&super::type_locals(&out, DataModel::unknown(64)));
     assert!(out.contains("if (sub_1() != 0)"), "{out}");
     assert!(!out.contains("(uint32_t)sub_1"), "{out}");
     assert!(out.contains("uint32_t a1"), "{out}");

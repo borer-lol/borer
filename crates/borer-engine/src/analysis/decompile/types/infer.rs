@@ -38,8 +38,8 @@ const FOLLOW_MAX: u8 = 4;
 /// the header already declares narrow (`int a2` from an assert, `bool a3`)
 /// keeps its type and loses the casts and masks that agree with it
 /// ([`narrow_type`]), a stack of them (`(int32_t)(int64_t)(int8_t)a3`) too, and so does one the debug information names
-/// (`int total_stored`) when the type is a signed one, whose casts are
-/// all it drops. One left the 64-bit word loses its `(uint64_t)` casts,
+/// (`int total_stored`, `uInt len`) when the file's typedefs and data model
+/// make it a narrow integer ([`DataModel::narrow`]). One left the 64-bit word loses its `(uint64_t)` casts,
 /// which name the type it has. One the declared calls it is passed to agree is a pointer
 /// to a named type is that ([`api_pointer`]): `strlen(a1)` makes a word
 /// or a byte pointer a `char *`. An operand whose format, or the
@@ -63,9 +63,9 @@ const FOLLOW_MAX: u8 = 4;
 /// # Arguments
 ///
 /// * `text` - A decompiled function, header lines first.
-/// * `word` - The type a parameter has when nothing declared one, the
-///   machine word (`uint32_t` on a 32-bit target): the one type that means
-///   "unknown" rather than "declared this wide".
+/// * `model` - What the file's type names mean. The unsigned type of its word
+///   is the one a parameter has when nothing declared one: it means "unknown"
+///   rather than "declared this wide".
 /// * `wide` - The places, from zero, of the signature's parameters the code
 ///   showed to be a whole word, as the header lists them before any high
 ///   half of a 32-bit `double` is dropped from it.
@@ -75,9 +75,10 @@ const FOLLOW_MAX: u8 = 4;
 /// The text with the parameters typed.
 pub(in crate::analysis::decompile) fn type_parameters(
     text: &str,
-    word: &str,
+    model: DataModel<'_>,
     wide: &BTreeSet<usize>,
 ) -> String {
+    let word = word_type(u32::from(model.word));
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let Some(sig) = lines.iter().position(|l| l.starts_with("// signature: ")) else {
         return text.to_owned();
@@ -94,7 +95,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
                 .is_some_and(|(n, _)| n == name)
         })
     };
-    let mut types = Declared::read(&lines, integer_bits(word).unwrap_or(64));
+    let mut types = Declared::read(&lines, model);
     let params: Vec<(String, String, bool)> = lines[sig]
         .split(['(', ',', ')'])
         .skip(1)
@@ -104,9 +105,9 @@ pub(in crate::analysis::decompile) fn type_parameters(
                 Some(n) => (format!("{} *", ty.trim()), n),
                 None => (ty.trim().to_owned(), name),
             };
-            let named_signed =
-                is_ident(name) && narrow_type(&ty).is_some_and(|(_, mask)| mask.is_none());
-            (is_param_name(name) || named_signed).then(|| (ty, name.to_owned(), shown_wide(name)))
+            let named_narrow =
+                || is_ident(name) && model.narrow(&ty).is_some_and(|narrow| narrow != word);
+            (is_param_name(name) || named_narrow()).then(|| (ty, name.to_owned(), shown_wide(name)))
         })
         .collect();
     let originals: Vec<&str> = if params.is_empty() {
@@ -122,9 +123,9 @@ pub(in crate::analysis::decompile) fn type_parameters(
         let found = {
             let casts = Casts::on(IndexedLines::kept(&lines, &words));
             params.by_ref().find_map(|(declared, param, shown_wide)| {
-                let typing = parameter_typing(&casts, word, &declared, &param, shown_wide)?;
+                let typing = parameter_typing(&casts, model, &declared, &param, shown_wide)?;
                 if let Some(ty) = typing.declares(&declared) {
-                    types.retype(&param, ty);
+                    types.retype(&param, model.narrow(ty).unwrap_or(ty));
                 }
                 let text = &casts.text.indexed;
                 let changed = rewrites(text, sig, word, &declared, &param, &typing, &types);
@@ -161,9 +162,14 @@ enum Typing {
     /// The parameter's casts to the 64-bit word go, since that is the type
     /// it has. A 32-bit word's parameter keeps them.
     WordCastsDropped,
-    /// The signature declares the parameter this narrow type, and the casts
-    /// and masks it makes redundant go ([`strip_width`]).
-    Narrowed(String),
+    /// The parameter is a narrow integer, and the casts and masks that makes
+    /// redundant go ([`strip_width`]).
+    Narrowed {
+        /// The type the signature declares.
+        declared: String,
+        /// The fixed-width type it is.
+        narrow: &'static str,
+    },
 }
 
 impl Typing {
@@ -180,7 +186,13 @@ impl Typing {
     ///
     /// The line written, or `None` when this typing writes no line of the
     /// body. A line it leaves as it was may come back unchanged.
-    fn body_line(&self, line: &str, param: &str, word: &str, types: &Declared) -> Option<String> {
+    fn body_line(
+        &self,
+        line: &str,
+        param: &str,
+        word: &str,
+        types: &Declared<'_>,
+    ) -> Option<String> {
         let strip = |ty, was| Narrow {
             name: param,
             ty,
@@ -191,9 +203,9 @@ impl Typing {
             Self::Dereferenced(_) => Some(dereferenced(line, param)),
             Self::WordCastsDropped => (word == "uint64_t" && line.contains("(uint64_t)"))
                 .then(|| strip_casts(line, &[strip(word, None)], types).into_owned()),
-            Self::Narrowed(ty) => {
+            Self::Narrowed { narrow, .. } => {
                 let was = Some(Wide::word(types.word));
-                Some(strip_width(line, &[strip(ty, was)], types))
+                Some(strip_width(line, &[strip(narrow, was)], types))
             }
         }
     }
@@ -206,7 +218,7 @@ impl Typing {
     /// * `declared` - The type it has.
     fn declares(&self, declared: &str) -> Option<&str> {
         let ty: &str = match self {
-            Self::Retyped(to) | Self::Narrowed(to) => to,
+            Self::Retyped(to) | Self::Narrowed { declared: to, .. } => to,
             Self::Dereferenced(ty) => ty,
             Self::WordCastsDropped => return None,
         };
@@ -222,7 +234,7 @@ impl Typing {
 /// # Arguments
 ///
 /// * `casts` - The function as it stands, header lines included.
-/// * `word` - The machine word's type.
+/// * `model` - What the file's type names mean.
 /// * `declared` - The type the signature declares the parameter.
 /// * `param` - The parameter name.
 /// * `shown_wide` - The code showed the parameter to be a whole word.
@@ -233,11 +245,22 @@ impl Typing {
 /// cast of it.
 fn parameter_typing(
     casts: &Casts<'_>,
-    word: &str,
+    model: DataModel<'_>,
     declared: &str,
     param: &str,
     shown_wide: bool,
 ) -> Option<Typing> {
+    let narrowed = |ty: &str| {
+        let narrow = model.narrow(ty)?;
+        Some(Typing::Narrowed {
+            declared: ty.to_owned(),
+            narrow,
+        })
+    };
+    if !is_param_name(param) {
+        return narrowed(declared);
+    }
+    let word = word_type(u32::from(model.word));
     let text = &casts.text.indexed;
     let bytes = matches!(declared, "void *" | "uint8_t *");
     let untyped_word = declared == word || declared == "uint32_t";
@@ -277,8 +300,7 @@ fn parameter_typing(
     } else {
         return Some(Typing::WordCastsDropped);
     };
-    narrow_type(ty)?;
-    Some(Typing::Narrowed(ty.to_owned()))
+    narrowed(ty)
 }
 
 /// Returns the lines that what [`parameter_typing`] decided for one
@@ -304,7 +326,7 @@ fn rewrites(
     declared: &str,
     param: &str,
     typing: &Typing,
-    types: &Declared,
+    types: &Declared<'_>,
 ) -> Vec<(usize, String)> {
     let mut changed: Vec<(usize, String)> = text
         .naming_at(param)

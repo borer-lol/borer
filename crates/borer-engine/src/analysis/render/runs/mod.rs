@@ -5,7 +5,7 @@ use super::*;
 use crate::analysis::decompile::floats::agree;
 use crate::analysis::decompile::interp::{End, Script, TextRun, UndefinedShift};
 use crate::analysis::decompile::signature::{
-    Kind, Passing, Signature, float_mask, passing, printed,
+    Kind, Passing, Signature, float_mask, passing, printed_in,
 };
 use crate::analysis::decompile::{decompile_named, traces, verify};
 use crate::emulate::a64::Machine as A64Machine;
@@ -1352,13 +1352,12 @@ fn shared_for<'s>(
             "the function does not decompile",
         )
     };
-    let word = p.arch.word_bits();
     let shared = Shared {
         ret_sse: sse_result(p, a, o, entry),
         sig: text
             .as_deref()
             .ok_or_else(|| why.to_owned())
-            .and_then(|t| printed(t, word)),
+            .and_then(|t| printed_in(t, p)),
         script: text
             .as_deref()
             .ok_or_else(|| why.to_owned())
