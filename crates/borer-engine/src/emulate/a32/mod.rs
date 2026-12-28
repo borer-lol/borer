@@ -365,6 +365,12 @@ impl<'a> Machine<'a> {
         self.pc
     }
 
+    /// The value a branch that interworks wrote to `pc`: [`Machine::pc`] with
+    /// the bit that names the instruction set.
+    pub(crate) fn interworking_pc(&self) -> u64 {
+        self.pc | u64::from(self.thumb)
+    }
+
     /// The address of the last instruction the run decoded.
     #[must_use]
     pub fn last_ip(&self) -> u64 {

@@ -480,14 +480,25 @@ fn a_conditional_tail_call_after_a_join_keeps_each_paths_argument() {
     assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
 }
 
-/// Decompiles a Thumb function at [`BASE`] whose table at `0x10294`, `ops`,
-/// holds the Thumb entries of `op_add`, `op_sub` and `op_mul` after it.
+/// Decompiles the function of [`thumb_table_image`].
 ///
 /// # Arguments
 ///
 /// * `halves` - The function and its three two-halfword table functions.
 /// * `o` - The overlay the decompile reads.
 fn thumb_table(halves: &[u16], o: &Overlay) -> String {
+    let p = thumb_table_image(halves);
+    let a = Analysis::compute(&p);
+    decompile(&p, &a, o, BASE).expect("decompiles")
+}
+
+/// A Thumb function at [`BASE`] whose table at `0x10294`, `ops`, holds the
+/// Thumb entries of `op_add`, `op_sub` and `op_mul` after it.
+///
+/// # Arguments
+///
+/// * `halves` - The function and its three two-halfword table functions.
+fn thumb_table_image(halves: &[u16]) -> Program {
     let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
     let code = u64::try_from(bytes.len()).expect("a small image");
     let ops = code - 12;
@@ -521,8 +532,35 @@ fn thumb_table(halves: &[u16], o: &Overlay) -> String {
         }])
         .collect();
     p.modes = Modes::from_marks(vec![(BASE, Mode::Thumb)]);
+    p
+}
+
+/// A jump that loads its own target from a table of functions is a tail call
+/// through it.
+///
+/// So are the load and the `bx` it stands for, and it agrees with the ARM32
+/// machine with the Thumb bit the table's pointers carry.
+#[test]
+fn a_thumb_load_of_pc_from_a_function_table_is_a_tail_call() {
+    let halves = [
+        0xf240, 0x2394, // ASM: movw r3, #0x294
+        0xf2c0, 0x0301, // ASM: movt r3, #0x1
+        0xf853, 0xf022, // ASM: ldr.w pc, [r3, r2, lsl #2]
+        0x4408, 0x4770, // ASM: add r0, r0, r1; bx lr   (0x4000c)
+        0x1a40, 0x4770, // ASM: subs r0, r0, r1; bx lr  (0x40010)
+        0x4348, 0x4770, // ASM: muls r0, r1, r0; bx lr  (0x40014)
+    ];
+    let p = thumb_table_image(&halves);
     let a = Analysis::compute(&p);
-    decompile(&p, &a, o, BASE).expect("decompiles")
+    let out = decompile(&p, &a, &Overlay::default(), BASE).expect("decompiles");
+    assert!(!out.contains("goto"), "{out}");
+    assert!(
+        out.contains("return ((uint32_t (*)(uint32_t, uint32_t))"),
+        "{out}"
+    );
+    assert!(out.contains("(a1, a2);"), "{out}");
+    let r = replay_function(&p, &a, BASE, 1);
+    assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
 }
 
 /// A Thumb jump through a table of functions is a tail call through it.

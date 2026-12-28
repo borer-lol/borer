@@ -510,7 +510,8 @@ impl Lift<'_, '_> {
     /// Where a jump that computes its own target goes: `ldr pc`, `tbb`,
     /// `tbh` and `add pc`, a dispatch whose table the analysis left out.
     ///
-    /// The Thumb bit of the target is cleared, as the machine does.
+    /// A loaded target keeps its Thumb bit, as `bx` keeps that of its register;
+    /// a computed one has none.
     ///
     /// # Arguments
     ///
@@ -549,11 +550,11 @@ impl Lift<'_, '_> {
         } = i.op
         {
             let by = scaled(self.get(i, rm), Shift::Lsl, amount);
-            fold(Op::Add, self.get(i, rn), by, 32)
+            mask(fold(Op::Add, self.get(i, rn), by, 32), super::WORD & !1)
         } else {
             return None;
         };
-        Some(mask(to, super::WORD & !1))
+        Some(to)
     }
 
     /// A store under a condition: memory takes the value when the

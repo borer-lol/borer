@@ -234,6 +234,7 @@ impl Replay for A32 {
         step.set_budget(1);
         step.stop_at(None);
         match step.run(i.va).stop {
+            Stop::Budget if matches!(i.op, Op::Load { .. }) => Some(step.interworking_pc()),
             Stop::Budget => Some(step.pc()),
             Stop::Returned
             | Stop::Unmodeled(_)
