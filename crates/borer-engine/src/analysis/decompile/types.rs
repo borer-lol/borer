@@ -14,7 +14,7 @@ pub(super) use super::signature::{signature_params, signature_places};
 pub(super) use infer::{Casts, inferred_type_on, scalar_width, signature_result, type_parameters};
 pub(super) use regions::filled_regions;
 use steps::{BYTE_POINTEES, byte_variables, ends_in_cast, whole};
-pub(super) use steps::{Dialect, iso_arithmetic, steps_bytes};
+pub(super) use steps::{Dialect, iso_arithmetic, may_sum, steps_bytes};
 use strips::{MASKED_GROUP, drop_unsigned_masks, strip_casts};
 pub(super) use strips::{Narrow, strip_width, written_at};
 

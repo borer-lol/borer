@@ -48,6 +48,26 @@ pub(in crate::analysis::decompile) fn steps_bytes(ty: &str, dialect: Dialect) ->
     }
 }
 
+/// Tells whether a text sums a name, and has a pointer parameter or takes an
+/// address, as every line [`byte_arithmetic`] rewrites does.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, header lines included.
+pub(in crate::analysis::decompile) fn may_sum(text: &str) -> bool {
+    let named = |c: char| c.is_alphabetic() || c == '_';
+    let after = |sign: char| {
+        text.match_indices(sign)
+            .filter_map(move |(at, _)| text.get(at + 1..)?.chars().next())
+    };
+    let summed = [" + ", " - ", " += ", " -= "]
+        .iter()
+        .any(|sign| text.contains(*sign))
+        || after('-').any(|c| named(c) || c == '&');
+    let pointer = |(_, ty): &(String, String)| pointee_of(ty).is_some();
+    summed && (after('&').any(named) || signature_params(text).iter().any(pointer))
+}
+
 /// Rewrites a GNU C text's arithmetic on a `void *` as standard C, with the
 /// pointer type and the GNU meaning kept.
 ///
