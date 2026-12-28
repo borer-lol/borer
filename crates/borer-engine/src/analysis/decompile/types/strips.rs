@@ -2,6 +2,7 @@
 //! line and taken out of it.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::ops::Range;
 
 use super::super::kept::{Fate, Wide};
@@ -63,9 +64,14 @@ pub(super) fn strip_casts<'l>(
     variables: &[Narrow<'_>],
     declared: &Declared,
 ) -> Cow<'l, str> {
-    let code = line.contains(['"', '\'', '/']).then(|| Line::of(line));
+    let opened = line.find(['"', '\'', '/']);
+    let lexed = LazyCell::new(|| Line::of(line));
+    let in_code = |span: &Range<usize>| {
+        opened.is_none_or(|opened| ends_before(line, span, opened))
+            || lexed.token_at(span.start).is_some()
+    };
     let mut found: Vec<Strip<'_>> = (variables.iter())
-        .flat_map(|v| strips(line, code.as_ref(), *v, declared.word))
+        .flat_map(|v| strips(line, &in_code, *v, declared.word))
         .collect();
     found.sort_by_key(|strip| strip.span.start);
     let mut end = 0;
@@ -102,6 +108,22 @@ pub(super) fn strip_casts<'l>(
     } else {
         names
     }
+}
+
+/// Tells whether a name is a token of its line because it ends before
+/// anything that may open a literal or a comment.
+///
+/// A prefix of a literal (`L"a"`) ends right where it opens, and a number may
+/// take a name behind its `.` or the sign of its exponent, so neither counts.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `name` - The name's bytes.
+/// * `opened` - The first quote or `/`.
+fn ends_before(line: &str, name: &Range<usize>, opened: usize) -> bool {
+    let head = line.get(..name.start).unwrap_or("");
+    name.end < opened && !head.ends_with(['.', '+', '-'])
 }
 
 /// Drops each 32-bit mask of a value C computes as an `unsigned int`, and the
@@ -359,12 +381,12 @@ fn cast_around<'t>(
 /// # Arguments
 ///
 /// * `line` - The line.
-/// * `code` - Its tokens, if it may hold a literal or a comment.
+/// * `in_code` - Tells whether a name of it is outside literals and comments.
 /// * `variable` - The variable.
 /// * `word` - The machine word in bits.
 fn strips<'t>(
     line: &str,
-    code: Option<&Line<'_>>,
+    in_code: &impl Fn(&Range<usize>) -> bool,
     variable: Narrow<'t>,
     word: u8,
 ) -> Vec<Strip<'t>> {
@@ -375,8 +397,7 @@ fn strips<'t>(
     let narrow = scalar_width(ty).and_then(|ty| named_type(ty, 64));
     let read = |at: usize| {
         let head = line.get(..at).unwrap_or("");
-        !(head.ends_with("->") || head.ends_with('.'))
-            && code.is_none_or(|code| code.token_at(at).is_some())
+        !(head.ends_with("->") || head.ends_with('.')) && in_code(&(at..at + name.len()))
     };
     let mut strips = Vec::new();
     let mut from = 0;
@@ -492,4 +513,40 @@ pub(in crate::analysis::decompile) fn written_at(line: &str, span: &Range<usize>
         || STEPS.iter().any(|s| tail.starts_with(s))
         || head.ends_with("++")
         || head.ends_with("--")
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Line, ends_before, word_positions};
+    use crate::analysis::decompile::line::drawn_lines;
+
+    /// A name told to end before any literal or comment is a token of its
+    /// line, on drawn lines.
+    #[test]
+    fn a_name_before_a_literal_is_a_token() {
+        const FRAGMENTS: [&str; 16] = [
+            "L", "L", "a1", "u8", "\"", "\"", "'", "/", "//", "/*", "1.", "0e+", "0x1e-", " + ",
+            "f(", " ",
+        ];
+        let mut told = 0;
+        for line in drawn_lines(&FRAGMENTS, 0x3c6e_f372_fe94_f82b, 20_000) {
+            let Some(opened) = line.find(['"', '\'', '/']) else {
+                continue;
+            };
+            let lexed = Line::of(&line);
+            for name in ["L", "a1", "u8"] {
+                for at in word_positions(&line, name) {
+                    if ends_before(&line, &(at..at + name.len()), opened) {
+                        told += 1;
+                        assert!(lexed.token_at(at).is_some(), "{line}");
+                    }
+                }
+            }
+        }
+        assert!(told > 100, "{told}");
+    }
 }
