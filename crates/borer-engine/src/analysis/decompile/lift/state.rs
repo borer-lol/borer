@@ -861,14 +861,16 @@ impl<'a> Exec<'_, 'a> {
         let v = self.bounded(v);
         self.written_here.insert(key);
         self.big_written.remove(&key);
-        self.set(key, v.clone());
-        let reads = self.ahead.reads(key);
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
-        let timed = scalar && reads >= 2 && !v.partial_idiom() && Self::saved_time(&v);
-        let reuse = scalar && v.size() > INLINE_MAX && reads >= 2 && !v.partial_idiom();
-        if v.size() > MAX_EXPR || reuse || timed {
-            self.big_written.insert(key, v);
+        let again = scalar && self.ahead.reads(key) >= 2;
+        let early = v.size() > MAX_EXPR
+            || again && (v.size() > INLINE_MAX || Self::saved_time(&v)) && !v.partial_idiom();
+        if early {
+            self.big_written.insert(key, v.clone());
+        }
+        self.set(key, v);
+        if early {
             match self.deferred.as_mut() {
                 Some(d) => d.push(key),
                 None => self.materialize(key, &mut Vec::new(), None),
