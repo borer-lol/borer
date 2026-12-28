@@ -305,6 +305,26 @@ fn an_import_thunk_on_disk_agrees_with_the_emulator() {
     }
 }
 
+/// A jump that loads its own target may leave the function with the argument
+/// registers, so what each path before it puts in one is written out.
+///
+/// # Panics
+///
+/// When a value is missing from the text, or disagrees with the emulator.
+#[test]
+fn an_argument_set_before_a_loaded_jump_is_kept() {
+    let text = agreed_in(Code::Arm(&[
+        0xe350_0000, // ASM: cmp r0, #0
+        0x1a00_0001, // ASM: bne 0x20010
+        0xe3a0_1007, // ASM: mov r1, #7
+        0xea00_0000, // ASM: b 0x20014
+        0xe3a0_1009, // ASM: mov r1, #9
+        0xe593_f000, // ASM: ldr pc, [r3]
+    ]));
+    assert!(text.contains("goto *"), "{text}");
+    assert!(text.contains('7') && text.contains('9'), "{text}");
+}
+
 /// A switch of more cases than a table may hold is shown as a jump whose
 /// targets were not recovered, and the jump agrees with the emulator.
 ///

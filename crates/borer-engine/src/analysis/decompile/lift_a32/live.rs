@@ -12,7 +12,7 @@ use super::super::Ctx;
 use super::super::abi::a32 as a32_abi;
 use super::super::expr::Key;
 use super::super::lift::{Effects, Lanes};
-use crate::isa::a32::{Flow, Insn, Op as AOp, Reg, SKIP, SP};
+use crate::isa::a32::{Flow, Insn, Reg, SKIP, SP};
 
 /// The lane a register covers, in bits.
 ///
@@ -100,9 +100,7 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
         {
             arguments(&mut reads);
         }
-        Flow::Jump
-            if matches!(i.op, AOp::Bx { .. }) && !ctx.analysis.jump_tables.contains_key(&i.va) =>
-        {
+        Flow::Jump if i.target().is_none() && !ctx.analysis.jump_tables.contains_key(&i.va) => {
             arguments(&mut reads);
         }
         Flow::Return => {
