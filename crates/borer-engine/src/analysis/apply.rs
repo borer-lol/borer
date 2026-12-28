@@ -621,10 +621,12 @@ pub(super) fn state_own(
 /// function's result, not one of the function's own called `result`.
 ///
 /// A header that prints both calls the own one `result_`, with more `_` beside
-/// a global of that name. Where there is one alone, it is the function's own when the function has a parameter of that
-/// name there, or when its type says so. A header types the hidden one as a
-/// pointer to what the function returns, and `void *` or a `void` return says
-/// nothing against that.
+/// a global of that name. A parameter the function has by such a name at that
+/// very place tells of no other. Where there is one alone, it is the
+/// function's own when the function has a parameter of that name there, or
+/// when its type says so. A header types the hidden one as a pointer to what
+/// the function returns, and `void *` or a `void` return says nothing against
+/// that.
 ///
 /// # Arguments
 ///
@@ -640,7 +642,9 @@ fn hidden_result(proto: &Proto, this: bool, names: &VarNames<'_>) -> Option<usiz
     let at = abi::indirect_result_position(this);
     let listed = proto.params.get(at).filter(|q| q.name == "result")?;
     let own_word = |name: &str| name != "result" && name.trim_end_matches('_') == "result";
-    let both = proto.params.iter().any(|q| own_word(&q.name));
+    let both = (0..=u8::MAX)
+        .zip(&proto.params)
+        .any(|(i, q)| own_word(&q.name) && names.given(VarKey::Param(i)) != Some(q.name.as_str()));
     let own = || names.given(VarKey::Param(u8::from(this))) == Some("result");
     let (base, stars) = proto
         .ret

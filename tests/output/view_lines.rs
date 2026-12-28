@@ -655,9 +655,9 @@ fn beside_global(mut code: Vec<u8>, arch: Arch, name: &str) -> Program {
 fn a_printed_signature_stated_again_prints_the_same() {
     let one = debugged(vec![parameter("x1")], BTreeMap::new());
     stated_again(&one, "(void *x1_)");
-    let count = through_x8(vec![parameter("count")]);
+    let count = through_x8(&STORES_ONE, vec![parameter("count")]);
     stated_again(&count, "(void *result, void *count)");
-    let own = through_x8(vec![parameter("result")]);
+    let own = through_x8(&STORES_ONE, vec![parameter("result")]);
     stated_again(&own, "(void *result, void *result_)");
 }
 
@@ -694,16 +694,32 @@ fn parameters_that_make_way_together_stated_again_print_the_same() {
     stated_again(&(p, a), "(void *count_, void *count__)");
 }
 
-/// Returns arm64 code that stores its argument through the address of its
-/// result, with a hand-built debug record, and its analysis.
+/// Stores one argument through the address of the result.
+const STORES_ONE: [u32; 2] = [
+    0xb900_0100, // ASM: str w0, [x8]
+    0xd65f_03c0, // ASM: ret
+];
+
+/// Stores two arguments through the address of the result.
+const STORES_TWO: [u32; 3] = [
+    0xb900_0100, // ASM: str w0, [x8]
+    0xb900_0501, // ASM: str w1, [x8, #4]
+    0xd65f_03c0, // ASM: ret
+];
+
+/// Returns arm64 code with a hand-built debug record, and its analysis.
 ///
 /// # Arguments
 ///
+/// * `words` - The code, which stores through the address of its result.
 /// * `parameters` - The parameters the record names, in order.
-fn through_x8(parameters: Vec<borer_engine::dwarf::Parameter>) -> (Program, Analysis) {
-    let words: [u32; 2] = [0xb900_0100, 0xd65f_03c0]; // ASM: str w0, [x8]; ret
-    let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let text = Section::mapped(".text", TEXT, 0, 8, false, true);
+fn through_x8(
+    words: &[u32],
+    parameters: Vec<borer_engine::dwarf::Parameter>,
+) -> (Program, Analysis) {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let len = u64::try_from(code.len()).unwrap_or(0);
+    let text = Section::mapped(".text", TEXT, 0, len, false, true);
     let mut p = Program::raw(code, Arch::Arm64, 0, Some(TEXT), vec![text]);
     p.debug_functions = vec![recorded(parameters, BTreeMap::new())];
     let a = Analysis::compute(&p);
@@ -714,21 +730,35 @@ fn through_x8(parameters: Vec<borer_engine::dwarf::Parameter>) -> (Program, Anal
 /// offered, however often that is accepted unchanged.
 ///
 /// The text prints it as `result_` beside the address in `x8`. The offer
-/// leaves that address out and calls the parameter by its name.
+/// leaves that address out and calls the parameter by its name. A second one
+/// called `result_` is no sign that the first is that address.
 #[test]
 fn an_offered_prototype_keeps_a_parameter_called_result() {
-    let (p, a) = through_x8(vec![parameter("result")]);
-    let mut o = Overlay::default();
-    for _ in 0..3 {
-        let text = decompile_named(&p, &a, &o, TEXT).expect("a text");
-        assert!(text.contains("(void *result, void *result_)\n"), "{text}");
-        let made = offer(&p, &a, &o, &Ref::Function(TEXT), edit::Kind::Retype).expect("offered");
-        let proto = Proto::parse(&made.now).expect("a prototype");
-        let names: Vec<&str> = proto.params.iter().map(|q| q.name.as_str()).collect();
-        assert_eq!(names, ["result"], "{}", made.now);
-        let edits = [Edit::Proto { entry: TEXT, proto }];
-        let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
-        commit(&p, &a, &mut o, &made).expect("committed");
+    let one = (
+        &STORES_ONE[..],
+        vec!["result"],
+        "(void *result, void *result_)\n",
+    );
+    let two = (
+        &STORES_TWO[..],
+        vec!["result", "result_"],
+        "(void *result, void *result_, void *result__)\n",
+    );
+    for (words, given, printed) in [one, two] {
+        let (p, a) = through_x8(words, given.iter().copied().map(parameter).collect());
+        let mut o = Overlay::default();
+        for _ in 0..3 {
+            let text = decompile_named(&p, &a, &o, TEXT).expect("a text");
+            assert!(text.contains(printed), "{text}");
+            let made =
+                offer(&p, &a, &o, &Ref::Function(TEXT), edit::Kind::Retype).expect("offered");
+            let proto = Proto::parse(&made.now).expect("a prototype");
+            let names: Vec<&str> = proto.params.iter().map(|q| q.name.as_str()).collect();
+            assert_eq!(names, given, "{}", made.now);
+            let edits = [Edit::Proto { entry: TEXT, proto }];
+            let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+            commit(&p, &a, &mut o, &made).expect("committed");
+        }
     }
 }
 
@@ -739,7 +769,7 @@ fn an_offered_prototype_keeps_a_parameter_called_result() {
 /// what became of it. Neither the function nor its record names a parameter.
 #[test]
 fn a_stated_result_is_the_hidden_one_only_by_its_place_and_type() {
-    let (p, a) = through_x8(Vec::new());
+    let (p, a) = through_x8(&STORES_ONE, Vec::new());
     let (out, own) = ("`result` is left out", "`result` is kept");
     for (line, kept, told) in [
         ("Big (Big *result, int n)", vec!["n"], out),
