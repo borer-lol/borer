@@ -37,10 +37,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::refs::{self, Tracker};
-use super::switch::{self, Shape, Table};
+use super::switch::{self, Table};
 use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
-use crate::analysis::functions::room::{Room, block_records, charge, merged};
+use crate::analysis::functions::room::{Room, block_records, merged};
 use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, WALK_MAX, build_callers_and_names,
     fuel_for, mix, push_site,
@@ -453,7 +453,7 @@ struct Walked {
     found_noreturn: Vec<u64>,
     /// The jump tables its `br`s dispatch through, resolved.
     tables: Vec<Table>,
-    /// Instructions decoded and jump table cases followed, charged to the
+    /// Instructions decoded and jump table entries read, charged to the
     /// fuel.
     spent: u64,
     /// A fall-through landed on a word that is not code.
@@ -674,8 +674,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         let tracker = Tracker::new(&insns, &graph);
         let before = tables.len();
         dispatches.retain(|d| {
-            let Some(table) = table_within(known, &tracker, d, &mut left) else {
-                overlong |= left == 0;
+            let Some(table) = switch::resolve(known.program, known.text, &tracker, d, &mut left)
+            else {
                 return true;
             };
             for &t in &table.targets {
@@ -714,34 +714,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         fell_into_start,
         enters_covered,
         bad_entry,
-        overlong,
+        overlong: overlong || left == 0,
     }
-}
-
-/// Resolves the jump table of a dispatch when the walk has room for its
-/// cases ([`charge`]).
-///
-/// # Arguments
-///
-/// * `known` - What the wave reads.
-/// * `tracker` - The addresses the registers hold.
-/// * `dispatch` - The dispatch.
-/// * `left` - What the walk may still cost.
-///
-/// # Returns
-///
-/// The table, or `None` when it does not resolve or `left` is spent.
-fn table_within(
-    known: &Known<'_>,
-    tracker: &Tracker<'_>,
-    dispatch: &Shape,
-    left: &mut u64,
-) -> Option<Table> {
-    if *left == 0 {
-        return None;
-    }
-    let table = switch::resolve(known.program, known.text, tracker, dispatch)?;
-    charge(left, table.targets.len()).then_some(table)
 }
 
 /// Tells whether `va` lies in one of `extents`, sorted and disjoint.

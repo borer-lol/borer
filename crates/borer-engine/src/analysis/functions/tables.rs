@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use super::room::charge;
 use super::{Recorded, decode_at};
 use crate::analysis::switch_index::{
     Cell, TableBound, check_bound, flag_reader, index_bound, table_index,
@@ -186,18 +187,21 @@ fn previous_instructions_reuse_the_suffix() {
 /// * `recorded` - What the walk's records so far say.
 /// * `within` - The addresses a target of a loosely sized table may have
 ///   as this function's: from its entry to the next known start.
+/// * `left` - What the walk may still cost. The entries the bound allows are
+///   taken from it before any is read, so a table refused costs them too.
 ///
 /// # Returns
 ///
 /// The case targets in table order, with the byte index table that picked
 /// them when one did, or `None` when no bound, no base, or an implausible
-/// table was found.
+/// table was found, or `left` is spent.
 pub(super) fn resolve_jump_table(
     program: &Program,
     bitness: u32,
     jmp_va: u64,
     recorded: &Recorded,
     within: &Range<u64>,
+    left: &mut u64,
 ) -> Option<TableRead> {
     /// Longest backward chain examined for the range check and table base.
     const CHAIN_MAX: usize = 40;
@@ -238,8 +242,12 @@ pub(super) fn resolve_jump_table(
         loose,
     }) = bound
     else {
-        return unbounded_table(program, bitness, jmp_va, &window, within);
+        return unbounded_table(program, bitness, jmp_va, &window, within)
+            .filter(|table| charge(left, table.targets.len()));
     };
+    if !charge(left, usize::try_from(entries).ok()?) {
+        return None;
+    }
     let mut table = read_jump_table(program, bitness, jmp_va, &window, check_at, entries)?;
     if !loose {
         return Some(table);
