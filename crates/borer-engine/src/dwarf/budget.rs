@@ -169,6 +169,8 @@ pub(super) struct Text {
     pub(super) types: BTreeMap<String, UserType>,
     /// The structs and enums the current unit states.
     pub(super) stated: Vec<Stated>,
+    /// How many of those had a name no type kept before has.
+    pub(super) fresh: usize,
     /// Which of those have members and take no more.
     closed: Vec<usize>,
 }
@@ -202,6 +204,7 @@ impl Text {
             skipped: 0,
             types: BTreeMap::new(),
             stated: Vec::new(),
+            fresh: 0,
             closed: Vec::new(),
         }
     }
@@ -375,6 +378,7 @@ impl Text {
             }
         }
         self.closed.clear();
+        self.fresh = 0;
         std::mem::take(&mut self.stated)
     }
 
