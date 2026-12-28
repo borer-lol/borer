@@ -1269,3 +1269,30 @@ fn a_zero_extended_load_read_as_a_double_is_its_bits() {
         "{text}"
     );
 }
+
+/// The bits of a `float` moved whole to a general register are its 32 bits with
+/// zeros above, not those of the `double` of its value: of one loaded and of a
+/// sum.
+#[test]
+fn the_whole_register_of_a_float_is_its_bits_zero_extended() {
+    let loaded = [
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, // ASM: movq rax,xmm0
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&loaded), 0x1_4000_1000);
+    assert!(text.contains("*(uint32_t*)a1;"), "{text}");
+    let summed = [
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, // ASM: movq rax,xmm0
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&summed), 0x1_4000_1000);
+    assert!(
+        text.contains("union { float from; uint32_t to; }"),
+        "{text}"
+    );
+}
