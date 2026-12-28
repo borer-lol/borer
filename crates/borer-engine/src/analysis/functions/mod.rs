@@ -103,12 +103,14 @@ const FINALLY_REACH: u64 = 0x80;
 /// so the next guess into the same data walks it all again. In 32-bit
 /// `KernelBase`, which keeps its strings in `.text`, seventy guesses at
 /// string literals decoded 275 thousand instructions each and spent the
-/// whole budget, and 1,795 real functions were never reached. No function
-/// a compiler emits comes near this many.
+/// whole budget, and 1,795 real functions were never reached. A real
+/// function this long is lost when only a guess finds it.
 pub(super) const GUESS_WALK_MAX: u64 = 1 << 16;
-/// Most instructions one walk decodes and jump table entries it reads: a
-/// quarter of a million, past any function a compiler emits, so a walk
-/// through a sled of hostile bytes ends.
+/// Most instructions one walk decodes and jump table entries it reads, a
+/// quarter of a million, so a walk through a sled of hostile bytes ends.
+///
+/// A longer function is kept as far as its walk came and told as cut short
+/// ([`Analysis::cut_walks`]).
 pub(in crate::analysis) const WALK_MAX: u64 = 1 << 18;
 /// Cap on recorded reference sites per target.
 ///
@@ -730,8 +732,8 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     analysis.throw_sites = throw_sites;
     analysis.classes.ids = st.class_ids;
     (analysis.param_values, analysis.wide_args) = agreed_values(program, &analysis.xrefs, st.calls);
-    analysis.incomplete = incomplete || st.room.cut || !st.split.unread.is_empty();
-    analysis.unread_tables = st.split.unread;
+    analysis.incomplete = incomplete || !st.room.cut.is_empty() || !st.split.unread.is_empty();
+    (analysis.unread_tables, analysis.cut_walks) = (st.split.unread, st.room.cut);
     phases.mark("discover collect");
 
     analysis.functions.sort_by_key(|f| f.entry);

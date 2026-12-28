@@ -82,6 +82,7 @@ pub use unseen::{
 };
 pub use xrefs::*;
 
+use super::functions::WALK_MAX;
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, Overlay, RefKind, RefSite, bare_name, name_of,
     parse_addr,
@@ -424,6 +425,30 @@ pub const INCOMPLETE_NOTE: &str = "# warning: analysis incomplete, a discovery b
 /// read whole, so the text may lack a `try`, the code of its handlers and
 /// what is stored for them.
 pub const UNREAD_TABLE_NOTE: &str = "// warning: the exception table of this function was not read whole: a try, its handlers, where they go on and the stores only they read may be missing";
+
+/// Lists what the text of a function may lack because reading it stopped at
+/// a cap: [`UNREAD_TABLE_NOTE`], and that its walk was cut short.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
+/// * `entry` - The function's entry.
+///
+/// # Returns
+///
+/// The comment lines, none for a function read whole.
+pub(crate) fn text_notes(program: &Program, analysis: &Analysis, entry: u64) -> Vec<String> {
+    let unread = super::guards::cut(program, analysis, entry);
+    let cut = analysis.cut_walks.contains(&entry);
+    let cut_note = || {
+        format!(
+            "// warning: this function was cut short at {WALK_MAX} instructions and jump table cases: the code past them is missing"
+        )
+    };
+    let unread = unread.then(|| UNREAD_TABLE_NOTE.to_owned());
+    unread.into_iter().chain(cut.then(cut_note)).collect()
+}
 
 /// Returns [`INCOMPLETE_NOTE`] followed by a newline when `incomplete` is set,
 /// or an empty string when the walk finished within its budget.

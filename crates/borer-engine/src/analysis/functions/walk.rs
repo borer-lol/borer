@@ -1248,11 +1248,10 @@ impl WalkState<'_> {
             self.rejected.insert(entry);
             return;
         }
-        if !self.room.keep(entry, walked.records()) {
+        if !self.room.keep(entry, walked.records(), walked.overlong) {
             self.worker.fuel = 0;
             return;
         }
-        self.room.cut |= walked.overlong;
         if self.guessed.contains(&entry) {
             self.accepted_guesses.insert(entry);
         }

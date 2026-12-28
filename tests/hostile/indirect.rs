@@ -916,6 +916,57 @@ fn a_long_compact_unwind_table_is_read_to_its_end() {
     assert_eq!(Analysis::compute(&p).throw_sites[&0x1040].len(), 1);
 }
 
+/// A function longer than one walk goes is told as cut short on every
+/// architecture, and the function before it is not.
+///
+/// What is said of it names the cap, and no grade vouches for its text.
+#[test]
+fn a_function_cut_at_the_walk_cap_is_told() {
+    const LONG: u64 = 0x1010;
+    const NOTE: &str = "warning: this function was cut short at 262144 instructions";
+    let _held = serial();
+    let mut x86 = vec![0xb8, 1, 0, 0, 0, 0xc3]; // ASM: mov eax, 1; ret
+    x86.resize(300_000, 0x90); // ASM: nop
+    x86.push(0xc3); // ASM: ret
+    let words = |ret: u32, filler: u32| {
+        let mut code = vec![ret; 4];
+        code.resize(300_000, filler);
+        code.push(ret);
+        code.into_iter().flat_map(u32::to_le_bytes).collect()
+    };
+    for (arch, code) in [
+        (Arch::X86_64, x86),
+        (Arch::Arm64, words(0xd65f_03c0, 0xaa00_03e0)), // ASM: ret; mov x0, x0
+        (Arch::Arm, words(0xe12f_ff1e, 0xe1a0_0000)),   // ASM: bx lr; mov r0, r0
+        (Arch::RiscV64, words(0x0000_8067, 0x0005_0513)), // ASM: ret; mv a0, a0
+    ] {
+        let size = u64::try_from(code.len()).expect("fits");
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let mut p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
+        p.symbols = [0x1000, LONG]
+            .map(|addr| Symbol {
+                name: format!("at_{addr:x}"),
+                addr,
+                kind: SymbolKind::Export,
+            })
+            .into();
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        assert_eq!(a.cut_walks.iter().collect::<Vec<_>>(), [&LONG], "{arch:?}");
+        assert!(a.incomplete, "{arch:?}");
+        if arch != Arch::X86_64 {
+            continue;
+        }
+        let header = |entry| answer_header(&p, &a, &o, entry, None).unwrap_or_default();
+        assert!(header(LONG).contains(NOTE), "{}", header(LONG));
+        assert!(!header(0x1000).contains(NOTE), "{}", header(0x1000));
+        let one = certify_tsv(&p, &a, &o, "0x1010,count=2").expect("an answer");
+        assert!(one.contains(NOTE), "{one}");
+        assert!(!one.contains("\ngrade\tagrees"), "{one}");
+        let page = certify_tsv(&p, &a, &o, "*at_1010,count=2").expect("a page");
+        assert!(page.contains("it was cut short"), "{page}");
+    }
+}
+
 /// What is said of a function whose exception table was not read tells so:
 /// no grade vouches for its text, and the summary and the C export name it.
 ///
