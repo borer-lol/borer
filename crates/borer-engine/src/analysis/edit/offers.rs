@@ -3,7 +3,7 @@
 //! sentence that says why none of that kind does.
 
 use super::{Proto, VarNames};
-use crate::analysis::apply::line_proto;
+use crate::analysis::apply::{line_proto, state_own};
 use crate::analysis::decompile::decompile_named;
 use crate::analysis::decompile::expr_render::bare;
 use crate::analysis::protos::VarKey;
@@ -240,8 +240,8 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
             let proto = o.prototypes.get(&entry).map(Proto::spell).or_else(|| {
                 let text = decompile_named(p, a, o, entry)?;
                 let name = name_of(a, o, entry);
-                let names = VarNames::of(p, a, o, entry);
-                signature_line(&text).map(|sig| stated(sig, &bare(p.arch, &name), &names))
+                let own = |proto: &mut Proto| state_own(p, a, o, entry, proto);
+                signature_line(&text).map(|sig| stated(sig, &bare(p.arch, &name), own))
             });
             Offer {
                 form: Form::Proto { entry },
@@ -254,8 +254,8 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
 
 /// Returns a signature line as a prototype a person can state as it is.
 ///
-/// That is the line itself when it parses and prints each parameter by the
-/// name it was given, else the prototype a layout applied to the function
+/// That is the line itself when it parses and states just what the function
+/// takes by the names given, else the prototype a layout applied to the function
 /// would state ([`line_proto`]): made-up parameter names left out, a pointer
 /// no prototype spells as `void *`.
 ///
@@ -263,17 +263,24 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
 ///
 /// * `sig` - The signature as the text's line spells it.
 /// * `name` - The function's name as the line prints it.
-/// * `names` - The names of the function's variables.
-fn stated(sig: &str, name: &str, names: &VarNames<'_>) -> String {
+/// * `own` - Makes a prototype read off the line the one to state
+///   ([`state_own`]).
+fn stated(sig: &str, name: &str, own: impl Fn(&mut Proto)) -> String {
     let given = |proto: Proto| {
-        let mut params = proto.params.clone();
-        names.restate(&mut params);
-        params == proto.params
+        let mut made = proto.clone();
+        own(&mut made);
+        made == proto
     };
     if Proto::parse(sig).is_ok_and(given) {
         return sig.to_owned();
     }
-    line_proto(sig, name, names).map_or_else(|_| sig.to_owned(), |proto| proto.spell())
+    line_proto(sig, name).map_or_else(
+        |_| sig.to_owned(),
+        |mut proto| {
+            own(&mut proto);
+            proto.spell()
+        },
+    )
 }
 
 /// Returns what a data address takes: a name, an applied type or a
@@ -440,7 +447,7 @@ fn variable(
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{VarNames, stated};
+    use super::stated;
 
     /// A signature the prototype grammar does not read is offered as a
     /// layout applied to the function states it.
@@ -466,7 +473,7 @@ mod tests {
                 "void ns::Grid::Set(ns::Grid *this, int n)",
             ),
         ] {
-            assert_eq!(stated(sig, name, &VarNames::default()), offered);
+            assert_eq!(stated(sig, name, |_| {}), offered);
         }
     }
 }

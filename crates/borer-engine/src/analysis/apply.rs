@@ -511,8 +511,8 @@ fn typed(
             let printed = signature_line(&text).and_then(signature_params);
             let first = printed.and_then(|params| params.into_iter().next());
             let own = expr_render::bare(p.arch, &own);
-            let mut proto = signature_proto(&text, &own, &VarNames::of(p, a, o, entry))?;
-            drop_own_result(p, a, o, entry, &mut proto);
+            let mut proto = signature_proto(&text, &own)?;
+            state_own(p, a, o, entry, &mut proto);
             (proto, first)
         }
     };
@@ -568,11 +568,13 @@ fn typed(
     Ok(proto)
 }
 
-/// Takes the `result` a header lists out of the prototype read from it,
-/// where the convention passes that address apart from the parameters.
+/// Makes the prototype a function's header reads as the one to state, so that
+/// the header prints the same again.
 ///
-/// A prototype states argument places, and `x8` on arm64 is none: left in,
-/// `result` would take the place of the parameter after it.
+/// The `result` it lists goes where the convention passes that address apart
+/// from the parameters: a prototype states argument places, and `x8` on arm64
+/// is none. Left in, `result` would take the place of the parameter after it.
+/// Each parameter is then stated as it was given ([`VarNames::restate`]).
 ///
 /// # Arguments
 ///
@@ -581,15 +583,16 @@ fn typed(
 /// * `o` - User names, types and prototypes.
 /// * `entry` - The function.
 /// * `proto` - The prototype its header reads as.
-fn drop_own_result(p: &Program, a: &Analysis, o: &Overlay, entry: u64, proto: &mut Proto) {
-    if abi::result_at(p).takes_place() {
-        return;
+pub(super) fn state_own(p: &Program, a: &Analysis, o: &Overlay, entry: u64, proto: &mut Proto) {
+    if !abi::result_at(p).takes_place() {
+        let listed = abi::of(p, a, o, entry).filter(|f| f.indirect_result.is_some());
+        let at = listed.map(|f| abi::indirect_result_position(f.this));
+        if let Some(at) = at.filter(|&at| proto.params.get(at).is_some_and(|q| q.name == "result"))
+        {
+            proto.params.remove(at);
+        }
     }
-    let listed = abi::of(p, a, o, entry).filter(|f| f.indirect_result.is_some());
-    let at = listed.map(|f| abi::indirect_result_position(f.this));
-    if let Some(at) = at.filter(|at| *at < proto.params.len()) {
-        proto.params.remove(at);
-    }
+    VarNames::of(p, a, o, entry).restate(&mut proto.params);
 }
 
 /// Tells whether a method's first parameter shows something other than its
@@ -632,34 +635,31 @@ fn not_the_object(first: &str, declared: bool, class: &str, name: &str) -> bool 
 ///
 /// * `text` - The decompiled text, whose `// signature:` line is read.
 /// * `name` - The function's name as the signature prints it.
-/// * `names` - The names of the function's variables.
 ///
 /// # Errors
 ///
 /// When the text has no signature line, or the line does not read.
-fn signature_proto(text: &str, name: &str, names: &VarNames<'_>) -> Result<Proto, String> {
+fn signature_proto(text: &str, name: &str) -> Result<Proto, String> {
     let line = signature_line(text).ok_or_else(|| "its text states no signature".to_owned())?;
-    line_proto(line, name, names)
+    line_proto(line, name)
 }
 
 /// Reads a signature line as a prototype.
 ///
 /// The names it makes up for parameters (`a1`) are dropped so the prototype
-/// keeps rendering them so, one it told apart from its own is stated as it
-/// was given ([`VarNames::restate`]), and a pointer to a type no prototype
-/// spells is read as `void *` ([`unspelled_pointer`]).
+/// keeps rendering them so, and a pointer to a type no prototype spells is
+/// read as `void *` ([`unspelled_pointer`]).
 ///
 /// # Arguments
 ///
 /// * `line` - The signature as the text's line spells it.
 /// * `name` - The function's name as the line prints it.
-/// * `names` - The names of the function's variables.
 ///
 /// # Errors
 ///
 /// When the line does not hold the name, or what it states does not parse
 /// as a prototype.
-pub(super) fn line_proto(line: &str, name: &str, names: &VarNames<'_>) -> Result<Proto, String> {
+pub(super) fn line_proto(line: &str, name: &str) -> Result<Proto, String> {
     let open = format!("{name}(");
     let at = line.find(&open).ok_or_else(|| {
         format!(
@@ -683,10 +683,7 @@ pub(super) fn line_proto(line: &str, name: &str, names: &VarNames<'_>) -> Result
     };
     let pieces = split_params(inner).into_iter();
     let params: Vec<String> = pieces.map(stated_param).collect();
-    let mut proto =
-        Proto::parse(&format!("{ret} ({})", params.join(", "))).map_err(|e| e.to_string())?;
-    names.restate(&mut proto.params);
-    Ok(proto)
+    Proto::parse(&format!("{ret} ({})", params.join(", "))).map_err(|e| e.to_string())
 }
 
 /// A parameter as a prototype states it: without a made-up name, and
@@ -781,7 +778,7 @@ mod tests {
     use crate::num::from_usize;
     use crate::program::{Arch, Program, Section};
 
-    use super::{TypeExpr, VarNames, from_class, signature_proto, unnamed, widest_field};
+    use super::{TypeExpr, from_class, signature_proto, unnamed, widest_field};
 
     /// Spells the prototypes a class layout with one field, at offset 8,
     /// states for a method of `ns::Grid`.
@@ -910,7 +907,7 @@ mod tests {
         assert_eq!(unnamed("Foo *this"), "Foo *this");
         assert_eq!(unnamed("..."), "...");
         let text = "// sub_1 @ 0x1000: 3 instructions, 1 blocks\n// signature: uint32_t sub_1(uint64_t a1, char *name, ...)\n";
-        let read = |text: &str, name: &str| signature_proto(text, name, &VarNames::default());
+        let read = |text: &str, name: &str| signature_proto(text, name);
         let proto = read(text, "sub_1").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(proto.spell(), "uint32_t (uint64_t, char *name, ...)");
         let none = read("// signature: void f()\n", "f").unwrap_or_else(|e| panic!("{e}"));
@@ -925,7 +922,7 @@ mod tests {
     fn a_pointer_no_prototype_spells_reads_as_void() {
         let read = |sig: &str, name: &str| {
             let text = format!("// signature: {sig}\n");
-            signature_proto(&text, name, &VarNames::default())
+            signature_proto(&text, name)
         };
         for (sig, name, spelled) in [
             (

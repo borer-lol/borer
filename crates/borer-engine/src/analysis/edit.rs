@@ -958,8 +958,8 @@ impl Draft {
     }
 
     /// States a function's prototype, noting the types it names that pass
-    /// as a word. A parameter called as the function's text prints it is
-    /// stated by the name it was given ([`VarNames::restate`]).
+    /// as a word. One read off the function's text is stated so that the text
+    /// prints it again ([`apply::state_own`]).
     ///
     /// # Arguments
     ///
@@ -984,7 +984,7 @@ impl Draft {
             ));
         }
         let mut proto = proto.clone();
-        VarNames::of(p, a, o, entry).restate(&mut proto.params);
+        apply::state_own(p, a, o, entry, &mut proto);
         let fname = name_of(a, o, entry);
         let spelled = proto.spell();
         self.said(

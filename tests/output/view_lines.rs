@@ -576,28 +576,52 @@ fn a_prototypes_parameter_named_like_a_register_renames() {
 /// The signature line a text prints, stated as the function's prototype, is
 /// what the text prints of it, however often it is stated.
 ///
-/// The image is [`filling`]'s, its one parameter named `x1` by a hand-built
-/// debug record.
+/// One image is [`filling`]'s, its one parameter named `x1` by a hand-built
+/// debug record. The other is arm64 code that takes the address of its result
+/// in `x8`, which is no parameter a prototype states.
 #[test]
 fn a_printed_signature_stated_again_prints_the_same() {
-    let (p, a) = debugged(vec![parameter("x1")], BTreeMap::new());
+    let one = debugged(vec![parameter("x1")], BTreeMap::new());
+    let words: [u32; 2] = [0xb900_0100, 0xd65f_03c0]; // ASM: str w0, [x8]; ret
+    let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text = Section::mapped(".text", TEXT, 0, 8, false, true);
+    let mut hidden = Program::raw(code, Arch::Arm64, 0, Some(TEXT), vec![text]);
+    hidden.debug_functions = vec![recorded(vec![parameter("count")], BTreeMap::new())];
+    let analysis = Analysis::compute(&hidden);
+    stated_again(&one, "(void *x1_)");
+    stated_again(&(hidden, analysis), "(void *result, void *count)");
+}
+
+/// States the signature line of [`TEXT`]'s function twice and checks that the
+/// text prints it again each time.
+///
+/// # Arguments
+///
+/// * `(p, a)` - The program and its analysis.
+/// * `end` - What the line ends with.
+///
+/// # Panics
+///
+/// When a line prints otherwise.
+#[expect(clippy::expect_used, reason = "a refused edit fails the test")]
+fn stated_again((p, a): &(Program, Analysis), end: &str) {
     let mut o = Overlay::default();
     let line = |o: &Overlay| {
-        let text = decompile_named(&p, &a, o, TEXT).expect("a text");
+        let text = decompile_named(p, a, o, TEXT).expect("a text");
         let line = text
             .lines()
             .find_map(|l| l.trim().strip_prefix("// signature: "));
         line.expect("a signature").to_owned()
     };
     let first = line(&o);
-    assert!(first.ends_with("(void *x1_)"), "{first}");
+    assert!(first.ends_with(end), "{first}");
     for _ in 0..2 {
         let edits = [Edit::Proto {
             entry: TEXT,
             proto: Proto::parse(&line(&o)).expect("a prototype"),
         }];
-        let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
-        commit(&p, &a, &mut o, &made).expect("committed");
+        let made = plan(p, a, &o, &edits, Force::Refuse).expect("planned");
+        commit(p, a, &mut o, &made).expect("committed");
         assert_eq!(line(&o), first);
     }
 }
