@@ -1152,6 +1152,7 @@ mod tests {
             writes: Vec::new(),
             verdict: super::Verdict::Agrees,
             faults: Vec::new(),
+            open: None,
             text_steps: 1,
             call_lines: Vec::new(),
             defaulted: Vec::new(),

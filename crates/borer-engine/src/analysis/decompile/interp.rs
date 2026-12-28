@@ -20,11 +20,11 @@
 //! register what the text's variable of its name holds, or zero: an
 //! import's stub answers it as it answers the binary, and an argument
 //! register the text does not pass is not passed. The upper half of an
-//! argument C hands over in 32 bits, as it does to `...` or an undeclared
-//! callee, is filled with noise and noted ([`HalfArgument`]). What this cannot
-//! run (a vector value, an intrinsic it does not model, a virtual call, a
-//! field the layout does not size) stops the run and says which line it
-//! was, rather than guessing: the answer is then unchecked, never wrong.
+//! argument C hands over in 32 bits, as it does to `...`, is filled with noise
+//! and noted ([`HalfArgument`]). What this cannot run (a vector value, an
+//! intrinsic it does not model, a virtual call, a field the layout does not
+//! size) stops the run and says which line it was, rather than guessing: the
+//! answer is then unchecked, never wrong.
 //!
 //! In ISO mode ([`Mode::Iso`]) the text is read as ISO C instead, with no
 //! machine leaking into its meaning. Each local stack slot (`local_N`, a
@@ -68,7 +68,7 @@ mod names;
 mod place;
 mod shift;
 
-pub(crate) use argument::{HalfArgument, HalfUse};
+pub(crate) use argument::{HalfArgument, HalfUse, Halves};
 pub(crate) use end::{End, Undefined};
 pub(crate) use shift::{UNDEFINED_SHIFT, UndefinedShift};
 
@@ -373,8 +373,8 @@ pub(crate) struct TextRun<'p> {
     pub(crate) ret_lane: Option<u8>,
     /// The first shift C does not define.
     pub(crate) undefined: Option<UndefinedShift>,
-    /// An argument C hands over half of, the one the run says most of.
-    pub(crate) half: Option<HalfArgument>,
+    /// The arguments C hands over half of.
+    pub(crate) half: Halves,
 }
 
 /// A function's text, read once and run on any number of inputs.
@@ -1044,7 +1044,7 @@ impl<'p> Script<'p> {
             second_result: false,
             ret_lane: None,
             undefined: None,
-            half: None,
+            half: Halves::default(),
             half_at: None,
             called: false,
             call_memo: None,
@@ -1589,8 +1589,8 @@ struct Running<'s, 'p> {
     ret_lane: Option<u8>,
     /// The first shift C does not define.
     undefined: Option<UndefinedShift>,
-    /// An argument C hands over half of, the one the run says most of.
-    half: Option<HalfArgument>,
+    /// The arguments C hands over half of.
+    half: Halves,
     /// The first argument of the call being made that C hands over half of, by
     /// position from zero.
     half_at: Option<usize>,

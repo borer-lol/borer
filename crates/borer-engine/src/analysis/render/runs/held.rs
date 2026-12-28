@@ -1,6 +1,8 @@
 //! What a run notes of the text that C does not define, held against the
 //! verdict.
 
+use std::fmt::Write as _;
+
 use super::Verdict;
 use crate::analysis::decompile::interp::{HalfArgument, HalfUse, TextRun, UndefinedShift};
 
@@ -35,15 +37,42 @@ impl std::fmt::Display for Fault {
 /// The verdict, and the faults that alone make it a difference, none where the
 /// binary contradicts the run too.
 pub(super) fn held(verdict: Verdict, run: &TextRun<'_>) -> (Verdict, Vec<Fault>) {
+    let half = run.half.worst.as_ref();
     let mut faults = Vec::new();
     if !matches!(verdict, Verdict::Differs(..)) {
-        let half = run.half.as_ref();
         let read = half.is_some_and(|half| half.used == HalfUse::Read);
         faults.extend(run.undefined.map(|_| Fault::Shift));
         faults.extend(read.then_some(Fault::Argument));
     }
-    let verdict = with_shift(with_half(verdict, run.half.as_ref()), run.undefined);
+    let verdict = with_shift(with_half(verdict, half), run.undefined);
     (verdict, faults)
+}
+
+/// Returns what an agreement leaves open: an argument handed over in 32 bits to
+/// an import nothing states, or `None` for another verdict or no such argument.
+///
+/// # Arguments
+///
+/// * `verdict` - The verdict on the run.
+/// * `run` - The text's run.
+pub(super) fn left_open(verdict: &Verdict, run: &TextRun<'_>) -> Option<String> {
+    let half = run.half.unstated.as_ref();
+    half.filter(|_| *verdict == Verdict::Agrees)
+        .map(HalfArgument::to_string)
+}
+
+/// Writes the line that says what an input's agreement leaves open, if
+/// anything.
+///
+/// # Arguments
+///
+/// * `out` - The answer.
+/// * `input` - The input's number from one.
+/// * `open` - What it leaves open ([`left_open`]).
+pub(super) fn open_line(out: &mut String, input: usize, open: Option<&String>) {
+    if let Some(open) = open {
+        let _ = writeln!(out, "# input {input} agrees, but {open}");
+    }
 }
 
 /// Holds a shift C does not define against a text, whatever else it does and

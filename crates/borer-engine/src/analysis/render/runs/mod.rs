@@ -29,7 +29,7 @@ pub(in crate::analysis) mod vectors;
 pub use blame::blame_tsv;
 pub use certify::certify_tsv;
 pub use diff::run_diff_tsv;
-use held::{Fault, held};
+use held::{Fault, held, left_open, open_line};
 pub use repair::{
     Budget, Evidence, Repair, Tried, answered, answered_flagged, repair_iso, repaired,
 };
@@ -646,22 +646,23 @@ fn commonest<K: Ord>(counts: BTreeMap<K, usize>) -> Vec<(K, usize)> {
     rows
 }
 
-/// Writes an `unchecked` row for each of the commonest reasons inputs went
-/// unchecked, at most [`REASONS_SHOWN`]: how many inputs, and why.
+/// Writes a row for each of the commonest reasons inputs went unchecked or
+/// left something open, at most [`REASONS_SHOWN`]: how many inputs, and why.
 ///
 /// A line before the rows counts the reasons where some are left out.
 ///
 /// # Arguments
 ///
 /// * `out` - The answer.
+/// * `label` - What the reasons are for, which opens each row.
 /// * `reasons` - The reasons, the commonest first ([`commonest`]).
-fn unchecked_rows<K: std::fmt::Display>(out: &mut String, reasons: &[(K, usize)]) {
+fn reason_rows<K: std::fmt::Display>(out: &mut String, label: &str, reasons: &[(K, usize)]) {
     if reasons.len() > REASONS_SHOWN {
         let shown = showing(REASONS_SHOWN, reasons.len());
-        let _ = writeln!(out, "# unchecked: {shown} reasons, the commonest first");
+        let _ = writeln!(out, "# {label}: {shown} reasons, the commonest first");
     }
     for (reason, n) in reasons.iter().take(REASONS_SHOWN) {
-        let _ = writeln!(out, "unchecked\t{n}\t{reason}");
+        let _ = writeln!(out, "{label}\t{n}\t{reason}");
     }
 }
 
@@ -681,6 +682,8 @@ struct Outcome {
     verdict: Verdict,
     /// What C does not define in the text, when nothing else differs.
     faults: Vec<Fault>,
+    /// What an agreement leaves open.
+    open: Option<String>,
     /// Statements the text ran, its callees' steps included.
     text_steps: usize,
     /// The imports and syscalls the binary's run serviced, each rendered
@@ -697,6 +700,7 @@ impl Outcome {
     fn bytes(&self) -> usize {
         self.reached.capacity() * size_of::<u64>()
             + self.faults.capacity() * size_of::<Fault>()
+            + self.open.as_ref().map_or(0, String::capacity)
             + self
                 .defaulted
                 .iter()
@@ -1084,6 +1088,7 @@ fn run_one(
             writes: Vec::new(),
             verdict: Verdict::Unchecked(None, "nothing ran".to_owned()),
             faults: Vec::new(),
+            open: None,
             text_steps: 0,
             call_lines: Vec::new(),
             defaulted: Vec::new(),
@@ -1091,12 +1096,16 @@ fn run_one(
         };
     };
     let writes = buffer_writes(input, &m.buffers);
-    let unchecked = |why: String| ((Verdict::Unchecked(None, why), Vec::new()), 0);
-    let ((verdict, faults), text_steps) = match &shared.script {
+    let unchecked = |why: String| (Verdict::Unchecked(None, why), Vec::new(), None, 0);
+    let (verdict, faults, open, text_steps) = match &shared.script {
         Err(why) => unchecked(why.clone()),
         Ok(script) => match script.run(&layout.values, &layout.pokes, budget) {
             None => unchecked("nothing ran".to_owned()),
-            Some(t) => (held(judge(&m, &t, &layout.at, ret), &t), t.steps),
+            Some(t) => {
+                let (verdict, faults) = held(judge(&m, &t, &layout.at, ret), &t);
+                let open = left_open(&verdict, &t);
+                (verdict, faults, open, t.steps)
+            }
         },
     };
     Outcome {
@@ -1106,6 +1115,7 @@ fn run_one(
         writes,
         verdict,
         faults,
+        open,
         text_steps,
         call_lines: m.call_lines,
         defaulted: m.defaulted,
@@ -1151,7 +1161,8 @@ fn run_one(
 ///
 /// # Returns
 ///
-/// The table, a line per input that differs or could not be checked, when
+/// The table, a line per input that differs, could not be checked or agrees
+/// with something left open, when
 /// one differs what the structure check and the lifter's check say of the
 /// function, and the imported APIs and syscalls the runs serviced, each
 /// `api(args) -> ret` with its arguments decoded by the type library. A
@@ -1429,7 +1440,7 @@ fn render_runs(
     };
     for (n, x) in outcomes.iter().enumerate() {
         match &x.verdict {
-            Verdict::Agrees => {}
+            Verdict::Agrees => open_line(&mut out, n + 1, x.open.as_ref()),
             Verdict::Differs(l, what) => {
                 let _ = writeln!(
                     out,

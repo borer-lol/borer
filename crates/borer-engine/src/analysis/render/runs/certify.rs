@@ -10,8 +10,7 @@ use super::blame::{BLAME_STEPS, function_count_steps, run_option};
 use super::held::Fault;
 use super::vectors::{VERIFY_SEED, generated_in};
 use super::{
-    Grade, NOT_MODELED_SHOWN, Outcome, Verdict, commonest, not_modeled, unchecked_rows,
-    within_total,
+    Grade, NOT_MODELED_SHOWN, Outcome, Verdict, commonest, not_modeled, reason_rows, within_total,
 };
 use crate::analysis::decompile::interp::Mode;
 use crate::analysis::decompile::text_check;
@@ -67,8 +66,8 @@ const NOTE_MAX: usize = 100;
 /// # Returns
 ///
 /// A header, a `lift` and a `text` line, the commonest reasons inputs went
-/// unchecked, the first input that differs, the `reached` line, a `not
-/// modeled` line when a run rested on a call nothing models, and the
+/// unchecked and those that agree left something `open`, the first input that
+/// differs, the `reached` line, a `not modeled` line when a run rested on a call nothing models, and the
 /// `grade` line.
 ///
 /// # Errors
@@ -115,7 +114,8 @@ pub fn certify_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
                 tally.unchecked,
                 tally.differ
             );
-            unchecked_rows(&mut out, &tally.reasons);
+            reason_rows(&mut out, "unchecked", &tally.reasons);
+            reason_rows(&mut out, "open", &tally.open);
             if let Some((input, line, what)) = tally.first {
                 let _ = writeln!(out, "differs\t{input}\t{line}\t{what}");
             }
@@ -153,6 +153,8 @@ struct Tally<'r> {
     faults: BTreeSet<Fault>,
     /// Why inputs went unchecked, with how many, most first.
     reasons: Vec<(&'r str, usize)>,
+    /// What inputs that agree leave open, with how many, most first.
+    open: Vec<(&'r str, usize)>,
     /// The first input that differs in more than what C does not define,
     /// else the first that differs: its arguments, the line and what differs.
     first: Option<(&'r str, usize, &'r str)>,
@@ -173,9 +175,13 @@ impl<'r> Tally<'r> {
     fn of(runs: &'r [(String, Outcome)], starts: &[u64]) -> Self {
         let mut t = Tally::default();
         let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut open: BTreeMap<&str, usize> = BTreeMap::new();
         let mut reached = BTreeSet::new();
         for (input, x) in runs {
             reached.extend(x.reached.iter().copied());
+            if let Some(left) = &x.open {
+                *open.entry(left).or_default() += 1;
+            }
             match &x.verdict {
                 Verdict::Agrees => t.agree += 1,
                 Verdict::Unchecked(_, reason) => {
@@ -193,6 +199,7 @@ impl<'r> Tally<'r> {
             }
         }
         t.reasons = commonest(why);
+        t.open = commonest(open);
         t.blocks = starts.len();
         t.never = starts
             .iter()
@@ -294,8 +301,8 @@ fn block_starts(a: &Analysis, entry: u64) -> Vec<u64> {
 /// the spec says, at most [`PAGE_MAX`]), each on [`PAGE_INPUTS`] inputs
 /// unless the spec says. A row's note is the first lifted statement the
 /// binary contradicts, then the difference one function's lines show, else the
-/// commonest reason inputs went unchecked, else why the text check did not
-/// run. The two last columns say how far the inputs reached and what they
+/// commonest reason inputs went unchecked, else the commonest thing an agreement
+/// leaves open, else why the text check did not run. The two last columns say how far the inputs reached and what they
 /// rested on that nothing models ([`reach_columns`]).
 ///
 /// # Arguments
@@ -356,7 +363,10 @@ fn certify_many(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
                 Ok(runs) => {
                     let tally = Tally::of(runs, &block_starts(a, *entry));
                     let note = tally.first.map_or_else(
-                        || tally.reasons.first().map_or("", |r| r.0).to_owned(),
+                        || {
+                            let first = tally.reasons.first().or(tally.open.first());
+                            first.map_or("", |r| r.0).to_owned()
+                        },
                         |(input, line, what)| differs_note(input, line, what),
                     );
                     (tally, note)
@@ -473,6 +483,7 @@ mod tests {
                 writes: Vec::new(),
                 verdict: Verdict::Differs(line, "a difference".to_owned()),
                 faults: faults.to_vec(),
+                open: None,
                 text_steps: 1,
                 call_lines: Vec::new(),
                 defaulted: Vec::new(),

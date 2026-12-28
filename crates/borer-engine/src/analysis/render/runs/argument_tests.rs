@@ -13,13 +13,14 @@ use crate::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 const LINE: usize = 3;
 
 /// Builds a Windows image of code at `0x1000`, read-only data at `0x2000` and
-/// an import of `printf` through the data's first word.
+/// an import through the data's first word.
 ///
 /// # Arguments
 ///
+/// * `import` - The import's library and name.
 /// * `code` - The code.
 /// * `format` - The format at `0x2010`, without its terminator.
-fn printing(code: &[u8], format: &str) -> Program {
+fn importing(import: &str, code: &[u8], format: &str) -> Program {
     const PAGE: usize = 0x1000;
     let mut bytes = vec![0; 2 * PAGE];
     bytes[..code.len()].copy_from_slice(code);
@@ -32,7 +33,7 @@ fn printing(code: &[u8], format: &str) -> Program {
     let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
     p.format = BinaryFormat::Pe;
     p.symbols.push(Symbol {
-        name: "msvcrt.dll!printf".to_owned(),
+        name: import.to_owned(),
         addr: 0x2000,
         kind: SymbolKind::Import,
     });
@@ -41,6 +42,7 @@ fn printing(code: &[u8], format: &str) -> Program {
 
 /// A value C hands `printf` in 32 bits is a difference where the format reads
 /// 64, unchecked where the format is no literal, and nothing where it reads 32.
+///
 /// The difference is told as the text's own fault.
 ///
 /// # Panics
@@ -70,7 +72,7 @@ fn a_format_that_reads_more_than_c_hands_over_is_a_difference() {
         ("%d", "(char*)0x2010", "a1", unchecked),
         ("%d", "(char*)0x2010", "(uint64_t)a1", Verdict::Agrees),
     ] {
-        let p = printing(&code, format);
+        let p = importing("msvcrt.dll!printf", &code, format);
         let text = format!("// signature: void f(uint32_t a1)\n\nprintf({passed}, {argument});\n");
         let run = ran(&p, &Overlay::default(), &text, &[Arg::Int(7)]);
         let faults: &[Fault] = match verdict {
@@ -78,6 +80,29 @@ fn a_format_that_reads_more_than_c_hands_over_is_a_difference() {
             Verdict::Agrees | Verdict::Unchecked(..) => &[],
         };
         assert_eq!((run.verdict, &*run.faults), (verdict, faults), "{text}");
+    }
+}
+
+/// A constant handed to an import nothing states agrees, and the outcome says
+/// that its width is open.
+///
+/// # Panics
+///
+/// When a verdict or what it leaves open is another.
+#[test]
+fn a_constant_handed_to_an_unstated_import_agrees_with_a_note() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,28h
+        0xb9, 0x10, 0x00, 0x00, 0x00, // ASM: mov ecx,10h
+        0xff, 0x15, 0xf1, 0x0f, 0x00, 0x00, // ASM: call [0x2000]
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,28h; ret
+    ];
+    let p = importing("glib.dll!g_malloc", &code, "");
+    let told = "argument 1 of g_malloc is handed over in 32 bits at line 3, and nothing says whether it reads 64";
+    for (argument, open) in [("0x10", Some(told)), ("(uint64_t)0x10", None)] {
+        let text = format!("// signature: void f(void)\n\ng_malloc({argument});\n");
+        let run = ran(&p, &Overlay::default(), &text, &[]);
+        assert_eq!((run.verdict, run.open.as_deref()), (Verdict::Agrees, open));
     }
 }
 

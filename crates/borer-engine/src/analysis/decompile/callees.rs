@@ -23,8 +23,27 @@ use crate::program::BinaryFormat;
 pub(super) struct Open {
     /// How many arguments its declaration converts, none without one.
     pub(super) fixed: usize,
-    /// The format that says what it reads of the others, if it takes one.
-    pub(super) format: Option<Format>,
+    /// What says how it reads the others.
+    pub(super) rest: Rest,
+}
+
+/// What says how a callee reads the arguments no declaration converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rest {
+    /// They are a variadic list, which a format reads if the callee takes one.
+    Listed(Option<Format>),
+    /// Nothing: it is an import no library states, which may well declare them.
+    Unstated,
+}
+
+impl Open {
+    /// Returns the format the callee takes, if it takes one.
+    fn format(&self) -> Option<Format> {
+        match self.rest {
+            Rest::Listed(format) => format,
+            Rest::Unstated => None,
+        }
+    }
 }
 
 /// What of an argument its callee reads.
@@ -37,8 +56,10 @@ pub(super) enum Reads {
     Whole,
     /// A pointer, which is 64 bits too.
     Pointer,
-    /// Nothing says.
+    /// Nothing says, of an argument C hands over in 32 bits.
     Unknown,
+    /// Nothing says, nor whether the callee declares a parameter for it.
+    Unstated,
 }
 
 /// The callees of a text with arguments no declaration converts, by the names
@@ -61,6 +82,8 @@ pub(super) struct CallReads {
     /// What the format the call passes asks for past those, nothing where the
     /// call passes none that reads.
     asked: Vec<Arg>,
+    /// What the callee reads of an argument no format asks for.
+    others: Reads,
 }
 
 impl CallReads {
@@ -78,7 +101,7 @@ impl CallReads {
             Some(Arg::CLong) if self.system == BinaryFormat::Pe => Reads::Taken,
             Some(Arg::CLong | Arg::Word | Arg::Long) => Reads::Whole,
             Some(Arg::Pointer) => Reads::Pointer,
-            None => Reads::Unknown,
+            None => self.others,
         }
     }
 }
@@ -96,7 +119,7 @@ impl Callees {
 
     /// Tells whether one of the callees takes a format.
     pub(super) fn has_format(&self) -> bool {
-        self.open.values().any(|open| open.format.is_some())
+        self.open.values().any(|open| open.format().is_some())
     }
 
     /// Tells whether one of the callees has this last name: `Log` for
@@ -123,7 +146,7 @@ impl Callees {
         argument: impl Fn(usize) -> Option<&'e Ast>,
     ) -> Option<CallReads> {
         let open = self.open.get(callee)?;
-        let asked = open.format.and_then(|format| {
+        let asked = open.format().and_then(|format| {
             let Some(Ast::Str(bytes)) = argument(format.at) else {
                 return None;
             };
@@ -133,6 +156,10 @@ impl Callees {
             system: self.system,
             fixed: open.fixed,
             asked: asked.unwrap_or_default(),
+            others: match open.rest {
+                Rest::Listed(_) => Reads::Unknown,
+                Rest::Unstated => Reads::Unstated,
+            },
         })
     }
 }
@@ -276,7 +303,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for call in calls(line) {
         let open = callees.open.get(call.name);
-        if open.is_none_or(|open| open.format.is_none()) {
+        if open.is_none_or(|open| open.format().is_none()) {
             continue;
         }
         let read = |span: &Range<usize>| declared.expression(line.get(span.clone())?);
@@ -290,7 +317,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
                 continue;
             };
             let pointer = match reads.of(place) {
-                Reads::Taken | Reads::Unknown => continue,
+                Reads::Taken | Reads::Unknown | Reads::Unstated => continue,
                 Reads::Whole => false,
                 Reads::Pointer => true,
             };
@@ -485,7 +512,10 @@ mod tests {
             let printf = typelib::declared("printf", system).expect("the library has it");
             let format = Format::of(printf);
             assert!(format.is_some());
-            let open = Open { fixed: 1, format };
+            let open = Open {
+                fixed: 1,
+                rest: Rest::Listed(format),
+            };
             let callees = Callees::new(system, [("printf".to_owned(), open)].into());
             let model = DataModel {
                 format: system,

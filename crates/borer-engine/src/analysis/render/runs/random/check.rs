@@ -293,7 +293,12 @@ fn judged(
     let (Some(machine), Some(run)) = (machine, run) else {
         return silent("nothing ran");
     };
-    let judge = |ret| with_half(judge(&machine, &run, &layout.at, ret), run.half.as_ref());
+    let judge = |ret| {
+        with_half(
+            judge(&machine, &run, &layout.at, ret),
+            run.half.worst.as_ref(),
+        )
+    };
     let verdict = judge(ret);
     let differs = matches!(verdict, Verdict::Differs(..));
     let found = |family| -> BTreeSet<Family> { differs.then_some(family).into_iter().collect() };

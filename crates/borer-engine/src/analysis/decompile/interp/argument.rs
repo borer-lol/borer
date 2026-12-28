@@ -2,10 +2,10 @@
 //! hand over.
 //!
 //! C converts an argument to the type its parameter is declared with. One of a
-//! variadic list, or of a callee the text leaves undeclared, travels as the
-//! `int` it is, and nothing says what the register holds above its 32 bits. A
-//! run fills that half with [`UNSET_HALF`], so a callee that reads it does
-//! something the binary does not.
+//! variadic list travels as the `int` it is, and nothing says what the register
+//! holds above its 32 bits. A run fills that half with [`UNSET_HALF`], so a
+//! callee that reads it does something the binary does not. An import nothing
+//! states may declare the parameter, so its argument is passed whole and noted.
 
 use std::collections::BTreeSet;
 
@@ -44,6 +44,16 @@ pub(crate) struct HalfArgument {
     pub(crate) line: usize,
     /// What the run says of the other half.
     pub(crate) used: HalfUse,
+}
+
+/// The arguments of a run C hands over half of.
+#[derive(Debug, Default)]
+pub(crate) struct Halves {
+    /// The one the run says most of.
+    pub(crate) worst: Option<HalfArgument>,
+    /// The first an import takes that nothing states, whose parameter may be
+    /// declared: the run passes it whole.
+    pub(crate) unstated: Option<HalfArgument>,
 }
 
 impl std::fmt::Display for HalfArgument {
@@ -130,7 +140,8 @@ impl Running<'_, '_> {
     /// [`UNSET_HALF`].
     ///
     /// A zero a format reads as a pointer is left whole: the text spells it
-    /// `nullptr`, which reads as the same literal as `0`.
+    /// `nullptr`, which reads as the same literal as `0`. So is an argument of an
+    /// import nothing states, which is noted alone.
     ///
     /// # Arguments
     ///
@@ -161,6 +172,16 @@ impl Running<'_, '_> {
                 let Some(ty) = ty.filter(|_| reads != Reads::Taken && !null) else {
                     continue;
                 };
+                if reads == Reads::Unstated {
+                    let note = || HalfArgument {
+                        callee: name.to_owned(),
+                        place,
+                        line: self.line,
+                        used: HalfUse::Unseen,
+                    };
+                    self.half.unstated.get_or_insert_with(note);
+                    continue;
+                }
                 let low = self.convert(*val, ty.promote(64))?.bits;
                 *val = self.int(low | UNSET_HALF, CTy::int(64, false));
                 self.half_at = self.half_at.or(Some(place));
@@ -199,8 +220,9 @@ impl Running<'_, '_> {
     /// * `place` - The argument's position from zero.
     /// * `used` - What the run says of the other half.
     fn note(&mut self, callee: &str, place: usize, used: HalfUse) {
-        if self.half.as_ref().is_none_or(|half| half.used < used) {
-            self.half = Some(HalfArgument {
+        let worst = self.half.worst.as_ref();
+        if worst.is_none_or(|half| half.used < used) {
+            self.half.worst = Some(HalfArgument {
                 callee: callee.to_owned(),
                 place,
                 line: self.line,

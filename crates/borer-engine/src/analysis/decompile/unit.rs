@@ -41,7 +41,7 @@ use crate::analysis::schema::{result_type, signature_split};
 use crate::analysis::typelib;
 use crate::fxmap::FxHashSet;
 use crate::program::SymbolKind;
-use callees::{Callees, Open};
+use callees::{Callees, Open, Rest};
 use cir::{CTy, Item, Name, Proto};
 use format::Format;
 use helper::Helper;
@@ -376,12 +376,19 @@ pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -
             (Some(p), _) => (p.params.len(), p.variadic),
             (None, Some(d)) => (d.params.len(), d.variadic),
             (None, None) if LIBC_NAMES.contains(name) => (0, false),
-            (None, None) => own().map_or((0, true), |p| (p.params.len(), p.variadic)),
+            (None, None) => match own() {
+                Some(p) => (p.params.len(), p.variadic),
+                None => {
+                    let rest = Rest::Unstated;
+                    open.insert(name.to_owned(), Open { fixed: 0, rest });
+                    continue;
+                }
+            },
         };
         if variadic {
             let format = library.filter(|d| d.params.len() == fixed);
-            let format = format.and_then(Format::of);
-            open.insert(name.to_owned(), Open { fixed, format });
+            let rest = Rest::Listed(format.and_then(Format::of));
+            open.insert(name.to_owned(), Open { fixed, rest });
         }
     }
     Callees::new(program.format, open)

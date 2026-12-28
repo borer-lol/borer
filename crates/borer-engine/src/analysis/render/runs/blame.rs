@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::vectors::VERIFY_SEED;
 use super::{
-    BUDGET_MAX, Bisected, Checked, Grade, INPUTS_MAX, bisect_iso, commonest, unchecked_rows,
+    BUDGET_MAX, Bisected, Checked, Grade, INPUTS_MAX, bisect_iso, commonest, reason_rows,
     within_total,
 };
 use crate::analysis::decompile::Pass;
@@ -196,7 +196,7 @@ fn blame_report(name: &str, entry: u64, count: usize, budget: usize, found: &Bis
         }
         Bisected::Unchecked(reasons) => {
             out.push_str("unchecked\tno input was checked, so nothing is claimed of the text and no pass is blamed\n");
-            unchecked_rows(&mut out, reasons);
+            reason_rows(&mut out, "unchecked", reasons);
         }
         Bisected::Unbisected(c) => {
             out.push_str("before-passes\tthe text differs with every cleanup pass left out, so the lift or the structure the passes start from is wrong, not a pass\n");
@@ -229,7 +229,7 @@ fn blame_report(name: &str, entry: u64, count: usize, budget: usize, found: &Bis
             if let Some((k, c)) = later {
                 let _ = writeln!(out, "narrowest\t{k}\t{}\t{}\t{}", c.input, c.line, c.why);
             }
-            unchecked_rows(&mut out, unchecked);
+            reason_rows(&mut out, "unchecked", unchecked);
         }
         Bisected::Broke {
             pass,
