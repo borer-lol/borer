@@ -14,6 +14,7 @@ use super::{
 };
 use crate::analysis::reads::{self, Reads};
 use crate::analysis::{Analysis, Function, ItemKind, Overlay, components, decompiled_cached};
+use crate::num;
 use crate::program::Program;
 use crate::timing::{Step, timed};
 
@@ -50,6 +51,15 @@ const TURN_BYTES_MAX: usize = IN_FLIGHT_BYTES / 4;
 /// start a large function so late that the sweep ends with it, a higher one gives
 /// up the budget sooner.
 const LARGE_COST: usize = 3;
+
+/// The share of the time left, as a fraction, in which the budget must be able to
+/// finish the large functions no worker took.
+///
+/// What it cannot finish runs beside a nearly whole index as the sweep ends. In a
+/// model of the sweep over random files the peak was up to 30 percent above that of
+/// no budget at the whole time. At two thirds it was at most 5 percent above on up
+/// to 16 workers, and up to 25 percent on 64.
+const BACKLOG_SHARE: (u64, u64) = (2, 3);
 
 /// What a swept callee files for its callers: all a caller's text reads.
 ///
@@ -396,7 +406,8 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 ///
 /// The budget only orders the work and never idles a worker. One set aside goes
 /// without room once the rest of the sweep, spread over the workers, takes no
-/// longer than it does ([`Queue::urgent`]), and when no small function is left.
+/// longer than it does ([`Queue::urgent`]), once the budget would not finish all
+/// large ones in time ([`Queue::behind`]), and when no small function is left.
 /// A file of little but large functions so holds as many at once as it has
 /// workers.
 #[derive(Debug)]
@@ -453,6 +464,8 @@ struct Queue {
     in_flight: usize,
     /// Instructions of the functions no worker took.
     left: usize,
+    /// The large ones among them.
+    backlog: Backlog,
     /// How many workers take functions.
     workers: usize,
     /// Per position, the callees that have not released it.
@@ -466,6 +479,16 @@ struct Queue {
     /// Per position, what it filed for its callers and has not let go of;
     /// the memo's budget may let go of it first.
     filed: Vec<Option<Weak<Filed>>>,
+}
+
+/// The large functions no worker took, ready or not.
+#[derive(Debug, Default)]
+struct Backlog {
+    /// Their instructions.
+    instructions: u64,
+    /// The sum of each one's instructions times its [`charge`]: how much of the
+    /// budget they take, for how long.
+    held: u64,
 }
 
 /// One function's turn in a sweep, which a worker took from [`Ready`].
@@ -539,6 +562,12 @@ impl<'a> Ready<'a> {
             })
             .collect();
         let waits: Vec<usize> = awaited.iter().map(Vec::len).collect();
+        let mut backlog = Backlog::default();
+        for rank in &ranks {
+            let (instructions, held) = Backlog::share(rank.instructions);
+            backlog.instructions = backlog.instructions.saturating_add(instructions);
+            backlog.held = backlog.held.saturating_add(held);
+        }
         let ready = ranks
             .iter()
             .filter(|r| waits[r.at.0] == 0)
@@ -558,6 +587,7 @@ impl<'a> Ready<'a> {
                 left: ranks
                     .iter()
                     .fold(0, |sum, rank| sum.saturating_add(rank.instructions)),
+                backlog,
                 workers,
                 untaken: waits.clone(),
                 waits,
@@ -590,6 +620,9 @@ impl<'a> Ready<'a> {
         queue.taken[at] = true;
         queue.in_flight = queue.in_flight.saturating_add(charge);
         queue.left = queue.left.saturating_sub(rank.instructions);
+        let (instructions, held) = Backlog::share(rank.instructions);
+        queue.backlog.instructions = queue.backlog.instructions.saturating_sub(instructions);
+        queue.backlog.held = queue.backlog.held.saturating_sub(held);
         for &i in self.waiters.get(at).into_iter().flatten() {
             let Some(left) = queue.untaken.get_mut(i) else {
                 continue;
@@ -668,7 +701,7 @@ impl Queue {
         while self
             .large
             .last()
-            .is_none_or(|rank| held(rank) && !self.urgent(rank))
+            .is_none_or(|rank| held(rank) && !self.urgent(rank) && !self.behind())
         {
             let Some(next) = untaken(&mut self.ready, &self.taken)
                 .or_else(|| untaken(&mut self.started, &self.taken))
@@ -696,6 +729,48 @@ impl Queue {
     fn urgent(&self, rank: &Rank) -> bool {
         let alone = rank.instructions.saturating_mul(LARGE_COST);
         alone.saturating_mul(self.workers) >= self.left
+    }
+
+    /// Tells whether the budget is too small to finish the large functions no worker
+    /// took within [`BACKLOG_SHARE`] of the time left.
+    ///
+    /// One let go without room then overlaps the others early, while the index is
+    /// small, and not at the end beside all of it.
+    fn behind(&self) -> bool {
+        let (part, whole) = BACKLOG_SHARE;
+        let cost = num::from_usize(LARGE_COST);
+        let needed = self
+            .backlog
+            .held
+            .saturating_mul(cost)
+            .saturating_mul(num::from_usize(self.workers))
+            .saturating_mul(whole);
+        let work = self
+            .backlog
+            .instructions
+            .saturating_mul(cost - 1)
+            .saturating_add(num::from_usize(self.left));
+        let given = work
+            .saturating_mul(num::from_usize(IN_FLIGHT_BYTES))
+            .saturating_mul(part);
+        needed >= given
+    }
+}
+
+impl Backlog {
+    /// Returns what a function adds to the two sums, nothing for a small one.
+    ///
+    /// # Arguments
+    ///
+    /// * `instructions` - How many instructions the function has.
+    fn share(instructions: usize) -> (u64, u64) {
+        match num::from_usize(charge(instructions)) {
+            0 => (0, 0),
+            bytes => {
+                let instructions = num::from_usize(instructions);
+                (instructions, instructions.saturating_mul(bytes))
+            }
+        }
     }
 }
 
@@ -1854,6 +1929,27 @@ mod tests {
         let _urgent = [6, 7, 8].map(take);
         let _last = take(10);
         assert!(ready.take().is_none());
+    }
+
+    /// Large functions the budget cannot finish in time go without room at once,
+    /// down to as many as it can.
+    ///
+    /// Alone none of the 20 would be late: the largest takes 264 percent of the
+    /// budget's instructions over the 4 workers, with 552 left to take.
+    ///
+    /// # Panics
+    ///
+    /// When another number of them went before the first small one.
+    #[test]
+    fn a_backlog_the_budget_cannot_finish_starts_early() {
+        let mut percent = vec![22; 20];
+        percent.resize(120, 2);
+        let (p, a, entries) = unlinked(&percent);
+        let names = Overlay::default();
+        let ready = Ready::new(&p, &a, &names, &entries, 4);
+        let turns: Vec<Turn<'_>> = std::iter::from_fn(|| ready.take()).take(12).collect();
+        let taken: Vec<usize> = turns.iter().map(|turn| turn.at).collect();
+        assert_eq!(taken, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20]);
     }
 
     /// Large functions start on every worker once no small one is left, and at
