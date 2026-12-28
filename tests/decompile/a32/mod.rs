@@ -487,7 +487,7 @@ fn a_conditional_tail_call_after_a_join_keeps_each_paths_argument() {
 /// * `halves` - The function and its three two-halfword table functions.
 /// * `o` - The overlay the decompile reads.
 fn thumb_table(halves: &[u16], o: &Overlay) -> String {
-    let p = thumb_table_image(halves);
+    let p = thumb_table_image(halves, 4);
     let a = Analysis::compute(&p);
     decompile(&p, &a, o, BASE).expect("decompiles")
 }
@@ -497,14 +497,15 @@ fn thumb_table(halves: &[u16], o: &Overlay) -> String {
 ///
 /// # Arguments
 ///
-/// * `halves` - The function and its three two-halfword table functions.
-fn thumb_table_image(halves: &[u16]) -> Program {
+/// * `halves` - The function and its three table functions.
+/// * `each` - Bytes of a table function.
+fn thumb_table_image(halves: &[u16], each: u64) -> Program {
     let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
     let code = u64::try_from(bytes.len()).expect("a small image");
-    let ops = code - 12;
+    let ops = code - 3 * each;
     for k in 0..3 {
         bytes.extend(
-            u32::try_from(BASE + ops + 4 * k + 1)
+            u32::try_from(BASE + ops + each * k + 1)
                 .expect("32-bit")
                 .to_le_bytes(),
         );
@@ -515,8 +516,8 @@ fn thumb_table_image(halves: &[u16]) -> Program {
     let names = [
         ("case_indirect", 0),
         ("op_add", ops),
-        ("op_sub", ops + 4),
-        ("op_mul", ops + 8),
+        ("op_sub", ops + each),
+        ("op_mul", ops + 2 * each),
     ];
     p.symbols = names
         .iter()
@@ -550,7 +551,7 @@ fn a_thumb_load_of_pc_from_a_function_table_is_a_tail_call() {
         0x1a40, 0x4770, // ASM: subs r0, r0, r1; bx lr  (0x40010)
         0x4348, 0x4770, // ASM: muls r0, r1, r0; bx lr  (0x40014)
     ];
-    let p = thumb_table_image(&halves);
+    let p = thumb_table_image(&halves, 4);
     let a = Analysis::compute(&p);
     let out = decompile(&p, &a, &Overlay::default(), BASE).expect("decompiles");
     assert!(!out.contains("goto"), "{out}");
@@ -606,6 +607,70 @@ fn a_jump_to_code_that_goes_on_from_it_stays_a_goto() {
                 "{before:x?} {entry:x?} {out}"
             );
         }
+    }
+}
+
+/// A jump through a table is a call where an entry reads a register the function
+/// preserves only after both conditions of a compare wrote it, or only to save it.
+///
+/// Written under one condition alone, or copied into the result, the register
+/// still holds what the code before the jump left.
+#[test]
+fn a_table_function_that_writes_a_saved_register_by_condition_is_called() {
+    let either: &[u16] = &[
+        0xb510, 0x2800, // ASM: push {r4, lr}; cmp r0, #0
+        0xbf0c, // ASM: ite eq
+        0x2401, 0x2402, // ASM: moveq r4, #1; movne r4, #2
+        0x4620, 0xbd10, // ASM: mov r0, r4; pop {r4, pc}
+    ];
+    let one: &[u16] = &[
+        0xb510, 0x2800, // ASM: push {r4, lr}; cmp r0, #0
+        0xbf08, 0x2401, // ASM: it eq; moveq r4, #1
+        0x4620, 0xbd10, // ASM: mov r0, r4; pop {r4, pc}
+    ];
+    let compared_between: &[u16] = &[
+        0xb510, 0x2800, // ASM: push {r4, lr}; cmp r0, #0
+        0xbf08, 0x2401, // ASM: it eq; moveq r4, #1
+        0x2900, // ASM: cmp r1, #0
+        0xbf18, 0x2402, // ASM: it ne; movne r4, #2
+        0x4620, 0xbd10, // ASM: mov r0, r4; pop {r4, pc}
+    ];
+    let early: &[u16] = &[
+        0xb570, 0x1e04, // ASM: push {r4, r5, r6, lr}; subs r4, r0, #0
+        0xbf08, 0xbd70, // ASM: it eq; popeq {r4, r5, r6, pc}
+        0x4620, 0xbd70, // ASM: mov r0, r4; pop {r4, r5, r6, pc}
+    ];
+    let high: &[u16] = &[
+        0xb5f0, // ASM: push {r4, r5, r6, r7, lr}
+        0x465f, 0x4656, // ASM: mov r7, r11; mov r6, r10
+        0xb4c0, 0xbcc0, // ASM: push {r6, r7}; pop {r6, r7}
+        0x46bb, 0x46b2, // ASM: mov r11, r7; mov r10, r6
+        0xbdf0, // ASM: pop {r4, r5, r6, r7, pc}
+    ];
+    let copied: &[u16] = &[
+        0xb5f0, // ASM: push {r4, r5, r6, r7, lr}
+        0x465f, 0x4638, // ASM: mov r7, r11; mov r0, r7
+        0xbdf0, // ASM: pop {r4, r5, r6, r7, pc}
+    ];
+    for (entry, call) in [
+        (either, true),
+        (one, false),
+        (compared_between, false),
+        (early, true),
+        (high, true),
+        (copied, false),
+    ] {
+        let mut halves = vec![
+            0xf240, 0x2394, // ASM: movw r3, #0x294
+            0xf2c0, 0x0301, // ASM: movt r3, #0x1
+            0xf853, 0xf022, // ASM: ldr.w pc, [r3, r2, lsl #2]
+        ];
+        halves.extend(entry.repeat(3));
+        let each = u64::try_from(2 * entry.len()).expect("a small function");
+        let p = thumb_table_image(&halves, each);
+        let a = Analysis::compute(&p);
+        let out = decompile(&p, &a, &Overlay::default(), BASE).expect("decompiles");
+        assert_eq!(out.contains("goto *"), !call, "{entry:x?} {out}");
     }
 }
 

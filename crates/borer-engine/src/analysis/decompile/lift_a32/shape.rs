@@ -22,6 +22,7 @@ use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
     Addr, Block, Cond, DpKind, Flow, Index, Insn, LR, Offset, Op as AOp, Operand, PC, Reg, SP,
+    Shift,
 };
 use crate::program::Program;
 
@@ -233,7 +234,8 @@ fn forwarded(ctx: &Ctx<'_>, target: Option<u64>) -> Vec<Reg> {
         .collect()
 }
 
-/// Most functions [`stands_alone`] follows a chain of tail calls through.
+/// Most functions [`stands_alone`] walks: the one asked about and those its tail
+/// calls reach, along every path together.
 const TAILS_MAX: usize = 4;
 
 /// The flags in the set [`held`] makes, above every register.
@@ -255,10 +257,69 @@ fn held(r: Reg) -> u128 {
     bits.checked_shl(at).unwrap_or(0)
 }
 
+/// What holds a value a caller passes or the function wrote, in sets of
+/// [`held`] bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Given {
+    /// Whatever the flags are.
+    always: u128,
+    /// The two opposite conditions of [`Given::when`], as their code halved.
+    pair: u8,
+    /// Under the even condition of the pair and under the odd one, on the
+    /// flags as they are.
+    when: [u128; 2],
+}
+
+/// Returns a condition's code as its pair of opposites and its place there,
+/// `None` for one that always holds.
+///
+/// # Arguments
+///
+/// * `cond` - The condition.
+fn paired(cond: Cond) -> Option<(u8, usize)> {
+    /// Conditions that can fail: seven pairs, `eq` and `ne` first.
+    const FAILING: u8 = 14;
+    let code = (0..FAILING).find(|&code| Cond::from_code(code) == cond)?;
+    Some((code / 2, usize::from(code % 2)))
+}
+
+/// Tells whether an instruction only copies a register the function preserves
+/// into another, as Thumb-1 code does to push `r8` to `r11`.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+///
+/// # Returns
+///
+/// The register copied and the one it goes to.
+fn moves_saved(i: &Insn) -> Option<(Reg, Reg)> {
+    let AOp::Dp {
+        kind: DpKind::Mov,
+        rd,
+        src:
+            Operand::Reg {
+                rm,
+                shift: Shift::Lsl,
+                amount: 0,
+            },
+        ..
+    } = i.op
+    else {
+        return None;
+    };
+    let kept = |r: Reg| a32_abi::callee_saved(r) && r != LR;
+    (!i.predicated() && kept(rm) && kept(rd)).then_some((rm, rd))
+}
+
 /// Reads one instruction of [`stands_alone`]'s walk.
 ///
 /// A store on the stack of a register the function preserves saves it, and a
-/// return reads the link register: neither takes a value from the caller.
+/// return reads the link register: neither takes a value from the caller. A
+/// copy of such a register does not either, but leaves its destination as
+/// unknown as the source. Under a condition an instruction writes its
+/// destination for that condition alone, until one under the opposite writes it
+/// too.
 ///
 /// # Arguments
 ///
@@ -268,8 +329,20 @@ fn held(r: Reg) -> u128 {
 /// # Returns
 ///
 /// The set after it, or `None` when it reads something outside the set.
-fn given_after(i: &Insn, given: u128) -> Option<u128> {
-    let regs = i.registers();
+fn given_after(i: &Insn, given: Given) -> Option<Given> {
+    let mut after = given;
+    let side = paired(i.cond);
+    if let Some((pair, _)) = side.filter(|(pair, _)| *pair != given.pair) {
+        after.pair = pair;
+        after.when = [0; 2];
+    }
+    let under = side.and_then(|(_, at)| after.when.get_mut(at));
+    let known = given.always | under.as_deref().copied().unwrap_or(0);
+    let regs = Insn {
+        cond: Cond::Al,
+        ..*i
+    }
+    .registers();
     let stores = matches!(
         i.op,
         AOp::Stm { rn: SP, .. }
@@ -288,21 +361,35 @@ fn given_after(i: &Insn, given: u128) -> Option<u128> {
             }
     );
     let foreign = |r: Reg| {
-        held(r) & !given != 0
+        held(r) & !known != 0
             && !(stores && a32_abi::callee_saved(r))
             && !(r == LR && i.flow() == Flow::Return)
     };
-    if (super::flags_read(i) && given & FLAGS_HELD == 0)
-        || regs.reads.iter().any(|&r| regs.takes(r) && foreign(r))
+    let copied = moves_saved(i).filter(|&(from, _)| foreign(from));
+    if (super::flags_read(i) && known & FLAGS_HELD == 0)
+        || (copied.is_none() && regs.reads.iter().any(|&r| regs.takes(r) && foreign(r)))
     {
         return None;
     }
-    let mut after = regs.writes.iter().fold(given, |set, &r| set | held(r));
+    let mut written = regs.writes.iter().fold(0, |set, &r| set | held(r));
     if i.flow() == Flow::Call {
-        after = a32_abi::clobbered().fold(after, |set, r| set | held(r));
+        written = a32_abi::clobbered().fold(written, |set, r| set | held(r));
     }
-    if super::flags::sets_flags(i) && !i.predicated() {
-        after |= FLAGS_HELD;
+    if let Some((_, to)) = copied {
+        after.always &= !held(to);
+        after.when = after.when.map(|set| set & !held(to));
+    } else if let Some(under) = under {
+        *under |= written;
+        let [even, odd] = after.when;
+        after.always |= even & odd;
+    } else {
+        after.always |= written;
+    }
+    if super::flags::sets_flags(i) {
+        after.when = [0; 2];
+        if !i.predicated() {
+            after.always |= FLAGS_HELD;
+        }
     }
     Some(after)
 }
@@ -311,8 +398,10 @@ fn given_after(i: &Insn, given: u128) -> Option<u128> {
 ///
 /// One that reads another register or the flags before it sets them goes on
 /// from the code that jumps to it, as a case of a switch does, so a call of
-/// it would drop that value. A tail call is followed into the function it
-/// goes to; an import keeps to the calling convention.
+/// it would drop that value. `r9` is such a register where it holds the base of
+/// the data, so a function that loads through it is refused. A tail call is
+/// followed into the function it goes to; an import keeps to the calling
+/// convention.
 ///
 /// # Arguments
 ///
@@ -322,7 +411,7 @@ fn given_after(i: &Insn, given: u128) -> Option<u128> {
 /// # Returns
 ///
 /// `false` also when a jump goes where no function starts, or the paths or
-/// the tail calls are too many to walk ([`PATHS_MAX`], [`TAILS_MAX`]).
+/// the functions are too many to walk ([`PATHS_MAX`], [`TAILS_MAX`]).
 pub(super) fn stands_alone(ctx: &Ctx<'_>, entry: u64) -> bool {
     *ctx.analysis.derived.get_or_build_item(
         "a32 stands alone",
@@ -346,6 +435,11 @@ fn walks_alone(ctx: &Ctx<'_>, entry: u64) -> bool {
         .fold(0, |set, r| set | held(r));
     let mut graphs = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let passed = Given {
+        always: passed,
+        pair: 0,
+        when: [0; 2],
+    };
     let mut work = vec![(entry, None, passed)];
     while let Some((at, block, mut given)) = work.pop() {
         let Some(f) = ctx.analysis.function(at).filter(|f| f.entry == at) else {
