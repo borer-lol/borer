@@ -4,7 +4,7 @@
 use borer_engine::num::{from_usize, lo8};
 use borer_engine::program::{Arch, Program};
 
-use crate::decompiled::{program64, runs_agree};
+use crate::decompiled::{decompiled, program64, runs_agree};
 use crate::raw;
 
 /// Returns a 64-bit caller that for an odd `ecx` runs `stores`, calls its
@@ -162,46 +162,61 @@ fn an_argument_changed_through_a_frame_pointer_is_not_read_as_stored() {
     assert!(text.contains("arg_after_call(0x401009, 0)"), "{text}");
 }
 
-/// Returns the 64-bit program of `returns_its_fifth_argument`, its callee and
-/// the function that jumps on to, at `0x140001050`, declared apart.
+/// Returns the 64-bit program of `returns_its_fifth_argument` and the functions
+/// its arguments are handed on through, declared apart.
 ///
 /// # Arguments
 ///
-/// * `callee` - The callee's code, at most sixteen bytes.
-/// * `target` - The code it jumps on to.
-fn hands_its_arguments_on(callee: &[u8], target: &[u8]) -> Program {
-    let mut both = callee.to_vec();
-    both.resize(0x10, 0xcc);
-    both.extend_from_slice(target);
-    let mut p = program64(&returns_its_fifth_argument(&both));
-    p.function_ranges = [
-        (0x1000, 0x26),
-        (0x1040, callee.len()),
-        (0x1050, target.len()),
-    ]
-    .map(|(at, len)| (0x1_4000_0000 + at, 0x1_4000_0000 + at + from_usize(len)))
-    .into();
+/// * `chain` - Their code, the callee first, at `0x140001040`, and each one
+///   after it at the next multiple of sixteen.
+fn hands_its_arguments_on(chain: &[&[u8]]) -> Program {
+    let (mut code, mut ranges) = (Vec::new(), vec![(0x1_4000_1000, 0x1_4000_1026)]);
+    for function in chain {
+        code.resize(code.len().next_multiple_of(0x10), 0xcc);
+        let at = 0x1_4000_1040 + from_usize(code.len());
+        ranges.push((at, at + from_usize(function.len())));
+        code.extend_from_slice(function);
+    }
+    let mut p = program64(&returns_its_fifth_argument(&code));
+    p.function_ranges = ranges;
     p
 }
+
+/// Changes the fifth argument.
+const ADDS: [u8; 5] = [
+    0x01, 0x4c, 0x24, 0x28, // ASM: add [rsp+0x28],ecx
+    0xc3, // ASM: ret
+];
+
+/// Jumps on to the function sixteen bytes after it, past work of its own.
+const WORKS: [u8; 7] = [
+    0xff, 0xc1, // ASM: inc ecx
+    0xe9, 0x09, 0x00, 0x00, 0x00, // ASM: jmp the next function
+];
 
 /// A callee that jumps on hands its stack words over with it, so the word
 /// changes in the function it reaches, past work of its own or none.
 #[test]
 fn an_argument_changed_past_a_tail_jump_is_not_read_as_stored() {
-    let adds = [
-        0x01, 0x4c, 0x24, 0x28, // ASM: add [rsp+0x28],ecx
-        0xc3, // ASM: ret
-    ];
-    let works = [
-        0xff, 0xc1, // ASM: inc ecx
-        0xe9, 0x09, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
-    ];
     let link = [
         0xe9, 0x0b, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
     ];
-    for callee in [&works[..], &link[..]] {
-        let text = runs_agree(&hands_its_arguments_on(callee, &adds), 0x1_4000_1000);
+    for callee in [&WORKS[..], &link[..]] {
+        let text = runs_agree(&hands_its_arguments_on(&[callee, &ADDS]), 0x1_4000_1000);
         assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+    }
+}
+
+/// Every function on the way takes the word the last one reads, so the call
+/// passes it and the caller does not return the 1 it stored.
+#[test]
+fn an_argument_changed_two_jumps_on_is_not_read_as_stored() {
+    let p = hands_its_arguments_on(&[&WORKS, &WORKS, &ADDS]);
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+    for entry in [0x1_4000_1040, 0x1_4000_1050] {
+        let text = decompiled(&p, entry);
+        assert!(text.contains("a5"), "{entry:#x}: {text}");
     }
 }
 
@@ -209,7 +224,7 @@ fn an_argument_changed_past_a_tail_jump_is_not_read_as_stored() {
 /// word, which the second of them clears.
 #[test]
 fn an_argument_changed_in_a_cycle_of_tail_jumps_is_not_read_as_stored() {
-    let p = hands_its_arguments_on(
+    let p = hands_its_arguments_on(&[
         &[
             0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
             0xe9, 0x07, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
@@ -221,7 +236,7 @@ fn an_argument_changed_in_a_cycle_of_tail_jumps_is_not_read_as_stored() {
             0xe9, 0xe2, 0xff, 0xff, 0xff, // ASM: jmp 0x140001040
             0xc3, // ASM: ret
         ],
-    );
+    ]);
     let text = runs_agree(&p, 0x1_4000_1000);
     assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
 }
@@ -230,7 +245,7 @@ fn an_argument_changed_in_a_cycle_of_tail_jumps_is_not_read_as_stored() {
 /// below the caller's, in the home space, so the argument keeps its value.
 #[test]
 fn an_argument_kept_past_a_jump_from_an_open_frame_keeps_its_value() {
-    let p = hands_its_arguments_on(
+    let p = hands_its_arguments_on(&[
         &[
             0x53, // ASM: push rbx
             0xe9, 0x0a, 0x00, 0x00, 0x00, // ASM: jmp 0x140001050
@@ -240,7 +255,7 @@ fn an_argument_kept_past_a_jump_from_an_open_frame_keeps_its_value() {
             0x5b, // ASM: pop rbx
             0xc3, // ASM: ret
         ],
-    );
+    ]);
     let text = runs_agree(&p, 0x1_4000_1000);
     assert!(!text.contains("arg_after_call"), "{text}");
 }

@@ -917,7 +917,7 @@ impl Exec<'_, '_> {
         StackWords {
             shown,
             stated: stated.unwrap_or(0),
-            changed: shape.map_or(0, |s| s.changed.words(self.ctx)),
+            changed: shape.map_or(0, |s| s.changed),
         }
     }
 

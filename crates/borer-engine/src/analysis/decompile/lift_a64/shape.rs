@@ -30,7 +30,6 @@ use super::super::abi;
 use super::super::expr::{Expr, Key, Ty};
 use super::super::header::PassedTypes;
 use super::super::lift::{self, Env};
-use super::super::stack_params::StackChanges;
 use super::super::{
     Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
 };
@@ -573,7 +572,7 @@ pub(in crate::analysis::decompile) fn shape(
         stated_short: None,
         low_only: 0,
         passed_types: PassedTypes::default(),
-        changed: StackChanges::default(),
+        changed: 0,
         float_mask: Some(floats),
     }
 }

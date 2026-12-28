@@ -11,7 +11,7 @@ use abi::{ArgReads, Elsewhere, Placement};
 use lanes::LaneRead;
 use lift::{Forwarded, Homes};
 use pushed_ahead::{call_stack_arity, pushed_ahead};
-use stack_params::{StackChanges, StackParams, stack_params};
+use stack_params::stack_params;
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -673,8 +673,9 @@ pub(super) struct Shape {
     /// The types its header prints, where they are known
     /// ([`header::passed_types`]).
     pub(super) passed_types: header::PassedTypes,
-    /// The stack words it changes ([`StackParams::changed`]), on x86 alone.
-    pub(super) changed: StackChanges,
+    /// A bit per stack word it changes, on x86 alone
+    /// ([`StackParams::changed`](stack_params::StackParams::changed)).
+    pub(super) changed: u32,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -784,7 +785,8 @@ fn x86_conv(
 /// * `conv` - The convention.
 /// * `params` - The registers read.
 /// * `positions` - One past the last position read, the stack included.
-/// * `stack` - The stack words its own code loads ([`StackParams::loaded`]).
+/// * `stack` - The stack words its own code loads
+///   ([`StackParams::loaded`](stack_params::StackParams::loaded)).
 fn arg_reads(
     conv: &Conv,
     params: &[Register],
@@ -815,9 +817,8 @@ fn arg_reads(
 /// The registers are those [`detect_params`] finds, cut at the fixed ones
 /// of a variadic function. The stack words are the most the frame scan
 /// found, the body reads through the stack pointer followed from the
-/// entry ([`StackParams::loaded`]), or a tail jump hands on to a callee that
-/// takes them ([`forwarded_stack`]); a 32-bit `__thiscall` or `__fastcall`
-/// that reads none and whose `ret` pops nothing hands none on. A
+/// entry, or a tail jump hands on to a callee that takes them
+/// ([`stack_params()`]); a 32-bit `__thiscall` or `__fastcall` that reads none and whose `ret` pops nothing hands none on. A
 /// declaration ([`declared_arity`])
 /// lists `this`, the hidden result and its parameters: the SDK's prototype
 /// for the function's own name fixes the count, an attributed signature
@@ -859,13 +860,13 @@ pub(super) fn shape_of(
         .filter_map(|r| ctx.conv.param_pos(*r, &params))
         .max()
         .map_or(0, |p| p + 1);
-    let StackParams { loaded, changed } = stack_params(ctx, code, succs, entry);
-    let own = f.stack_args.max(loaded);
+    let words = stack_params(ctx, code, succs, entry);
+    let own = f.stack_args.max(words.loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
         0
     } else {
-        own.max(forwarded_stack(ctx, code))
+        own.max(words.handed)
     };
     let positions_of = |conv: &Conv, stack: u32| {
         usize::try_from(stack)
@@ -874,7 +875,7 @@ pub(super) fn shape_of(
             .map_or(0, |n| conv.args.len() + n)
     };
     let positions = used.max(positions_of(ctx.conv, stack));
-    let (reads, elsewhere) = arg_reads(ctx.conv, &params, positions, loaded);
+    let (reads, elsewhere) = arg_reads(ctx.conv, &params, positions, words.loaded);
     let mut this_param = abi::takes_this(ctx, f, reads);
     if ctx.bitness == 32 && this_param && *ctx.conv == abi::CDECL_X86 {
         ctx.conv = &abi::THISCALL_X86;
@@ -938,7 +939,7 @@ pub(super) fn shape_of(
         stated_short,
         low_only: 0,
         passed_types: header::PassedTypes::default(),
-        changed,
+        changed: words.changed,
         float_mask,
     }
 }
@@ -1116,7 +1117,7 @@ pub(super) fn declared_arity(
 /// # Returns
 ///
 /// The count, or `None` when the function is not variadic.
-fn variadic_fixed(ctx: &Ctx<'_>, entry: u64) -> Option<usize> {
+pub(super) fn variadic_fixed(ctx: &Ctx<'_>, entry: u64) -> Option<usize> {
     /// Most wrappers followed to the variadic function.
     const FORWARD_MAX: usize = 4;
     let mut info = InstructionInfoFactory::new();
@@ -1154,45 +1155,6 @@ pub(super) fn tail_target(ctx: &Ctx<'_>, block: &[Instruction]) -> Option<u64> {
         })
         .and_then(lift::static_target)
         .filter(|t| !ctx.block_starts.contains(t))
-}
-
-/// Counts the stack words a function hands on to a callee through a tail
-/// jump.
-///
-/// They are the caller's own arguments, above the return address the jump
-/// leaves in place, which the callee reads as its parameters: `jmp
-/// [__imp_MultiByteToWideChar]` hands on two of its six, so does `if (a1
-/// != 0) return f(a1, a2, a3, a4, a5, a6);`.
-///
-/// # Arguments
-///
-/// * `ctx` - The function's context, for its block starts and the imports.
-/// * `code` - Decoded instructions per block.
-///
-/// # Returns
-///
-/// The most words any tail jump's target takes: an import's by its
-/// prototype, a function's by its frame scan; zero when none jumps out.
-/// A variadic target ([`variadic_fixed`]) takes none: what its frame scan
-/// finds above its return address is the list `va_start` points at, the
-/// variable arguments, which the function jumping to it never had.
-pub(super) fn forwarded_stack(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> u32 {
-    code.iter()
-        .filter_map(|b| tail_target(ctx, b))
-        .filter_map(|t| match lift::import_prototype(ctx, Some(t)) {
-            Some(p) if ctx.bitness == 32 => Some(u32::from(p.stack_params())),
-            Some(p) => {
-                let (count, floats) = p.positions();
-                Some(ctx.conv.stack_words(count, floats))
-            }
-            None => ctx
-                .analysis
-                .function(t)
-                .filter(|g| g.instr_count > 1 && variadic_fixed(ctx, t).is_none())
-                .map(|g| g.stack_args),
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 /// Most stack-passed arguments a body is credited with: the cap discovery's
@@ -1397,8 +1359,19 @@ pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<
     Some(abi::callee(ctx, f))
 }
 
-/// Reads a function's [`Shape`] afresh: its blocks decoded, its context
-/// built as its own decompilation builds it.
+/// A function read afresh for what its callers pass it.
+pub(super) struct Body<'a> {
+    /// Its context, built as its own decompilation builds it.
+    pub(super) ctx: Ctx<'a>,
+    /// Decoded instructions per block.
+    pub(super) code: Vec<Vec<Instruction>>,
+    /// Successor block indices per block.
+    pub(super) succs: Vec<Vec<usize>>,
+    /// Index of the entry block.
+    pub(super) entry: usize,
+}
+
+/// Decodes a function's blocks and builds its context.
 ///
 /// # Arguments
 ///
@@ -1407,13 +1380,13 @@ pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<
 /// * `overlay` - User names.
 /// * `f` - The function.
 /// * `bitness` - Decoder bitness.
-pub(super) fn shape_built(
-    program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
+pub(super) fn body<'a>(
+    program: &'a Program,
+    analysis: &'a Analysis,
+    overlay: &'a Overlay,
     f: &Function,
     bitness: u32,
-) -> Shape {
+) -> Body<'a> {
     let idx: BTreeMap<u64, usize> = f
         .blocks
         .iter()
@@ -1430,7 +1403,7 @@ pub(super) fn shape_built(
                 .collect()
         })
         .collect();
-    let mut ctx = new_ctx(
+    let ctx = new_ctx(
         program,
         analysis,
         overlay,
@@ -1439,8 +1412,36 @@ pub(super) fn shape_built(
         idx.keys().copied().collect(),
         &[],
     );
-    let code = decode_blocks(&ctx, f);
-    let entry = idx.get(&f.entry).copied().unwrap_or(0);
+    Body {
+        code: decode_blocks(&ctx, f),
+        ctx,
+        succs,
+        entry: idx.get(&f.entry).copied().unwrap_or(0),
+    }
+}
+
+/// Reads a function's [`Shape`] afresh, from its own [`body`].
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results.
+/// * `overlay` - User names.
+/// * `f` - The function.
+/// * `bitness` - Decoder bitness.
+pub(super) fn shape_built(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    f: &Function,
+    bitness: u32,
+) -> Shape {
+    let Body {
+        mut ctx,
+        code,
+        succs,
+        entry,
+    } = body(program, analysis, overlay, f, bitness);
     let mut shape = shape_of(&mut ctx, f, &code, &succs, entry);
     shape.low_only = low_reads::low_only(&ctx, f, &code, &succs);
     shape.passed_types = header::passed_types(&mut ctx, f, &shape, &code, &succs);

@@ -1,71 +1,138 @@
-//! The stack words a caller passes a function: how many its body reads and
-//! which it changes.
+//! The stack words a caller passes a function: how many it reads and which it
+//! changes, itself or in the functions it jumps on to.
 
 use super::lift::region::ranges_overlap;
 use super::*;
 
-/// What a function's body does to the stack words its caller passes.
+/// What a function does with the stack words its caller passes, itself and in
+/// the functions it hands them on to.
 #[derive(Debug, Default)]
 pub(super) struct StackParams {
-    /// How many it reads, up to the highest one.
+    /// How many its own body reads, up to the highest one.
     pub(super) loaded: u32,
-    /// Those it changes.
-    pub(super) changed: StackChanges,
+    /// How many the functions it hands them on to take.
+    pub(super) handed: u32,
+    /// A bit per word it or one of them is known to change.
+    pub(super) changed: u32,
 }
 
-/// Which stack words its caller passes a function changes, itself and in the
-/// functions it hands them on to.
+/// What a function's own body does to the stack words its caller passes.
 ///
 /// Only what is known counts, so a word this leaves out may change all the
 /// same.
-#[derive(Debug, Clone, Default)]
-pub(super) struct StackChanges {
-    /// A bit per word one of its own stores writes, from the first word up,
-    /// at a known distance from the entry's stack pointer.
-    own: u32,
+#[derive(Debug, Default)]
+struct Scan {
+    /// How many it reads, up to the highest one.
+    loaded: u32,
+    /// A bit per word one of its stores writes, from the first word up, at a
+    /// known distance from the entry's stack pointer.
+    changed: u32,
     /// Where it jumps on to with the stack pointer where it stood at the
     /// entry, which leaves the target the same words, at most
-    /// [`StackChanges::TARGETS_MAX`] of them.
+    /// [`TARGETS_MAX`] of them.
     tails: BTreeSet<u64>,
 }
 
-impl StackChanges {
-    /// Most functions the words are followed to, over all jumps.
-    const TARGETS_MAX: usize = 16;
+/// Most functions the stack words are followed to, over all jumps.
+const TARGETS_MAX: usize = 16;
 
-    /// Returns a bit per word that the function changes, or one it jumps on
-    /// to within [`lift::TAIL_DEPTH`] jumps. A target with no body to read
-    /// adds none.
-    ///
-    /// Each target's own shape is asked for, which holds nothing of the
-    /// targets after it, so a cycle of jumps ends.
-    ///
-    /// # Arguments
-    ///
-    /// * `ctx` - The calling function's context.
-    pub(super) fn words(&self, ctx: &Ctx<'_>) -> u32 {
-        let (mut words, mut seen) = (self.own, BTreeSet::new());
-        let mut targets = self.tails.clone();
-        for _ in 0..lift::TAIL_DEPTH {
-            let mut next = BTreeSet::new();
-            for t in targets {
-                if seen.len() >= Self::TARGETS_MAX || !seen.insert(t) {
-                    continue;
-                }
-                if let Some(shape) = callee_shape(ctx, t) {
-                    words |= shape.changed.own;
-                    next.extend(&shape.changed.tails);
-                }
+/// Reads what a function does with the stack words its caller passes, in its
+/// own body and past its jumps out, within [`lift::TAIL_DEPTH`] of them.
+///
+/// Its own jumps count what the target takes wherever the stack pointer
+/// stands. Every one after that is followed only from where it stood at the
+/// entry ([`Scan::tails`]). A target's own scan holds nothing of the targets
+/// after it, so a cycle of jumps ends.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the convention and the callees.
+/// * `code` - Decoded instructions per block.
+/// * `succs` - Successor block indices per block.
+/// * `entry` - Index of the entry block.
+pub(super) fn stack_params(
+    ctx: &Ctx<'_>,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+    entry: usize,
+) -> StackParams {
+    let own = scan(ctx, code, succs, entry);
+    let jumps = code.iter().filter_map(|b| tail_target(ctx, b));
+    let mut found = StackParams {
+        loaded: own.loaded,
+        handed: jumps.map(|t| taken(ctx, t)).max().unwrap_or(0),
+        changed: own.changed,
+    };
+    let (mut targets, mut seen) = (own.tails, BTreeSet::new());
+    for _ in 0..lift::TAIL_DEPTH {
+        let mut next = BTreeSet::new();
+        for t in targets {
+            if seen.len() >= TARGETS_MAX || !seen.insert(t) {
+                continue;
             }
-            targets = next;
+            found.handed = found.handed.max(taken(ctx, t));
+            if let Some(f) = ctx.analysis.function(t) {
+                let target = scanned(ctx, f);
+                found.changed |= target.changed;
+                next.extend(&target.tails);
+            }
         }
-        words
+        targets = next;
     }
+    found
+}
 
-    /// Returns the heap the changes take, in bytes.
-    pub(super) fn bytes(&self) -> usize {
-        self.tails.len() * size_of::<u64>()
+/// Returns how many stack words the target of a jump out of a function takes.
+///
+/// They are the caller's own arguments, above the return address the jump
+/// leaves in place, which the callee reads as its parameters: `jmp
+/// [__imp_MultiByteToWideChar]` hands on two of its six, so does `if (a1
+/// != 0) return f(a1, a2, a3, a4, a5, a6);`.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the imports.
+/// * `target` - The target's entry, or the import slot jumped through.
+///
+/// # Returns
+///
+/// An import's count by its prototype, a function's by its frame scan.
+/// A variadic target ([`variadic_fixed`]) takes none: what its frame scan
+/// finds above its return address is the list `va_start` points at, the
+/// variable arguments, which the function jumping to it never had.
+fn taken(ctx: &Ctx<'_>, target: u64) -> u32 {
+    match lift::import_prototype(ctx, Some(target)) {
+        Some(p) if ctx.bitness == 32 => u32::from(p.stack_params()),
+        Some(p) => {
+            let (count, floats) = p.positions();
+            ctx.conv.stack_words(count, floats)
+        }
+        None => ctx
+            .analysis
+            .function(target)
+            .filter(|g| g.instr_count > 1 && variadic_fixed(ctx, target).is_none())
+            .map_or(0, |g| g.stack_args),
     }
+}
+
+/// Returns the [`Scan`] of a function jumped on to, read once per function and
+/// overlay through [`Analysis::derived`].
+///
+/// # Arguments
+///
+/// * `ctx` - The context of the function that hands its words on.
+/// * `f` - The function jumped on to.
+fn scanned(ctx: &Ctx<'_>, f: &Function) -> std::sync::Arc<Scan> {
+    ctx.analysis.derived.get_or_build_item(
+        "stack_scan",
+        ctx.overlay_key,
+        f.entry,
+        || {
+            let read = body(ctx.program, ctx.analysis, ctx.overlay, f, ctx.bitness);
+            scan(&read.ctx, &read.code, &read.succs, read.entry)
+        },
+        |scan| scan.tails.len() * size_of::<u64>(),
+    )
 }
 
 /// Returns how far a function's frame pointer stands from where the stack
@@ -131,18 +198,13 @@ fn frame_pointer(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> Opti
 /// * `code` - Decoded instructions per block.
 /// * `succs` - Successor block indices per block.
 /// * `entry` - Index of the entry block.
-pub(super) fn stack_params(
-    ctx: &Ctx<'_>,
-    code: &[Vec<Instruction>],
-    succs: &[Vec<usize>],
-    entry: usize,
-) -> StackParams {
+fn scan(ctx: &Ctx<'_>, code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: usize) -> Scan {
     let mut factory = InstructionInfoFactory::new();
     let depths = block_depths(ctx, code, succs, entry, None);
     let frame = frame_pointer(ctx, code, entry);
     let word = ctx.conv.word;
     let first = word + ctx.conv.shadow;
-    let mut found = StackParams::default();
+    let mut found = Scan::default();
     for (block, at) in code.iter().zip(&depths) {
         let mut sp = *at;
         let mut written: BTreeSet<i64> = BTreeSet::new();
@@ -161,7 +223,7 @@ pub(super) fn stack_params(
                 let access = factory.info(i).op_access(k);
                 if lift::access_writes(access) && i.mnemonic() != Mnemonic::Pop {
                     let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
-                    found.changed.own |= words_over(o.saturating_sub(first), bytes, word);
+                    found.changed |= words_over(o.saturating_sub(first), bytes, word);
                 }
                 match access {
                     OpAccess::Write | OpAccess::CondWrite if loads => {
@@ -186,8 +248,8 @@ pub(super) fn stack_params(
             }
             sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
         }
-        if sp == Some(0) && found.changed.tails.len() < StackChanges::TARGETS_MAX {
-            found.changed.tails.extend(tail_target(ctx, block));
+        if sp == Some(0) && found.tails.len() < TARGETS_MAX {
+            found.tails.extend(tail_target(ctx, block));
         }
     }
     found
