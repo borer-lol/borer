@@ -259,6 +259,10 @@ fn a_lane_hands_back_an_overlong_function_cut_at_its_cap() {
 }
 
 /// Sections that map one stretch of the file count its bytes once.
+///
+/// # Panics
+///
+/// When a byte is counted twice, or one outside code is.
 #[test]
 fn code_mapped_twice_is_counted_once() {
     let sections = vec![

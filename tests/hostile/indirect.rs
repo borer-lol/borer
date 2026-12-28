@@ -625,8 +625,8 @@ fn an_arm64_function_whose_call_sites_were_not_read_may_return() {
         words[23] = 0x97ff_fff9; // ASM: bl 0x1040
         words[24] = 0x97ff_fff8; // ASM: bl 0x1040
         words[25] = 0x5280_0020; // ASM: mov w0, #1
-        for (at, word) in p.bytes.chunks_exact_mut(4).zip(words) {
-            at.copy_from_slice(&word.to_le_bytes());
+        for (at, word) in p.bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *at = word.to_le_bytes();
         }
         p.symbols = [0x1050, 0x1060]
             .map(|addr| Symbol {
