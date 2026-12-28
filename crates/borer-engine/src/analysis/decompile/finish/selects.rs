@@ -86,8 +86,8 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
 
 /// What a rule of [`select_statements`] needs at the line it starts at.
 ///
-/// Each rule's first check is one of these, and a rule returns before it
-/// edits anything when its check fails, so the pass runs only the rules
+/// Each rule makes one of these checks itself, and returns before it edits
+/// anything when that check fails, so the pass runs only the rules
 /// whose need a line meets. The line's [`Facts`] are read once for all of
 /// them: a rule that answers `None` has edited nothing, so they still hold
 /// for the next.
@@ -95,6 +95,10 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
 enum Start {
     /// An `if (` opens line `k`.
     Opens,
+    /// An `if (` opens line `k` and `}` closes it.
+    Alone,
+    /// An `if (` opens line `k` and `} else {` closes its first arm.
+    Forks,
     /// An `if (` opens line `k + 1`.
     OpensNext,
     /// Line `k` holds a `?`.
@@ -112,9 +116,44 @@ impl Start {
     fn holds(self, facts: Facts) -> bool {
         match self {
             Self::Opens => facts.opens,
+            Self::Alone => facts.closer == Some(Closer::Alone),
+            Self::Forks => facts.closer == Some(Closer::Else),
             Self::OpensNext => facts.opens_next,
             Self::Choice => facts.choice,
             Self::Helper => facts.helper,
+        }
+    }
+}
+
+/// The line that closes the first arm of an `if`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closer {
+    /// `}`: the `if` has no other arm.
+    Alone,
+    /// `} else {`.
+    Else,
+}
+
+impl Closer {
+    /// Returns what closes the `if (COND) {` on line `k`.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    /// * `k` - The line.
+    ///
+    /// # Returns
+    ///
+    /// The closer, or `None` when line `k` opens no such block or another
+    /// line closes it.
+    fn of(lines: &[String], k: usize) -> Option<Self> {
+        let open = lines.get(k)?;
+        if_opener(open.trim())?;
+        let close = loops::closing(lines, k, indent_of(open))?;
+        match lines.get(close)?.trim() {
+            "}" => Some(Self::Alone),
+            "} else {" => Some(Self::Else),
+            _ => None,
         }
     }
 }
@@ -124,6 +163,8 @@ impl Start {
 struct Facts {
     /// An `if (` opens the line.
     opens: bool,
+    /// What closes the `if` the line opens.
+    closer: Option<Closer>,
     /// An `if (` opens the next line.
     opens_next: bool,
     /// The line holds a `?`.
@@ -148,6 +189,7 @@ impl Facts {
         let line = lines.get(k).map_or("", String::as_str);
         Self {
             opens: opens(k),
+            closer: Closer::of(lines, k),
             opens_next: opens(k + 1),
             choice: line.contains('?'),
             helper: kept::SPELLED.iter().any(|(name, ..)| line.contains(name)),
@@ -212,17 +254,17 @@ const RULES: [Rule; 15] = [
     },
     Rule {
         name: "and_chain",
-        start: Start::Opens,
+        start: Start::Alone,
         apply: |l, k, _, _| and_chain(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "redundant_if_return",
-        start: Start::Opens,
+        start: Start::Alone,
         apply: |l, k, _, _| redundant_if_return(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "merge_shared_return",
-        start: Start::Opens,
+        start: Start::Alone,
         apply: |l, k, _, _| merge_shared_return(l, k).then_some(Step::Stay),
     },
     Rule {
@@ -232,12 +274,12 @@ const RULES: [Rule; 15] = [
     },
     Rule {
         name: "or_default",
-        start: Start::Opens,
+        start: Start::Forks,
         apply: |l, k, _, _| or_default(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "named_choice",
-        start: Start::Opens,
+        start: Start::Forks,
         apply: |l, k, _, _| choices::named_choice(l, k).then_some(Step::Stay),
     },
     Rule {
@@ -247,12 +289,12 @@ const RULES: [Rule; 15] = [
     },
     Rule {
         name: "dup_merge",
-        start: Start::Opens,
+        start: Start::Forks,
         apply: |l, k, _, _| dup_merge(l, k).then_some(Step::Back),
     },
     Rule {
         name: "truth_diamond",
-        start: Start::Opens,
+        start: Start::Forks,
         apply: |l, k, _, _| truth_diamond(l, k).then_some(Step::Next),
     },
     Rule {
@@ -262,7 +304,7 @@ const RULES: [Rule; 15] = [
     },
     Rule {
         name: "register_choice",
-        start: Start::Opens,
+        start: Start::Forks,
         apply: |l, k, _, _| choices::register_choice(l, k).then_some(Step::Next),
     },
 ];
