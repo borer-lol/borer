@@ -474,18 +474,28 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Declares a register `double` that a single had declared `float`.
+    /// Declares a register `double` that a single had declared `float`, or a
+    /// mask's bits an integer.
     ///
     /// One declaration serves every value the register holds. A `double` holds
     /// each single exactly, where a `float` would round a double.
+    ///
+    /// A mask may be lifted before a loop's back edge brings the double it
+    /// negates, and then leaves integer bits ([`Exec::mask_write`]). Every block
+    /// is lifted again after a register widens, so a mask that does leave bits
+    /// notes them again, for good: a register widens from bits once, and the
+    /// dataflow ends.
     ///
     /// # Arguments
     ///
     /// * `key` - The register, which holds a double.
     fn widen_reg_ty(&mut self, key: Key) {
-        if let Some(ty @ Ty::F32) = self.ctx.reg_ty.get_mut(&key) {
+        let settled = self.emit || self.ctx.widened.contains(&key);
+        if let Some(ty) = self.ctx.reg_ty.get_mut(&key)
+            && (*ty == Ty::F32 || *ty == Ty::U64 && !settled)
+        {
             *ty = Ty::F64;
-            self.ctx.widened += 1;
+            self.ctx.widened.insert(key);
         }
     }
 

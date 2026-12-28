@@ -366,9 +366,9 @@ struct Ctx<'a> {
     /// Declaration type of each vector register that held a scalar float
     /// (`float`/`double`); registers absent here declare as `uint128_t`.
     reg_ty: BTreeMap<Key, Ty>,
-    /// How many registers of [`Ctx::reg_ty`] went from `float` to `double`: a
-    /// block lifted before one did read it at the old type.
-    widened: usize,
+    /// The registers of [`Ctx::reg_ty`] that became `double` after another type
+    /// was noted: a block lifted before one did read it at the old type.
+    widened: lift::RegSet,
     /// The type of the scalar write that had a register declared as a whole
     /// vector: what [`Ctx::reg_ty`] would say of it had nothing read it whole.
     moved_ty: BTreeMap<Key, Ty>,
@@ -807,7 +807,7 @@ fn new_ctx<'a>(
         tmp_count: 0,
         effects: BTreeMap::new(),
         reg_ty: BTreeMap::new(),
-        widened: 0,
+        widened: lift::RegSet::default(),
         moved_ty: BTreeMap::new(),
         result_types: BTreeMap::new(),
         result_groups: BTreeMap::new(),

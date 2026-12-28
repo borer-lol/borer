@@ -277,9 +277,9 @@ impl SlotRec {
 pub(super) struct Ran {
     /// The escape floor before the lift.
     pub(super) floor: Option<i64>,
-    /// How many registers went from `float` to `double` before the lift
+    /// The registers that had become `double` before the lift
     /// ([`Ctx::widened`]).
-    widened: usize,
+    widened: lift::RegSet,
     /// The rest of what other blocks' lifts change.
     beside: Beside,
     /// What the lift asked.
@@ -290,7 +290,8 @@ pub(super) struct Ran {
 /// [`Asked`] tells apart.
 ///
 /// The types noted for registers ([`Ctx::reg_ty`]) are the one more such
-/// fact: they are only ever added, so none now means none then.
+/// fact: one may give way to another but is never taken back, so none now
+/// means none then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Beside {
     /// The stack and the frame pointer's rounding at the block's entry

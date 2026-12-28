@@ -370,3 +370,26 @@ fn a_single_operation_beside_a_result_does_not_type_it() {
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(!text.contains("(float)var1"), "{text}");
 }
+
+/// A sign mask at the head of a loop negates the double the loop brings
+/// around, though the first lift of it sees only the zero before the loop.
+///
+/// That lift left integer bits, and `uint64_t xmm0` had C round each sum to an
+/// integer.
+#[test]
+fn a_mask_before_the_double_a_loop_brings_negates_it() {
+    let mut code = vec![
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0x66, 0x0f, 0x57, 0x05, 0xf5, 0x0f, 0x00, 0x00, // ASM: xorpd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0x01, // ASM: addsd xmm0,[rcx]
+        0x48, 0x83, 0xc1, 0x08, // ASM: add rcx,8
+        0xff, 0xca, // ASM: dec edx
+        0x75, 0xec, // ASM: jne 0x140001003
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x60, 0xcc);
+    let p = program64_with_data(&code, &[0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2));
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("*(double*)"), "{text}");
+    assert!(!text.contains("0x8000000000000000"), "{text}");
+}
