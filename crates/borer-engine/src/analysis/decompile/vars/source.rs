@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::lexer::Line;
+use super::super::lexer::{Lex, Line};
 use super::super::line::header_len;
 use super::super::traces::blank;
 use super::{Parts, declaration, is_var_name, parts, return_type};
@@ -110,6 +110,68 @@ fn declared(decls: &[&str]) -> BTreeMap<String, String> {
         }
     }
     out.retain(|n, _| !twice.contains(n));
+    out
+}
+
+/// Spells a line, some of its names under new ones.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `name` - Returns a name's new one, `None` for one that stays.
+/// * `push` - Takes the pieces of the new line, in order.
+fn spell<'n>(line: &Line<'_>, name: &impl Fn(&str) -> Option<&'n str>, mut push: impl FnMut(&str)) {
+    let mut from = 0;
+    for t in line.toks.iter().filter(|t| t.lex == Lex::Name) {
+        if let Some(new) = line.text.get(t.at..t.end).and_then(name) {
+            push(line.text.get(from..t.at).unwrap_or(""));
+            push(new);
+            from = t.end;
+        }
+    }
+    push(line.text.get(from..).unwrap_or(""));
+}
+
+/// Writes a text out of its header and its body's lines ([`parts`]), some of
+/// the body's names under new ones.
+///
+/// # Arguments
+///
+/// * `head` - The header and declaration lines.
+/// * `lines` - The body's lines.
+/// * `newline` - Whether the text ends in a newline.
+/// * `name` - Returns a name's new one, `None` for one that stays.
+///
+/// # Returns
+///
+/// The text, in a buffer of its own length.
+pub(in crate::analysis::decompile) fn written<'n>(
+    head: impl IntoIterator<Item = String>,
+    lines: &[Line<'_>],
+    newline: bool,
+    name: impl Fn(&str) -> Option<&'n str>,
+) -> String {
+    let head: Vec<String> = head.into_iter().collect();
+    let mut len = usize::from(newline);
+    for line in &head {
+        len += line.len() + 1;
+    }
+    for line in lines {
+        len += 1;
+        spell(line, &name, |piece| len += piece.len());
+    }
+    let mut out = String::with_capacity(len);
+    for line in head {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for line in lines {
+        out.push('\n');
+        spell(line, &name, |piece| out.push_str(piece));
+    }
+    if newline {
+        out.push('\n');
+    }
     out
 }
 
@@ -302,19 +364,10 @@ impl<'t> Source<'t> {
     ///
     /// * `numbers` - The variables that take a new number, each with it.
     pub(super) fn written(&self, numbers: &FreshNames) -> String {
-        let mut out = String::new();
-        for line in self.declaring(numbers) {
-            out.push_str(&line);
-            out.push('\n');
-        }
-        for line in &self.lines {
-            out.push('\n');
-            line.write_renamed(&mut out, |w| Some(numbers.get(w)?.first()?.1.as_str()));
-        }
-        if self.newline {
-            out.push('\n');
-        }
-        out
+        let head = self.declaring(numbers);
+        written(head, &self.lines, self.newline, |w| {
+            Some(numbers.get(w)?.first()?.1.as_str())
+        })
     }
 }
 
@@ -484,6 +537,7 @@ mod tests {
                     assert_eq!(folded.blanked, fresh.blanked, "{text}");
                     let numbers = renumber(&folded, &text);
                     let numbered = folded.written(&numbers);
+                    assert_eq!(numbered.capacity(), numbered.len(), "{text}");
                     let again = Source::read(&numbered, foldable).expect("it still does");
                     for (old, new) in fresh.lines.iter().zip(&again.lines) {
                         let expected: Vec<&str> = (old.names())

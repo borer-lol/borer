@@ -16,7 +16,8 @@
 //! are spelling: no line reads anything else for them.
 
 use super::lexer::{Lex, Line};
-use super::vars::{declaration, is_var_name, parts};
+use super::vars::source::written;
+use super::vars::{Parts, declaration, is_var_name, parts};
 use super::*;
 use crate::analysis::typelib::{self, Decl, Os, Pass};
 use crate::program::BinaryFormat;
@@ -191,10 +192,50 @@ fn assignment<'t>(l: &Line<'t>) -> Option<(&'t str, &'t str)> {
 pub(super) fn name_vars(text: &str, word: u8, format: Option<BinaryFormat>) -> String {
     let one = format.map(|f| [f]);
     let formats = one.as_ref().map_or(&ANY_FORMAT[..], |f| &f[..]);
-    let typed = retype(text, word, formats).unwrap_or_else(|| text.to_owned());
-    let named = rename(&typed, formats).unwrap_or(typed);
+    let named = type_and_name(text, word, formats).unwrap_or_else(|| text.to_owned());
     let constants = name_constants(&named, word, formats).unwrap_or(named);
     bool_tests(&constants, formats).unwrap_or(constants)
+}
+
+/// Types the variables and names them ([`retype`], [`names`]) on one
+/// reading of the body, whose lines the typing leaves as they are.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function.
+/// * `word` - The machine word in bits.
+/// * `formats` - The formats whose declarations the calls read, first
+///   match wins ([`any_decl`]).
+///
+/// # Returns
+///
+/// The text, or `None` when nothing changes.
+fn type_and_name(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
+    let p = parts(text)?;
+    if rename_candidates(p.head.get(p.decls..)?).0.is_empty() {
+        return None;
+    }
+    let lines: Vec<Line<'_>> = p.body.iter().map(|t| Line::of(t)).collect();
+    let retyped = retype(&p, &lines, word, formats);
+    let head: Vec<&str> = match &retyped {
+        Some(head) => head.iter().map(String::as_str).collect(),
+        None => p.head,
+    };
+    let names = names(&head, &lines, formats);
+    if retyped.is_none() && names.is_empty() {
+        return None;
+    }
+    let name = |w: &str| names.get(w).map(String::as_str);
+    let head = head.into_iter().map(|h| {
+        let Some((ty, items)) = declaration(h) else {
+            return h.to_owned();
+        };
+        let items: Vec<String> = (items.into_iter())
+            .map(|(stars, n)| format!("{stars}{}", name(n).unwrap_or(n)))
+            .collect();
+        format!("{ty} {};", items.join(", "))
+    });
+    Some(written(head, &lines, text.ends_with('\n'), name))
 }
 
 /// Types the variables whose every value is a handle or pointer API's
@@ -212,17 +253,22 @@ pub(super) fn name_vars(text: &str, word: u8, format: Option<BinaryFormat>) -> S
 ///
 /// # Arguments
 ///
-/// * `text` - A decompiled function.
+/// * `p` - A decompiled function.
+/// * `lines` - Its body's lines.
 /// * `word` - The machine word in bits.
 /// * `formats` - The formats whose declarations the calls read, first
 ///   match wins ([`any_decl`]).
 ///
 /// # Returns
 ///
-/// The text retyped, or `None` when nothing changes.
-fn retype(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
+/// The header and the declarations retyped, or `None` when none changes.
+fn retype<'t>(
+    p: &Parts<'t>,
+    lines: &[Line<'t>],
+    word: u8,
+    formats: &[BinaryFormat],
+) -> Option<Vec<String>> {
     let word_ty = if word == 32 { "uint32_t" } else { "uint64_t" };
-    let p = parts(text)?;
     let mut found: BTreeMap<&str, Option<&'static str>> = BTreeMap::new();
     for d in p.head.get(p.decls..)? {
         if let Some((_, items)) = declaration(d).filter(|(ty, _)| *ty == word_ty) {
@@ -237,9 +283,8 @@ fn retype(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
         return None;
     }
     let mut refused: BTreeSet<&str> = BTreeSet::new();
-    for t in &p.body {
-        let l = Line::of(t);
-        let def = assignment(&l).filter(|(_, rhs)| lone_call(rhs));
+    for l in lines {
+        let def = assignment(l).filter(|(_, rhs)| lone_call(rhs));
         for (k, tok) in l.toks.iter().enumerate() {
             let Some(w) = l
                 .text
@@ -264,7 +309,7 @@ fn retype(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
                 }
                 continue;
             }
-            if !whole_read(&l, k) {
+            if !whole_read(l, k) {
                 refused.insert(w);
             }
         }
@@ -274,13 +319,7 @@ fn retype(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
         .filter(|(n, _)| !refused.contains(n))
         .filter_map(|(n, r)| Some((n, r?)))
         .collect();
-    if typed.is_empty() {
-        return None;
-    }
-    let mut out = emit_retyped_decls(&p.head, p.decls, word_ty, &typed);
-    out.push(String::new());
-    out.extend(p.body.iter().map(|l| (*l).to_owned()));
-    Some(rejoin(&out, text))
+    (!typed.is_empty()).then(|| emit_retyped_decls(&p.head, p.decls, word_ty, &typed))
 }
 
 /// Rewrites the declaration section for [`retype`], moving retyped names
@@ -525,7 +564,7 @@ fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
     Some(rejoin(&out, text))
 }
 
-/// Collects the candidate variables [`rename`] may name and the sole
+/// Collects the candidate variables [`names`] may name and the sole
 /// `int32_t` stack local when the function declares only one `local_*`.
 ///
 /// # Arguments
@@ -569,20 +608,25 @@ fn rename_candidates<'t>(
     (vars, sole_local)
 }
 
-/// [`name_vars`], `None` when nothing changes.
+/// Picks the names the evidence gives the variables.
 ///
 /// # Arguments
 ///
-/// * `text` - A decompiled function.
+/// * `head` - The header and declaration lines.
+/// * `lines` - The body's lines.
 /// * `formats` - The formats whose declarations the calls read, first
 ///   match wins ([`any_decl`]).
-fn rename(text: &str, formats: &[BinaryFormat]) -> Option<String> {
-    let p = parts(text)?;
-    let (mut vars, sole_local) = rename_candidates(p.head.get(p.decls..)?);
-    if vars.is_empty() {
-        return None;
-    }
-    let lines: Vec<Line<'_>> = p.body.iter().map(|t| Line::of(t)).collect();
+///
+/// # Returns
+///
+/// Each variable that takes a name, with it.
+fn names<'t>(
+    head: &[&'t str],
+    lines: &[Line<'t>],
+    formats: &[BinaryFormat],
+) -> BTreeMap<&'t str, String> {
+    let decls = head.get(header_len(head)..).unwrap_or_default();
+    let (mut vars, sole_local) = rename_candidates(decls);
     let mut offer = |var: &str, rank: Rank, name: &str| {
         if let Some(slot) = vars.get_mut(var)
             && nameable(name)
@@ -591,14 +635,9 @@ fn rename(text: &str, formats: &[BinaryFormat]) -> Option<String> {
             *slot = Some((rank, name.to_owned()));
         }
     };
-    offer_names(
-        p.head.get(p.decls..).unwrap_or_default(),
-        &lines,
-        formats,
-        &mut offer,
-    );
-    let counters = loop_counters(&lines, sole_local);
-    let mut taken = taken_names(&p.head, &lines);
+    offer_names(decls, lines, formats, &mut offer);
+    let counters = loop_counters(lines, sole_local);
+    let mut taken = taken_names(head, lines);
     let mut order: Vec<(usize, &str)> = vars
         .iter()
         .filter(|(_, e)| e.is_some())
@@ -629,35 +668,7 @@ fn rename(text: &str, formats: &[BinaryFormat]) -> Option<String> {
             renames.insert(var, (*c).to_owned());
         }
     }
-    if renames.is_empty() {
-        return None;
-    }
-    let mut out: Vec<String> = Vec::with_capacity(p.head.len() + p.body.len() + 1);
-    for h in &p.head {
-        let Some((ty, items)) = declaration(h) else {
-            out.push((*h).to_owned());
-            continue;
-        };
-        let mut line = ty.to_owned();
-        for (i, (stars, name)) in items.into_iter().enumerate() {
-            line.push_str(if i == 0 { " " } else { ", " });
-            line.push_str(stars);
-            line.push_str(renames.get(name).map_or(name, String::as_str));
-        }
-        line.push(';');
-        out.push(line);
-    }
-    out.push(String::new());
-    for l in &lines {
-        let mut line = l.text.to_owned();
-        for t in l.toks.iter().rev() {
-            if let Some(new) = l.text.get(t.at..t.end).and_then(|w| renames.get(w)) {
-                line.replace_range(t.at..t.end, new);
-            }
-        }
-        out.push(line);
-    }
-    Some(rejoin(&out, text))
+    renames
 }
 
 /// Offers each variable the names the text gives evidence for: the
@@ -853,7 +864,9 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Line, loop_counters, name_vars};
+    use super::{
+        ANY_FORMAT, Line, loop_counters, name_vars, parts, retype, type_and_name, written,
+    };
     use crate::analysis::decompile::line::word_positions;
     use crate::analysis::decompile::verify::Rng;
     use crate::program::BinaryFormat;
@@ -913,6 +926,52 @@ mod tests {
         );
         let unknown = name_vars(&t, WORD, None);
         assert!(unknown.contains("MaxCharCount"), "{unknown}");
+    }
+
+    /// The lines the naming reads after the typing are those of the typed
+    /// text, tokens included, and the text comes out as when the typed one
+    /// is read afresh to be named.
+    #[test]
+    fn the_typing_hands_on_the_lines_of_the_text_it_types() {
+        const POOL: [&str; 11] = [
+            "var1 = GetProcessHeap();",
+            "var2 = GetProcessHeap();",
+            "CloseHandle(var1);",
+            "CloseHandle(var2);",
+            "var3 = lstrlenW(a1);",
+            "sub_1(var1, var3);",
+            "var3 = var2;",
+            "sub_2(\"var1\"); // var2",
+            "for (local_8 = 0; local_8 < 4; local_8++) {",
+            "}",
+            "return var1;",
+        ];
+        let mut rng = Rng(0x7479_7065);
+        let (mut typed, mut named) = (0, 0);
+        for _ in 0..4000 {
+            let body: Vec<&str> = (0..1 + rng.below(6)).map(|_| rng.pick(&POOL)).collect();
+            let text = function(&["uint64_t var1, var2, var3;", "int32_t local_8;"], &body);
+            let p = parts(&text).expect("a header and a body");
+            let lines: Vec<Line<'_>> = p.body.iter().map(|t| Line::of(t)).collect();
+            let Some(head) = retype(&p, &lines, WORD, &ANY_FORMAT) else {
+                continue;
+            };
+            let after = written(head.clone(), &lines, true, |_| None);
+            let fresh = parts(&after).expect("a header and a body");
+            assert_eq!(fresh.head, head, "{text}");
+            let again: Vec<Line<'_>> = fresh.body.iter().map(|t| Line::of(t)).collect();
+            assert_eq!(lines, again, "{text}");
+            let want = type_and_name(&after, WORD, &ANY_FORMAT);
+            named += usize::from(want.is_some());
+            typed += 1;
+            let want = want.unwrap_or(after);
+            assert_eq!(
+                type_and_name(&text, WORD, &ANY_FORMAT),
+                Some(want),
+                "{text}"
+            );
+        }
+        assert!(typed > 100 && named > 100, "{typed} typed, {named} named");
     }
 
     /// A variable passed whole to a declared API takes the parameter's
