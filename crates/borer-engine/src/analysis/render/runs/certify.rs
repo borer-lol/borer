@@ -46,7 +46,9 @@ const NOTE_MAX: usize = 100;
 /// unchecked input never reads as agreement. The grade is `differs` when
 /// either check is contradicted or the text shifts further than C defines,
 /// `agrees` when at least one input was
-/// checked and nothing was contradicted, else `unchecked`. An agreement is
+/// checked and nothing was contradicted, else `unchecked`. A function whose
+/// exception table was not read whole carries a warning and never `agrees`:
+/// what its handlers do may be missing from the text. An agreement is
 /// only as wide as the inputs went, so the answer says how many of the
 /// function's blocks they reached and which they never did, and names the
 /// calls the runs answered with the default because nothing models them:
@@ -84,6 +86,10 @@ pub fn certify_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     let mut out = format!(
         "# certify for {name} ({entry:#x}): what of its decompilation was checked against the binary; agreement is evidence, not proof\n"
     );
+    let unread = crate::analysis::guards::cut(p, a, entry);
+    if unread {
+        let _ = writeln!(out, "#{}", UNREAD_TABLE_NOTE.trim_start_matches('/'));
+    }
     let lift = text_check(p, a, o, entry);
     let lift_wrong = match lift.as_ref() {
         Some(c) => {
@@ -105,7 +111,7 @@ pub fn certify_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         .and_then(|()| generated_in(p, a, o, entry, (count, VERIFY_SEED, budget), Mode::Iso));
     let tally = match &runs {
         Ok(runs) => {
-            let tally = Tally::of(runs, &block_starts(a, entry));
+            let tally = Tally::of(runs, &block_starts(a, entry), unread);
             let _ = writeln!(
                 out,
                 "text\t{} of {} inputs agree as ISO C, {} unchecked, {} differ (seed {VERIFY_SEED}, {budget} steps each)",
@@ -158,6 +164,8 @@ struct Tally<'r> {
     /// Its block starts no input's run of the binary executed, in address
     /// order.
     never: Vec<u64>,
+    /// Whether the function's exception table was not read whole.
+    unread: bool,
 }
 
 impl<'r> Tally<'r> {
@@ -167,8 +175,12 @@ impl<'r> Tally<'r> {
     ///
     /// * `runs` - Each input's arguments and its outcome.
     /// * `starts` - The function's block starts, in address order.
-    fn of(runs: &'r [(String, Outcome)], starts: &[u64]) -> Self {
-        let mut t = Tally::default();
+    /// * `unread` - Whether its exception table was not read whole.
+    fn of(runs: &'r [(String, Outcome)], starts: &[u64], unread: bool) -> Self {
+        let mut t = Tally {
+            unread,
+            ..Tally::default()
+        };
         let mut why: BTreeMap<&str, usize> = BTreeMap::new();
         let mut reached = BTreeSet::new();
         for (input, x) in runs {
@@ -222,7 +234,9 @@ impl<'r> Tally<'r> {
     }
 
     /// The grade and what it means: `differs` when the lift or an input is
-    /// contradicted, `agrees` when an input was checked, else `unchecked`.
+    /// contradicted, `agrees` when an input was checked and the exception
+    /// table was read whole, else `unchecked`.
+    ///
     /// An agreement over inputs that left blocks unreached says how many
     /// they reached.
     ///
@@ -241,6 +255,10 @@ impl<'r> Tally<'r> {
             Grade::Differs => (
                 "differs",
                 "the binary contradicts the decompilation where the lines above say".to_owned(),
+            ),
+            Grade::Agrees if self.unread => (
+                "unchecked",
+                "every input checked agrees, but what the function's handlers do may be missing from the text".to_owned(),
             ),
             Grade::Agrees => {
                 let over = if self.never.is_empty() {
@@ -283,10 +301,11 @@ fn block_starts(a: &Analysis, entry: u64) -> Vec<u64> {
 /// address order, from `offset`, at most `limit` ([`PAGE_LIMIT`] unless
 /// the spec says, at most [`PAGE_MAX`]), each on [`PAGE_INPUTS`] inputs
 /// unless the spec says. A row's note is the first lifted statement the
-/// binary contradicts, then the difference one function's lines show, else the
-/// commonest reason inputs went unchecked, else why the text check did not
-/// run. The two last columns say how far the inputs reached and what they
-/// rested on that nothing models ([`reach_columns`]).
+/// binary contradicts, then an exception table not read whole, then the
+/// difference one function's lines show, else the commonest reason inputs went
+/// unchecked, else why the text check did not run. The two last columns say
+/// how far the inputs reached and what they rested on that nothing models
+/// ([`reach_columns`]).
 ///
 /// # Arguments
 ///
@@ -337,6 +356,7 @@ fn certify_many(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
         1,
         || (),
         |(), (entry, name)| {
+            let unread = crate::analysis::guards::cut(p, a, *entry);
             let lift = text_check(p, a, o, *entry);
             let disagree = lift.as_ref().as_ref().and_then(|c| c.disagree().first());
             let runs = x86.clone().and_then(|()| {
@@ -344,7 +364,7 @@ fn certify_many(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
             });
             let (tally, note) = match &runs {
                 Ok(runs) => {
-                    let tally = Tally::of(runs, &block_starts(a, *entry));
+                    let tally = Tally::of(runs, &block_starts(a, *entry), unread);
                     let note = tally.first.map_or_else(
                         || tally.reasons.first().map_or("", |r| r.0).to_owned(),
                         |(input, line, what)| differs_note(input, line, what),
@@ -354,6 +374,11 @@ fn certify_many(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
                 Err(why) => (Tally::default(), format!("not run: {why}")),
             };
             let (grade, _) = tally.grade(disagree.is_some());
+            let note = if unread {
+                format!("its exception table was not read whole; {note}")
+            } else {
+                note
+            };
             let note = match disagree {
                 Some(at) => format!("the lift disagrees with the binary at {at:#x}; {note}"),
                 None => note,
@@ -484,7 +509,7 @@ mod tests {
             (vec![run(4, true)], true, wrong, Some(4)),
             (Vec::new(), true, wrong, None),
         ] {
-            let tally = Tally::of(&runs, &[]);
+            let tally = Tally::of(&runs, &[], false);
             assert_eq!(tally.grade(lift_wrong), ("differs", meaning.to_owned()));
             assert_eq!(tally.first.map(|(_, line, _)| line), shown);
         }
