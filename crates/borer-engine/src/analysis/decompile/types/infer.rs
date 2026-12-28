@@ -512,6 +512,47 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
     ty
 }
 
+/// Returns the `uint64_t` registers and variables whose uses agree on a
+/// narrower type ([`inferred_type_on`]), with that type.
+///
+/// The declarations are no uses, so each is an empty line while the uses are
+/// read.
+///
+/// # Arguments
+///
+/// * `lines` - A decompiled function, headers and declarations included, the
+///   same after the call.
+///
+/// # Returns
+///
+/// Each such name in the order the declarations list it.
+pub(super) fn narrowed_words(lines: &mut [String]) -> Vec<(String, &'static str)> {
+    let names = uint64_names(lines);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let declarations: Vec<(usize, String)> = (lines.iter_mut().enumerate())
+        .filter(|(_, line)| is_declaration(line))
+        .map(|(k, line)| (k, std::mem::take(line)))
+        .collect();
+    let typed = {
+        let body = &*lines;
+        let uses = WordLines::of_words(body, &names);
+        let casts = Casts::of(body);
+        let narrowed = names.into_iter().filter_map(|name| {
+            let on = uses.on(&name).iter().filter_map(|k| body.get(*k));
+            inferred_type_on(&casts, on, &name).map(|ty| (name, ty))
+        });
+        narrowed.collect()
+    };
+    for (k, declaration) in declarations {
+        if let Some(line) = lines.get_mut(k) {
+            *line = declaration;
+        }
+    }
+    typed
+}
+
 /// The mask width of `(name + k) & mask` or `(name - k) & mask`.
 ///
 /// Addition and subtraction by a constant propagate carries only from low
