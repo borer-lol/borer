@@ -11,9 +11,16 @@ use super::*;
 /// * `[was, now, last]` - The parameters before, after and after the last
 ///   pass.
 /// * `(old, new)` - The line before and after.
+///
+/// # Panics
+///
+/// When a declaration does not read.
 fn retyped([was, now, last]: [&str; 3], (old, new): (&str, &str)) -> Retyped {
     let text = |params: &str| format!("// signature: uint64_t f({params})\n\n");
-    let types = |params: &str| Rc::new(types(&text(params), 64));
+    let types = |params: &str| {
+        let read = header::types(&text(params), DataModel::unknown(64));
+        Rc::new(read.expect("the header reads"))
+    };
     Retyped {
         word: 64,
         format: BinaryFormat::Pe,

@@ -400,15 +400,15 @@ fn a_name_past_the_end_of_the_walk_is_unsettled() {
         text.copy_left = budget.unwrap_or(text.copy_left);
         super::read_in(info, &abbrev, &strings, &mut text).typedefs
     };
-    let padded = [&whole[..], &[0; 32]].concat();
+    let padded = [&*whole, &[0; 32]].concat();
     for info in [&whole, &padded] {
         let typedefs = read(info, None);
         assert_eq!(typedefs.meaning("T"), Type("int"));
         assert_eq!(typedefs.meaning("ULONG"), Unstated);
         assert_eq!(typedefs.long(32), Some(32));
     }
-    let unknown_entry = unit(&[&dies[..], &[0x7f, 0x01]].concat());
-    let unknown_unit = [&whole[..], &[0x20, 0, 0, 0, 0x63, 0], &[1; 32]].concat();
+    let unknown_entry = unit(&[&*dies, &[0x7f, 0x01]].concat());
+    let unknown_unit = [&*whole, &[0x20, 0, 0, 0, 0x63, 0], &[1; 32]].concat();
     for (info, budget) in [
         (&whole, Some(0)),
         (&whole, Some(2)),
