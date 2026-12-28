@@ -11,6 +11,7 @@ use super::expr::{
     UnOp, fold, indexed, low_bits_read, mask_bits, opaque_note, sext, signed_ty, term_of, tls_slot,
 };
 use super::fcmp::FPred;
+use super::floats::float_lane;
 use super::helper::Helper;
 use crate::analysis::Overlay;
 use crate::isa::a64;
@@ -1278,8 +1279,8 @@ impl Expr {
     }
 }
 
-/// Renders the bits of a value read as another type of the same width, a
-/// narrower load zero-extended to it.
+/// Renders the bits of a value read as another type of the same width, those of
+/// a narrower load or float zero-extended to it.
 ///
 /// A name reads through a pointer to it (`*(uint32_t*)&a1`), a load is
 /// the load at the other type, and any other value goes through a union
@@ -1302,14 +1303,23 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
         Ty::F64 => Ty::U64,
         Ty::U8 | Ty::U16 | Ty::U128 => return e.render_prec(n, false, false),
     };
-    let load = e.load_ty();
-    if load.is_some_and(|from| from.bits() >= ty.bits()) {
-        return e.clone().load_as(ty).render_prec(n, false, false);
-    }
-    let (s, p) = e.render_prec(n, false, false);
-    if load.is_none() && p == ATOM && s.chars().all(super::line::is_ident_char) {
-        return (format!("*({}*)&{s}", ty.name()), UNARY);
-    }
+    let width = e.load_ty().map(Ty::bits).or_else(|| float_lane(e));
+    let s = if let Some(bits) = width.filter(|bits| *bits < ty.bits()) {
+        let own = Expr::Bitcast(Box::new(e.clone()), Ty::from_bits(bits));
+        if !ty.is_float() {
+            return IntCast::Zext.cast(own, ty).render_prec(n, false, false);
+        }
+        own.render_prec(n, false, false).0
+    } else {
+        if e.load_ty().is_some() {
+            return e.clone().load_as(ty).render_prec(n, false, false);
+        }
+        let (s, p) = e.render_prec(n, false, false);
+        if p == ATOM && s.chars().all(super::line::is_ident_char) {
+            return (format!("*({}*)&{s}", ty.name()), UNARY);
+        }
+        s
+    };
     (
         format!(
             "((union {{ {} from; {} to; }}){{ .from = {s} }}).to",
