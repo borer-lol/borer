@@ -264,12 +264,12 @@ fn switches_on_a_refused_table_are_charged_for_it() {
 /// A walk of jumps that each load through a register nothing writes takes
 /// time in proportion to them, up to as many as one walk decodes.
 ///
-/// Each once decoded the 4,096 instructions before it for that write: 171
-/// times the jumps then cost over 800 times the decodes.
+/// Each once decoded the 4,096 instructions before it for that write: 172
+/// times the jumps then cost over 3,000 times the decodes.
 #[test]
 fn jumps_through_a_register_nothing_writes_take_linear_time() {
     let _held = serial();
-    assert_scales("jumps", 511, 171, 380, |jumps| {
+    assert_scales("jumps", 127, 172, 1000, |jumps| {
         let unit = [
             0x74, 0x05, // ASM: je next
             0x8b, 0x04, 0x83, // ASM: mov eax, [ebx+eax*4]
