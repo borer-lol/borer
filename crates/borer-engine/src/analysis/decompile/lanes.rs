@@ -24,6 +24,8 @@
 //! The same reads say whose upper half the machine may read
 //! ([`Lanes::reads_upper`]). A call counts there by what its convention
 //! hands over in a vector register: a scalar alone, or a whole vector.
+//! [`Lanes::uses_upper`] leaves calls out: most hand over a scalar all the
+//! same.
 
 use std::collections::BTreeSet;
 
@@ -56,6 +58,9 @@ pub(super) struct Lanes {
     /// Bit `n` set when nothing reads `xmm{n}` above its low 64 bits, a
     /// call counted by its convention.
     lower: u32,
+    /// Bit `n` set when no instruction of the function's own reads `xmm{n}`
+    /// above its low 64 bits.
+    unused: u32,
 }
 
 impl Lanes {
@@ -77,6 +82,16 @@ impl Lanes {
     /// * `r` - The register.
     pub(super) fn reads_upper(self, r: Register) -> bool {
         index(r).is_none_or(|n| self.lower & (1 << n) == 0)
+    }
+
+    /// Tells whether an instruction of the function's own may read a register
+    /// above its low 64 bits, whatever a callee may take.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register.
+    pub(super) fn uses_upper(self, r: Register) -> bool {
+        index(r).is_none_or(|n| self.unused & (1 << n) == 0)
     }
 }
 
@@ -171,6 +186,7 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Con
         read: mask(&handed(read, calls), 32),
         single: mask(&written, 32),
         lower: mask(&seen, 64),
+        unused: mask(&read, 64),
     }
 }
 
@@ -547,6 +563,7 @@ mod tests {
             let sysv = solved(code, &SYSV_X64);
             assert!(sysv.reads_upper(Register::XMM0), "{code:x?}");
             assert!(!sysv.reads_upper(Register::XMM8), "{code:x?}");
+            assert!(!sysv.uses_upper(Register::XMM0), "{code:x?}");
             let ms = solved(code, &MS_X64);
             assert!(!ms.reads_upper(Register::XMM0), "{code:x?}");
         }
@@ -581,5 +598,6 @@ mod tests {
             0x0f, 0x11, 0x09, // ASM: movups [rcx],xmm1
         ];
         assert!(solved(&whole, &MS_X64).reads_upper(Register::XMM0));
+        assert!(solved(&whole, &MS_X64).uses_upper(Register::XMM0));
     }
 }

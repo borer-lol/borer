@@ -277,6 +277,25 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns the type noted for a register so far.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register.
+    pub(super) fn reg_type(&self, key: Key) -> Option<Ty> {
+        self.ctx.reg_ty.get(&key).copied()
+    }
+
+    /// Tells whether a value is a register the text declares as a whole
+    /// vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    pub(super) fn declared_whole(&self, v: &Expr) -> bool {
+        matches!(v, Expr::Var(key) if self.reg_type(*key) == Some(Ty::U128))
+    }
+
     /// Reads the lane a scalar instruction takes of a register the text
     /// declares as a whole vector, whose name alone is an integer in C.
     ///
@@ -285,9 +304,10 @@ impl Exec<'_, '_> {
     /// * `v` - The operand's value.
     /// * `bits` - The lane's width, 32 or 64.
     pub(super) fn whole_lane(&self, v: Expr, bits: u8) -> Expr {
-        match v {
-            Expr::Var(key) if self.ctx.reg_ty.get(&key) == Some(&Ty::U128) => first_lane(v, bits),
-            _ => v,
+        if self.declared_whole(&v) {
+            first_lane(v, bits)
+        } else {
+            v
         }
     }
 
@@ -299,7 +319,7 @@ impl Exec<'_, '_> {
     /// * `key` - The register written.
     /// * `v` - Its value.
     pub(super) fn whole_bits(&self, key: Key, v: Expr) -> Expr {
-        if self.ctx.reg_ty.get(&key) != Some(&Ty::U128) {
+        if self.reg_type(key) != Some(Ty::U128) {
             return v;
         }
         self.stored_whole(Ty::U128, v)
@@ -331,9 +351,8 @@ impl Exec<'_, '_> {
     /// * `key` - The result register.
     /// * `ty` - [`Ty::F32`] or [`Ty::F64`].
     pub(super) fn note_float_result(&mut self, key: Key, ty: Ty) {
-        let noted = self.ctx.reg_ty.entry(key).or_insert(ty);
-        if *noted == Ty::U128 {
-            *noted = ty;
+        if self.reg_type(key).is_none_or(|noted| noted == Ty::U128) {
+            self.ctx.reg_ty.insert(key, ty);
         }
     }
 
@@ -485,14 +504,20 @@ impl Exec<'_, '_> {
     /// mask's own width, every lane the register is known to hold of one
     /// shape. A single under a double's mask is vector work; a double under
     /// a single's mask is the bits [`masked_lanes`] spells when the mask's
-    /// later lanes are of one shape, and vector work when they mix.
+    /// later lanes are of one shape, and vector work when they mix. So is any
+    /// mask over a register the text declares as a whole vector, whose upper
+    /// lane it masks too.
     ///
     /// # Arguments
     ///
     /// * `instr` - A two-operand `xorps`, `xorpd`, `andps` or `andpd`.
     pub(super) fn mask_applies(&self, instr: &Instruction) -> bool {
         let key = self.canon(instr.op0_register());
-        let lane = self.env.vals.get(&key).and_then(float_lane);
+        let held = self.env.get(key);
+        if self.declared_whole(&held) {
+            return false;
+        }
+        let lane = float_lane(&held);
         self.float_mask(instr).is_some_and(|(_, ty, broadcast)| {
             lane.is_none_or(|w| w == ty.bits() || (w > ty.bits() && broadcast.is_some()))
                 && (instr.op1_kind() == OpKind::Memory
@@ -1252,9 +1277,11 @@ impl Exec<'_, '_> {
     /// the first source's for the VEX one, which clears those above bit 127.
     /// Where something reads the destination above its low quadword and the
     /// register they come from may hold bits there, the move is a call that names
-    /// both ([`Exec::holds_upper`]), and the text declares the register whole.
-    /// Else the lane is the value. A move of one register's lane over that
-    /// register's own bits is a copy.
+    /// both ([`Exec::reads_above`]), and the text declares the register whole
+    /// if those bits are a packed value ([`Exec::set_whole`]). Else the lane is
+    /// the value, and always over a register a call left behind
+    /// ([`Env::clobbered`]), whose bits are nothing the function computed. A
+    /// move of one register's lane over that register's own bits is a copy.
     ///
     /// A register the function returns a float in keeps the float's type, as a
     /// `return` names the register.
@@ -1272,46 +1299,92 @@ impl Exec<'_, '_> {
         let (kept, moved) = (instr.op_register(from), instr.op_register(from + 1));
         let upper = self.val(instr, from);
         let src = self.val(instr, from + 1);
-        let legacy = from == 0 && keeps_vector(&upper);
-        let read = self.ctx.lanes.reads_upper(instr.op0_register()) && !self.callers_own(&upper);
-        if !(legacy || read && self.holds_upper(kept, &upper)) {
+        let left = matches!(&upper, Expr::Var(key) if self.env.clobbered.contains(key));
+        let read = !left && self.reads_above(instr.op0_register(), kept, &upper);
+        if !read && (left || from != 0 || !keeps_vector(&upper)) {
             let lane = scalar_lane(self.whole_lane(src, ty.bits()), ty);
-            self.write_scalar_lane(instr, lane, ty, &upper);
-            return;
-        }
-        if kept == moved {
-            self.write_op0(instr, upper);
+            if left {
+                self.float_write(instr, lane, ty);
+            } else {
+                self.write_scalar_lane(instr, lane, ty, &upper);
+            }
             return;
         }
         let returned =
             self.ctx.ret_float && self.canon(instr.op0_register()) == Key::Reg(Register::XMM0);
-        let declared = if read && !returned { Ty::U128 } else { ty };
-        self.note_reg_ty(instr, declared);
+        let whole = read && !returned && self.set_whole(&upper);
+        self.note_reg_ty(instr, if whole { Ty::U128 } else { ty });
+        if kept == moved {
+            self.write_op0(instr, upper);
+            return;
+        }
         let name = format!("{mn:?}").to_lowercase();
         self.write_op0(instr, Expr::Call(name, vec![upper, float_bits(src, ty)]));
     }
 
-    /// Tells whether a vector register's value may have bits above its low
-    /// quadword.
+    /// Tells whether something reads the bits a scalar move keeps above its
+    /// lane.
     ///
-    /// It may when it is a value [`keeps_vector`] finds, a constant wider than
-    /// that, or the result of any vector instruction the text names, which wrote
-    /// the register whole. A parameter is a scalar only under a convention that
-    /// passes no vector in a register ([`Conv::lone_params`]).
+    /// Of a packed value a call may take them ([`Lanes::reads_upper`]). Of one
+    /// that only may be packed, a call is no proof, as most take a scalar
+    /// there: an instruction must read them ([`Lanes::uses_upper`]). A
+    /// parameter is a scalar only under a convention that passes no vector in
+    /// a register ([`Conv::lone_params`]).
+    ///
+    /// [`Lanes::reads_upper`]: crate::analysis::decompile::lanes::Lanes::reads_upper
+    /// [`Lanes::uses_upper`]: crate::analysis::decompile::lanes::Lanes::uses_upper
     ///
     /// # Arguments
     ///
-    /// * `r` - The register.
+    /// * `to` - The register the move writes.
+    /// * `kept` - The register the bits come from.
     /// * `v` - Its value.
-    fn holds_upper(&self, r: Register, v: &Expr) -> bool {
-        let whole = match v {
-            Expr::Call(name, _) => name != "__hi32",
-            Expr::Var(Key::Global(_, ty)) => ty.bits() > 64,
-            _ => keeps_vector(v),
-        };
-        let scalar = self.holds_float(r, v)
+    fn reads_above(&self, to: Register, kept: Register, v: &Expr) -> bool {
+        if self.callers_own(v) {
+            return false;
+        }
+        if self.packed(v) {
+            return self.ctx.lanes.reads_upper(to);
+        }
+        let scalar = self.holds_float(kept, v)
             && (self.ctx.conv.lone_params || !matches!(v, Expr::Var(Key::Param(_))));
-        whole && !scalar
+        keeps_vector(v) && !scalar && self.ctx.lanes.uses_upper(to)
+    }
+
+    /// Tells whether a value is known to have a packed value's bits above its
+    /// low quadword.
+    ///
+    /// It is one when a 128-bit load, a constant that wide or the result of a
+    /// vector instruction the text names, which wrote the register whole. A
+    /// scalar move has the bits of the value it names first.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn packed(&self, v: &Expr) -> bool {
+        match v {
+            Expr::Deref(_, ty) => *ty == Ty::U128,
+            Expr::Var(Key::Global(_, ty)) => ty.bits() > 64,
+            Expr::Call(name, args) => match name.strip_prefix('v').unwrap_or(name) {
+                "movss" | "movsd" => args.first().is_some_and(|kept| self.packed(kept)),
+                "__hi32" => false,
+                _ => !v.is_float(),
+            },
+            _ => self.declared_whole(v),
+        }
+    }
+
+    /// Tells whether the function set the whole of the register a value was
+    /// read from: it is packed ([`Exec::packed`]), or a register the function
+    /// wrote and noted no scalar type for.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn set_whole(&self, v: &Expr) -> bool {
+        self.packed(v)
+            || matches!(v, Expr::Var(key @ Key::Reg(_))
+                if self.env.touched.contains(key) && self.reg_type(*key).is_none())
     }
 
     /// Tells whether a value is a register the function preserves for its

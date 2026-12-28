@@ -1287,6 +1287,128 @@ fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
     assert!(text.contains("*(uint128_t*)a1 = vmovsd(a2, a3);"), "{text}");
 }
 
+/// A double copied between registers stays a double in a function that calls
+/// another, which may take a whole vector in any argument register.
+///
+/// `vmovsd xmm2,xmm0,xmm0`, as gcc copies one, once declared `uint128_t xmm2`
+/// and C converted the number: 1.5 was stored as 1.
+#[test]
+fn a_double_copied_before_a_call_stays_a_double() {
+    let mut code = vec![
+        0x48, 0x85, 0xf6, // ASM: test rsi,rsi
+        0x74, 0x06, // ASM: je 0x14000100b
+        0xc5, 0xfb, 0x10, 0xd0, // ASM: vmovsd xmm2,xmm0,xmm0
+        0xeb, 0x04, // ASM: jmp 0x14000100f
+        0xc5, 0xf3, 0x10, 0xd1, // ASM: vmovsd xmm2,xmm1,xmm1
+        0xc5, 0xfb, 0x11, 0x17, // ASM: vmovsd [rdi],xmm2
+        0xe8, 0x28, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend([
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let mut p = program64(&code);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    for part in ["double xmm2", "*(double*)a1 = xmm2;"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    assert!(!text.contains("uint128_t"), "{text}");
+    assert!(!text.contains("vmovsd("), "{text}");
+}
+
+/// A scalar move into a register a call left behind is the lane alone, and a
+/// sign mask over it in another block negates the double.
+///
+/// `xmm1` was a `uint128_t` over the callee's leftovers, and `-xmm1` negated
+/// an integer.
+#[test]
+fn a_scalar_move_into_what_a_call_left_is_the_lane() {
+    let mut code = vec![
+        0x56, // ASM: push esi
+        0x8b, 0x74, 0x24, 0x08, // ASM: mov esi,[esp+8]
+        0xff, 0x15, 0x80, 0x10, 0x40, 0x00, // ASM: call [0x401080]
+        0xf2, 0x0f, 0x10, 0x06, // ASM: movsd xmm0,[esi]
+        0xf2, 0x0f, 0x10, 0xc8, // ASM: movsd xmm1,xmm0
+        0x85, 0xc0, // ASM: test eax,eax
+        0x74, 0x08, // ASM: je 0x40101f
+        0x66, 0x0f, 0x57, 0x0d, 0x90, 0x10, 0x40, 0x00, // ASM: xorpd xmm1,[0x401090]
+        0xf2, 0x0f, 0x11, 0x0e, // ASM: movsd [esi],xmm1
+        0x5e, // ASM: pop esi
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x90, 0);
+    code.extend([0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2));
+    let text = decompiled(&program32(&code), 0x401_000);
+    for part in ["double xmm1", "xmm1 = -xmm1;"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    assert!(!text.contains("uint128_t"), "{text}");
+    assert!(!text.contains("movsd("), "{text}");
+}
+
+/// A register declared whole hands a callee that takes a scalar its lowest
+/// lane, holds a float's bits, and is masked whole.
+///
+/// Its bare name converted the 128-bit integer to the parameter's `double`,
+/// a product with an operand of no width of its own was converted to the
+/// integer, and a sign mask left `-` over the integer.
+#[test]
+fn a_register_declared_whole_is_read_and_written_by_its_bits() {
+    let merge = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+        0x74, 0x06, // ASM: je 0x14000100f
+        0x0f, 0x28, 0x4a, 0x10, // ASM: movaps xmm1,[rdx+0x10]
+        0xeb, 0x07, // ASM: jmp 0x140001016
+        0x0f, 0x28, 0x0a, // ASM: movaps xmm1,[rdx]
+        0xf2, 0x0f, 0x10, 0xca, // ASM: movsd xmm1,xmm2
+        0x0f, 0x29, 0x09, // ASM: movaps [rcx],xmm1
+    ];
+    let call = [
+        0xe8, 0x62, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+    ];
+    let product = [
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x04, // ASM: je 0x140001022
+        0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
+        0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
+    ];
+    let negated = [
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x08, // ASM: je 0x140001026
+        0x66, 0x0f, 0x57, 0x0d, 0xda, 0x0f, 0x00, 0x00, // ASM: xorpd xmm1,[0x140002000]
+        0x0f, 0x29, 0x49, 0x10, // ASM: movaps [rcx+0x10],xmm1
+    ];
+    let cases: [(&[u8], &str, &str); 3] = [
+        (&call, "sub_140001080(a1, ((f64x2)xmm1)[0]);", "a1, xmm1)"),
+        (
+            &product,
+            ".from = ((f64x2)xmm1)[0] * a3 }).to;",
+            "xmm1 = ((f64x2)xmm1)[0]",
+        ),
+        (&negated, " ^ ", "-xmm1"),
+    ];
+    let signs = [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2);
+    for (tail, right, wrong) in cases {
+        // ASM: add rsp,0x28; ret
+        let mut code = [&merge[..], tail, &[0x48, 0x83, 0xc4, 0x28, 0xc3]].concat();
+        code.resize(0x80, 0xcc);
+        code.extend([
+            0xf2, 0x0f, 0x59, 0xc9, // ASM: mulsd xmm1,xmm1
+            0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+            0xc3, // ASM: ret
+        ]);
+        let text = decompiled(&program64_with_data(&code, &signs), 0x1_4000_1000);
+        for part in ["uint128_t xmm1", right] {
+            assert!(text.contains(part), "missing `{part}`\n{text}");
+        }
+        assert!(!text.contains(wrong), "{text}");
+    }
+}
+
 /// A scalar move that takes the lane and the bits above it from one register
 /// is a copy of that register.
 #[test]

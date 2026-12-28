@@ -58,8 +58,8 @@ enum Take {
 pub(super) enum Passed {
     /// All of it.
     Whole,
-    /// The value cut to the 32 bits a write of that width left, which stands
-    /// for it.
+    /// The value cut to the 32 bits a write of that width left, or to the
+    /// lowest lane of a vector, which stands for it.
     Cut(Expr),
     /// At most its low 32 bits.
     Low,
@@ -1146,8 +1146,56 @@ impl Exec<'_, '_> {
         })
     }
 
-    /// Returns what a call hands over of the value a register holds, cut to
-    /// the 32 bits a write of that width left there.
+    /// Returns how a call names an argument register no value is known for,
+    /// and the value the call records.
+    ///
+    /// One the text declares as a whole vector hands over its lowest lane
+    /// ([`Exec::handed_lane`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `r` - The register.
+    pub(super) fn named_argument(&self, target: Option<u64>, r: Register) -> (String, Expr) {
+        let (key, names) = (Key::Reg(r), self.names());
+        match self.handed_lane(target, &Expr::Var(key), r) {
+            Some(lane) => (
+                printed(self.emit, || lane.render_argument(&names, 64)),
+                lane,
+            ),
+            None => (printed(self.emit, || names.key(key)), Expr::Var(key)),
+        }
+    }
+
+    /// Returns the lane a call hands over of a value the text declares as a
+    /// whole vector, whose name alone C would convert to the parameter's
+    /// float.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `e` - The value held.
+    /// * `r` - The register.
+    ///
+    /// # Returns
+    ///
+    /// The lane, a double unless the callee's declaration takes a single, or
+    /// `None` for any other value.
+    fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
+        (r.is_vector_register() && self.declared_whole(e)).then(|| {
+            let bits = match self.declared_take(target, r) {
+                Some(Take::Bits(bits @ ..=32)) => bits,
+                Some(Take::Bits(_) | Take::Truth) | None => 64,
+            };
+            self.whole_lane(e.clone(), bits)
+        })
+    }
+
+    /// Returns what a call hands over of the value a register holds: a
+    /// vector's lowest lane ([`Exec::handed_lane`]), or an integer cut to the
+    /// 32 bits a write of that width left there.
     ///
     /// The register's upper half is clear while the value may borrow or
     /// carry into it.
@@ -1180,6 +1228,11 @@ impl Exec<'_, '_> {
         let Key::Reg(register) = held else {
             return Passed::Whole;
         };
+        if self.emit
+            && let Some(lane) = self.handed_lane(target, e, register)
+        {
+            return Passed::Cut(lane);
+        }
         let low = self.emit
             && register.is_gpr()
             && self.kept_bits(held) == 32

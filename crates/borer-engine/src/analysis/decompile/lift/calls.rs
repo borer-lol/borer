@@ -187,10 +187,9 @@ impl Exec<'_, '_> {
                     out.push(name(k));
                 }
                 None if self.names_register(k) => {
-                    out.push(name(k));
-                    if emit {
-                        values.push((ArgAt::Reg(r), Expr::Var(k)));
-                    }
+                    let (text, e) = self.named_argument(target, r);
+                    out.push(text);
+                    values.extend(emit.then_some((ArgAt::Reg(r), e)));
                 }
                 None if takes == Some(true) && self.holds_own_param(k, i) => {
                     out.push(name(Key::Param(u8::try_from(i).unwrap_or(u8::MAX))));
