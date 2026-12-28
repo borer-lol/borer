@@ -764,50 +764,6 @@ impl WalkState<'_> {
             .collect()
     }
 
-    /// Whether the code a call reaches can be seen to return.
-    ///
-    /// It returns when the function walked from it, or from the end of the
-    /// thunk chain it opens with, has a `ret`, or when the chain ends in an
-    /// indirect jump that is not through a no-return import's slot: a
-    /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
-    /// handed does. A function whose own `catch` or `__except` may resume it
-    /// ([`SplitWatch::may_catch`]) returns too, however its walked paths end.
-    /// Each link may open with an `endbr`, as a procedure linkage table built
-    /// for indirect-branch tracking does (`endbr64; bnd jmp [slot]`). What cannot be seen, a callee not walked or one
-    /// whose every way out is another call, is left to the evidence.
-    ///
-    /// # Arguments
-    ///
-    /// * `t` - The callee.
-    pub(super) fn can_return(&self, t: u64) -> bool {
-        /// Most jumps followed through a thunk chain.
-        const CHAIN_MAX: usize = 4;
-        let program = self.worker.cursors.program;
-        let bitness = self.worker.cursors.bitness;
-        let mut va = t;
-        for _ in 0..CHAIN_MAX {
-            if self.returning.contains(&va) || self.split.may_catch(va) {
-                return true;
-            }
-            let Some(i) = past_endbr(program, bitness, va) else {
-                return false;
-            };
-            match i.flow_control() {
-                FlowControl::UnconditionalBranch if i.op0_kind() != OpKind::Memory => {
-                    va = i.near_branch_target();
-                    if self.noreturn.contains(va) {
-                        return false;
-                    }
-                }
-                FlowControl::IndirectBranch => {
-                    return slot_jump(&i).is_none_or(|slot| !self.noreturn_slots.contains(&slot));
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
     /// Whether something besides the shape of a jump to it says a function
     /// starts at `va`: the file declares it, or a call reaches it.
     ///
@@ -1175,7 +1131,7 @@ impl WalkState<'_> {
                 continue;
             }
             for &entry in batch {
-                let w = walk_capped(&mut self.worker, entry, known);
+                let w = self.walk_here(entry, known);
                 self.commit(entry, w);
             }
         }
@@ -1210,10 +1166,25 @@ impl WalkState<'_> {
                     self.worker.fuel -= spent;
                     walked
                 }
-                Some(_) | None => walk_capped(&mut self.worker, entry, known),
+                Some(_) | None => self.walk_here(entry, known),
             };
             self.commit(entry, walked);
         }
+    }
+
+    /// Walks one function from the pass's own budget ([`walk_capped`]), and
+    /// notes the walk that spends the last of it ([`Room::end`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `known` - What the wave's walks read.
+    fn walk_here(&mut self, entry: u64, known: &Known<'_>) -> Walked {
+        let walked = walk_capped(&mut self.worker, entry, known);
+        if self.worker.fuel == 0 {
+            self.room.end(entry);
+        }
+        walked
     }
 
     /// Records one walked function: its references, tables, callees as new

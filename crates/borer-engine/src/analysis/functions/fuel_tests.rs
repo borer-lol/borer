@@ -8,7 +8,7 @@
 
 use std::num::NonZeroUsize;
 
-use super::room::{block_records, code_bytes};
+use super::room::{Room, block_records, code_bytes};
 use super::sets::AddrSet;
 use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Worker, walk_capped};
 use super::{
@@ -100,6 +100,80 @@ fn functions_sharing_a_run_stop_at_the_room_there_is() {
         assert!(a.function(first).is_some(), "{arch:?}");
         assert!(kept <= 3 << 20, "{arch:?}: {kept}");
     }
+}
+
+/// A function whose walk was cut before its `ret` is not taken for one that
+/// never returns, so the code after a call of it stays.
+///
+/// The first function ends in the call, right before the second. The second
+/// goes on after its own.
+///
+/// # Panics
+///
+/// When the second function ends at its call, or the cut one is listed.
+#[test]
+fn a_cut_function_is_not_said_never_to_return() {
+    const SECOND: u64 = 0x1008;
+    const LONG: u64 = 0x1018;
+    let filler = usize::try_from(WALK_MAX).expect("fits");
+    let mut x86 = vec![0x0f, 0x1f, 0]; // ASM: nop
+    x86.extend([0xe8, 0x10, 0, 0, 0]); // ASM: call long
+    x86.extend([0xe8, 0x0b, 0, 0, 0]); // ASM: call long
+    x86.extend([0xb8, 1, 0, 0, 0, 0xc3]); // ASM: mov eax, 1; ret
+    x86.resize(0x18, 0xcc); // ASM: int3
+    x86.resize(0x18 + filler, 0x90); // ASM: nop
+    x86.push(0xc3); // ASM: ret
+    let mut arm64 = vec![
+        0x9100_0400, // ASM: add x0, x0, #1
+        0x9400_0005, // ASM: bl long
+        0x9400_0004, // ASM: bl long
+        0x5280_0020, // ASM: mov w0, #1
+        0xd65f_03c0, // ASM: ret
+        0xd65f_03c0, // ASM: ret
+    ];
+    arm64.resize(6 + filler, 0x9100_0400); // ASM: add x0, x0, #1
+    arm64.push(0xd65f_03c0_u32); // ASM: ret
+    let arm64 = arm64.into_iter().flat_map(u32::to_le_bytes).collect();
+    for (arch, code) in [(Arch::X86_64, x86), (Arch::Arm64, arm64)] {
+        let size = from_usize(code.len());
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let mut p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
+        p.symbols = [0x1000, SECOND, LONG]
+            .map(|addr| Symbol {
+                name: format!("at_{addr:x}"),
+                addr,
+                kind: SymbolKind::Export,
+            })
+            .into();
+        let a = Analysis::compute(&p);
+        assert!(a.cut_walks.iter().eq([&LONG]), "{arch:?}");
+        let second = a.function(SECOND).expect("a declared function");
+        assert_eq!(second.instr_count, 3, "{arch:?}");
+        assert!(!a.noreturn.contains(&LONG), "{arch:?}");
+    }
+}
+
+/// The room tells which functions were not read whole: one cut at its cap
+/// until a later walk of it is whole, one it refused, the one the walks ended
+/// in, and after that every one they had not reached.
+///
+/// # Panics
+///
+/// When a function read whole is told so, or another is not.
+#[test]
+fn the_room_tells_what_was_not_read_whole() {
+    let p = sled(1, 1);
+    let mut room = Room::of(&p);
+    assert!(room.keep(1, 10, false) && room.keep(2, 10, true));
+    assert_eq!([1, 2, 3].map(|e| room.read_short(e)), [false, true, false]);
+    assert!(room.keep(2, 10, false) && !room.read_short(2));
+    assert!(!room.keep(3, usize::MAX, false));
+    assert_eq!([1, 3, 4].map(|e| room.read_short(e)), [false, true, true]);
+    let mut spent = Room::of(&p);
+    assert!(spent.keep(1, 10, false) && spent.keep(2, 10, false));
+    spent.end(2);
+    spent.end(1);
+    assert_eq!([1, 2, 3].map(|e| spent.read_short(e)), [false, true, true]);
 }
 
 /// A walk made again past its first cap is whole, wherever it stands among

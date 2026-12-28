@@ -46,6 +46,9 @@ pub(in crate::analysis) struct Room {
     kept: BTreeMap<u64, u64>,
     /// Entries of the functions whose last kept walk its own cap cut short.
     pub(super) cut: BTreeSet<u64>,
+    /// The function whose walk the spent fuel or the lack of room ended, once
+    /// one did. None is walked after it.
+    ended: Option<u64>,
 }
 
 impl Room {
@@ -60,6 +63,7 @@ impl Room {
             left: left.max(KEPT_MIN),
             kept: BTreeMap::new(),
             cut: BTreeSet::new(),
+            ended: None,
         }
     }
 
@@ -91,8 +95,36 @@ impl Room {
             } else {
                 self.cut.remove(&entry);
             }
+        } else {
+            self.end(entry);
         }
         left.is_some()
+    }
+
+    /// Notes that the walks ended, once. A second end changes nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function whose walk they ended in.
+    pub(in crate::analysis) fn end(&mut self, entry: u64) {
+        self.ended.get_or_insert(entry);
+    }
+
+    /// Tells whether discovery failed to read a function whole, so that code
+    /// it did not see may return.
+    ///
+    /// The function's last walk was cut at its cap, the walks ended in it, or
+    /// they ended before they reached it. Until they end, an address with no
+    /// kept walk is none: it may hold no function.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    pub(in crate::analysis) fn read_short(&self, entry: u64) -> bool {
+        self.cut.contains(&entry)
+            || self
+                .ended
+                .is_some_and(|e| e == entry || !self.kept.contains_key(&entry))
     }
 
     /// Starts the analysis the walks fill, with the functions they cut short.

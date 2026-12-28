@@ -1159,6 +1159,7 @@ impl Discovery<'_> {
                     self.fuel = self.fuel.saturating_sub(w.spent);
                     self.commit(e, w);
                     if self.fuel == 0 {
+                        self.room.end(e);
                         break;
                     }
                 }
@@ -1265,7 +1266,8 @@ impl Discovery<'_> {
     /// own code shows a way back: a return, an indirect jump (a dispatcher,
     /// or a jump table not resolved) or a tail call, which returns as its
     /// callee does. One whose landing pads were not read may return through
-    /// them. A call followed by another function's start proves the call site
+    /// them, and one not read whole ([`Room::read_short`]) through the rest. A
+    /// call followed by another function's start proves the call site
     /// never returns, not always the callee.
     fn promote_noreturn(&mut self) {
         for t in std::mem::take(&mut self.claimed) {
@@ -1281,7 +1283,7 @@ impl Discovery<'_> {
                     }
                 })
             });
-            if !shown && !self.tables.unread.contains(&t) {
+            if !shown && !self.tables.unread.contains(&t) && !self.room.read_short(t) {
                 self.noreturn.insert(t);
             }
         }
