@@ -1674,3 +1674,24 @@ fn the_charged_sizes_cover_the_real_ones() {
         assert!(charged >= real, "{sizes:?}");
     }
 }
+
+/// A variable refused for heap takes none of what the functions after it need.
+///
+/// At the start of a walk a quarter of the heap is the functions', which a
+/// variable must leave with both its places, 326 bytes.
+#[test]
+fn a_refused_variable_takes_no_heap() {
+    let mut text = super::Text::new(
+        &Strings {
+            text: &[],
+            lines: &[],
+        },
+        0,
+    );
+    text.paces(1, 1);
+    let kept = (0..100).filter(|_| text.takes_global()).count();
+    let left = text.heap_left;
+    assert_eq!((kept, left), (29, 3346));
+    assert!(!text.takes_global());
+    assert_eq!(text.heap_left, left);
+}

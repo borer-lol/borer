@@ -28,9 +28,9 @@ use crate::num::from_usize;
 use crate::program::Section;
 use crate::text::OUTSIDE_MAX;
 use budget::{
-    ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, GLOBAL_HEAP, MEMBER_HEAP, NODE_HEAP,
-    PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
-    UNIT_GLOBAL_HEAP, UNPARSED_HEAP, boxes_heap, keep,
+    ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, MEMBER_HEAP, NODE_HEAP, PARAMETER_HEAP,
+    STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text, UNPARSED_HEAP,
+    boxes_heap, keep,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -1691,8 +1691,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     Some(_) | None => None,
                 });
                 if (addr.is_some() || (open.is_empty() && entry.location.is_none()))
-                    && text.gathers(UNIT_GLOBAL_HEAP)
-                    && text.spares(GLOBAL_HEAP)
+                    && text.takes_global()
                 {
                     let global = (name.to_string(), addr, entry.type_ref);
                     keep(&mut unit_globals, global, LIST_STEP);

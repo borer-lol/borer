@@ -69,11 +69,11 @@ pub(super) const TYPEDEF_HEAP: usize = 112;
 
 /// Heap bytes one variable of static storage costs its unit: 56, 126 while the
 /// list grows by a quarter.
-pub(super) const UNIT_GLOBAL_HEAP: usize = 126;
+const UNIT_GLOBAL_HEAP: usize = 126;
 
 /// Heap bytes one [`Global`](super::Global) costs the answer: 88, and as much again and a
 /// quarter while the list grows ([`keep`]).
-pub(super) const GLOBAL_HEAP: usize = 200;
+const GLOBAL_HEAP: usize = 200;
 
 /// Entries the first node of a map has room for.
 const NODE_ENTRIES: usize = 11;
@@ -262,6 +262,18 @@ impl Text {
     pub(super) fn gathers(&mut self, heap: usize) -> bool {
         let fits = self.fits(heap, 0);
         self.unit_heap += if fits { heap } else { 0 };
+        fits
+    }
+
+    /// Takes the heap of a variable of static storage ([`Text::spares`]), in its
+    /// unit, which gives that part back, and in the answer.
+    ///
+    /// # Returns
+    ///
+    /// Whether both fit.
+    pub(super) fn takes_global(&mut self) -> bool {
+        let fits = self.spares(UNIT_GLOBAL_HEAP + GLOBAL_HEAP);
+        self.unit_heap += if fits { UNIT_GLOBAL_HEAP } else { 0 };
         fits
     }
 
