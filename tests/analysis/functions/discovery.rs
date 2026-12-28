@@ -840,6 +840,29 @@ fn a_call_into_bytes_that_are_not_code_is_not_a_function() {
     );
 }
 
+/// A function that opens by saving a segment register is found where the image states
+/// it or a call names it, and not on a guess from padding. The number 30 a call lands
+/// on opens alike and stays data.
+#[test]
+fn a_function_that_opens_by_saving_a_segment_is_found_where_it_is_named() {
+    // ASM: push ds; mov ds, ecx; mov eax, [edx]; pop ds; ret
+    const SAVES: [u8; 7] = [0x1e, 0x8e, 0xd9, 0x8b, 0x02, 0x1f, 0xc3];
+    let at = |entry: &[u8], bytes: &[u8]| {
+        let mut code = entry.to_vec();
+        code.resize(0x10, 0xcc);
+        code.extend_from_slice(bytes);
+        let p = raw::image(Arch::X86, &code, &[]);
+        let a = Analysis::compute(&p);
+        [TEXT, TEXT + 0x10].map(|va| a.function(va).is_some())
+    };
+    let call = [0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]; // ASM: call 0x401010; ret
+    assert!(at(&SAVES, &LEAF)[0], "the entry");
+    assert_eq!(at(&call, &SAVES), [true, true], "a call target");
+    assert_eq!(at(&LEAF, &SAVES), [true, false], "a guess from padding");
+    let thirty = [0x1e, 0x00, 0x00, 0x00, 0xc3, 0xc3, 0xc3];
+    assert_eq!(at(&call, &thirty), [true, false], "a number");
+}
+
 /// A switch whose table address was loaded before its loop resolves.
 ///
 /// sqlite's date formatter hoists `lea r14, [table]` out of the loop over

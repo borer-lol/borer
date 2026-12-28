@@ -393,6 +393,25 @@ pub(super) fn odd_instruction(instr: &Instruction, bitness: u32, pe: bool) -> bo
         )
 }
 
+/// Tells whether an instruction no compiler emits shows that a walk opened on data.
+///
+/// Hand-written 32-bit code does open by saving a segment register, `push ds` before
+/// it loads another. So does the number 30 read as code, but the zero bytes after it
+/// then decode as an `add` to memory ([`byte_add`]).
+///
+/// # Arguments
+///
+/// * `instr` - The instruction, one [`odd_instruction`] names.
+/// * `before` - How many instructions the walk read before it.
+/// * `odd_before` - Whether one of those was odd too.
+pub(super) fn opens_on_data(instr: &Instruction, before: usize, odd_before: bool) -> bool {
+    match before {
+        0 => instr.mnemonic() != Mnemonic::Push || !instr.op0_register().is_segment_register(),
+        1 => odd_before && byte_add(instr),
+        _ => false,
+    }
+}
+
 /// Returns where the run of `int3` bytes starting at `va` ends.
 ///
 /// # Arguments
