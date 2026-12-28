@@ -583,6 +583,67 @@ fn a_throw_the_function_may_catch_leaves_its_caller_going_on() {
     assert_eq!(f.end, 0x120b, "the caller ended at its call: {f:?}");
 }
 
+/// Functions walked again for the labels their catches return list a call in
+/// code they share from the highest entry down, whatever order the catches
+/// name them in.
+///
+/// Eight functions from 0x1300 on, 16 bytes apart, are `jmp 0x1601; ret`,
+/// the `ret` a label only a catch returns. 0x1601 is `call 0x1500; ret` in
+/// the function at 0x1600. The catches from 0x1400 on return the labels of
+/// functions 0, 3, 6, 1, 4, 7, 2 and 5. The function at 0x1600 is walked
+/// once, so its site stays first.
+#[test]
+fn functions_that_share_code_after_a_catch_list_its_call_by_address() {
+    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let parents = [
+        0x1300u64, 0x1310, 0x1320, 0x1330, 0x1340, 0x1350, 0x1360, 0x1370,
+    ];
+    let resumed = [0usize, 3, 6, 1, 4, 7, 2, 5].map(|k| parents[k]);
+    let catches = [
+        0x1400u32, 0x1410, 0x1420, 0x1430, 0x1440, 0x1450, 0x1460, 0x1470,
+    ];
+    let mut code = vec![
+        (0x1200, vec![0xc3]),                                  // ASM: ret
+        (0x1500, vec![0xc3]),                                  // ASM: ret
+        (0x1600, vec![0x90]),                                  // ASM: nop
+        (0x1601, [call(0x1601, 0x1500), vec![0xc3]].concat()), // ASM: ret
+        (0x2100, words(&[0x2110])),
+        (0x2110, words(&[0x1993_0522, 0, 0, 1, 0x2160, 0, 0])),
+        (0x2160, words(&[0, 0, 1, 8, 0x2180])),
+        (0x2180, words(&catches.map(|c| [0x40, 0, 0, c, 0]).concat())),
+    ];
+    for at in parents {
+        code.push((at, [jmp(at, 0x1601), vec![0xc3]].concat())); // ASM: jmp 0x1601; ret
+    }
+    for (at, parent) in catches.map(u64::from).into_iter().zip(resumed) {
+        let label = rel32(at, &[0x48, 0x8d, 0x05], parent + 5); // ASM: lea rax, [label]
+        code.push((at, [label, vec![0xc3]].concat())); // ASM: ret
+    }
+    let mut p = image(&code, 0x1200, &[]);
+    p.format = BinaryFormat::Pe;
+    p.function_ranges = parents.map(|at| (at, at + 6)).to_vec();
+    p.function_ranges
+        .extend(catches.map(|at| (u64::from(at), u64::from(at) + 8)));
+    p.function_ranges.push((0x1600, 0x1607));
+    p.headers.exception_handlers = vec![ExceptionHandler {
+        function: 0x1300,
+        handler: 0x1500,
+        data: 0x2100,
+    }];
+    let a = Analysis::compute(&p);
+    let again = a.function(0x1310).unwrap();
+    let resumes = again.blocks.iter().any(|b| b.start == 0x1315);
+    assert!(resumes, "the label is not its own: {again:?}");
+    let from: Vec<Option<u64>> = a
+        .xrefs_to(0x1500)
+        .iter()
+        .filter(|s| s.va == 0x1601)
+        .map(|s| s.from_entry)
+        .collect();
+    let listed = [0x1600].into_iter().chain(parents.into_iter().rev());
+    assert_eq!(from, listed.map(Some).collect::<Vec<_>>());
+}
+
 /// Another call to that function that a declared start follows proves only
 /// that call site never goes on, not that the function never returns.
 #[test]
