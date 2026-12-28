@@ -36,6 +36,9 @@ pub(super) const SUBPROGRAM_HEAP: usize = 192;
 /// Heap bytes one type costs a unit's map: 137 for a map filled in order.
 pub(super) const NODE_HEAP: usize = 144;
 
+/// Heap bytes that hold any type of a unit, whatever its name.
+const TYPE_ROOM: usize = NODE_HEAP + STRING_HEAP + STRING_MAX;
+
 /// Heap bytes one array's length costs a unit's map, 34 for a map filled in
 /// order.
 pub(super) const COUNT_HEAP: usize = 48;
@@ -240,17 +243,16 @@ impl Text {
         self.fits(heap, 0)
     }
 
-    /// Drops the types kept so far until the longest name of a type and its place
-    /// in the unit's map fit, or none is left.
+    /// Drops the types kept so far until there is room to read another, or none
+    /// is left.
     ///
     /// # Returns
     ///
-    /// Whether they fit.
+    /// Whether one can be read: there is work left, and heap for any name with its
+    /// place in the unit's map.
     pub(super) fn frees_type(&mut self) -> bool {
-        /// Heap bytes the two take.
-        const NAMED: usize = NODE_HEAP + STRING_HEAP + STRING_MAX;
-        while self.heap_left < NAMED && self.drops_type() {}
-        self.heap_left >= NAMED
+        while !self.spent() && self.heap_left < TYPE_ROOM && self.drops_type() {}
+        !self.spent() && self.heap_left >= TYPE_ROOM
     }
 
     /// Takes the heap of an entry no function needs, which leaves the part kept

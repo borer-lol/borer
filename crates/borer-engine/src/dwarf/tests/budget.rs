@@ -432,6 +432,26 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     assert!(debug.skipped > 0);
 }
 
+/// A type that cannot be read again, as the work is spent, takes no heap of one
+/// kept.
+#[test]
+fn a_walk_without_work_drops_no_type() {
+    use crate::analysis::utypes::{TypeExpr, UserType};
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = dwarf::Text::new(&strings, 0);
+    text.keep_type("byte".to_owned(), UserType::Alias(TypeExpr::U8));
+    text.heap_left = 0;
+    assert!(!text.works(usize::MAX));
+    assert!(!text.frees_type());
+    assert_eq!(text.types.len(), 1);
+    text.stopped = false;
+    assert!(!text.frees_type());
+    assert!(text.types.is_empty());
+}
+
 /// Structs past the most a file may state are left out, and the walk says so.
 #[test]
 fn structs_past_the_most_of_a_file_are_said_to_be_left_out() {
