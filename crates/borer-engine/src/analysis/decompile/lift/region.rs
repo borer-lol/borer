@@ -1389,6 +1389,10 @@ impl Exec<'_, '_> {
     /// The address to access.
     pub(super) fn settle_computed(&mut self, addr: Expr, stored: Option<(&mut Expr, Ty)>) -> Expr {
         let Some(region) = self.region(&addr, None, false) else {
+            let mut addr = addr;
+            if let Some((v, ty)) = stored {
+                self.settle_escaped(&mut addr, &mut [(v, ty)]);
+            }
             return addr;
         };
         let settles = self.settles(region, stored.is_some());
@@ -1695,6 +1699,8 @@ impl Exec<'_, '_> {
         let len = u32::try_from(bytes_of(ty.bits())).ok();
         let bytes = len.map(|n| Expr::Const(u64::from(n)));
         let Some(region) = self.region(addr, bytes.as_ref(), false) else {
+            let mut operands: Vec<_> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
+            self.settle_escaped(addr, &mut operands);
             return;
         };
         let word = self.ctx.conv.word;
@@ -1810,6 +1816,7 @@ impl Exec<'_, '_> {
         flight: &mut [(&mut Expr, Ty)],
     ) {
         let Some(region) = self.region(addr, len, backward) else {
+            self.settle_escaped(addr, flight);
             return;
         };
         let pending = |k: Key| self.env.vals.contains_key(&k);
@@ -1837,6 +1844,48 @@ impl Exec<'_, '_> {
                 .pointers
                 .forget_span(start, end, self.ctx.conv.word, None);
         }
+    }
+
+    /// Writes out the pending reads of the locals whose address escaped,
+    /// before a store through an address that may be one handed out.
+    ///
+    /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
+    /// what `x` held before the store. An address made of what the caller
+    /// passed is none of this frame ([`Expr::never_frame`]).
+    ///
+    /// PERF: a store costs the pending reads of the frame, as one to a slot
+    /// does ([`Exec::frame_readers`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The store's address, no frame address by itself, whose index
+    ///   may be copied out.
+    /// * `flight` - The other operands, each with the type of a temporary
+    ///   that holds it.
+    fn settle_escaped(&mut self, addr: &mut Expr, flight: &mut [(&mut Expr, Ty)]) {
+        let local = self.env.escapes.local;
+        if local.is_none() || self.ctx.symbolic_only || addr.never_frame() {
+            return;
+        }
+        let reach = CalleeReach {
+            escapes: Escapes {
+                local,
+                ..Escapes::default()
+            },
+            passed: None,
+            word: self.ctx.conv.word,
+        };
+        let wide = std::mem::take(&mut self.env.wide_reads);
+        let held = self.env.pointers.clone();
+        let reads = |e: &Expr| reach.read_by(e, &held, &wide);
+        let readers = self.frame_readers(&|_, v| reads(v));
+        if !readers.is_empty() {
+            let written = self.written_with(&|k, _| readers.contains(&k));
+            self.hold_operands(&written, Some(addr), flight);
+        }
+        self.write_out_readers(readers);
+        self.protect_flags(&reads);
+        self.env.wide_reads = wide;
     }
 
     /// Settles the stores of a region of the frame, as

@@ -4,6 +4,7 @@
 mod abi;
 pub(crate) mod arguments;
 mod com;
+mod escaped_slots;
 mod escapes;
 mod guids;
 mod library;
