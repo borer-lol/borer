@@ -13,8 +13,8 @@ pub(in crate::analysis::decompile) const RESULT: &str = "return";
 /// lines size, and the function's result.
 pub(in crate::analysis::decompile) type Types = BTreeMap<String, CTy>;
 
-/// Reads the types a text's header gives, an integer parameter's by the
-/// typedefs and the data model of the file where they settle it.
+/// Reads the types a text's header gives, an integer parameter's and the
+/// result's by the typedefs and the data model of the file where they settle it.
 ///
 /// # Arguments
 ///
@@ -47,7 +47,9 @@ pub(in crate::analysis::decompile) fn types(
     if let Ok(signature) = printed(text, model.word) {
         out.extend(signature.params);
         out.extend(integer_params(text, model));
-        out.extend(signature.ret.map(|ty| (RESULT.to_owned(), ty)));
+        let settled = model.integer(&signature.ret_words);
+        let ret = signature.ret.map(|ty| settled.unwrap_or(ty));
+        out.extend(ret.map(|ty| (RESULT.to_owned(), ty)));
     }
     Ok(out)
 }

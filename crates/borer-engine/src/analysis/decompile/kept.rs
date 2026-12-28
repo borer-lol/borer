@@ -22,10 +22,9 @@ use super::helper::{Helper, Operands, Yields};
 use super::interp::header::{self, RESULT, Types};
 use super::line::{is_ident, is_ident_char, is_param_name, opening_paren, word_positions};
 use super::masks::{is_argument, level_open, whole_value};
-use super::signature::{integer_params, parameter};
+use super::signature::{parameter, printed};
 use super::types::{is_declaration, needs_parens};
 use super::vars::is_var_name;
-use crate::program::BinaryFormat;
 
 /// The longest line read, in bytes: each mask of one values it again.
 pub(super) const LINE_MAX: usize = 4096;
@@ -56,8 +55,9 @@ struct Given {
     /// The types, a `long` one of 32 bits; `None` where the header does not
     /// read.
     types: Option<Types>,
-    /// The types a `long` of 64 bits gives instead, in 64-bit text: Windows
-    /// has the narrow one and every other system the wide one.
+    /// The types of 64 bits that 64-bit text may have instead: a `long`'s, for
+    /// Windows has the narrow one and every other system the wide one, and those
+    /// of a parameter and a result whose width the file does not settle.
     long: Types,
 }
 
@@ -186,20 +186,16 @@ impl<'p> Declared<'p> {
         type_of(e, self.word, &named)
     }
 
-    /// Returns the integer type of at most 32 bits C gives an expression on the
-    /// file's system, or `None` for any other type and one the text does not
-    /// say.
+    /// Returns the integer type of at most 32 bits C may give an expression, or
+    /// `None` for any other type and one the text does not say.
+    ///
+    /// A type whose width the file does not settle is taken as the narrow one.
     ///
     /// # Arguments
     ///
     /// * `e` - The expression.
     pub(super) fn narrow_type(&self, e: &Ast) -> Option<CTy> {
-        let long = if self.model.format == BinaryFormat::Pe {
-            32
-        } else {
-            ALL_BITS
-        };
-        self.typed(e, long).filter(|ty| is_narrow(*ty))
+        self.typed(e, 32).filter(|ty| is_narrow(*ty))
     }
 
     /// Reads an expression, or returns `None` when it does not read.
@@ -235,8 +231,10 @@ impl<'p> Declared<'p> {
 }
 
 impl Given {
-    /// Reads the types off a header, a parameter's by the file's typedefs and
-    /// data model where they settle it.
+    /// Reads the types off a header, a parameter's and the result's by the
+    /// file's typedefs and data model where they settle it, and at both widths
+    /// where they do not, as a run reads them at the wide one
+    /// ([`DataModel::run_type`]).
     ///
     /// # Arguments
     ///
@@ -250,8 +248,16 @@ impl Given {
             Some(long)
         });
         let mut long = long.unwrap_or_default();
-        for (name, _) in integer_params(head, model) {
-            long.remove(&name);
+        if let (Some(types), Ok(signature)) = (&types, printed(head, model.word)) {
+            let run = signature.run_by(head, model);
+            let ret = run.ret.map(|ty| (RESULT.to_owned(), ty));
+            for (name, ty) in run.params.into_iter().chain(ret) {
+                if types.get(&name) == Some(&ty) {
+                    long.remove(&name);
+                } else {
+                    long.insert(name, ty);
+                }
+            }
         }
         Self { types, long }
     }

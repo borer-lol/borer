@@ -273,7 +273,7 @@ pub(crate) struct Signature {
     /// The return type, `None` for `void`.
     pub(super) ret: Option<CTy>,
     /// The return type's words as printed, empty for a pointer.
-    ret_words: String,
+    pub(super) ret_words: String,
     /// The machine word in bits.
     word: u8,
     /// The list ends in `...`: the function reads arguments past these.
@@ -382,6 +382,27 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
     })
 }
 
+impl Signature {
+    /// Returns the signature with its integer parameters and result as a run
+    /// reads them ([`DataModel::run_type`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text that prints it.
+    /// * `model` - What the names of the types mean.
+    pub(super) fn run_by(mut self, text: &str, model: DataModel<'_>) -> Self {
+        let ret = self.ret;
+        self.ret = ret.map(|printed| model.run_type(&self.ret_words, printed));
+        for (name, spelled) in signature_params(text) {
+            let mut declared = self.params.iter_mut();
+            if let Some((_, ty)) = declared.find(|(param, _)| *param == name) {
+                *ty = model.run_type(&spelled, *ty);
+            }
+        }
+        self
+    }
+}
+
 /// Reads the signature a function's text prints ([`printed`]), its integer
 /// parameters and result by the typedefs and the data model of the file
 /// ([`DataModel::run_type`]).
@@ -400,17 +421,8 @@ pub(crate) fn printed_in(
     program: &Program,
     overlay: &Overlay,
 ) -> Result<Signature, String> {
-    let mut signature = printed(text, program.arch.word_bits())?;
-    let model = DataModel::of(program, overlay);
-    let ret = signature.ret;
-    signature.ret = ret.map(|printed| model.run_type(&signature.ret_words, printed));
-    for (name, spelled) in signature_params(text) {
-        let mut declared = signature.params.iter_mut();
-        if let Some((_, ty)) = declared.find(|(param, _)| *param == name) {
-            *ty = model.run_type(&spelled, *ty);
-        }
-    }
-    Ok(signature)
+    let signature = printed(text, program.arch.word_bits())?;
+    Ok(signature.run_by(text, DataModel::of(program, overlay)))
 }
 
 /// A bit per argument position that is floating, as

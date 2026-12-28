@@ -1002,3 +1002,46 @@ fn a_result_of_no_certain_width_is_compared_whole() {
         );
     }
 }
+
+/// A cast or a mask stays where the file does not make a parameter or the
+/// result the 32 bits its type name has on Windows.
+///
+/// `mov eax,edi; inc rax; ret` carries into bit 32, which a `DWORD` of 64 bits
+/// hands back. `lea eax,[rdi+rsi]; ret` clears what two `ULONG` of 64 bits carry
+/// there.
+#[test]
+fn a_cut_stays_where_a_type_of_the_signature_may_have_64_bits() {
+    use borer_engine::analysis::render::run_tsv;
+    let (carries, wraps): (&[u8], &[u8]) = (
+        &[0x89, 0xf8, 0x48, 0xff, 0xc0, 0xc3], // ASM: mov eax,edi; inc rax; ret
+        &[0x8d, 0x04, 0x37, 0xc3],             // ASM: lea eax,[rdi+rsi]; ret
+    );
+    for (code, proto, kept, input) in [
+        (
+            carries,
+            "DWORD f(uint32_t a1)",
+            "(uint64_t)a1",
+            "0xffffffff",
+        ),
+        (
+            wraps,
+            "uint64_t f(ULONG a1, ULONG a2)",
+            "& 0xffffffff",
+            "0xffffffff,1",
+        ),
+    ] {
+        let mut p = program64(code);
+        p.format = BinaryFormat::Elf;
+        let alias = Some("unsigned long".to_owned());
+        p.debug_typedefs.state("DWORD", alias);
+        let a = Analysis::compute(&p);
+        let mut o = Overlay::default();
+        let proto = Proto::parse(proto).expect("a prototype");
+        o.prototypes.insert(super::ENTRY, proto);
+        let text = decompile(&p, &a, &o, super::ENTRY).expect("decompiles");
+        assert!(text.contains(kept), "{input}: {text}");
+        let spec = format!("{:#x}/{input}", super::ENTRY);
+        let out = run_tsv(&p, &a, &o, &spec).expect("runs");
+        assert!(out.contains("agrees"), "{out}\n{text}");
+    }
+}
