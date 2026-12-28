@@ -489,6 +489,13 @@ fn two_names_in_an_if_are_a_choice() {
         select_statements(same_sig, "uint64_t", &[]),
         "// signature: void f(FILE* stdout, FILE *stderr)\nuint64_t var1;\n\nvar1 = a1 == 0 ? stdout : stderr;\nreturn var1;\n"
     );
+    let listed = "FILE *var1, *var2, *var3, var4;\n\nif (a1 == 0) {\n  var1 = var2;\n} else {\n  var1 = var3;\n}\nreturn var1;\n";
+    assert_eq!(
+        select_statements(listed, "uint64_t", &[]),
+        "FILE *var1, *var2, *var3, var4;\n\nvar1 = a1 == 0 ? var2 : var3;\nreturn var1;\n"
+    );
+    let unlike = listed.replace("= var3", "= var4");
+    assert_eq!(select_statements(&unlike, "uint64_t", &[]), unlike);
     let bare = "\nif (a1 == 0) {\n  var1 = stdout;\n} else {\n  var1 = stderr;\n}\n";
     assert_eq!(select_statements(bare, "uint64_t", &[]), bare);
     let expr = "uint32_t r1;\n\nif (a1 == 0) {\n  r1 = a1 + a2;\n} else {\n  r1 = a1 + a3;\n}\nreturn r1;\n";

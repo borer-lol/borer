@@ -1378,11 +1378,11 @@ fn only_assign(
 /// The declared type of `name`, from a local line or a parameter.
 ///
 /// `FILE *stdout` and `uint64_t var1, var2` both yield the type in front
-/// of the name. A `// signature:` line is read too, because a parameter
-/// often has no local declaration of its own. A list that puts a star on
-/// a later name is skipped, and so is a name with no declaration: the
-/// choice then stays an `if`. Two declarations that disagree also stay
-/// an `if`.
+/// of the name. A star is the name's it stands before: `Item *var1, var2`
+/// declares one pointer. A `// signature:` line is read too, because a
+/// parameter often has no local declaration of its own. A name with no
+/// declaration, or with two that disagree, has no type, and the choice then
+/// stays an `if`.
 ///
 /// # Arguments
 ///
@@ -1436,21 +1436,14 @@ fn decl_type_on(raw: &str, name: &str) -> Option<String> {
         return None;
     }
     let body = sig.trim_end_matches(';').trim();
-    if body.contains(',') {
-        let mut parts = body.split(',');
-        let first = parts.next().unwrap_or("");
-        let ty = declarator_type(first.trim(), name);
-        let base = first.trim().rsplit_once(' ').map(|(h, _)| h.trim())?;
-        if !base.is_empty() && !base.contains('*') {
-            for extra in parts {
-                if extra.trim() == name {
-                    return Some(norm_ty(base));
-                }
-            }
-        }
-        return ty;
-    }
-    declarator_type(body, name)
+    let mut parts = body.split(',').map(str::trim);
+    let first = parts.next()?;
+    declarator_type(first, name).or_else(|| {
+        let (base, _) = first.rsplit_once(' ')?;
+        let base = base.trim_end_matches(['*', ' ']);
+        let later = parts.find(|part| part.trim_start_matches(['*', ' ']) == name)?;
+        declarator_type(&format!("{base} {later}"), name)
+    })
 }
 
 /// The type in one declarator, when its last word is `name`.
