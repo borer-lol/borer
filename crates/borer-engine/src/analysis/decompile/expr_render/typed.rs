@@ -677,7 +677,9 @@ fn first_term(mut e: &Expr) -> &Expr {
 /// are.
 ///
 /// `&g64_4040` is one however small the address, while a Windows constant's name
-/// (`STATUS_ACCESS_VIOLATION`) is the number it stands for.
+/// (`STATUS_ACCESS_VIOLATION`) is the number it stands for. An address in the
+/// top 2 GB prints as a number subtracted, whatever its name
+/// ([`negative_magnitude`]).
 ///
 /// # Arguments
 ///
@@ -687,6 +689,7 @@ fn is_word(e: &Expr, n: &Names<'_>) -> bool {
     if let Expr::Const(v) = e
         && let Some(name) = n.const_name(*v, !n.empty_literal(*v))
         && crate::winconst::name(*v) != Some(name.as_str())
+        && negative_magnitude(*v, n.word).is_none()
     {
         return true;
     }
