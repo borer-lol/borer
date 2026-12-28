@@ -737,7 +737,8 @@ pub(crate) fn dynamic_value(dynamic: &goblin::elf::Dynamic, tag: u64) -> Option<
 /// link address it writes nothing; what it says is where the pointers are.
 /// An even entry is a slot's address; an odd one a bitmap whose bit `i + 1`
 /// stands for the word `i` words past the last slot, after which the
-/// bitmap's reach moves on by the bits it has.
+/// bitmap's reach moves on by the bits it has. A bitmap of eight bytes names up to 63
+/// words, so no more are read than the file has.
 ///
 /// # Arguments
 ///
@@ -768,20 +769,20 @@ fn relr(elf: &goblin::elf::Elf<'_>, bytes: &[u8], claims: &mut Claims<'_>) {
     let slots = |e: u64| if e & 1 == 0 { 1 } else { (e >> 1).count_ones() };
     let count: u64 = entries().map(|e| u64::from(slots(e))).sum();
     claims.reserve(saturating_usize(count));
-    let bits = word * 8 - 1;
+    let most = claims.words();
+    claims.refused += saturating_usize(count).saturating_sub(most);
     let mut next = 0u64;
-    for e in entries() {
-        if e & 1 == 0 {
-            claims.claim(e, None, true);
-            next = e.wrapping_add(word);
-            continue;
-        }
-        let mut bitmap = e >> 1;
-        while bitmap != 0 {
-            let i = u64::from(bitmap.trailing_zeros());
-            claims.claim(next.wrapping_add(i.wrapping_mul(word)), None, true);
-            bitmap &= bitmap - 1;
-        }
-        next = next.wrapping_add(bits.wrapping_mul(word));
+    let named = entries().flat_map(|e| {
+        let (first, bits, reach) = if e & 1 == 0 {
+            (e, 1, 1)
+        } else {
+            (next, e >> 1, word * 8 - 1)
+        };
+        next = first.wrapping_add(reach * word);
+        let set = (0..reach).filter(move |i| (bits >> i) & 1 == 1);
+        set.map(move |i| first.wrapping_add(i * word))
+    });
+    for va in named.take(most) {
+        claims.claim(va, None, true);
     }
 }

@@ -80,7 +80,7 @@ fn pie(relas: &[Vec<u8>], rela_size: Option<u64>, relr: &[u64], relr_size: u64) 
         (5, 0x3300),
         (10, u64::try_from(dynstr.len()).expect("fits")),
         (11, 24),
-        (36, 0x3100),
+        (36, 0x3500),
         (35, relr_size),
         (37, 8),
     ]);
@@ -89,7 +89,7 @@ fn pie(relas: &[Vec<u8>], rela_size: Option<u64>, relr: &[u64], relr_size: u64) 
         Sec::new(".data.rel.ro", PROGBITS, WA, 0x2000, vec![0; 0x40]),
         Sec::new(".got", PROGBITS, WA, 0x2100, vec![0; 0x10]),
         Sec::new(".rela.dyn", RELA, A, 0x3000, rela),
-        Sec::new(".relr.dyn", RELR, A, 0x3100, relr_bytes),
+        Sec::new(".relr.dyn", RELR, A, 0x3500, relr_bytes),
         Sec::new(".dynsym", DYNSYM, A, 0x3200, dynsym),
         Sec::new(".dynstr", STRTAB, A, 0x3300, dynstr),
         Sec::new(".dynamic", DYNAMIC, WA, 0x3400, dynamic),
@@ -188,6 +188,28 @@ fn a_relr_bitmap_decodes() {
         p.relocated_words(),
         vec![SLOT, ABS_SLOT, 0x2010, 0x2018, 0x2028],
         "the address 0x2010, then bits 1 and 3 of the bitmap: the first and third words after it"
+    );
+}
+
+/// A `DT_RELR` table is read no further than as many words as the file has, since
+/// each of its bitmaps names 63: a slot stated after a hundred that name nothing the
+/// file holds is not reached.
+#[test]
+fn a_relr_table_is_read_as_far_as_the_file_has_words() {
+    let after = |bitmaps: usize| {
+        let mut table = vec![0xdead_0000];
+        table.resize(1 + bitmaps, u64::MAX);
+        table.push(0x2010);
+        let size = 8 * u64::try_from(table.len()).expect("fits");
+        pie(&[], None, &table, size)
+    };
+    assert_eq!(after(1).relocated_words(), [0x2010]);
+    let long = after(100);
+    assert_eq!(long.relocated_words(), Vec::<u64>::new());
+    assert!(
+        long.summary().contains("; 6302 refused"),
+        "{}",
+        long.summary()
     );
 }
 
