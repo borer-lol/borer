@@ -1686,6 +1686,38 @@ fn a_system_v_callee_is_handed_the_low_quadword() {
     }
 }
 
+/// A call hands over the scalar just moved into a vector, not the vector the
+/// text has not written out yet.
+///
+/// `vmovsd xmm0,xmm3,xmm0` keeps the upper half of `xmm3`, and the callee takes
+/// a `double`: it was handed `vmovsd(vsqrtps(..), a3)`, 128 bits.
+///
+/// # Panics
+///
+/// When the call names the merge.
+#[test]
+fn a_scalar_moved_into_a_vector_is_handed_alone() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x08, // ASM: sub rsp,8
+        0xc5, 0xf8, 0x51, 0x1e, // ASM: vsqrtps xmm3,[rsi]
+        0xc5, 0xe3, 0x10, 0xc0, // ASM: vmovsd xmm0,xmm3,xmm0
+        0xe8, 0x6f, 0x00, 0x00, 0x00, // ASM: call 0x401080
+        0x48, 0x83, 0xc4, 0x08, // ASM: add rsp,8
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x80, 0xcc);
+    code.extend([
+        0xf2, 0x0f, 0x59, 0xc0, // ASM: mulsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x07, // ASM: movsd [rdi],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let mut p = crate::raw::image(Arch::X86_64, &code, &[]);
+    p.format = BinaryFormat::Elf;
+    let text = decompiled(&p, 0x40_1000);
+    assert!(text.contains("(a1, a3)"), "{text}");
+    assert!(!text.contains("vmovsd("), "{text}");
+}
+
 /// Decompiles a function that frees 0x28 bytes of stack after `code` and
 /// returns, a callee at 0x140001080 and two sign masks at 0x140002000.
 ///

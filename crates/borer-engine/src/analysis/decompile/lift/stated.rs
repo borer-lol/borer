@@ -1169,9 +1169,9 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Returns the lane a call hands over of a value the text declares as a
-    /// whole vector, whose name alone C would convert to the parameter's
-    /// float.
+    /// Returns the lane a call hands over of a whole vector, which C would
+    /// convert to the parameter's float: a register the text declares as one,
+    /// or a scalar move into one not written out yet, `movsd(v, x)`.
     ///
     /// # Arguments
     ///
@@ -1185,21 +1185,23 @@ impl Exec<'_, '_> {
     /// The lane, as wide as the callee's declaration takes or, where that leaves
     /// the parameter open, its code certainly does ([`Exec::taken_width`]).
     /// Where nothing says, it is as wide as the scalar moved into the register
-    /// the value names ([`Ctx::moved_ty`]). `None` for any other value.
+    /// the value names ([`Ctx::moved_ty`]) or the pending move writes
+    /// ([`float::moved_into`]). `None` for any other value.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
-        let Expr::Var(held) = e else {
-            return None;
+        let moved = match e {
+            _ if !r.is_vector_register() => return None,
+            Expr::Var(held) if self.declared_whole(e) => {
+                self.ctx.moved_ty.get(held).map_or(64, |ty| ty.bits())
+            }
+            _ => float::moved_into(e)?.1,
         };
-        (r.is_vector_register() && self.declared_whole(e)).then(|| {
-            let bits = match self.declared_take(target, r) {
-                Some(Take::Bits(bits @ ..=32)) => bits,
-                Some(Take::Bits(_)) => 64,
-                Some(Take::Truth) | None => self
-                    .taken_width(target, r)
-                    .unwrap_or_else(|| self.ctx.moved_ty.get(held).map_or(64, |ty| ty.bits())),
-            };
-            self.whole_lane(e.clone(), bits)
-        })
+        let bits = match self.declared_take(target, r) {
+            Some(Take::Bits(bits @ ..=32)) => bits,
+            Some(Take::Bits(_)) => 64,
+            Some(Take::Truth) | None => self.taken_width(target, r).unwrap_or(moved),
+        };
+        let lane = float::moved_lane(e, bits);
+        Some(lane.unwrap_or_else(|| float::first_lane(e.clone(), bits)))
     }
 
     /// Returns the width of the scalar a callee certainly takes in a vector

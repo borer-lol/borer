@@ -232,6 +232,21 @@ fn keeps_vector(v: &Expr) -> bool {
 /// * `v` - The register's value.
 /// * `bits` - The width read.
 pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<Expr> {
+    let (lane, moved) = moved_into(v).filter(|(_, moved)| bits <= *moved)?;
+    Some(if bits < moved {
+        low_single(lane.clone())
+    } else {
+        lane.clone()
+    })
+}
+
+/// Returns the lane a value names a scalar move of, and its width: `x` and 64
+/// of `movsd(v, x)`.
+///
+/// # Arguments
+///
+/// * `v` - The register's value.
+pub(super) fn moved_into(v: &Expr) -> Option<(&Expr, u8)> {
     let Expr::Call(name, args) = v else {
         return None;
     };
@@ -240,8 +255,7 @@ pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<Expr> {
         "movsd" | "vmovsd" => 64,
         _ => return None,
     };
-    let lane = args.last().filter(|_| bits <= moved)?.clone();
-    Some(if bits < moved { low_single(lane) } else { lane })
+    Some((args.last()?, moved))
 }
 
 /// Returns the lowest lane of a whole vector register as the float a scalar
