@@ -14,6 +14,7 @@ use super::lexer;
 use super::types::is_declaration;
 use crate::analysis::naming::ANONYMOUS;
 use crate::analysis::utypes::{CONTROL_WORDS, FAST_FAIL, TRAP};
+use crate::fxmap::{NameMap, NameSet};
 
 /// Tells whether a character can be part of an identifier.
 ///
@@ -103,7 +104,7 @@ pub(super) fn is_scratch_slot(w: &str) -> bool {
 #[derive(Debug)]
 pub(super) struct WordLines<'a> {
     /// Each indexed word with the lines it is on, ascending.
-    lines_of: BTreeMap<&'a str, Vec<usize>>,
+    lines_of: NameMap<&'a str, Vec<usize>>,
     /// Whether each line is a declaration, by index; `false` on a line no
     /// indexed word is on.
     declarations: Vec<bool>,
@@ -130,7 +131,7 @@ impl<'a> WordLines<'a> {
     /// * `lines` - The text's lines.
     /// * `words` - The words indexed.
     pub(super) fn of_words<S: AsRef<str>>(lines: &'a [S], words: &[String]) -> Self {
-        let wanted: BTreeSet<&str> = words.iter().map(String::as_str).collect();
+        let wanted: NameSet<&str> = words.iter().map(String::as_str).collect();
         Self::indexed(lines, |w| wanted.contains(w))
     }
 
@@ -141,7 +142,7 @@ impl<'a> WordLines<'a> {
     /// * `lines` - The text's lines.
     /// * `keep` - Whether a word is indexed; one left out is on no line.
     fn indexed<S: AsRef<str>>(lines: &'a [S], keep: impl Fn(&str) -> bool) -> Self {
-        let mut lines_of: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        let mut lines_of: NameMap<&'a str, Vec<usize>> = NameMap::default();
         let mut declarations = Vec::with_capacity(lines.len());
         for (k, l) in lines.iter().enumerate() {
             let mut indexed = false;

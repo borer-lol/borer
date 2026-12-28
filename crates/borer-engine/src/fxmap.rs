@@ -27,6 +27,16 @@ pub type FxHashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fx
 /// A hash set over [`FxHasher`].
 pub type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
+/// A hash map for names a file chooses, looked up and never iterated.
+///
+/// The standard library's own hasher takes a seed of its own in each
+/// process, so no file can hold names that all fall into one slot, and with
+/// no iteration the seed reaches no answer.
+pub type NameMap<K, V> = std::collections::HashMap<K, V>;
+
+/// A hash set for names a file chooses, as [`NameMap`] is a map for them.
+pub type NameSet<K> = std::collections::HashSet<K>;
+
 /// A seedless hash: one rotate, xor and multiply per word.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FxHasher {
