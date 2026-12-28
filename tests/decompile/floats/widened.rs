@@ -1,9 +1,10 @@
 //! A single in a register the text declares `double`: its number survives the
 //! widening, its bits do not.
 
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::protos::Proto;
+use borer_engine::analysis::{Analysis, Overlay};
 
-use crate::decompiled::{program64, replays_clean, runs_agree};
+use crate::decompiled::{decompiled, program64, replays_clean, runs_agree, runs_agree_under};
 
 /// A function at `0x140001000` with `cvtsi2sd xmm0,rcx; ret` at
 /// `0x140001060` and `cvtsi2ss xmm0,ecx; ret` at `0x140001070` to call.
@@ -30,14 +31,19 @@ fn checked(body: &[u8]) -> String {
 /// before it had the register declared as.
 ///
 /// `*(uint32_t*)&xmm0` would be the low half of the widened number, 0 for 1.0f.
-/// A `movd` reads the bits, or a store to the stack and an integer load.
+/// A `movd` reads the bits, or a store to the stack and an integer load, or a
+/// `movd` to memory and a load.
 #[test]
 fn the_bits_of_a_float_result_in_a_double_are_the_singles() {
-    let tails: [&[u8]; 2] = [
+    let tails: [&[u8]; 3] = [
         &[0x66, 0x0f, 0x7e, 0xc0], // ASM: movd eax,xmm0
         &[
             0xf3, 0x0f, 0x11, 0x44, 0x24, 0x10, // ASM: movss [rsp+0x10],xmm0
             0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[rsp+0x10]
+        ],
+        &[
+            0x66, 0x0f, 0x7e, 0x03, // ASM: movd [rbx],xmm0
+            0x8b, 0x03, // ASM: mov eax,[rbx]
         ],
     ];
     for tail in tails {
@@ -98,8 +104,10 @@ fn a_single_copied_into_a_double_is_read_back_as_one() {
 /// read, not the number as a `double`.
 #[test]
 fn a_reloaded_single_is_moved_whole_as_its_bits() {
-    let reads: [&[u8]; 2] = [
+    let reads: [&[u8]; 4] = [
         &[0xf2, 0x0f, 0x11, 0x0a],       // ASM: movsd [rdx],xmm1
+        &[0x66, 0x0f, 0xd6, 0x0a],       // ASM: movq [rdx],xmm1
+        &[0x0f, 0x13, 0x0a],             // ASM: movlps [rdx],xmm1
         &[0x66, 0x48, 0x0f, 0x7e, 0xc8], // ASM: movq rax,xmm1
     ];
     for read in reads {
@@ -115,6 +123,53 @@ fn a_reloaded_single_is_moved_whole_as_its_bits() {
             assert!(!text.contains(part), "still has `{part}`\n{text}");
         }
     }
+}
+
+/// A parameter spilled and reloaded as a single is one where it is declared
+/// `float`, and the low half of a number where it is declared `double`.
+#[test]
+fn a_reloaded_parameter_is_a_single_only_where_it_is_declared_one() {
+    let p = program64(&[
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movss [rsp+8],xmm0
+        0xf3, 0x0f, 0x11, 0x4c, 0x24, 0x10, // ASM: movss [rsp+0x10],xmm1
+        0xf2, 0x41, 0x0f, 0x10, 0x10, // ASM: movsd xmm2,[r8]
+        0xf2, 0x0f, 0x58, 0xd2, // ASM: addsd xmm2,xmm2
+        0xf2, 0x41, 0x0f, 0x11, 0x10, // ASM: movsd [r8],xmm2
+        0xf3, 0x0f, 0x10, 0x54, 0x24, 0x08, // ASM: movss xmm2,[rsp+8]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x06, // ASM: je 0x14000102b
+        0xf3, 0x0f, 0x10, 0x54, 0x24, 0x10, // ASM: movss xmm2,[rsp+0x10]
+        0x66, 0x0f, 0x7e, 0xd0, // ASM: movd eax,xmm2
+        0xc3, // ASM: ret
+    ]);
+    for (scalar, halved) in [("float", false), ("double", true)] {
+        let stated = format!("uint32_t pick({scalar} a, {scalar} b, double *c, uint32_t d)");
+        let mut o = Overlay::default();
+        let proto = Proto::parse(&stated).expect("the prototype parses");
+        o.prototypes.insert(0x1_4000_1000, proto);
+        let text = runs_agree_under(&p, &o, 0x1_4000_1000);
+        let half = text.contains("*(uint64_t*)&a & 0xffffffff");
+        assert_eq!(half, halved, "{text}");
+    }
+}
+
+/// The mask a `cmpss` leaves is integer bits, not a single to convert back.
+#[test]
+fn a_compare_mask_in_a_double_is_not_converted() {
+    let p = program64(&[
+        0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+        0xf2, 0x0f, 0x58, 0xc9, // ASM: addsd xmm1,xmm1
+        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+        0xf3, 0x0f, 0x10, 0x49, 0x08, // ASM: movss xmm1,[rcx+8]
+        0xf3, 0x0f, 0xc2, 0x49, 0x0c, 0x01, // ASM: cmpltss xmm1,[rcx+0xc]
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x02, // ASM: je 0x14000101d
+        0x89, 0x11, // ASM: mov [rcx],edx
+        0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(!text.contains("(float)"), "{text}");
 }
 
 /// The low half of a real `double` stays the low half: nothing converts it.

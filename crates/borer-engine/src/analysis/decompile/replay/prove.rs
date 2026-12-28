@@ -31,10 +31,8 @@ use crate::isa::x86::{
     ConditionCode, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
 };
 
-use super::super::expr::{CastKind, IntCast};
+use super::super::expr::{CastKind, FloatCast, IntCast};
 use super::super::expr::{Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, either_width, tls_slot};
-use super::super::fcmp::FPred;
-use super::super::floats::operand_width;
 use super::super::helper::Helper;
 use super::super::lift::{
     ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, try_level_store,
@@ -42,7 +40,7 @@ use super::super::lift::{
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
 };
-use super::super::{Ctx, new_ctx};
+use super::super::{Ctx, fcmp::FPred, floats::operand_width, new_ctx};
 use super::frame::{self, Near};
 use super::subset::float_flags;
 use super::term::{
@@ -572,7 +570,9 @@ type Evaluated = Result<Term, Why>;
 /// A conversion to a float, or a truncated float of no width.
 fn cast(ty: Ty, kind: CastKind, width: Option<u8>, x: impl FnOnce() -> Evaluated) -> Evaluated {
     Ok(match kind {
-        CastKind::Float(_) => return Err("a float conversion"),
+        CastKind::Float(
+            FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding | FloatCast::Held,
+        ) => return Err("a float conversion"),
         CastKind::Int(IntCast::FromFloat(_)) => {
             term::to_int(width.ok_or("a float of no width")?, ty.bits(), &x()?)
         }

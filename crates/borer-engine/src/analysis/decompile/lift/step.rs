@@ -355,10 +355,7 @@ impl Exec<'_, '_> {
                 let name = format!("{mn:?}").to_lowercase();
                 self.write_op0(instr, Expr::Call(name, vec![dst, src]));
             }
-            Mnemonic::Movlps | Mnemonic::Movlpd if instr.op_count() == 2 => {
-                let v = self.val(instr, 1);
-                self.write_op0(instr, v);
-            }
+            Mnemonic::Movlps | Mnemonic::Movlpd if instr.op_count() == 2 => self.store_low(instr),
             Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Movsd | Mnemonic::Vmovsd
                 if instr.op_count() == 2 && instr.op0_kind() == OpKind::Memory =>
             {
@@ -440,14 +437,9 @@ impl Exec<'_, '_> {
                         }
                     }
                     Mnemonic::Movd | Mnemonic::Vmovd | Mnemonic::Movq | Mnemonic::Vmovq
-                        if instr.op1_kind() == OpKind::Register
-                            && instr.op1_register().is_vector_register()
-                            && instr.op0_kind() == OpKind::Register
-                            && !instr.op0_register().is_vector_register()
-                            && self.holds_float(instr.op1_register(), &v) =>
+                        if self.moves_bits(instr, &v) =>
                     {
-                        let wide = matches!(mn, Mnemonic::Movq | Mnemonic::Vmovq);
-                        self.moved_bits(instr, v, if wide { Ty::U64 } else { Ty::U32 })
+                        self.moved_bits(instr, v)
                     }
                     Mnemonic::Movd | Mnemonic::Vmovd
                         if instr.op0_kind() == OpKind::Register

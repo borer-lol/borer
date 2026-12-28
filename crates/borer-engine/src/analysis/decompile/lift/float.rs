@@ -327,6 +327,15 @@ pub(super) fn first_lane(v: Expr, bits: u8) -> Expr {
     Expr::Call(name.to_owned(), vec![v])
 }
 
+/// Tells whether a move is a `movd`, which copies 32 bits.
+///
+/// # Arguments
+///
+/// * `instr` - The move.
+fn moves_single(instr: &Instruction) -> bool {
+    matches!(instr.mnemonic(), Mnemonic::Movd | Mnemonic::Vmovd)
+}
+
 impl Exec<'_, '_> {
     /// Returns what a store of `ty` writes of a value: of a float stored over
     /// 128 bits its bits, which C would convert to an integer.
@@ -754,7 +763,9 @@ impl Exec<'_, '_> {
     /// ([`Env::singles`]).
     ///
     /// A value that names another register is a single where that register is
-    /// one: a reload of the low half of a spilled `double` is none.
+    /// one, and a parameter where the text declares it `float`: a reload of the
+    /// low half of a spilled `double` is none. Nor are a compare's mask and
+    /// other integer bits.
     ///
     /// # Arguments
     ///
@@ -762,10 +773,14 @@ impl Exec<'_, '_> {
     /// * `v` - The value.
     fn write_single(&mut self, instr: &Instruction, v: Expr) {
         let key = self.canon(instr.op0_register());
-        let named = matches!(v, Expr::Var(Key::Reg(_)));
+        let single = match &v {
+            Expr::Var(Key::Reg(_)) => false,
+            Expr::Var(Key::Param(_)) => self.float_width(&v) == Some(32),
+            v => !integer_bits(v),
+        };
         self.write_op0(instr, v);
         self.env.singles.forget_above(&key);
-        if !named {
+        if single {
             self.env.singles.insert(key);
         }
     }
@@ -781,19 +796,71 @@ impl Exec<'_, '_> {
     /// * `v` - The value.
     /// * `ty` - [`Ty::U32`] or [`Ty::U64`].
     pub(super) fn bits_of(&self, v: Expr, ty: Ty) -> Expr {
-        let widened = matches!(&v, Expr::Var(k) if ty == Ty::U32
-            && self.declared_ty(*k) == Ty::F64
-            && !self.env.vals.contains_key(k)
-            && self.env.singles.holds(k));
-        if widened {
+        if ty == Ty::U32 && self.widened(&v) {
             Expr::Bitcast(Box::new(FloatCast::Held.cast(v, Ty::F32)), ty)
         } else {
             bitcast(v, ty)
         }
     }
 
-    /// Reads the bits a `movd` or `movq` copies out of a vector register that
-    /// holds a float.
+    /// Tells whether a value is a single in a variable the text declares
+    /// `double`, which holds the number and not the bits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn widened(&self, v: &Expr) -> bool {
+        matches!(v, Expr::Var(k) if self.declared_ty(*k) == Ty::F64
+            && !self.env.vals.contains_key(k)
+            && self.env.singles.holds(k))
+    }
+
+    /// Tells whether a `movd`, `movq` or `movlps` copies the bits of a float
+    /// out of a vector register ([`Exec::moved_bits`]).
+    ///
+    /// Into a general register it does for any float. Into memory only a single
+    /// whose value is known not to be the bits stored is told: one a `double`
+    /// holds, or a loaded one stored with the zeros above it.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The move.
+    /// * `v` - The value of its operand 1.
+    pub(super) fn moves_bits(&self, instr: &Instruction, v: &Expr) -> bool {
+        let from = instr.op1_register();
+        let vector = instr.op1_kind() == OpKind::Register && from.is_vector_register();
+        if !vector || !self.holds_float(from, v) {
+            return false;
+        }
+        if instr.op0_kind() == OpKind::Register {
+            !instr.op0_register().is_vector_register()
+        } else if moves_single(instr) {
+            self.widened(v)
+        } else {
+            self.env.singles.cleared_above(&self.canon(from))
+        }
+    }
+
+    /// Lifts the store of a vector register's low quadword, `movlps` or
+    /// `movlpd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The store.
+    pub(super) fn store_low(&mut self, instr: &Instruction) {
+        let v = self.val(instr, 1);
+        if self.moves_bits(instr, &v) {
+            let bits = self.moved_bits(instr, v);
+            let addr = self.addr(instr, 0);
+            let addr = self.tls_to_global(addr);
+            self.store_at(addr, Ty::U64, bits);
+        } else {
+            self.write_op0(instr, v);
+        }
+    }
+
+    /// Reads the bits a `movd`, `movq` or `movlps` copies out of a vector
+    /// register that holds a float.
     ///
     /// The upper half of a loaded single is zero, so a `movq` of one copies the
     /// 32 bits of the single.
@@ -802,13 +869,14 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The move, its operand 1 the vector register.
     /// * `v` - Its value.
-    /// * `ty` - [`Ty::U32`] for a `movd`, [`Ty::U64`] for a `movq`.
-    pub(super) fn moved_bits(&self, instr: &Instruction, v: Expr, ty: Ty) -> Expr {
+    pub(super) fn moved_bits(&self, instr: &Instruction, v: Expr) -> Expr {
         let key = self.canon(instr.op1_register());
-        if ty == Ty::U64 && self.env.singles.cleared_above(&key) {
+        if moves_single(instr) {
+            self.float_as_bits(v, Ty::U32)
+        } else if self.env.singles.cleared_above(&key) {
             self.single_bits(v)
         } else {
-            self.float_as_bits(v, ty)
+            self.float_as_bits(v, Ty::U64)
         }
     }
 

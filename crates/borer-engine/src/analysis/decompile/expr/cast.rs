@@ -88,7 +88,9 @@ pub(in crate::analysis::decompile) enum FloatCast {
     /// The single a register holds in a variable the text declares `double`.
     ///
     /// C widened the number when the variable was written, so `(float)x` is the
-    /// single again. The register held its 32 bits throughout.
+    /// single again, but for a signalling NaN: the two conversions make it
+    /// quiet, `0x7fa00000` comes back as `0x7fe00000`. The replay takes the
+    /// register's 32 bits as they are and does not see that.
     Held,
 }
 

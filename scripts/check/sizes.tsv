@@ -31,12 +31,12 @@ crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	164
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	173
 crates/borer-engine/src/analysis/decompile/interp.rs::unset_reads#1	140
 crates/borer-engine/src/analysis/decompile/lanes.rs::uses#1	167
-crates/borer-engine/src/analysis/decompile/lift/calls.rs	1747
+crates/borer-engine/src/analysis/decompile/lift/calls.rs	1746
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::args_for#1	140
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	450
 crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	108
 crates/borer-engine/src/analysis/decompile/lift/pack.rs::effects_unpack_as_they_were#1	120
-crates/borer-engine/src/analysis/decompile/lift/step.rs::step#1	944
+crates/borer-engine/src/analysis/decompile/lift/step.rs::step#1	936
 crates/borer-engine/src/analysis/decompile/lift/x87.rs::x87#1	255
 crates/borer-engine/src/analysis/decompile/lift_a32/float.rs::vfp#1	217
 crates/borer-engine/src/analysis/decompile/lift_a32/mem.rs::memory#1	127
