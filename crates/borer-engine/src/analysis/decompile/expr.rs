@@ -2975,25 +2975,25 @@ pub(super) fn fold(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
         (Op::Sub, Expr::Sp(k), Expr::Const(c)) => {
             return super::frame::moved(k.checked_sub(sext(*c, bits).cast_signed()), op, l, r);
         }
-        (Op::Add, Expr::Bin(Op::Add, x, c1), Expr::Const(c2)) => {
-            if let Expr::Const(c1) = **c1 {
-                let c = Expr::Const(c1.wrapping_add(*c2));
-                return fold(Op::Add, (**x).clone(), c, bits);
-            }
-        }
         (Op::Sub, Expr::Const(0), _) => return unary(UnOp::Neg, r, bits),
         (Op::Sub, _, Expr::Const(c)) => {
             return fold(Op::Add, l, Expr::Const(c.wrapping_neg()), bits);
         }
-        (Op::Sub, Expr::Bin(Op::Add, x, c1), _) => {
-            if let Expr::Const(c1) = **c1 {
-                let inner = fold(Op::Sub, (**x).clone(), r, bits);
-                return fold(Op::Add, inner, Expr::Const(c1), bits);
-            }
-        }
         _ => {}
     }
-    Expr::Bin(op, Box::new(l), Box::new(r))
+    let addend = match &l {
+        Expr::Bin(Op::Add, _, c) => const_of(c),
+        _ => None,
+    };
+    match (op, addend, l, const_of(&r)) {
+        (Op::Add, Some(c1), Expr::Bin(_, x, _), Some(c2)) => {
+            fold(Op::Add, *x, Expr::Const(c1.wrapping_add(c2)), bits)
+        }
+        (Op::Sub, Some(c1), Expr::Bin(_, x, _), _) => {
+            fold(Op::Add, fold(Op::Sub, *x, r, bits), Expr::Const(c1), bits)
+        }
+        (_, _, l, _) => Expr::Bin(op, Box::new(l), Box::new(r)),
+    }
 }
 
 /// `sum` with one addend equal to `term` taken out, when its tree of
