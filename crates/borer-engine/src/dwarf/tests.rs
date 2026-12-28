@@ -350,24 +350,26 @@ fn a_typedef_of_one_type_twice_keeps_it() {
 /// Entries that repeat a typedef of a long name are spelled up to a budget of
 /// the file's size, and past it the name stands for nothing.
 ///
-/// Each `const` before the name spells it once more.
+/// Each `const` before the name spells it once more, and adds words of its own.
 #[test]
 fn a_typedef_repeated_past_the_budget_stands_for_none() {
     let abbrev = [
         0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
         0x00, 0x03, 0x26, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
     ];
-    let long = "n".repeat(2000);
     let strings = Strings {
         text: &[],
         lines: &[],
     };
-    for (links, repeats, known) in [
-        (0, 10, true),
-        (0, 100, false),
-        (14, 2, true),
-        (14, 10, false),
+    for (letters, links, repeats, known) in [
+        (2000, 0, 10, true),
+        (2000, 0, 100, false),
+        (2000, 14, 2, true),
+        (2000, 14, 10, false),
+        (1, 14, 10, true),
+        (1, 14, 1000, false),
     ] {
+        let long = "n".repeat(letters);
         let mut dies = vec![0x02];
         named(&mut dies, &long);
         let mut to = 12;
@@ -385,7 +387,33 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
         let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
         let spelled = format!("{}{long}", "const ".repeat(links));
         let expected = known.then_some(spelled.as_str());
-        assert_eq!(typedefs.get("T"), expected, "{links} {repeats}");
+        assert_eq!(typedefs.get("T"), expected, "{letters} {links} {repeats}");
+    }
+}
+
+/// A repeated typedef of an unnamed structure is charged for its own name,
+/// which its spelling takes.
+#[test]
+fn a_repeated_typedef_of_an_unnamed_structure_is_charged_for_its_name() {
+    let abbrev = [
+        0x01, 0x16, 0x00, 0x03, 0x0e, 0x49, 0x13, 0x00, 0x00, 0x02, 0x13, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let name = "n".repeat(4000);
+    let text = format!("{name}\0");
+    let strings = Strings {
+        text: text.as_bytes(),
+        lines: &[],
+    };
+    let spelled = format!("struct {name}");
+    for (repeats, expected) in [(1, Some(spelled.as_str())), (1000, None)] {
+        let mut dies = vec![0x02];
+        for _ in 0..repeats {
+            dies.push(0x01);
+            dies.extend_from_slice(&0u32.to_le_bytes());
+            dies.extend_from_slice(&12u32.to_le_bytes());
+        }
+        let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
+        assert_eq!(typedefs.get(&name), expected, "{repeats}");
     }
 }
 
