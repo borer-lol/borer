@@ -3,13 +3,15 @@
 //! What is found when the budget runs out inside a wave may not depend on
 //! how many lanes walk it; a raised cancel flag stops the walks as a
 //! spent budget does; and a lane's walker keeps no more scratch than
-//! [`VISITED_KEPT`] entries between walks.
+//! [`VISITED_KEPT`] entries between walks, few decoders open, and
+//! reads overlapping sections as every other lane does.
 
-use super::discover;
 use super::sets::AddrSet;
 use super::walk::{Known, VISITED_KEPT, Worker, walk_capped};
+use super::{Analysis, BlockTerm, Cursors, OPEN_CURSORS_MAX, decode_at, decode_block, discover};
 use crate::fxmap::{FxHashMap, FxHashSet};
-use crate::program::{Arch, Program, Section};
+use crate::isa::x86::Mnemonic;
+use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 /// Builds an entry that calls `leaves` leaves, each one `jmp` into a
 /// shared run of `nops` `nop`s ending in a `ret`, so every leaf's walk
@@ -118,7 +120,6 @@ fn a_raised_flag_stops_discovery_before_its_first_walk() {
 /// When a cut analysis is handed back, or one run differs from another.
 #[test]
 fn a_cut_analysis_is_none_and_an_uncut_one_is_unchanged() {
-    use crate::analysis::Analysis;
     let p = sled(300, 4);
     let flag = crate::cancel::Cancel::new();
     let shown = |a: &Analysis| format!("{:?}", (&a.functions, &a.xrefs));
@@ -163,4 +164,158 @@ fn a_walker_shrinks_its_scratch_set_after_a_long_walk() {
         "kept {} entries of capacity",
         worker.visited.capacity()
     );
+}
+
+/// A walker keeps at most [`OPEN_CURSORS_MAX`] decoders open however many
+/// sections it reads, and one it closed reads the same once opened again.
+///
+/// Section `k` of 20 holds `mov al, k; ret`.
+///
+/// # Panics
+///
+/// When a decode reads another section's bytes, or more decoders stay open.
+#[test]
+fn a_walker_closes_decoders_past_the_cap_and_reads_the_same() {
+    let sections = (0..20)
+        .map(|k| Section::mapped(".code", 0x1000 + 0x10 * k, 3 * k, 3, false, true))
+        .collect();
+    let bytes = (0..20).flat_map(|k| [0xb0, k, 0xc3]).collect(); // ASM: mov al, k; ret
+    let p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+    let mut cursors = Cursors::new(&p, 64);
+    for k in (0..20u8).chain([0, 19, 0, 7, 19]) {
+        let va = 0x1000 + 0x10 * u64::from(k);
+        let read = cursors.decode(va).expect("the section is code");
+        assert_eq!((read.ip(), read.immediate8()), (va, k));
+        let offsets = cursors.constant_offsets(&read).expect("decoded last");
+        assert_eq!(offsets.immediate_offset(), 1, "{va:#x}");
+        assert!(cursors.open.len() <= OPEN_CURSORS_MAX);
+        assert!(cursors.decode(va + 3).is_none());
+    }
+}
+
+/// Where two code sections overlap, every lane count reads the bytes of the
+/// one [`Program::section_at`] gives, whichever a walker met first.
+///
+/// `.a` is all `ret` and lies inside `.b`, pairs of `nop; ret`. The first and
+/// the last function lie in `.b` alone and 62 where both do, so a lane that
+/// walked one of the two before the others read `.b` for them too.
+///
+/// # Panics
+///
+/// When a lane count finds what one lane does not, or a function reads other
+/// bytes than [`decode_block`] or [`decode_at`].
+#[test]
+fn overlapping_code_reads_the_same_on_any_lane_count() {
+    let mut bytes = vec![0xc3; 0x2000]; // ASM: ret
+    bytes.extend([0x90, 0xc3].repeat(0x1c00)); // ASM: nop; ret
+    let sections = vec![
+        Section::mapped(".a", 0x1000, 0, 0x2000, false, true),
+        Section::mapped(".b", 0x0800, 0x2000, 0x3800, false, true),
+    ];
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, None, sections);
+    p.symbols = [0x0800, 0x3800]
+        .into_iter()
+        .chain((0..62).map(|k| 0x2000 + 16 * k))
+        .map(|addr| Symbol {
+            name: format!("f_{addr:x}"),
+            addr,
+            kind: SymbolKind::Export,
+        })
+        .collect();
+    let one = discover(&p, 64, 1);
+    for f in &one.functions {
+        let read: usize = f.blocks.iter().map(|b| decode_block(&p, 64, b).len()).sum();
+        assert_eq!(f.instr_count, read, "{:#x}", f.entry);
+    }
+    let shared = one
+        .functions
+        .iter()
+        .filter(|f| (0x1000..0x3000).contains(&f.entry));
+    let rets = shared.map(|f| (decode_at(&p, 64, f.entry), f.instr_count));
+    let rets: Vec<_> = rets.map(|(i, n)| (i.map(|i| i.mnemonic()), n)).collect();
+    assert!(rets.len() >= 62, "{} functions", rets.len());
+    assert!(
+        rets.iter().all(|r| *r == (Some(Mnemonic::Ret), 1)),
+        "{rets:?}"
+    );
+    let shown = |a: &Analysis| format!("{:?}", (&a.functions, &a.xrefs));
+    for lanes in [2, 16] {
+        assert!(
+            shown(&discover(&p, 64, lanes)) == shown(&one),
+            "{lanes} lanes"
+        );
+    }
+}
+
+/// Of two sections that start at one address, the longer answers past the
+/// end of the one declared first, whichever a walker reads first.
+///
+/// # Panics
+///
+/// When a decode differs from one made afresh, or reads the wrong section.
+#[test]
+fn a_longer_section_at_the_same_start_answers_past_the_first() {
+    let bytes = vec![0x90, 0x90, 0xc3, 0xc3, 0xc3, 0xc3]; // ASM: nop; nop, then ret four times
+    let sections = vec![
+        Section::mapped(".first", 0x1000, 0, 2, false, true),
+        Section::mapped(".second", 0x1000, 2, 4, false, true),
+    ];
+    let p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+    for order in [[0x1000, 0x1001, 0x1003], [0x1003, 0x1001, 0x1000]] {
+        let mut cursors = Cursors::new(&p, 64);
+        for va in order {
+            let read = cursors.decode(va).expect("both sections are code");
+            assert_eq!(Some(read), decode_at(&p, 64, va), "{va:#x}");
+            assert_eq!(read.mnemonic() == Mnemonic::Nop, va < 0x1002, "{va:#x}");
+        }
+        assert!(cursors.decode(0x1004).is_none());
+    }
+}
+
+/// A block ends where another section takes over, so what reads a block's
+/// bytes reads what the walk read.
+///
+/// `.inner`, declared first, holds `0x1040..0x1048` inside `.outer`, and
+/// loads `0x2000` where `.outer` loads `0x2008`. The walk falls into it from
+/// 64 `nop`s of `.outer`.
+///
+/// # Panics
+///
+/// When the block does not end at `0x1040`, or a reader loads `0x2008`.
+#[test]
+fn a_block_ends_where_another_section_takes_over() {
+    let mut bytes = vec![0x48, 0x8d, 0x05, 0xb9, 0x0f, 0, 0, 0xc3]; // ASM: lea rax, [0x2000]; ret
+    bytes.resize(0x48, 0x90); // ASM: nop
+    bytes.extend([0x48, 0x8d, 0x05, 0xc1, 0x0f, 0, 0, 0xc3]); // ASM: lea rax, [0x2008]; ret
+    bytes.resize(0x118, 0xcc); // ASM: int3
+    let sections = vec![
+        Section::mapped(".inner", 0x1040, 0, 8, false, true),
+        Section::mapped(".outer", 0x1000, 8, 0x100, false, true),
+        Section::mapped(".data", 0x2000, 0x108, 0x10, true, false),
+    ];
+    let p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+    let a = discover(&p, 64, 1);
+    let f = a.functions.first().expect("the entry is a function");
+    let cut: Vec<_> = f
+        .blocks
+        .iter()
+        .map(|b| (b.start, b.end, b.term, b.successors.to_vec()))
+        .collect();
+    assert_eq!(
+        cut,
+        [
+            (0x1000, 0x1040, BlockTerm::Fall, vec![0x1040]),
+            (0x1040, 0x1048, BlockTerm::Ret, vec![]),
+        ]
+    );
+    assert_eq!(a.xrefs.get(&0x2000).map(Vec::len), Some(1));
+    assert!(!a.xrefs.contains_key(&0x2008));
+    let loads: Vec<u64> = f
+        .blocks
+        .iter()
+        .flat_map(|b| decode_block(&p, 64, b))
+        .filter(|i| i.mnemonic() == Mnemonic::Lea)
+        .map(|i| i.memory_displacement64())
+        .collect();
+    assert_eq!(loads, [0x2000]);
 }
