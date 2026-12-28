@@ -138,7 +138,7 @@ pub(crate) use sites::{CallArg, CallSite, call_sites};
 use stores::*;
 use strlen::*;
 use structure::*;
-use sweep::{Turn, read_callee, render_all};
+use sweep::{Turn, filed_types, read_callee, render_all};
 pub use tidy::*;
 use types::*;
 pub use virtuals::{VirtualCall, virtual_callees, virtual_calls};
@@ -549,8 +549,8 @@ pub fn decompile_swept_all(
     entries: &[u64],
 ) -> Vec<Option<Swept>> {
     render_all(program, analysis, overlay, entries, |p, a, o, e, turn| {
-        let d = sweep::raw(turn, Kept::ORIGINS.and(Kept::SPELLED))?;
-        let text = finished_traced(d.traced(), p, a, o, e, &d.shown);
+        let (d, begun) = sweep::raw(turn, Kept::ORIGINS.and(Kept::SPELLED))?;
+        let text = finished_swept(d.traced(), (&d, begun), (p, a, o, e));
         let laid = || Some(text.clone());
         let named = named_from(p, a, o, e, (&d.text, d.origins.as_ref()), laid, &d.shown);
         let (fields, named) = named.map_or((None, None), |(f, n)| (Some(f), n));
@@ -663,8 +663,9 @@ fn decompile_afresh(
     entry: u64,
     turn: &Turn<'_>,
 ) -> Option<String> {
-    sweep::raw(turn, Kept::NOTHING)
-        .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.shown))
+    let (d, begun) = sweep::raw(turn, Kept::NOTHING)?;
+    let scope = (program, analysis, overlay, entry);
+    Some(finished_swept(d.traced(), (&d, begun), scope).into_text())
 }
 
 /// The source file and line each PDB-named function starts at, read once
@@ -993,9 +994,10 @@ fn decompile_named_afresh(
     entry: u64,
     turn: &Turn<'_>,
 ) -> Option<String> {
-    let d = sweep::raw(turn, Kept::NOTHING)?;
-    name_fields(program, analysis, overlay, entry, &d.text)
-        .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
+    let (d, begun) = sweep::raw(turn, Kept::NOTHING)?;
+    let out = name_fields(program, analysis, overlay, entry, &d.text)?;
+    let scope = (program, analysis, overlay, entry);
+    Some(finished_swept(Traced::new(out, None), (&d, begun), scope).into_text())
 }
 
 /// Renders the fields of class-typed objects in a plain decompilation by

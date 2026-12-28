@@ -13,7 +13,6 @@
 //! is passed on, and no text waits on one that waits on it.
 
 use super::super::lexer::{Lex, Line};
-use super::super::passes::Pass;
 use super::*;
 use crate::analysis::typelib;
 
@@ -28,7 +27,7 @@ pub(in crate::analysis::decompile) const CALLEE_INSTRUCTIONS_MAX: usize = 1024;
 const TAGS: [&str; 3] = ["struct", "union", "enum"];
 
 /// Bytes a callee's parameter types are charged in the memo.
-const TYPES_WEIGHT: usize = 256;
+pub(in crate::analysis::decompile) const TYPES_WEIGHT: usize = 256;
 
 /// Writes the callee notes under the signature line.
 ///
@@ -237,7 +236,9 @@ pub(in crate::analysis::decompile) fn agreed_params(
 /// [`Analysis::derived`].
 ///
 /// The text is the function's own, polished up to its parameter types
-/// with the callee notes left out, so its types are what its body shows.
+/// with the callee notes left out ([`Begun`]), so its types are what its
+/// body shows. A sweep files them for the function's callers
+/// ([`filed_types`]).
 ///
 /// # Arguments
 ///
@@ -265,24 +266,29 @@ fn pointer_params(
             if !fits(analysis, entry, CALLEE_INSTRUCTIONS_MAX) {
                 return Vec::new();
             }
-            let skip = Pass::ALL
-                .iter()
-                .skip_while(|p| **p != Pass::TypeLocals)
-                .fold(overlay.passes.without(Pass::CalleeTypes), |s, p| {
-                    s.without(*p)
-                });
-            let types = |text: &str, shown: &Shown| -> Vec<Option<String>> {
-                let text = Traced::new(text.to_owned(), None);
-                let own = polish_at(text, skip, program, analysis, overlay, entry, shown);
-                signature_params(&own)
-                    .into_iter()
-                    .map(|(_, ty)| named_pointer(&ty))
-                    .collect()
+            let callee = (program, analysis, overlay, entry);
+            let typed = |text: &str, shown: &Shown| {
+                Begun::new(Traced::new(text.to_owned(), None), callee, shown).pointer_types()
             };
-            read_callee((program, analysis, overlay, entry), types).unwrap_or_default()
+            filed_types(callee)
+                .or_else(|| read_callee(callee, typed))
+                .unwrap_or_default()
         },
         |_| TYPES_WEIGHT,
     )
+}
+
+/// Returns the pointer to a named type a text's signature gives each
+/// parameter, `None` for a parameter that is none.
+///
+/// # Arguments
+///
+/// * `text` - The function with its parameters typed.
+pub(super) fn pointer_types(text: &str) -> Vec<Option<String>> {
+    signature_params(text)
+        .into_iter()
+        .map(|(_, ty)| named_pointer(&ty))
+        .collect()
 }
 
 /// Returns whether a function starts at `entry` and has at most

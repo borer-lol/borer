@@ -196,6 +196,29 @@ fn a_caller_reads_a_swept_callees_pointer_types() {
     assert_eq!(plain, 0, "the callee was decompiled again for its caller");
 }
 
+/// A callee's parameter types are the same whether its caller asks for them
+/// before any sweep or a sweep files them.
+///
+/// `g` runs 30 no-ops, so its caller reads its types and no definition. The
+/// caller decompiled alone asks for them first, a sweep on that analysis
+/// answers from what it left, and a sweep on a fresh one takes `g` first.
+#[test]
+fn a_callee_asked_first_and_one_swept_first_give_the_same_types() {
+    let p = passes_to_strlen(&PASSES_A1, 30);
+    let (o, entries) = (Overlay::default(), [0x1_4000_1000, 0x1_4000_1020]);
+    let a = Analysis::compute(&p);
+    let asked = decompile(&p, &a, &o, entries[0]).unwrap_or_default();
+    assert!(asked.contains("(char *a1)"), "{asked}");
+    assert_eq!(a.derived.held("callee_pointers"), 1);
+    let after: Vec<String> = decompile_all(&p, &a, &o, &entries)
+        .into_iter()
+        .flatten()
+        .collect();
+    let (_, swept) = swept_on_one_worker(&p, &entries);
+    assert_eq!(swept.first(), Some(&asked));
+    assert_eq!(after, swept);
+}
+
 /// A swept caller builds a small callee's definition in its unit from the
 /// decompile the callee filed, as it reads its parameter types.
 ///
