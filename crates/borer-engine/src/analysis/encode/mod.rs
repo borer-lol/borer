@@ -20,7 +20,7 @@ use super::schema::{
     args_at, closing_bound, declared_names, has_word, header_bound, ident_char, is_loop_header,
     mirror_names, param_class, scalar_bytes, signature_line,
 };
-use super::{Analysis, Overlay, name_of, plain_text_cached, resolve};
+use super::{Analysis, Overlay, buffer_text_cached, name_of, plain_text_cached, resolve};
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
 
@@ -546,7 +546,7 @@ impl<'a> Ctx<'a> {
     /// * `class` - The object's class when known, for field names.
     /// * `seed` - The stream's identifier when the caller knows it.
     fn encoding(&self, entry: u64, class: Option<&str>, seed: Option<&str>) -> Option<Encoding> {
-        let text = plain_text_cached(
+        let text = buffer_text_cached(
             self.program,
             self.analysis,
             self.overlay,
@@ -842,7 +842,7 @@ impl<'a> Ctx<'a> {
         let Ok(entry) = resolve(self.program, self.analysis, self.overlay, callee) else {
             return Vec::new();
         };
-        let Some(text) = plain_text_cached(
+        let Some(text) = buffer_text_cached(
             self.program,
             self.analysis,
             self.overlay,

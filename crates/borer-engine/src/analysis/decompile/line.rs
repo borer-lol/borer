@@ -92,37 +92,6 @@ pub(super) fn is_scratch_slot(w: &str) -> bool {
             .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Reads an access to part of a variable through its address.
-///
-/// That is `*(uint32_t*)&local_40`, a constant element's,
-/// `*(uint32_t*)&local_8[4]`, or that of bytes in it,
-/// `*(uint32_t*)((uint8_t*)&local_8 + 4)`.
-///
-/// # Arguments
-///
-/// * `text` - The expression.
-///
-/// # Returns
-///
-/// The type accessed, the address and the variable, or `None` when the
-/// expression is anything else.
-pub(super) fn part_access(text: &str) -> Option<(&str, &str, &str)> {
-    let (ty, address) = text.strip_prefix("*(")?.split_once("*)")?;
-    let (name, at) = if let Some(place) = address
-        .strip_prefix("((uint8_t*)&")
-        .and_then(|p| p.strip_suffix(')'))
-    {
-        place.split_once(" + ")?
-    } else {
-        let place = address.strip_prefix('&')?;
-        place
-            .strip_suffix(']')
-            .and_then(|p| p.split_once('['))
-            .unwrap_or((place, "0"))
-    };
-    (is_ident(name) && parse_const(at).is_some()).then_some((ty, address, name))
-}
-
 /// Each word of a text's lines ([`tokens`]), or of a list of words, with
 /// the lines it is on.
 ///

@@ -78,6 +78,7 @@ mod outline;
 mod panics;
 mod params;
 mod passes;
+pub(crate) mod places;
 pub mod replay;
 mod replay_a32;
 mod replay_a64;

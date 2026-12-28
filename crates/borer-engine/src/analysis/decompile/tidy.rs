@@ -2,6 +2,7 @@
 //! early exits flattened.
 
 use super::origin::{Lines, Shadowed, Traced};
+use super::places::part_access;
 use super::*;
 
 /// Tells whether an assignment's target is part of one of the function's own

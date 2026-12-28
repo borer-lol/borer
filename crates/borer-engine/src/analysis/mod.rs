@@ -2330,6 +2330,34 @@ pub fn plain_text_cached(
         .map(|d| d.text.clone())
 }
 
+/// Returns [`plain_text_cached`]'s text for a reader of what goes through a
+/// buffer: each place inside an unnamed stack slot by the name of the slot
+/// there ([`decompile::places::slots_by_name`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results, holding the memo.
+/// * `overlay` - Names in force.
+/// * `overlay_key` - [`Overlay::fingerprint`] of `overlay`, computed once by the caller.
+/// * `entry` - The function's entry.
+///
+/// # Returns
+///
+/// The pseudo-C, or `None` when the function does not decompile.
+pub(crate) fn buffer_text_cached(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    overlay_key: u64,
+    entry: u64,
+) -> Option<String> {
+    decompiled_cached(program, analysis, overlay, overlay_key, entry)
+        .as_ref()
+        .as_ref()
+        .map(|d| decompile::places::slots_by_name(&d.text).into_owned())
+}
+
 impl Overlay {
     /// A fingerprint of everything that changes a decompilation's text.
     ///

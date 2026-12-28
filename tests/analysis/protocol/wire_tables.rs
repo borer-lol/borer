@@ -13,7 +13,9 @@
     reason = "assertions are the point of a test"
 )]
 
-use borer_engine::analysis::encode::{compact_writes, encoding_for_class, encodings_tsv};
+use borer_engine::analysis::encode::{
+    compact_writes, encoding_for_class, encoding_of, encodings_tsv,
+};
 use borer_engine::analysis::schema::{compact_fields, schema_for_class, schemas_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
@@ -320,4 +322,68 @@ fn a_schemas_row_is_what_the_class_decodes_alone() {
         |class| schema_for_class(&p, &a, &o, class).map(|(_, s)| compact_fields(&s.fields)),
         |filter| schemas_tsv(&p, &a, &o, 0, filter, 100),
     );
+}
+
+/// Returns what a function writes through its first argument's virtual, the
+/// kind and the source of each write.
+///
+/// # Arguments
+///
+/// * `code` - The function.
+fn writes(code: &[u8]) -> Vec<(String, String)> {
+    let p = raw::image(Arch::X86_64, code, &[]);
+    let a = Analysis::compute(&p);
+    let encoding = encoding_of(&p, &a, &Overlay::default(), START).expect("an encoder");
+    let fields = encoding.fields.into_iter();
+    fields.map(|w| (w.kind, w.source)).collect()
+}
+
+/// A field of a buffer cleared by one wide store is written from the member
+/// stored there.
+#[test]
+fn a_field_of_a_buffer_cleared_whole_keeps_its_source() {
+    let code = [
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+        0x8b, 0x42, 0x10, // ASM: mov eax,[rdx+0x10]
+        0x89, 0x44, 0x24, 0x24, // ASM: mov [rsp+0x24],eax
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x8d, 0x54, 0x24, 0x24, // ASM: lea rdx,[rsp+0x24]
+        0x41, 0xb8, 0x20, 0x00, 0x00, 0x00, // ASM: mov r8d,32
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ];
+    assert_eq!(writes(&code), [("u32".to_owned(), "a2+0x10".to_owned())]);
+}
+
+/// A buffer cleared by one wide store, filled field by field and written
+/// whole is split into those fields.
+#[test]
+fn a_buffer_cleared_whole_and_written_whole_is_its_fields() {
+    let code = [
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+        0x8b, 0x42, 0x10, // ASM: mov eax,[rdx+0x10]
+        0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],eax
+        0x8b, 0x42, 0x18, // ASM: mov eax,[rdx+0x18]
+        0x89, 0x44, 0x24, 0x24, // ASM: mov [rsp+0x24],eax
+        0x48, 0x8b, 0x42, 0x20, // ASM: mov rax,[rdx+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
+        0x41, 0xb8, 0x80, 0x00, 0x00, 0x00, // ASM: mov r8d,128
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ];
+    let field = |kind: &str, source: &str| (kind.to_owned(), source.to_owned());
+    let want = [
+        field("u32", "a2+0x10"),
+        field("u32", "a2+0x18"),
+        field("u64", "a2+0x20"),
+    ];
+    assert_eq!(writes(&code), want);
 }

@@ -22,7 +22,7 @@ use super::classes::{class_of, deref_call, field_names};
 use super::decompile::line::opening_paren;
 use super::encode::{frame_offsets, literal, packed_components};
 use super::naming::split_params;
-use super::{Analysis, Overlay, name_of, plain_text_cached, resolve};
+use super::{Analysis, Overlay, buffer_text_cached, name_of, plain_text_cached, resolve};
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
 
@@ -990,7 +990,7 @@ impl<'a> Ctx<'a> {
     ///
     /// * `entry` - The deserializer's entry.
     fn recover(&self, entry: u64, class: Option<&str>) -> Option<Schema> {
-        let text = plain_text_cached(
+        let text = buffer_text_cached(
             self.program,
             self.analysis,
             self.overlay,
@@ -1204,7 +1204,7 @@ impl Ctx<'_> {
         let Ok(entry) = resolve(self.program, self.analysis, self.overlay, callee) else {
             return w;
         };
-        let Some(text) = plain_text_cached(
+        let Some(text) = buffer_text_cached(
             self.program,
             self.analysis,
             self.overlay,

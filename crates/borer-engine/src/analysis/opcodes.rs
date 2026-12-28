@@ -21,7 +21,7 @@ use super::schema::{
     Call, Field, calls_in_order, compact_fields, declared_names, ident_char, is_call_of, reads_in,
     returned_bytes, schema_of, signature_line,
 };
-use super::{Analysis, Overlay, RefKind, name_of, plain_text_cached, resolve};
+use super::{Analysis, Overlay, RefKind, buffer_text_cached, name_of, resolve};
 use crate::program::Program;
 
 /// Lines searched back from a `switch` for the read that set its value.
@@ -393,7 +393,7 @@ fn handler_input(
     call: &Call,
     stream: &str,
 ) -> Option<(String, String)> {
-    let text = plain_text_cached(program, analysis, overlay, overlay.fingerprint(), handler)?;
+    let text = buffer_text_cached(program, analysis, overlay, overlay.fingerprint(), handler)?;
     let at = call.args.iter().position(|a| a == stream)?;
     let param = declared_names(signature_line(&text)?).into_iter().nth(at)?;
     Some((text, param))
@@ -524,7 +524,7 @@ pub fn dispatch_of(
     overlay: &Overlay,
     entry: u64,
 ) -> Option<Dispatch> {
-    let text = plain_text_cached(program, analysis, overlay, overlay.fingerprint(), entry)?;
+    let text = buffer_text_cached(program, analysis, overlay, overlay.fingerprint(), entry)?;
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let calls = calls_in_order(&text);
     let f = analysis.function(entry)?;
@@ -877,7 +877,7 @@ pub fn send_of(
     overlay: &Overlay,
     entry: u64,
 ) -> Option<OpcodeSend> {
-    let text = plain_text_cached(program, analysis, overlay, overlay.fingerprint(), entry)?;
+    let text = buffer_text_cached(program, analysis, overlay, overlay.fingerprint(), entry)?;
     let calls = calls_in_order(&text);
     calls.iter().enumerate().find_map(|(at, first)| {
         let [stream, value] = first.args.as_slice() else {

@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use super::attributes::{assigned_before, call_args, global_addr};
 use super::classes::deref_pointee;
-use super::{Analysis, Overlay, RefKind, name_of, plain_text_cached};
+use super::{Analysis, Overlay, RefKind, buffer_text_cached, name_of, plain_text_cached};
 use crate::program::Program;
 
 /// Fewest ports worth a worker each.
@@ -330,7 +330,7 @@ pub fn routes(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Vec<
         PAR_MIN,
         || (),
         |(), &accept| {
-            let text = plain_text_cached(program, analysis, overlay, overlay_key, accept)?;
+            let text = buffer_text_cached(program, analysis, overlay, overlay_key, accept)?;
             let ids = accepted_ids(&text, &helper_names);
             (!ids.is_empty()).then_some((accept, ids))
         },

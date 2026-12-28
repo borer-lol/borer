@@ -1,5 +1,6 @@
 //! Wire formats: what a serializer writes onto its stream, read from its text.
 
+use super::places::slots_by_name;
 use super::*;
 
 /// Fewest serialized fields before a function earns a wire header.
@@ -30,7 +31,11 @@ pub(super) const WIRE_FIELDS_MAX: usize = 24;
 /// The text with a `// wire:` line, or unchanged when it serializes
 /// nothing.
 pub(super) fn wire_format(text: &str, streams: &[&str]) -> String {
-    let lines: Vec<&str> = text.lines().collect();
+    if !text.lines().any(|line| stream_accessor(line, streams)) {
+        return text.to_owned();
+    }
+    let named = slots_by_name(text);
+    let lines: Vec<&str> = named.lines().collect();
     let mut fields: Vec<String> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         if !stream_accessor(line, streams) {
@@ -57,8 +62,8 @@ pub(super) fn wire_format(text: &str, streams: &[&str]) -> String {
     if fields.len() > shown {
         let _ = write!(header, " (+{} more)", fields.len() - shown);
     }
-    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
-    out.insert(header_len(&lines), header);
+    let mut out: Vec<&str> = text.lines().collect();
+    out.insert(header_len(&lines), &header);
     let mut joined = out.join("\n");
     joined.push('\n');
     joined
@@ -259,7 +264,34 @@ pub(super) const WIRE_CALL_MAX: usize = 4;
 
 #[cfg(test)]
 mod tests {
-    use super::stream_write;
+    use super::{stream_write, wire_format};
+
+    /// A field handed on by its place in a buffer cleared whole is the one
+    /// stored there, and the text keeps its own spelling.
+    ///
+    /// # Panics
+    ///
+    /// When a field is lost or a line of the text changes.
+    #[test]
+    fn a_field_in_a_buffer_cleared_whole_is_serialized() {
+        let take = "rax = Core::Ptr<Net::BitWriter>::operator ->(a2);";
+        let mut lines = vec![
+            "// signature: void X::Encode(X *this, uint64_t a2)".to_owned(),
+            "uint128_t local_28;".to_owned(),
+            String::new(),
+            "local_28 = 0;".to_owned(),
+        ];
+        for (off, field) in [(4, "0x24"), (8, "0x30")] {
+            let at = format!("((uint8_t*)&local_28 + {off})");
+            lines.push(format!("*(uint32_t*){at} = *(uint32_t*)(this + {field});"));
+            lines.push(take.to_owned());
+            lines.push(format!("WriteBits(rax, (uint32_t*){at}, 32);"));
+        }
+        let text = lines.join("\n") + "\n";
+        let header = "// wire: 32 bits this+0x24, 32 bits this+0x30".to_owned();
+        lines.insert(1, header);
+        assert_eq!(wire_format(&text, &["Writer"]), lines.join("\n") + "\n");
+    }
 
     /// A cast around a base or address keeps a direct field. A computed
     /// address cannot inherit a different register's earlier field.

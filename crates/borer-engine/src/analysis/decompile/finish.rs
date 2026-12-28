@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::origin::Traced;
+use super::places::part_access;
 use super::*;
 use crate::analysis::Analysis;
 use crate::analysis::naming::split_params;
