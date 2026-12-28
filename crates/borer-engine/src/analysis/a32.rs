@@ -39,6 +39,7 @@ mod tests;
 
 use super::functions::helpers::{exits_on_status_name, is_noreturn_name};
 use super::functions::room::{CASE_COST, Room, stopped};
+use super::functions::tables::TABLE_ENTRIES_MAX;
 use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, seeds};
 use crate::isa::a32::{
@@ -65,8 +66,6 @@ const SETTLE_ROUNDS: usize = 4;
 /// Most instructions one walk from a guess decodes: a guess into data can
 /// decode a long way, and nothing it decodes is kept when it is rejected.
 const GUESS_MAX: usize = 1 << 14;
-/// Most jump-table entries read for one dispatch.
-const TABLE_MAX: u64 = 1024;
 /// Instructions looked back over for a dispatch's bound and base.
 const LOOK_BACK: usize = 16;
 /// Instructions a linkage stub spends reaching its slot.
@@ -406,7 +405,9 @@ fn unshifted_index(older: &[&Insn], j: &Insn, cmp: usize, rn: a32::Reg) -> Optio
 ///
 /// # Returns
 ///
-/// The table, or `None` when the jump is no dispatch the walk can bound.
+/// The table, or `None` when the jump is no dispatch the walk can bound, or
+/// its guard admits more than [`TABLE_ENTRIES_MAX`] cases: a table is read
+/// whole or left out.
 fn table(
     program: &Program,
     seen: &BTreeMap<u64, Insn>,
@@ -414,7 +415,7 @@ fn table(
     cost: &mut usize,
 ) -> Option<Table> {
     let older = before(seen, j.va);
-    let count = bound(&older, j)?.min(TABLE_MAX);
+    let count = bound(&older, j).filter(|n| *n <= TABLE_ENTRIES_MAX)?;
     *cost = cost.saturating_add(usize::try_from(count).ok()?.saturating_mul(CASE_COST));
     let word = |at: u64, n: usize| -> Option<u64> {
         let b = program.read_va(at, n)?;

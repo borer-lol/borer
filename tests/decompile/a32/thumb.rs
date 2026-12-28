@@ -236,6 +236,53 @@ fn a_store_an_index_below_its_base_is_compared() {
     }
 }
 
+/// A switch of more than a thousand cases keeps every one of them, up to the
+/// 4,096 a table may hold, and one of 4,097 keeps none.
+///
+/// Its last case returns 7 and every other 0, so a table cut short loses the
+/// last.
+///
+/// # Panics
+///
+/// When a case is missing from the table or from the text, or a table past the
+/// cap is read.
+#[test]
+fn a_large_arm32_switch_keeps_every_case() {
+    for (guard, cases) in [
+        ([0xe350_0e41, 0x8a00_0000], 1_041_usize), // ASM: cmp r0, #1040; bhi 0x2000c
+        ([0xe350_0a01, 0x2a00_0000], 4_096),       // ASM: cmp r0, #4096; bhs 0x2000c
+        ([0xe350_0a01, 0x8a00_0000], 4_097),       // ASM: cmp r0, #4096; bhi 0x2000c
+    ] {
+        let mut words: Vec<u32> = guard.to_vec();
+        words.extend([
+            0xe79f_f100, // ASM: ldr pc, [pc, r0, lsl #2]
+            0xe12f_ff1e, // ASM: bx lr
+        ]);
+        let zero = 0x2_0010 + 4 * u32::try_from(cases).expect("fits");
+        words.extend(vec![zero; cases - 1]);
+        words.extend([
+            zero + 8,
+            0xe3a0_0000, // ASM: mov r0, #0
+            0xe12f_ff1e, // ASM: bx lr
+            0xe3a0_0007, // ASM: mov r0, #7
+            0xe12f_ff1e, // ASM: bx lr
+        ]);
+        let p = image(AT, Code::Arm(&words));
+        let a = Analysis::compute(&p);
+        let table = a.jump_tables.get(&(AT + 8));
+        let whole = cases <= 4_096;
+        assert_eq!(table.map(Vec::len), whole.then_some(cases));
+        let last = table.and_then(|t| t.last()).copied();
+        assert_eq!(last, whole.then_some(u64::from(zero + 8)));
+        let text = decompile(&p, &a, &Overlay::default(), AT).expect("decompiles");
+        for case in [0, 1_023, 1_024, cases - 1] {
+            let label = format!("case {case}:");
+            assert_eq!(text.contains(&label), whole, "{label}");
+        }
+        assert_eq!(text.contains("goto *"), !whole, "{cases} cases");
+    }
+}
+
 /// A switch of more cases than a table may hold is shown as a jump whose
 /// targets were not recovered, and the jump agrees with the emulator.
 ///
