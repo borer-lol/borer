@@ -98,9 +98,7 @@ pub(super) fn params<L: Lifter>(
     succs: &[Vec<usize>],
 ) -> Params {
     let typed = L::param_types(ctx, code, succs, ctx.entry_block);
-    let name = name_of(ctx.analysis, ctx.overlay, f.entry);
-    let declared = declared(ctx, f, shape);
-    let (list, floats) = param_list(ctx, f, shape, &typed, &name, &declared);
+    let (list, floats) = param_list(ctx, f, shape, &typed);
     let floats = if ctx.overlay.passes.runs(Pass::FloatParamBits) {
         floats
     } else {
@@ -122,17 +120,15 @@ pub(super) fn params<L: Lifter>(
 /// * `f` - The function.
 /// * `shape` - What it takes ([`Shape`]).
 /// * `typed` - The types the code shows, by position ([`param_types`]).
-/// * `name` - The function's name as the header prints it.
-/// * `declared` - The declared types ([`declared()`]).
 fn param_list(
     ctx: &Ctx<'_>,
     f: &Function,
     shape: &Shape,
     typed: &BTreeMap<usize, String>,
-    name: &str,
-    declared: &BTreeMap<usize, String>,
 ) -> (Vec<String>, BTreeMap<u8, Ty>) {
     let names = ctx.names();
+    let name = name_of(ctx.analysis, ctx.overlay, f.entry);
+    let declared = declared(ctx, f, shape);
     let var_typed: BTreeSet<usize> = ctx
         .overlay
         .vars
@@ -144,7 +140,7 @@ fn param_list(
             (VarKey::Param(_), None) | (VarKey::Slot(_), _) => None,
         })
         .collect();
-    let class = classes::class_of(crate::analysis::bare_name(name)).unwrap_or("");
+    let class = classes::class_of(crate::analysis::bare_name(&name)).unwrap_or("");
     let result_at = ctx.result_param.map(usize::from);
     let lead = lead(ctx);
     let floats = shape.header_floats();
@@ -195,6 +191,61 @@ fn param_list(
         })
         .unzip();
     (params, floated.into_iter().flatten().collect())
+}
+
+/// Returns the type an x86 function's header prints for each word it is passed
+/// on the stack: C converts a call's argument to it.
+///
+/// Only the Microsoft x64 convention places a declared parameter by its
+/// position alone, so any other one's words are known only where nothing
+/// declares the function.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state, which takes its shape and its library
+///   prototype.
+/// * `f` - The function.
+/// * `shape` - What it takes ([`Shape`]).
+/// * `code` - Its instructions, by block.
+/// * `succs` - Successor block indices per block.
+///
+/// # Returns
+///
+/// The float each word is declared, or the integer of its width, by the word's
+/// index. A word past the parameters is left out, and so are the two of a
+/// `double` on a 32-bit stack.
+pub(super) fn stack_types(
+    ctx: &mut Ctx<'_>,
+    f: &Function,
+    shape: &Shape,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+) -> BTreeMap<i64, Ty> {
+    if shape.stack == 0 {
+        return BTreeMap::new();
+    }
+    ctx.take_shape(shape);
+    ctx.library = library(ctx, f, shape);
+    let placed = ctx.conv.lone_params
+        || ctx.stated.is_none()
+            && f.signature.is_none()
+            && ctx.library.is_none()
+            && ctx.program.debug_function(f.entry).is_none();
+    if !placed {
+        return BTreeMap::new();
+    }
+    let typed = param_types(ctx, code, succs, ctx.entry_block);
+    let (_, floats) = param_list(ctx, f, shape, &typed);
+    let word = if ctx.conv.word == 4 { Ty::U32 } else { Ty::U64 };
+    let float = |p: usize| floats.get(&u8::try_from(p).ok()?).copied();
+    let wide = |p: usize| float(p).is_some_and(|ty| ty.bits() > word.bits());
+    (0..shape.stack)
+        .filter_map(|n| {
+            let p = ctx.conv.args.len() + usize::try_from(n).ok()?;
+            let split = wide(p) || p.checked_sub(1).is_some_and(wide);
+            (p < shape.count && !split).then(|| (i64::from(n), float(p).unwrap_or(word)))
+        })
+        .collect()
 }
 
 /// Returns the float a parameter's type is, whatever name spells it: `FLOAT`

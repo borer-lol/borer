@@ -536,16 +536,17 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// The type a callee takes a stack word at: what the import's prototype
-    /// states, a float at the width last stored since the prototype does not tell
-    /// `float` from `double`, or what the body of a function of the program reads
-    /// ([`BodyReads::stack`]).
+    /// The type a callee takes a stack word at, which C converts the argument to:
+    /// what the header of a function of the program prints
+    /// ([`Shape::stack_types`]), else what the import's prototype states, a float
+    /// at the width last stored since the prototype does not tell `float` from
+    /// `double`.
     ///
     /// Only the Microsoft x64 convention gives a parameter the same position in
     /// the prototype and among the words, after the hidden pointer to the result
     /// if there is one.
     ///
-    /// [`BodyReads::stack`]: crate::analysis::decompile::body_reads::BodyReads::stack
+    /// [`Shape::stack_types`]: crate::analysis::decompile::params::Shape::stack_types
     ///
     /// # Arguments
     ///
@@ -563,23 +564,21 @@ impl Exec<'_, '_> {
         prototype: Option<Prototype>,
         (word, o): (i64, i64),
     ) -> Option<Ty> {
-        if let Some(p) = prototype {
-            if !self.ctx.conv.lone_params {
-                return None;
-            }
+        let callee = target.map(|t| abi::reached(self.ctx.analysis, t));
+        let shape = callee.and_then(|callee| callee_shape(self.ctx, callee));
+        let printed = shape.and_then(|shape| shape.stack_types.get(&word).copied());
+        printed.or_else(|| {
+            let p = prototype.filter(|_| self.ctx.conv.lone_params)?;
             let (count, floats) = p.positions();
             let at = self.ctx.conv.reg_args() + usize::try_from(word).ok()?;
             let at = at.checked_sub(usize::from(p.hidden_return))?;
             let float = floats.checked_shr(u32::try_from(at).ok()?)? & 1 == 1;
             let stored = self.env.slot_bits.get(&o).copied();
-            return match stored.filter(|bits| matches!(bits, 32 | 64)) {
+            match stored.filter(|bits| matches!(bits, 32 | 64)) {
                 Some(bits) if float => Some(Ty::from_size(usize::from(bits / 8), true)),
                 _ => (at < count && !float).then(|| self.word_ty()),
-            };
-        }
-        let callee = abi::reached(self.ctx.analysis, target?);
-        let shape = callee_shape(self.ctx, callee)?;
-        shape.body.stack.get(&word).copied()
+            }
+        })
     }
 
     /// Spells a word a call passes on the stack so that C hands on its bits.
