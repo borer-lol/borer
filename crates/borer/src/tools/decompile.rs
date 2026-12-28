@@ -55,6 +55,31 @@ pub(crate) fn truncated(text: &str, cap: usize, entry: u64, header: usize) -> St
     )
 }
 
+/// Names the functions that run the same code as one of a batch, for its header.
+///
+/// # Arguments
+///
+/// * `a` - The analysis.
+/// * `o` - User names.
+/// * `clones` - Their entries, of which six are named.
+fn same_code(
+    a: &borer_engine::analysis::Analysis,
+    o: &borer_engine::analysis::Overlay,
+    clones: &[u64],
+) -> String {
+    let named: Vec<String> = clones
+        .iter()
+        .take(6)
+        .map(|e| borer_engine::analysis::name_of(a, o, *e))
+        .collect();
+    let more = clones.len().saturating_sub(6);
+    if more > 0 {
+        format!(" (same code: {}, +{more} more)", named.join(", "))
+    } else {
+        format!(" (same code: {})", named.join(", "))
+    }
+}
+
 /// Returns the visible prefix and the number of functions actually rendered.
 ///
 /// Finish the current parallel group in discovery order. Once the output
@@ -198,22 +223,13 @@ impl BorerServer {
             for (entry, text) in &texts {
                 let name = borer_engine::analysis::name_of(&a, &o, *entry);
                 let same = skipped.get(entry).filter(|c| !c.is_empty());
-                let clones = same.map_or(String::new(), |c| {
-                    let named: Vec<String> = c
-                        .iter()
-                        .take(6)
-                        .map(|e| borer_engine::analysis::name_of(&a, &o, *e))
-                        .collect();
-                    let more = c.len().saturating_sub(6);
-                    if more > 0 {
-                        format!(" (same code: {}, +{more} more)", named.join(", "))
-                    } else {
-                        format!(" (same code: {})", named.join(", "))
-                    }
-                });
+                let clones = same.map_or(String::new(), |c| same_code(&a, &o, c));
                 let _ = write!(body, "
 ==== {name} @ {entry:#x} ===={clones}
 ");
+                for note in render::text_notes(p, &a, *entry) {
+                    let _ = writeln!(body, "{note}");
+                }
                 if text.len() > PER_FN {
                     body.push_str(&truncated(
                         text,
@@ -238,6 +254,7 @@ impl BorerServer {
                 },
                 picked.left_out
             );
+            out.push_str(&render::incomplete_line(a.incomplete));
             out.push_str(&body);
             let cut = matched.len().saturating_sub(shown);
             if let Some(first) = matched.get(shown) {
@@ -1193,5 +1210,53 @@ mod tests {
             )),
             "{batch}"
         );
+    }
+
+    /// A batch says above a function's text that its walk was cut short, and
+    /// once above all that lists may be short. It says neither where nothing
+    /// was cut.
+    ///
+    /// The second function is 299,999 `nop` and a `ret`.
+    ///
+    /// # Panics
+    ///
+    /// When a note is missing, stands at the other function or is said of whole
+    /// ones.
+    #[test]
+    fn a_batch_says_which_function_was_cut() {
+        use borer_engine::analysis::render;
+        use borer_engine::program::Arch;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        use crate::params::DecompileBatchParams;
+
+        for (nops, cut) in [(99, 0), (299_999, 1)] {
+            let mut code = vec![0xe8, 0x0b, 0, 0, 0, 0xc3]; // ASM: call 0x1010; ret
+            code.resize(0x10 + nops, 0x90); // ASM: nop
+            code.push(0xc3); // ASM: ret
+            let server = crate::testing::code_server(Arch::X86_64, &code);
+            let batch = server
+                .decompile_batch(Parameters(DecompileBatchParams {
+                    filter: None,
+                    max_functions: None,
+                    out: None,
+                    library: None,
+                    overwrite: None,
+                }))
+                .expect("batch");
+            assert!(batch.contains(" @ 0x1000 ===="), "{batch}");
+            assert_eq!(
+                batch.matches(render::INCOMPLETE_NOTE).count(),
+                cut,
+                "{batch}"
+            );
+            assert_eq!(
+                batch.matches("was cut short at 262144").count(),
+                cut,
+                "{batch}"
+            );
+            let noted = batch.contains(" @ 0x1010 ====\n// warning: this function was cut");
+            assert_eq!(noted, cut == 1, "{batch}");
+        }
     }
 }

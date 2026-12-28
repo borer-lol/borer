@@ -11,7 +11,8 @@ use std::time::Duration;
 use borer_engine::analysis::decompile::export::{Library, export};
 use borer_engine::analysis::decompile::{answer_header, decompile};
 use borer_engine::analysis::render::{
-    CANDIDATES_MAX, Census, Form, UNREAD_TABLE_NOTE, census, certify_tsv, function_summary,
+    CANDIDATES_MAX, Census, Form, INCOMPLETE_NOTE, UNREAD_TABLE_NOTE, census, certify_tsv,
+    cfg_mermaid, function_detail, function_summary,
 };
 use borer_engine::analysis::vtables::ClassInfo;
 use borer_engine::analysis::{Analysis, Overlay};
@@ -977,6 +978,37 @@ fn a_function_that_just_fits_the_walk_cap_is_not_cut() {
     }
 }
 
+/// The summary, the detail and the control-flow graph of a function that was cut
+/// short say so in their own comments, and those of one that fits do not.
+///
+/// The function before it is told of the lists that may be short alone.
+#[test]
+fn every_answer_about_a_cut_function_says_so() {
+    let _held = serial();
+    let o = Overlay::default();
+    for cut in [false, true] {
+        let [p, ..] = long_functions(if cut { 300_000 } else { 100 });
+        let a = Analysis::compute(&p);
+        let answers = |entry| {
+            [
+                ("#", function_summary(&p, &a, &o, entry)),
+                ("#", function_detail(&p, &a, &o, entry, 0)),
+                ("%%", cfg_mermaid(&p, &a, &o, entry, 0)),
+            ]
+            .map(|(mark, text)| (mark, text.expect("a function")))
+        };
+        for (mark, text) in answers(LONG) {
+            let note = format!("\n{mark} warning: this function was cut short at 262144 ");
+            assert_eq!(text.contains(&note), cut, "{text}");
+        }
+        for (mark, text) in answers(0x1000) {
+            let short = format!("\n{mark}{}\n", INCOMPLETE_NOTE.trim_start_matches('#'));
+            assert_eq!(text.contains(&short), cut, "{text}");
+            assert!(!text.contains("cut short"), "{text}");
+        }
+    }
+}
+
 /// A function longer than one walk goes is told as cut short on every
 /// architecture, and the function before it is not.
 ///
@@ -1037,7 +1069,9 @@ fn a_function_with_an_unread_table_is_never_graded_as_agreeing() {
             "{page}"
         );
         let summary = function_summary(&p, &a, &o, 0x1040).expect("a function");
-        assert_eq!(summary.contains("throws:   unknown"), unread, "{summary}");
+        let told = usize::from(unread);
+        assert_eq!(summary.matches(warned).count(), told, "{summary}");
+        assert!(!summary.contains("throws:"), "{summary}");
         let mut text = String::new();
         export(&p, &a, &o, Library::Include, None, &mut |part| {
             text.push_str(part);

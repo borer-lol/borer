@@ -133,7 +133,6 @@ crates/borer/src/cli/mod.rs::query#1	671
 crates/borer/src/index.rs	1561
 crates/borer/src/main.rs::call_tool#1	105
 crates/borer/src/tools/annotate/tests.rs::set_type_defines_applies_and_refuses#1	117
-crates/borer/src/tools/decompile.rs::decompile_batch#1	102
 crates/borer/src/tools/load.rs::load_binary_maps_raw_code_at_a_stated_layout#1	105
 tests/decompile/a64/conversions.rs::a_float_conversion_of_bits_converts_those_bits#1	132
 tests/decompile/a64/conversions.rs::a_float_positive_condition_is_not_the_less_than#1	101

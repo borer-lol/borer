@@ -469,7 +469,7 @@ fn an_import_thunk_is_listed_apart_from_the_functions() {
     let (only, page) = (thunks.total, thunks.spell());
     assert_eq!(only, 1, "{page}");
     assert!(page.contains("0x401010"), "{page}");
-    let detail = function_detail(&a, &o, 0x401010, 0).unwrap_or_default();
+    let detail = function_detail(&p, &a, &o, 0x401010, 0).unwrap_or_default();
     assert!(detail.contains("thunk:   jmp [0x402100]"), "{detail}");
 }
 

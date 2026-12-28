@@ -438,7 +438,7 @@ pub const UNREAD_TABLE_NOTE: &str = "// warning: the exception table of this fun
 /// # Returns
 ///
 /// The comment lines, none for a function read whole.
-pub(crate) fn text_notes(program: &Program, analysis: &Analysis, entry: u64) -> Vec<String> {
+pub fn text_notes(program: &Program, analysis: &Analysis, entry: u64) -> Vec<String> {
     let unread = super::guards::cut(program, analysis, entry);
     let cut = analysis.cut_walks.contains(&entry);
     let cut_note = || {
@@ -450,13 +450,40 @@ pub(crate) fn text_notes(program: &Program, analysis: &Analysis, entry: u64) -> 
     unread.into_iter().chain(cut.then(cut_note)).collect()
 }
 
+/// Returns what an answer about one function has to say of what was not read:
+/// [`INCOMPLETE_NOTE`] and [`text_notes`], each as a comment line.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
+/// * `entry` - The function's entry.
+/// * `mark` - What starts a comment in the answer: `#`, `//` or `%%`.
+///
+/// # Returns
+///
+/// The lines, each with its newline, or an empty string when all was read.
+pub(crate) fn function_notes(
+    program: &Program,
+    analysis: &Analysis,
+    entry: u64,
+    mark: &str,
+) -> String {
+    let incomplete = analysis.incomplete.then(|| INCOMPLETE_NOTE.to_owned());
+    incomplete
+        .into_iter()
+        .chain(text_notes(program, analysis, entry))
+        .map(|note| format!("{mark}{}\n", note.trim_start_matches(['#', '/'])))
+        .collect()
+}
+
 /// Returns [`INCOMPLETE_NOTE`] followed by a newline when `incomplete` is set,
 /// or an empty string when the walk finished within its budget.
 ///
 /// # Arguments
 ///
 /// * `incomplete` - Whether [`Analysis::incomplete`] is set.
-pub(super) fn incomplete_line(incomplete: bool) -> String {
+pub fn incomplete_line(incomplete: bool) -> String {
     if incomplete {
         format!("{INCOMPLETE_NOTE}\n")
     } else {

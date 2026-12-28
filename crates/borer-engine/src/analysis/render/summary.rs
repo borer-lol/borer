@@ -225,8 +225,8 @@ fn capped(items: &[String], sep: &str) -> String {
 /// function whose code is scattered across a span far larger than the code
 /// itself is reported as control-flow obfuscated (a VM, a flattened
 /// dispatcher or a junk-jump chain), since ordinary code is contiguous.
-/// It ends with a `# next:` line per resource its facts point at
-/// ([`next_steps`]).
+/// It ends with what was not read of it ([`function_notes`]) and a
+/// `# next:` line per resource its facts point at ([`next_steps`]).
 ///
 /// # Arguments
 ///
@@ -300,8 +300,7 @@ fn signature_rows(p: &Program, a: &Analysis, f: &Function) -> String {
     rows
 }
 
-/// Says what a function's throw sites catch, or that its exception table was
-/// not read whole.
+/// Says what a function's throw sites catch.
 ///
 /// # Arguments
 ///
@@ -311,10 +310,11 @@ fn signature_rows(p: &Program, a: &Analysis, f: &Function) -> String {
 ///
 /// # Returns
 ///
-/// The `throws:` row, empty for a function the tables say nothing of.
+/// The `throws:` row, empty for a function the tables say nothing of and for one
+/// whose table was not read whole, which [`function_notes`] tells.
 fn throws_row(p: &Program, a: &Analysis, entry: u64) -> String {
     if crate::analysis::guards::cut(p, a, entry) {
-        return "throws:   unknown, the exception table was not read whole\n".to_owned();
+        return String::new();
     }
     let Some(sites) = a.throw_sites.get(&entry) else {
         return String::new();
@@ -522,10 +522,10 @@ fn summary_of(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> Option<Stri
         .comments
         .get(&f.entry)
         .map_or(String::new(), |c| format!("comment:  {c}\n"));
-    let next: String = next_steps(p, a, o, entry)
+    let notes = function_notes(p, a, entry, "#");
+    let next = next_steps(p, a, o, entry)
         .iter()
-        .map(|step| format!("# next: {step}\n"))
-        .collect();
+        .fold(notes, |s, step| s + "# next: " + step.as_str() + "\n");
     Some(format!(
         "name:     {}\nentry:    {:#x}\nrange:    {:#x}..{:#x} ({} bytes)\n{recognized}{comment}{declared}{hints}{class}{source}{returns}{throws}{scattered}{clones}{effects}{asserts}{passed}{wire}shape:    {} blocks, {} instrs{}{}\ncallers:  {} [{}]\ncallees:  {} [{}]\n{virt}{msgs}strings:  {}\ndata:     {}\n{next}",
         name_of(a, o, f.entry),

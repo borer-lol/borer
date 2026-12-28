@@ -184,10 +184,8 @@ fn answered<'o>(
 ///
 /// They are what the signature strings the function references say of it
 /// ([`signature_notes`]), what of the text was checked against the binary
-/// ([`checked_header`]), the note that the analysis ran out of budget when
-/// it did ([`render::INCOMPLETE_NOTE`]), the notes that the function's
-/// exception table was not read or that its walk was cut short
-/// ([`render::text_notes`]), the `// warn:` line
+/// ([`checked_header`]), what was not read of the function or before it
+/// ([`render::function_notes`]), the `// warn:` line
 /// naming what is known wrong in the text ([`warnings`]), then a `// next:` line per
 /// resource the function's facts point at ([`render::next_steps`]). The
 /// index stores another form ([`decompile_shown_all`], which lists how it
@@ -289,13 +287,10 @@ fn header_lines(
                 .collect(),
         ),
     };
-    let incomplete = analysis
-        .incomplete
-        .then(|| format!("//{}", render::INCOMPLETE_NOTE.trim_start_matches('#')));
+    let notes = render::function_notes(program, analysis, entry, "//");
     let lines: Vec<String> = check
         .into_iter()
-        .chain(incomplete)
-        .chain(render::text_notes(program, analysis, entry))
+        .chain(notes.lines().map(str::to_owned))
         .chain(warn)
         .chain(steps)
         .collect();

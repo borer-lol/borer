@@ -101,7 +101,7 @@ pub fn function(h: &dyn Held, p: &FunctionDetailParams) -> Result<String, Failur
         }
         let a = s.code(Feature::Discover)?;
         let entry = s.entry(&p.address)?;
-        render::function_detail(a, s.overlay(), entry, offset)
+        render::function_detail(s.program(), a, s.overlay(), entry, offset)
             .ok_or_else(|| format!("no function at {entry:#x}"))
     })
 }

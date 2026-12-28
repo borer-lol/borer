@@ -951,7 +951,8 @@ fn entries_label(ns: &[u32]) -> String {
 /// # Returns
 ///
 /// A `graph TD` document with one node per drawn block (`start term`) and
-/// one edge per successor among them (`n0 -->|taken| n2`), then a
+/// one edge per successor among them (`n0 -->|taken| n2`), then what was not
+/// read of the function ([`function_notes`]) under `%%` and a
 /// `%% showing N of M blocks
 /// from O` line when the function was cut; `None` when no function starts
 /// at `entry`.
@@ -994,6 +995,7 @@ pub fn cfg_mermaid(
             let _ = writeln!(out, "  n{i} -->{label} n{j}");
         }
     }
+    out.push_str(&function_notes(p, a, entry, "%%"));
     if drawn.len() < f.blocks.len() {
         let _ = write!(
             out,

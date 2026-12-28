@@ -446,7 +446,7 @@ impl Session {
         self.function_answer(
             arg(args, 2, "function needs an address or name")?,
             |a, token| managed::detail(&self.program, a, token, 0),
-            |a, entry| render::function_detail(a, &self.overlay, entry, 0),
+            |a, entry| render::function_detail(&self.program, a, &self.overlay, entry, 0),
         )
     }
 

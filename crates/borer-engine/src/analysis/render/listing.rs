@@ -504,6 +504,7 @@ pub const FUNCTION_BLOCKS_MAX: usize = 300;
 ///
 /// # Arguments
 ///
+/// * `p` - The loaded image.
 /// * `a` - The analysis.
 /// * `o` - User names for the function and its callers/callees.
 /// * `entry` - The function's entry address.
@@ -511,11 +512,18 @@ pub const FUNCTION_BLOCKS_MAX: usize = 300;
 ///
 /// # Returns
 ///
-/// Name, entry, range, counts, callees, callers, then a `# showing N of M
-/// blocks` line, which says the offset of the next page when there is one,
-/// and one `start size term successors` row per block of the page; `None`
-/// when no function starts at `entry`.
-pub fn function_detail(a: &Analysis, o: &Overlay, entry: u64, offset: usize) -> Option<String> {
+/// Name, entry, range, counts, callees, callers, what was not read of it
+/// ([`function_notes`]), then a `# showing N of M blocks` line, which
+/// says the offset of the next page when there is one, and one `start size term
+/// successors` row per block of the page; `None` when no function starts at
+/// `entry`.
+pub fn function_detail(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    entry: u64,
+    offset: usize,
+) -> Option<String> {
     let f = a.function(entry)?;
     let names = |v: &[u64]| -> String {
         v.iter()
@@ -545,6 +553,7 @@ pub fn function_detail(a: &Analysis, o: &Overlay, entry: u64, offset: usize) -> 
         names(&f.callees),
         names(&f.callers)
     );
+    out.push_str(&function_notes(p, a, entry, "#"));
     let total = f.blocks.len();
     let page_end = offset.saturating_add(FUNCTION_BLOCKS_MAX).min(total);
     let shown = page_end.saturating_sub(offset.min(page_end));
@@ -1662,7 +1671,8 @@ caller: 0x1030 call
         f.blocks[1].end = 0x1040;
         f.end = 0x1040;
         let page = function_rows(&a, &o, None, FunctionOrder::Size, 1, 1);
-        let detail = function_detail(&a, &o, 0x1000, 0).expect("listed function");
+        let p = Program::raw_x64(&[0xc3]);
+        let detail = function_detail(&p, &a, &o, 0x1000, 0).expect("listed function");
         assert!(detail.contains("0x1000..0x1040 (32 bytes)"), "{detail}");
         let text = page.spell_with_ends(Some(&a));
         assert!(text.contains("\n0x1000 0x1040 32 2 "), "{text}");

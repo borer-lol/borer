@@ -301,11 +301,11 @@ fn block_starts(a: &Analysis, entry: u64) -> Vec<u64> {
 /// address order, from `offset`, at most `limit` ([`PAGE_LIMIT`] unless
 /// the spec says, at most [`PAGE_MAX`]), each on [`PAGE_INPUTS`] inputs
 /// unless the spec says. A row's note is the first lifted statement the
-/// binary contradicts, then an exception table not read whole, then the
-/// difference one function's lines show, else the commonest reason inputs went
-/// unchecked, else why the text check did not run. The two last columns say
-/// how far the inputs reached and what they rested on that nothing models
-/// ([`reach_columns`]).
+/// binary contradicts, then an exception table not read whole, then a walk cut
+/// short, then the difference one function's lines show, else the commonest
+/// reason inputs went unchecked, else why the text check did not run. The two
+/// last columns say how far the inputs reached and what they rested on that
+/// nothing models ([`reach_columns`]).
 ///
 /// # Arguments
 ///
