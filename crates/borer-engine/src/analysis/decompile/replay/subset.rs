@@ -2,7 +2,7 @@
 //! and packed integer and float lanes, and the flags a block sets.
 
 use super::*;
-use crate::isa::x86::OpAccess;
+use crate::isa::x86::{InstructionInfoFactory, OpAccess, UsedRegister};
 
 /// Tells whether the replay can check an instruction.
 ///
@@ -14,15 +14,11 @@ use crate::isa::x86::OpAccess;
 /// # Arguments
 ///
 /// * `i` - The instruction.
-/// * `info` - Register-access facts.
+/// * `used` - The registers it uses.
 /// * `thread` - The thread block the machine plants.
-fn integer(
-    i: &Instruction,
-    info: &mut InstructionInfoFactory,
-    thread: Option<&ThreadBlock>,
-) -> bool {
+fn integer(i: &Instruction, used: &[UsedRegister], thread: Option<&ThreadBlock>) -> bool {
     let threaded = |r: Register| matches!(r, Register::FS | Register::GS);
-    let field = threaded(i.segment_prefix()) && reads_field(i, info, thread);
+    let field = threaded(i.segment_prefix()) && reads_field(i, thread);
     let segment = |r: Register| !field && threaded(r);
     if i.has_lock_prefix() || segment(i.segment_prefix()) {
         return false;
@@ -31,7 +27,7 @@ fn integer(
     if memory && (i.memory_size().size() > 8 || segment(i.memory_segment())) {
         return false;
     }
-    info.info(i).used_registers().iter().all(|u| {
+    used.iter().all(|u| {
         let r = u.register();
         r.is_gpr()
             || matches!(r, Register::RIP | Register::EIP)
@@ -50,14 +46,10 @@ fn integer(
 /// # Arguments
 ///
 /// * `i` - The instruction.
-/// * `info` - Register-access facts.
 /// * `thread` - The thread block the machine plants.
-fn reads_field(
-    i: &Instruction,
-    info: &mut InstructionInfoFactory,
-    thread: Option<&ThreadBlock>,
-) -> bool {
+fn reads_field(i: &Instruction, thread: Option<&ThreadBlock>) -> bool {
     thread.is_some_and(|t| {
+        let mut info = InstructionInfoFactory::new();
         let used = info.info(i).used_memory();
         !used.is_empty()
             && used.iter().all(|m| {
@@ -91,8 +83,8 @@ fn reads_field(
 /// # Arguments
 ///
 /// * `i` - The instruction.
-/// * `info` - Register-access facts.
-fn scalar_float(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
+/// * `used` - The registers it uses.
+fn scalar_float(i: &Instruction, used: &[UsedRegister]) -> bool {
     use Mnemonic as M;
     if i.has_lock_prefix() || matches!(i.segment_prefix(), Register::FS | Register::GS) {
         return false;
@@ -179,7 +171,7 @@ fn scalar_float(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
         _ => false,
     };
     shape
-        && info.info(i).used_registers().iter().all(|u| {
+        && used.iter().all(|u| {
             let r = u.register();
             r.is_gpr()
                 || r.is_xmm()
@@ -269,8 +261,8 @@ pub(super) fn flag_setters(code: &[Instruction]) -> (Vec<(u64, bool)>, Vec<u64>)
 /// # Arguments
 ///
 /// * `i` - The instruction.
-/// * `info` - Register-access facts.
-fn packed_integer(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
+/// * `used` - The registers it uses.
+fn packed_integer(i: &Instruction, used: &[UsedRegister]) -> bool {
     use Mnemonic as M;
     if i.has_lock_prefix() || matches!(i.segment_prefix(), Register::FS | Register::GS) {
         return false;
@@ -340,7 +332,7 @@ fn packed_integer(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
         _ => false,
     };
     shape
-        && info.info(i).used_registers().iter().all(|u| {
+        && used.iter().all(|u| {
             let r = u.register();
             r.is_gpr()
                 || r.is_xmm()
@@ -360,16 +352,17 @@ fn packed_integer(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
 /// # Arguments
 ///
 /// * `code` - The block's instructions.
-/// * `info` - Register-access facts.
+/// * `registers` - The registers they use.
 /// * `thread` - The thread block the machine plants.
 pub(super) fn integer_or_zero_fill(
     code: &[Instruction],
-    info: &mut InstructionInfoFactory,
+    registers: &Registers,
     thread: Option<&ThreadBlock>,
 ) -> bool {
     let mut zeroed: Vec<Register> = Vec::new();
-    code.iter().all(|i| {
-        if integer(i, info, thread) || scalar_float(i, info) {
+    code.iter().enumerate().all(|(n, i)| {
+        let used = registers.among(n..n + 1);
+        if integer(i, used, thread) || scalar_float(i, used) {
             return true;
         }
         let regs = i.op_count() == 2 && i.op1_kind() == OpKind::Register;
@@ -399,7 +392,7 @@ pub(super) fn integer_or_zero_fill(
             {
                 true
             }
-            _ => packed_integer(i, info),
+            _ => packed_integer(i, used),
         }
     })
 }
@@ -417,16 +410,20 @@ pub(super) fn integer_or_zero_fill(
 /// # Arguments
 ///
 /// * `code` - The block's instructions.
-/// * `info` - Register-access facts.
+/// * `registers` - The registers they use.
 /// * `thread` - The thread block the machine plants.
 pub(super) fn outside_subset(
     code: &[Instruction],
-    info: &mut InstructionInfoFactory,
+    registers: &Registers,
     thread: Option<&ThreadBlock>,
 ) -> &'static str {
-    let Some(i) = code
+    let Some((i, used)) = code
         .iter()
-        .find(|i| !(integer(i, info, thread) || scalar_float(i, info) || packed_integer(i, info)))
+        .enumerate()
+        .map(|(n, i)| (i, registers.among(n..n + 1)))
+        .find(|&(i, used)| {
+            !(integer(i, used, thread) || scalar_float(i, used) || packed_integer(i, used))
+        })
     else {
         return OUTSIDE_FLOAT;
     };
@@ -435,7 +432,7 @@ pub(super) fn outside_subset(
         return "a read or write through the thread block";
     }
     let float = format!("{:?}", i.mnemonic()).starts_with('F')
-        || info.info(i).used_registers().iter().any(|u| {
+        || used.iter().any(|u| {
             let r = u.register();
             r.is_vector_register() || r.is_st() || r.is_mm() || r.is_k()
         });
@@ -453,7 +450,9 @@ pub(super) fn outside_subset(
 /// # Arguments
 ///
 /// * `code` - The block's instructions.
-/// * `info` - Register-access facts.
-pub(super) fn reads_whole_lanes(code: &[Instruction], info: &mut InstructionInfoFactory) -> bool {
-    code.iter().any(|i| packed_integer(i, info))
+/// * `registers` - The registers they use.
+pub(super) fn reads_whole_lanes(code: &[Instruction], registers: &Registers) -> bool {
+    code.iter()
+        .enumerate()
+        .any(|(n, i)| packed_integer(i, registers.among(n..n + 1)))
 }

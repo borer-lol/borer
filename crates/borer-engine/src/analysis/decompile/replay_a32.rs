@@ -17,7 +17,7 @@ use super::arch::A32;
 use super::expr::Key;
 use super::lift::ArgAt;
 use super::lift_a32::{flags_read, sets_flags};
-use super::replay::{Code, OUTSIDE_FLOAT, Replay, Rig, Transfer, Witness, word_limits};
+use super::replay::{Code, OUTSIDE_FLOAT, Registers, Replay, Rig, Transfer, Witness, word_limits};
 use super::verify_a32::GENERAL;
 use crate::analysis::Analysis;
 use crate::emulate::a32::Machine;
@@ -152,11 +152,11 @@ impl Replay for A32 {
         }
     }
 
-    fn subset(code: &[Insn], _thread: Option<&ThreadBlock>) -> Result<(), &'static str> {
+    fn subset(code: &[Insn], _: &Registers, _: Option<&ThreadBlock>) -> Result<(), &'static str> {
         code.iter().try_for_each(checked)
     }
 
-    fn whole_lanes(_code: &[Insn]) -> bool {
+    fn whole_lanes(_code: &[Insn], _: &Registers) -> bool {
         false
     }
 

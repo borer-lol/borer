@@ -384,29 +384,15 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let Some(&[p]) = self.preds.get(s).map(Vec::as_slice) else {
             return false;
         };
-        let (Some(block), Ok((code, sp))) = (blocks.and_then(|b| b.get(p)), self.admit(p)) else {
-            return false;
-        };
-        let Ok(end) = End::of::<L>(code) else {
+        let (Some(block), Ok(facts)) = (blocks.and_then(|b| b.get(p)), self.admit(p)) else {
             return false;
         };
         let n = self.compared(p);
         let state = (mix(self.seed ^ block.start) & !low(n)) | (c & low(n));
         let forced: FxHashMap<Key, u64> = [(k, state)].into_iter().collect();
         let (mut own, mut found) = (BTreeSet::new(), Replayed::default());
-        let ran = self.trial(
-            p,
-            block,
-            code,
-            sp,
-            end,
-            &[],
-            0,
-            &forced,
-            &mut own,
-            &mut found,
-        );
-        let entered = ran.is_ok_and(|(_, taken)| self.enters(end, taken, s));
+        let ran = self.trial(p, block, &facts, &[], 0, &forced, &mut own, &mut found);
+        let entered = ran.is_ok_and(|(_, taken)| self.enters(facts.end, taken, s));
         let held = entered
             && !found.unreadable.contains_key(&Claim::Branch)
             && found.disagreements.iter().all(|d| d.lane);

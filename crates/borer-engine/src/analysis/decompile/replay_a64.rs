@@ -16,7 +16,7 @@ use super::arch::A64;
 use super::expr::Key;
 use super::lift::ArgAt;
 use super::lift_a64::{flags_read, flags_set};
-use super::replay::{Code, OUTSIDE_FLOAT, Replay, Rig, Transfer, Witness, word_limits};
+use super::replay::{Code, OUTSIDE_FLOAT, Registers, Replay, Rig, Transfer, Witness, word_limits};
 use super::verify::Bench;
 use crate::analysis::Analysis;
 use crate::emulate::ThreadBlock;
@@ -192,11 +192,11 @@ impl Replay for A64 {
         }
     }
 
-    fn subset(code: &[Insn], _thread: Option<&ThreadBlock>) -> Result<(), &'static str> {
+    fn subset(code: &[Insn], _: &Registers, _: Option<&ThreadBlock>) -> Result<(), &'static str> {
         code.iter().try_for_each(checked)
     }
 
-    fn whole_lanes(_code: &[Insn]) -> bool {
+    fn whole_lanes(_code: &[Insn], _: &Registers) -> bool {
         false
     }
 

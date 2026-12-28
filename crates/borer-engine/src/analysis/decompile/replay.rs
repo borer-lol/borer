@@ -67,9 +67,7 @@
 use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::isa::x86::{
-    FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register,
-};
+use crate::isa::x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use super::abi::Conv;
 use super::arch::{self, Lifter};
@@ -101,6 +99,7 @@ use subset::{integer_or_zero_fill, outside_subset, reads_whole_lanes};
 
 mod answer;
 mod edge;
+mod facts;
 mod frame;
 mod grade;
 mod prove;
@@ -110,6 +109,8 @@ mod term;
 
 pub(crate) use answer::check_answer;
 pub(super) use answer::check_decompiled;
+use facts::Facts;
+pub(super) use facts::Registers;
 use frame::{Held, Near, touched};
 use grade::{DIFFERED, REFUTED, Sampling};
 
@@ -412,18 +413,38 @@ pub(super) trait Replay: Lifter {
     /// * `i` - The instruction.
     fn transfer(i: &Self::Insn) -> Transfer;
 
+    /// Lists the registers a block's instructions use, for
+    /// [`Replay::subset`], [`Replay::whole_lanes`] and the proof.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The block's instructions.
+    ///
+    /// # Returns
+    ///
+    /// The registers, an empty list for an instruction set that asks nothing
+    /// of them.
+    fn registers(_code: &[Self::Insn]) -> Registers {
+        Registers::default()
+    }
+
     /// Tells whether the replay can check a block's instructions.
     ///
     /// # Arguments
     ///
     /// * `code` - The block's instructions.
+    /// * `registers` - What [`Replay::registers`] lists for them.
     /// * `thread` - The thread block the machine plants
     ///   ([`Rig::thread_block`]), whose fields a block may read.
     ///
     /// # Errors
     ///
     /// Why it cannot.
-    fn subset(code: &[Self::Insn], thread: Option<&ThreadBlock>) -> Result<(), &'static str>;
+    fn subset(
+        code: &[Self::Insn],
+        registers: &Registers,
+        thread: Option<&ThreadBlock>,
+    ) -> Result<(), &'static str>;
 
     /// Tells whether a block reads whole vector lanes, which its states
     /// then draw.
@@ -431,7 +452,8 @@ pub(super) trait Replay: Lifter {
     /// # Arguments
     ///
     /// * `code` - The block's instructions.
-    fn whole_lanes(code: &[Self::Insn]) -> bool;
+    /// * `registers` - What [`Replay::registers`] lists for them.
+    fn whole_lanes(code: &[Self::Insn], registers: &Registers) -> bool;
 
     /// Returns the values a block's comparisons turn on ([`comparands`]).
     ///
@@ -582,10 +604,17 @@ impl Replay for arch::X86 {
         }
     }
 
-    fn subset(code: &[Instruction], thread: Option<&ThreadBlock>) -> Result<(), &'static str> {
-        let mut info = InstructionInfoFactory::new();
-        if !integer_or_zero_fill(code, &mut info, thread) {
-            return Err(outside_subset(code, &mut info, thread));
+    fn registers(code: &[Instruction]) -> Registers {
+        Registers::of(code)
+    }
+
+    fn subset(
+        code: &[Instruction],
+        registers: &Registers,
+        thread: Option<&ThreadBlock>,
+    ) -> Result<(), &'static str> {
+        if !integer_or_zero_fill(code, registers, thread) {
+            return Err(outside_subset(code, registers, thread));
         }
         if code.iter().any(aligns_stack) {
             return Err("a frame alignment");
@@ -593,8 +622,8 @@ impl Replay for arch::X86 {
         Ok(())
     }
 
-    fn whole_lanes(code: &[Instruction]) -> bool {
-        reads_whole_lanes(code, &mut InstructionInfoFactory::new())
+    fn whole_lanes(code: &[Instruction], registers: &Registers) -> bool {
+        reads_whole_lanes(code, registers)
     }
 
     fn comparands(code: &[Instruction], width: u8) -> Vec<u64> {
@@ -1676,7 +1705,7 @@ struct Text<'t, M> {
     /// compare's `Cmp` no differently from an integer one. Empty once the
     /// block's statements are replayed, so a condition carried into a
     /// successor claims no instruction.
-    flag_setters: (Vec<(u64, bool)>, Vec<u64>),
+    flag_setters: (&'t [(u64, bool)], &'t [u64]),
 }
 
 impl<M: Bench> Text<'_, M> {
@@ -2339,7 +2368,7 @@ impl<M: Bench> Text<'_, M> {
     fn cond_at(&self, c: &Cond, d: u8) -> Option<bool> {
         if let Flags::Cmp(a, b, w) = &c.flags {
             let from_float = || {
-                let (setters, readers) = &self.flag_setters;
+                let (setters, readers) = self.flag_setters;
                 readers
                     .iter()
                     .rev()
@@ -2704,12 +2733,12 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         room: &mut usize,
         out: &mut Replayed,
     ) -> Result<Option<&'static str>, &'static str> {
-        let prove = |w: &_| saved.map_or_else(prove::Proof::Unknown, |()| self.prove(b, block, w));
-        let (code, sp) = self.admit(b)?;
-        let end = End::of::<L>(code)?;
+        let facts = &self.admit(b)?;
+        let prove =
+            |w: &_| saved.map_or_else(prove::Proof::Unknown, |()| self.prove(b, block, facts, w));
         *room = room.checked_sub(1).ok_or(OVER_BUDGET)?;
         self.borne(b, out).then_some(()).ok_or(edge::ASSUMED)?;
-        let pool = LazyCell::new(|| L::comparands(code, self.width));
+        let pool = LazyCell::new(|| L::comparands(facts.code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
         let (mut compared, mut tried, mut why) = (0, 0, "no state compared");
@@ -2721,7 +2750,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 break;
             }
             let pool: &[u64] = if trial == 0 { &[] } else { &pool };
-            match self.trial(b, block, code, sp, end, pool, trial, &none, &mut seen, out) {
+            match self.trial(b, block, facts, pool, trial, &none, &mut seen, out) {
                 Ok((w, _)) => {
                     compared += 1;
                     if wrote.is_none() && self.sampling == Sampling::UntilProved && seen.is_empty()
@@ -2751,11 +2780,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         Ok(match (wrote, early) {
             (Some(_), Some((proof, _))) if seen.is_empty() => {
-                self.settle(b, block, code, sp, end, proof, out)
+                self.settle(b, block, facts, proof, out)
             }
             (Some(wrote), None) if seen.is_empty() => {
                 let proof = prove(&wrote);
-                self.settle(b, block, code, sp, end, proof, out)
+                self.settle(b, block, facts, proof, out)
             }
             (_, Some((_, (lifting, nodes)))) => {
                 *self.lifting.borrow_mut() = lifting;
@@ -2766,8 +2795,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         })
     }
 
-    /// The instructions of a block the replay can check and the stack
-    /// pointer at its start, or why it cannot check it.
+    /// A block the replay can check, or why it cannot check it.
     ///
     /// # Arguments
     ///
@@ -2776,7 +2804,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// # Errors
     ///
     /// Why the block is not checked.
-    fn admit(&self, b: usize) -> Result<(&[L::Insn], i64), &'static str> {
+    fn admit(&self, b: usize) -> Result<Facts<'_, L::Insn>, &'static str> {
         let w = self.w;
         let code = self
             .code
@@ -2820,8 +2848,21 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         if w.result_read && effects.iter().any(|e| e.kind == EffectKind::Return(None)) {
             return Err(BARE_RETURN);
         }
-        L::subset(code, self.template.thread_block().as_ref())?;
-        Ok((code, sp))
+        let registers = L::registers(code);
+        L::subset(code, &registers, self.template.thread_block().as_ref())?;
+        let end = End::of::<L>(code)?;
+        let (setters, readers) = L::flag_setters(code);
+        Ok(Facts {
+            code,
+            sp,
+            end,
+            setters,
+            readers,
+            whole_lanes: L::whole_lanes(code, &registers),
+            scans: L::scans(code),
+            result_ty: self.entry_result_ty(b),
+            registers,
+        })
     }
 
     /// Records the proof of a block the states tried agreed on, or tries
@@ -2831,9 +2872,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
-    /// * `code` - Its instructions.
-    /// * `sp` - The stack pointer at its start, from the function's entry.
-    /// * `end` - How it ends.
+    /// * `facts` - What its instructions say.
     /// * `proof` - The block's proof from the bytes a run from the first
     ///   state compared wrote ([`Function::prove`]).
     /// * `out` - Where the outcome goes.
@@ -2841,17 +2880,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// # Returns
     ///
     /// `None` for a block proved, else why it is not.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one block's facts, threaded through"
-    )]
     fn settle(
         &self,
         b: usize,
         block: &BasicBlock,
-        code: &[L::Insn],
-        sp: i64,
-        end: End<L::Insn>,
+        facts: &Facts<'_, L::Insn>,
         proof: prove::Proof,
         out: &mut Replayed,
     ) -> Option<&'static str> {
@@ -2870,18 +2903,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         for forced in &states {
             let mut found = Replayed::default();
             let mut seen = BTreeSet::new();
-            let ran = self.trial(
-                b,
-                block,
-                code,
-                sp,
-                end,
-                &[],
-                0,
-                forced,
-                &mut seen,
-                &mut found,
-            );
+            let ran = self.trial(b, block, facts, &[], 0, forced, &mut seen, &mut found);
             if ran.is_ok() && found.disagreements.iter().any(|d| !d.lane) {
                 out.refuted
                     .extend(found.disagreements.into_iter().filter(|d| !d.lane));
@@ -2978,60 +3000,13 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         None
     }
 
-    /// The float width each register holds at a block's start because a
-    /// call left it there.
-    ///
-    /// A call ends its block, so the value it returns reaches the next
-    /// block as that register's incoming value, typed by the callee: a
-    /// direct call to a function whose float result has a known width
-    /// ([`crate::analysis::Function::ret_float`]). Every predecessor must
-    /// end with such a call into the same register at the same width; any
-    /// other way in leaves the register to its declaration.
-    ///
-    /// # Arguments
-    ///
-    /// * `b` - The block's index.
-    fn entry_result_ty(&self, b: usize) -> FxHashMap<Key, Ty> {
-        let mut found: Option<(Key, Ty)> = None;
-        let mut preds = 0usize;
-        for &p in self.preds.get(b).map_or(&[][..], Vec::as_slice) {
-            preds += 1;
-            let last = self.effects.get(p).and_then(|e| e.last());
-            let left = last.and_then(|e| match &e.kind {
-                EffectKind::Call(c) => {
-                    let k = c.result?;
-                    let Callee::Direct(to) = c.callee else {
-                        return None;
-                    };
-                    let ty = match self.analysis.function(to)?.ret_float? {
-                        32 => Ty::F32,
-                        _ => Ty::F64,
-                    };
-                    Some((k, ty))
-                }
-                _ => None,
-            });
-            match (left, found) {
-                (None, _) => return FxHashMap::default(),
-                (Some(l), Some(f)) if l != f => return FxHashMap::default(),
-                (Some(l), _) => found = Some(l),
-            }
-        }
-        match found {
-            Some((k, ty)) if preds > 0 => [(k, ty)].into_iter().collect(),
-            Some(_) | None => FxHashMap::default(),
-        }
-    }
-
     /// Checks one block from one state.
     ///
     /// # Arguments
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
-    /// * `code` - Its instructions.
-    /// * `sp` - The stack pointer at its start, from the function's entry.
-    /// * `end` - How it ends.
+    /// * `facts` - What its instructions say.
     /// * `pool` - The values the state's variables are drawn from.
     /// * `trial` - Which state.
     /// * `forced` - Values variables start with in place of a draw.
@@ -3054,29 +3029,27 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
-        code: &[L::Insn],
-        sp: i64,
-        end: End<L::Insn>,
+        facts: &Facts<'_, L::Insn>,
         pool: &[u64],
         trial: u64,
         forced: &FxHashMap<Key, u64>,
         seen: &mut BTreeSet<(Claim, String)>,
         out: &mut Replayed,
     ) -> Result<(FxHashSet<u64>, Option<bool>), &'static str> {
-        let w = self.w;
+        let (w, end) = (self.w, facts.end);
         let inn = &w.ins[b];
         let mask = low(self.width);
         let mut rng = Rng(self.seed ^ block.start.rotate_left(17) ^ GOLDEN.wrapping_mul(trial + 1));
         let _ = rng.next();
         let fill = rng.next();
         let mut emu = self.template.clone();
-        emu.set_budget(L::budget(code));
+        emu.set_budget(L::budget(facts.code));
         emu.set_permissive();
         emu.set_fill(Some(fill));
         let rsp = emu
             .register(<L::Rig<'p> as Bench>::SP)
             .ok_or("no stack pointer")?;
-        let sp0 = rsp.wrapping_sub(sp.cast_unsigned()) & mask;
+        let sp0 = rsp.wrapping_sub(facts.sp.cast_unsigned()) & mask;
         let mut base = Seeded::stack(&mut emu, &mut rng, rsp, mask);
         let own = w.assumes.get(b).copied().flatten();
         for (at, byte) in self.planted(b, forced, sp0) {
@@ -3105,8 +3078,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             names: FxHashMap::default(),
             slot_bits: &w.slot_bits,
             reg_ty: &w.reg_ty,
-            result_ty: self.entry_result_ty(b),
-            flag_setters: L::flag_setters(code),
+            result_ty: facts.result_ty.clone(),
+            flag_setters: (&facts.setters, &facts.readers),
         };
         text.vars.reserve(self.regs.len() + self.vectors.len());
         for &(_, k) in &self.regs {
@@ -3134,7 +3107,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             let v = text.var(k).unwrap_or(0);
             text.vars.insert(k, edge::under(v, c, n) & mask);
         }
-        if L::scans(code)
+        if facts.scans
             && let Some((c, taken)) = self.guard(b)
             && text.cond(c) == Some(!taken)
             && !text.steer(c, taken, &inn.narrow)
@@ -3151,12 +3124,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             };
             emu.set_register(name, v & mask);
         }
-        let whole = L::whole_lanes(code);
         text.vecs.reserve(self.vectors.len());
         for (n, &k) in self.vectors.iter().enumerate() {
             let lo = text.drawn(k);
             let mut v = u128::from(lo);
-            if whole {
+            if facts.whole_lanes {
                 v |= u128::from(mix(lo)) << 64;
             }
             text.vars.insert(k, lo);
@@ -3223,7 +3195,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         for e in &self.effects[b] {
             self.replay_effect(&mut t, start, end, block, e, out);
         }
-        t.text.flag_setters = (Vec::new(), Vec::new());
+        t.text.flag_setters = (&[], &[]);
         let last = end.last();
         t.called |= last.is_some_and(|i| L::transfer(&i) == Transfer::Call);
         let last = last.as_ref().map_or(start, L::start);

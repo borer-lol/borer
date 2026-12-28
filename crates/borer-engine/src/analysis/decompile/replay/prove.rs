@@ -27,9 +27,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::isa::x86::{
-    ConditionCode, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
-};
+use crate::isa::x86::{ConditionCode, Instruction, OpKind, Register, UsedRegister};
 
 use super::super::expr::{CastKind, FloatCast, IntCast};
 use super::super::expr::{Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, either_width, tls_slot};
@@ -43,6 +41,7 @@ use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
 };
 use super::super::{Ctx, new_ctx};
+use super::facts::{Facts, Registers, Written};
 use super::frame::{self, Near};
 use super::subset::float_flags;
 use super::term::{
@@ -682,7 +681,7 @@ struct Sym<'t> {
     /// The instruction of the statement being replayed.
     at: u64,
     /// The block's flag setters and readers, as the replay keeps them.
-    setters: (Vec<(u64, bool)>, Vec<u64>),
+    setters: (&'t [(u64, bool)], &'t [u64]),
     /// The nodes the function's proofs may still write ([`PROOF_NODES`]).
     fuel: &'t Cell<usize>,
 }
@@ -944,7 +943,7 @@ impl Sym<'_> {
     /// Tells whether the flags a condition at the current statement reads
     /// came from a float compare ([`super::Text::cond_at`]).
     fn float_flags(&self) -> bool {
-        let (setters, readers) = &self.setters;
+        let (setters, readers) = self.setters;
         readers
             .iter()
             .rev()
@@ -1613,6 +1612,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
+    /// * `facts` - What its instructions say.
     /// * `written` - The bytes a sampled run of the block wrote, which the
     ///   lifter's writes must name exactly.
     ///
@@ -1620,8 +1620,14 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// Proved, the states that may refute a claim, or why the block is
     /// left to the samples.
-    pub(super) fn prove(&self, b: usize, block: &BasicBlock, written: &FxHashSet<u64>) -> Proof {
-        self.prove_or(b, block, written)
+    pub(super) fn prove(
+        &self,
+        b: usize,
+        block: &BasicBlock,
+        facts: &Facts<'_, L::Insn>,
+        written: &FxHashSet<u64>,
+    ) -> Proof {
+        self.prove_or(b, block, facts, written)
             .unwrap_or_else(Proof::Unknown)
     }
 
@@ -1631,6 +1637,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
+    /// * `facts` - What its instructions say.
     /// * `observed` - The bytes a sampled run wrote.
     ///
     /// # Errors
@@ -1644,6 +1651,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
+        facts: &Facts<'_, L::Insn>,
         observed: &FxHashSet<u64>,
     ) -> Result<Proof, Why> {
         if self.proof_nodes.get() == 0 {
@@ -1658,15 +1666,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let mask = low(width);
         let inn = w.ins.get(b).ok_or("no witness")?;
         let effects = self.effects.get(b).ok_or("no effects")?;
-        if code.iter().any(|i| {
-            matches!(
-                i.mnemonic(),
-                crate::isa::x86::Mnemonic::Bsf | crate::isa::x86::Mnemonic::Bsr
-            )
-        }) {
+        if facts.scans {
             return Err("a bit scan");
         }
-        if <super::super::arch::X86 as Replay>::whole_lanes(code) {
+        if facts.whole_lanes {
             return Err("whole vector lanes");
         }
         if code.iter().any(|i| statement_only(i) || aligns_stack(i)) {
@@ -1745,9 +1748,9 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             names: BTreeMap::new(),
             slot_bits: &w.slot_bits,
             reg_ty: &w.reg_ty,
-            result_ty: self.entry_result_ty(b),
+            result_ty: facts.result_ty.clone(),
             at: block.start,
-            setters: <super::super::arch::X86 as Replay>::flag_setters(code),
+            setters: (&facts.setters, &facts.readers),
             fuel: &self.proof_nodes,
         };
 
@@ -1801,7 +1804,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let said = |x: u64, off: i64| pending.contains(&x) && self.reads_from(b, off);
         lose_frame_writes(observed, w.defs.get(b), said, frame, &mut text.lost);
         let none = BTreeSet::new();
-        let mut machine = self.machine(code, end, rsp, &regs, &overlay, &text.lost, &none)?;
+        let used = &facts.registers;
+        let mut machine = self.machine(code, used, end, rsp, &regs, &overlay, &text.lost, &none)?;
         if !machine.written.iter().all(|x| observed.contains(x)) {
             return Err("writes the lift does not name");
         }
@@ -1817,7 +1821,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             {
                 return Err("writes the lift does not name");
             }
-            machine = self.machine(code, end, rsp, &regs, &overlay, &text.lost, &hidden)?;
+            machine = self.machine(code, used, end, rsp, &regs, &overlay, &text.lost, &hidden)?;
         }
         text.rsp = machine.sp;
 
@@ -1926,7 +1930,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 EffectKind::Unmodeled => return Err("a statement no effect models"),
             }
         }
-        text.setters = (Vec::new(), Vec::new());
+        text.setters = (&[], &[]);
         called |= end
             .last()
             .is_some_and(|i| <super::super::arch::X86 as Replay>::transfer(&i) == Transfer::Call);
@@ -1957,6 +1961,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// # Arguments
     ///
     /// * `code` - The block's instructions.
+    /// * `used` - The registers they use.
     /// * `end` - How it ends.
     /// * `rsp` - The stack pointer where it starts.
     /// * `regs` - The registers' values where it starts.
@@ -1976,6 +1981,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     fn machine(
         &self,
         code: &[Instruction],
+        used: &Registers,
         end: End<Instruction>,
         rsp: u64,
         regs: &FxHashMap<Key, Term>,
@@ -2011,7 +2017,13 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             hidden: hidden.clone(),
         };
         let mut run = start();
-        match self.step(lifted_code, &mut run, true, branches) {
+        match self.step(
+            lifted_code,
+            used.among(0..lifted_code.len()),
+            &mut run,
+            true,
+            branches,
+        ) {
             Ok(()) => {}
             Err(why) if why == STALE || why == BESIDE => {
                 run = start();
@@ -2019,6 +2031,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 for (n, i) in lifted_code.iter().enumerate() {
                     self.step(
                         std::slice::from_ref(i),
+                        used.among(n..n + 1),
                         &mut run,
                         false,
                         branches && n == last,
@@ -2063,6 +2076,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// # Arguments
     ///
     /// * `code` - The instructions: the whole block, or one of them.
+    /// * `used` - The registers they use.
     /// * `run` - The machine's state before them, after them on return.
     /// * `whole` - They are more than one instruction: a read of bytes
     ///   they also write cannot be placed before or after the write.
@@ -2078,6 +2092,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     fn step(
         &self,
         code: &[Instruction],
+        used: &[UsedRegister],
         run: &mut Run,
         whole: bool,
         branches: bool,
@@ -2089,33 +2104,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             entry.flags = shape.clone();
         }
         let (env, probe, branch) = self.lift(code, entry, !whole)?;
-        let mut written_regs: Vec<Register> = Vec::new();
-        let mut partial: BTreeSet<Register> = BTreeSet::new();
-        let mut vectors: BTreeSet<Register> = BTreeSet::new();
-        let mut info = InstructionInfoFactory::new();
-        for i in code {
-            for u in info.info(i).used_registers() {
-                if matches!(
-                    u.access(),
-                    OpAccess::Read | OpAccess::CondRead | OpAccess::None | OpAccess::NoMemAccess
-                ) {
-                    continue;
-                }
-                let r = u.register();
-                let root = if width == 32 {
-                    r.full_register32()
-                } else {
-                    r.full_register()
-                };
-                written_regs.push(root);
-                if r.is_xmm() || r.is_ymm() || r.is_zmm() {
-                    vectors.insert(r.full_register());
-                }
-                if r.is_gpr() && r.size() < 4 {
-                    partial.insert(root);
-                }
-            }
-        }
+        let changes = Written::of(used, width);
         let held = run.flags.as_ref().map_or_default(|(_, h)| h.clone());
         let none = BTreeSet::new();
         let first = Lifted {
@@ -2232,7 +2221,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         for &(_, k) in &self.regs {
             let Key::Reg(reg) = k else { continue };
             let lane = env.narrow.get(&k).copied().unwrap_or(64);
-            let was = written_regs.contains(&reg);
+            let was = changes.registers.contains(&reg);
             let before = run.regs.get(&k).cloned().unwrap_or(Term::Undef);
             let (v, bits) = match env.vals.get(&k) {
                 None if was && lane != 32 => (Term::Undef, 0),
@@ -2240,7 +2229,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 None => continue,
                 Some(e) => {
                     let v = lifted.eval(e, EVAL_DEPTH)?;
-                    if lane < 32 && !partial.contains(&reg) && v.fits() <= lane {
+                    if lane < 32 && !changes.partial.contains(&reg) && v.fits() <= lane {
                         (v, 64)
                     } else {
                         (v, lane.clamp(8, 64))
@@ -2256,7 +2245,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         for &k in &self.vectors {
             let Key::Reg(reg) = k else { continue };
-            let wrote = vectors.contains(&reg.full_register());
+            let wrote = changes.vectors.contains(&reg.full_register());
             match env.vals.get(&k) {
                 Some(e) => {
                     let known = if matches!(e, Expr::Var(Key::Reg(r)) if r.is_gpr()) {
