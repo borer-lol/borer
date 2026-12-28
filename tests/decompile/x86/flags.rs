@@ -1032,6 +1032,38 @@ fn a_bit_test_leaves_the_overflow_undecided() {
     }
 }
 
+/// `seto` reads the overflow of an `adc` of a register to itself, and that
+/// of one to memory without reading the memory again after the store.
+#[test]
+fn an_adc_to_itself_and_to_memory_agree_with_the_emulator() {
+    // ASM: add eax, r8d; adc edx, edx; seto al; ret
+    agrees_with_the_emulator_64(&[0x44, 0x01, 0xc0, 0x11, 0xd2, 0x0f, 0x90, 0xc0, 0xc3]);
+    // ASM: add eax, r8d; adc [rcx], edx; seto al; ret
+    let code = [0x44, 0x01, 0xc0, 0x11, 0x11, 0x0f, 0x90, 0xc0, 0xc3];
+    agrees_with_the_emulator_64(&code);
+    let text = dc64(&code);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let stored = lines
+        .iter()
+        .position(|l| l.starts_with('*') || l.starts_with("a1->field_0x0 = "));
+    let after = stored.map_or(&[][..], |at| &lines[at + 1..]);
+    assert!(!after.is_empty(), "{text}");
+    assert!(!after.iter().any(|l| l.contains("a1")), "{text}");
+}
+
+/// `seto` in the block after a bit test's branch stays undecided.
+#[test]
+fn a_bit_test_leaves_the_overflow_undecided_past_its_branch() {
+    let text = dc64(&[
+        0x0f, 0xba, 0xe1, 0x03, // ASM: bt ecx, 3
+        0x73, 0x02, // ASM: jae next
+        0x89, 0xd0, // ASM: mov eax, edx
+        0x0f, 0x90, 0xc0, // ASM: next: seto al
+        0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax, al; ret
+    ]);
+    assert!(text.contains("flags_o("), "{text}");
+}
+
 /// `cmovo` of all ones after `mul` is the saturating product: a multiply
 /// sets the carry and the overflow alike.
 #[test]
