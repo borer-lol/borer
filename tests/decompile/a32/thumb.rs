@@ -286,22 +286,31 @@ fn a_large_arm32_switch_keeps_every_case() {
 /// An import thunk of a Windows on ARM image on disk agrees with the machine.
 ///
 /// Its slot holds the address of a name there, `0x2c3e`, which is no
-/// instruction's, so where the jump goes is not compared. A bound slot holds a
-/// Thumb function's address with its low bit set, and the text keeps the bit.
+/// instruction's, so where the jump goes counts as not readable. A bound slot
+/// holds a Thumb function's address with its low bit set, and the text keeps
+/// the bit.
 ///
 /// # Panics
 ///
 /// When the text and the machine disagree.
 #[test]
 fn an_import_thunk_on_disk_agrees_with_the_emulator() {
-    for slot in [0x2c3e, 0x2c3f] {
-        let (text, _) = replayed(Code::Thumb(&[
+    for (slot, readable) in [(0x2c3e, false), (0x2c3f, true)] {
+        let (text, r) = replayed(Code::Thumb(&[
             0xf240, 0x0c0c, // ASM: movw r12, #0xc
             0xf2c0, 0x0c02, // ASM: movt r12, #0x2
             0xf8dc, 0xf000, // ASM: ldr.w pc, [r12]
             slot, 0x0000, // ASM: .word slot
         ]));
         assert!(text.contains("goto *"), "{text}");
+        let compared = r.compared.contains_key(&Claim::Target);
+        let unreadable = r.unreadable.contains_key(&Claim::Target);
+        assert_eq!(
+            (compared, unreadable),
+            (readable, !readable),
+            "{}",
+            replay_tsv(&r)
+        );
     }
 }
 

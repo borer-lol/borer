@@ -3424,10 +3424,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             }
             EffectKind::Jump(target) => {
                 let Some(jmp) = end.last() else { return };
-                let Some(m) = L::target_value(&t.emu, &jmp, self.width) else {
-                    return;
-                };
-                let text = t.text.eval(target);
+                let machine = L::target_value(&t.emu, &jmp, self.width);
+                let text = machine.and_then(|_| t.text.eval(target));
                 self.compare(
                     t,
                     out,
@@ -3436,7 +3434,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     Claim::Target,
                     || "goto".to_owned(),
                     text,
-                    m,
+                    machine.unwrap_or_default(),
                     self.width,
                     false,
                     || format!("{target:?}"),
