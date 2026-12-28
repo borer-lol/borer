@@ -880,9 +880,8 @@ impl Line<'_> {
     /// Returns any value of the type C gives an expression.
     ///
     /// One the text does not type may be signed: `a1->kind` reads an `enum` or
-    /// a `LONG` that only a declaration elsewhere types. So may a name of a type
-    /// this reader does not know, such as `ssize_t`. That matters under a mask,
-    /// which has to stay over an `int`. Anywhere else the text read it as
+    /// a `LONG` that only a declaration elsewhere types. That matters under a
+    /// mask, which has to stay over an `int`. Anywhere else the text read it as
     /// unsigned, with the masks and without them.
     ///
     /// # Arguments
@@ -893,8 +892,7 @@ impl Line<'_> {
             Some(field) => self.declared.of(&format!("{name}->{field}"), self.bits),
             None => self.declared.of(name, self.bits),
         };
-        let known = |ty: &CTy| !self.masked || ty.is_ptr() || ty.base != Base::Opaque;
-        let ty = type_of(e, self.declared.word, &named).filter(known);
+        let ty = type_of(e, self.declared.word, &named).map(|ty| self.known(ty));
         self.open |= ty.is_none() || !self.declared.given().long.is_empty();
         let untyped = if self.masked {
             self.result
@@ -902,6 +900,23 @@ impl Line<'_> {
             CTy::int(self.bits, false)
         };
         Typed::whole(ty.unwrap_or(untyped))
+    }
+
+    /// Returns the type a value of a type the text spells is read at.
+    ///
+    /// Of a type this reader does not know (`off64_t`, `ssize_t`) it has the
+    /// name alone. That may be signed, or have 64 bits in 32-bit text too, so
+    /// under a mask it is an `int64_t`, over which the mask stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type.
+    fn known(&self, ty: CTy) -> CTy {
+        if self.masked && !ty.is_ptr() && ty.base == Base::Opaque {
+            Wide::Int64.ty()
+        } else {
+            ty
+        }
     }
 
     /// Returns how many low bits an operation in a type reads of its
@@ -1024,7 +1039,7 @@ impl Line<'_> {
             }
             Ast::Cast(ty, x) => {
                 let x = self.value(x);
-                self.converted(x, *ty)
+                self.converted(x, self.known(*ty))
             }
             Ast::Un(Un::Bitcast(_), x) => {
                 let x = self.value(x);
