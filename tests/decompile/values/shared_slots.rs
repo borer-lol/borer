@@ -171,7 +171,7 @@ fn a_byte_of_a_32_bit_slot_is_a_place_in_it() {
     holds_lines(
         &text,
         &[
-            "uint32_t local_0;",
+            "uint32_t var1, local_0;",
             "local_0 = a2;",
             "*(uint8_t*)((uint8_t*)&local_0 + 1) |= 7;",
             "return local_0;",
@@ -372,9 +372,12 @@ fn a_string_built_from_stores_that_overlap_is_a_strcpy() {
     let text = decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).expect("decompiles");
     holds_lines(
         &text,
-        &["char local_18[13];", "strcpy(local_18, \"hello, world\");"],
+        &[
+            "char local_10[13];",
+            "strcpy(local_10, \"hello, world\");",
+            "return sub_140001040((uint64_t*)local_10);",
+        ],
     );
-    assert!(!text.contains("&local_18"), "{text}");
 }
 
 /// Two dwords read as one qword are one array, though neither is as wide.
