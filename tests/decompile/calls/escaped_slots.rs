@@ -1,9 +1,10 @@
 //! Stores through a pointer that may be a local's address handed out before:
 //! what the text reads of the local stays on the right side of them.
 
+use borer_engine::analysis::Analysis;
 use borer_engine::program::Arch;
 
-use crate::decompiled::{program64, runs_agree};
+use crate::decompiled::{program64, replays_clean, runs_agree};
 use crate::raw;
 use crate::values::overlaps::{lifted, lifted_words, ordered};
 
@@ -221,6 +222,72 @@ fn an_earlier_load_through_a_loaded_pointer_is_kept_before_a_later_store() {
         &program64(&with_a_local(HAND_OUT, &[&copied, &RETURN_LOCAL])),
         ENTRY,
     );
+}
+
+/// `mov rax,[r10]`, then `sub rax,r9`: what the local holds less what an
+/// earlier load read.
+const LESS_EARLIER: [u8; 6] = [
+    0x49, 0x8b, 0x02, // ASM: mov rax,[r10]
+    0x4c, 0x29, 0xc8, // ASM: sub rax,r9
+];
+
+/// A load an escaped local was given is written after the loads before it, and
+/// one of two such locals through a temporary.
+#[test]
+fn a_load_stored_to_an_escaped_local_comes_after_an_older_one() {
+    let loads = [
+        0x4c, 0x89, 0x44, 0x24, 0x10, // ASM: mov [rsp+0x10],r8
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x4d, 0x8b, 0x0a, // ASM: mov r9,[r10]
+        0x4d, 0x8b, 0x5a, 0x08, // ASM: mov r11,[r10+8]
+        0x4c, 0x89, 0x5c, 0x24, 0x08, // ASM: mov [rsp+8],r11
+    ];
+    let swapped = [
+        0x4c, 0x89, 0x4c, 0x24, 0x10, // ASM: mov [rsp+0x10],r9
+        0x49, 0x8b, 0x02, // ASM: mov rax,[r10]
+        0x49, 0x2b, 0x42, 0x08, // ASM: sub rax,[r10+8]
+    ];
+    let both = with_a_local(HAND_OUT, &[&loads, &swapped]);
+    runs_agree(&program64(&both), ENTRY);
+    let code: Vec<u8> = [
+        0xd100_83ff_u32, // ASM: sub sp,sp,#0x20
+        0xf900_07e0,     // ASM: str x0,[sp,#8]
+        0xf900_0be2,     // ASM: str x2,[sp,#0x10]
+        0x9100_23e8,     // ASM: add x8,sp,#8
+        0xf900_0028,     // ASM: str x8,[x1]
+        0xf940_0029,     // ASM: ldr x9,[x1]
+        0xf940_012a,     // ASM: ldr x10,[x9]
+        0xf940_052b,     // ASM: ldr x11,[x9,#8]
+        0xf900_07eb,     // ASM: str x11,[sp,#8]
+        0xf940_012c,     // ASM: ldr x12,[x9]
+        0xcb0a_0180,     // ASM: sub x0,x12,x10
+        0x9100_83ff,     // ASM: add sp,sp,#0x20
+        0xd65f_03c0,     // ASM: ret
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let p = raw::image(Arch::Arm64, &code, &[]);
+    ordered(&lifted(&p, 0x40_1000), "x10 = ", "local_18 = ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x40_1000]);
+}
+
+/// A load in a register whose old value the local was given comes before that
+/// store, and the register changes after it.
+#[test]
+fn a_load_over_a_value_an_escaped_local_was_given_is_copied_first() {
+    let body = [
+        0x49, 0x89, 0xc9, // ASM: mov r9,rcx
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x03, // ASM: je 0x14000101c
+        0x4d, 0x89, 0xc1, // ASM: mov r9,r8
+        0x4d, 0x89, 0xcb, // ASM: mov r11,r9
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x4d, 0x8b, 0x0a, // ASM: mov r9,[r10]
+        0x4c, 0x89, 0x5c, 0x24, 0x08, // ASM: mov [rsp+8],r11
+    ];
+    let code = with_a_local(HAND_OUT, &[&body, &LESS_EARLIER]);
+    runs_agree(&program64(&code), ENTRY);
 }
 
 /// An instruction the text has no words for writes there as well.
