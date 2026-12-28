@@ -1467,8 +1467,10 @@ impl<'a> VarNames<'a> {
     /// off the text prints as it did.
     ///
     /// A name the text prints for a local or for a parameter at another place
-    /// stays, and so does one whose given name another parameter has already
-    /// or no statement takes. The last, a first `a2`, prints with a `_` more.
+    /// stays, and so does one whose given name no statement takes or another
+    /// parameter is stated by. Of those a first `a2` prints with a `_` more. A
+    /// name the parameter that prints it is not stated by is free: `count_`
+    /// and `count__` beside a global `count` are `count` and `count_` again.
     ///
     /// # Arguments
     ///
@@ -1476,15 +1478,32 @@ impl<'a> VarNames<'a> {
     pub(crate) fn restate(&self, params: &mut [protos::Param]) {
         let given = |(i, q): (u8, &protos::Param)| {
             let own = self.named(&q.name) == Some(VarKey::Param(i));
-            let given = self.restated(&q.name);
-            let free = params.iter().all(|other| other.name != given);
-            if own && free {
-                given.to_owned()
+            let name = if own {
+                self.restated(&q.name)
             } else {
-                q.name.clone()
-            }
+                q.name.as_str()
+            };
+            name.to_owned()
         };
-        let names: Vec<String> = (0..=u8::MAX).zip(params.iter()).map(given).collect();
+        let mut names: Vec<String> = (0..=u8::MAX).zip(params.iter()).map(given).collect();
+        loop {
+            let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
+            for name in &names {
+                *uses.entry(name).or_default() += 1;
+            }
+            let taken: Vec<usize> = (names.iter().zip(params.iter()).enumerate())
+                .filter(|(_, (name, q))| **name != q.name && uses.get(name.as_str()) > Some(&1))
+                .map(|(i, _)| i)
+                .collect();
+            if taken.is_empty() {
+                break;
+            }
+            for i in taken {
+                if let (Some(name), Some(q)) = (names.get_mut(i), params.get(i)) {
+                    name.clone_from(&q.name);
+                }
+            }
+        }
         for (q, name) in params.iter_mut().zip(names) {
             q.name = name;
         }
@@ -1872,6 +1891,8 @@ fn a_restated_name_is_no_other_parameters() {
             ("a2_", (parameter, "a2")),
             ("x1_", (parameter, "x1")),
             ("x2_", (VarKey::Slot(8), "x2")),
+            ("n_", (VarKey::Param(0), "n")),
+            ("n__", (parameter, "n_")),
         ]
         .map(|(printed, given)| (printed.into(), given))
         .into(),
@@ -1883,6 +1904,8 @@ fn a_restated_name_is_no_other_parameters() {
         ("void (int result_, int *second)", ["result_", "second"]),
         ("void (int a2_, int x1_)", ["a2_", "x1"]),
         ("void (int x2_, int x1_)", ["x2_", "x1"]),
+        ("void (int n_, int n__)", ["n", "n_"]),
+        ("void (int n_, int n__, int n)", ["n_", "n__", "n"]),
     ] {
         let mut proto = Proto::parse(line).expect("a prototype");
         names.restate(&mut proto.params);

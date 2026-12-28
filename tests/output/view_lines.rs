@@ -678,6 +678,22 @@ fn a_parameter_called_result_beside_a_global_stated_again_prints_the_same() {
     stated_again(&(p, a), "(void *result, void *result___)");
 }
 
+/// Two parameters that both make way for a global are stated by their given
+/// names, though the first prints as the second is given.
+#[test]
+fn parameters_that_make_way_together_stated_again_print_the_same() {
+    let code = vec![
+        0x01, 0xd1, // ASM: add ecx, edx
+        0x89, 0x0d, 0xf8, 0x0f, 0x00, 0x00, // ASM: mov [rip+0xff8], ecx
+        0xc3, // ASM: ret
+    ];
+    let mut p = beside_global(code, Arch::X86_64, "count");
+    let parameters = vec![parameter("count"), parameter("count_")];
+    p.debug_functions = vec![recorded(parameters, BTreeMap::new())];
+    let a = Analysis::compute(&p);
+    stated_again(&(p, a), "(void *count_, void *count__)");
+}
+
 /// Returns arm64 code that stores its argument through the address of its
 /// result, with a hand-built debug record, and its analysis.
 ///
