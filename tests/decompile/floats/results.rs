@@ -19,7 +19,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
 
-use crate::decompiled::{decompiled, program64, replays_clean, runs_agree};
+use crate::decompiled::{decompiled, program64, program64_with_data, replays_clean, runs_agree};
 
 /// The single a function leaves in `xmm0` on its exits that return
 /// normally is its result, though another exit ends calling the error
@@ -750,4 +750,85 @@ fn a_word_read_back_as_a_double_is_no_single() {
         0x1_4000_1000,
     );
     assert!(!text.contains("*(float*)"), "{text}");
+}
+
+/// Builds a function that passes one of two loaded doubles on the stack, as the
+/// fifth argument.
+///
+/// # Arguments
+///
+/// * `call` - The call, at `0x14000101f`.
+/// * `callee` - The code at `0x140001030`.
+fn double_on_the_stack(call: &[u8], callee: &[u8]) -> Program {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x0c, // ASM: je 0x140001014
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xeb, 0x0b, // ASM: jmp 0x14000101f
+        0xf2, 0x0f, 0x10, 0x41, 0x08, // ASM: movsd xmm0,[rcx+8]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+    ];
+    code.extend_from_slice(call);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x30, 0xcc);
+    code.extend_from_slice(callee);
+    program64_with_data(&code, &[0; 8])
+}
+
+/// A `double` slot passed on the stack is handed on by its name, and as its
+/// bits to an import whose prototype states a pointer there.
+#[test]
+fn a_double_on_the_stack_is_its_bits_where_a_prototype_states_no_float() {
+    let own = double_on_the_stack(
+        &[0xe8, 0x0c, 0x00, 0x00, 0x00], // ASM: call 0x140001030
+        &[
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+            0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = decompiled(&own, 0x1_4000_1000);
+    assert!(text.contains(", local_10)"), "{text}");
+    let mut import = double_on_the_stack(
+        &[0xff, 0x15, 0xdb, 0x0f, 0x00, 0x00], // ASM: call [0x140002000]
+        &[],
+    );
+    import.symbols = vec![Symbol {
+        name: "KERNEL32.dll!ReadFile".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&import, 0x1_4000_1000);
+    assert!(text.contains(", *(uint64_t*)&local_10)"), "{text}");
+}
+
+/// A loaded word passed on the stack to an import nothing declares stays the
+/// integer it is loaded as.
+#[test]
+fn a_loaded_word_on_the_stack_of_an_unknown_callee_is_an_integer() {
+    let code = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xff, 0x15, 0xe6, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, &[0; 8]);
+    p.symbols = vec![Symbol {
+        name: "engine.dll!start_job".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("*(uint64_t*)a1"), "{text}");
+    assert!(!text.contains("*(double*)"), "{text}");
 }

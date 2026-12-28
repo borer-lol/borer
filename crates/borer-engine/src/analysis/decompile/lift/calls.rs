@@ -450,7 +450,7 @@ impl Exec<'_, '_> {
                 }
                 _ => break,
             };
-            out.push(e);
+            out.push(self.stack_word(prototype, self.ctx.conv.reg_args() + out.len(), e));
         }
         out
     }
