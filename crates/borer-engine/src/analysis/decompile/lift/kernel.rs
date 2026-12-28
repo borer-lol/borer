@@ -1,7 +1,9 @@
-//! Calls into the kernel: `syscall` and `int 0x80`, named by the number
-//! the block sets and read with the arguments the entry passes, and the
-//! other software interrupts, Windows' fast fail among them, and the writes
-//! of registers that change how the machine runs.
+//! Calls into the kernel, and writes of registers that change how the machine
+//! runs.
+//!
+//! `syscall` and `int 0x80` are named by the number the block sets and read
+//! with the arguments the entry passes. The other software interrupts are here
+//! too, Windows' fast fail among them.
 
 use super::*;
 use crate::analysis::Function;
