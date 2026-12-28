@@ -243,6 +243,22 @@ pub(in crate::analysis::decompile) struct Escapes {
     /// One may lie outside the frame, stored there or handed to a callee,
     /// where the others are in slots alone ([`Exec::note_kept`]).
     left: bool,
+    /// The words of the caller's frame that may hold one, a bit each as in
+    /// `words`: the function wrote there ([`Exec::note_given`]).
+    given: u64,
+}
+
+/// Returns the bit of the word of the caller's frame an offset lies in, `None`
+/// below that frame and past the words a mask holds.
+///
+/// # Arguments
+///
+/// * `o` - The offset.
+/// * `word` - A word's size in bytes.
+fn word_bit(o: i64, word: i64) -> Option<u64> {
+    u32::try_from(o.div_euclid(word))
+        .ok()
+        .and_then(|n| 1u64.checked_shl(n))
 }
 
 impl Escapes {
@@ -268,9 +284,7 @@ impl Escapes {
         joined: i64,
     ) -> Escapes {
         let word = match e {
-            Expr::Sp(k) if conv.lone_params => u32::try_from(k.div_euclid(conv.word))
-                .ok()
-                .and_then(|n| 1u64.checked_shl(n)),
+            Expr::Sp(k) if conv.lone_params => word_bit(*k, conv.word),
             _ => None,
         };
         let above = word.is_none() && (lowest >= joined || e.names_caller(held, joined));
@@ -279,6 +293,7 @@ impl Escapes {
             caller: above.then_some(lowest.max(0)),
             words: word.unwrap_or(0),
             left: true,
+            given: 0,
         }
     }
 
@@ -293,21 +308,36 @@ impl Escapes {
             caller: min_opt(self.caller, other.caller),
             words: self.words | other.words,
             left: self.left || other.left,
+            given: self.given | other.given,
         }
     }
 
     /// Tells whether a value that is no frame address by itself may be one of
-    /// those that escaped.
+    /// those that escaped. What the caller passed on the stack is none while no
+    /// address of it escaped and nothing wrote there.
     ///
     /// # Arguments
     ///
     /// * `e` - The value.
-    fn may_reach(self, e: &Expr) -> bool {
-        match e.frame_source() {
+    /// * `word` - A word's size in bytes.
+    fn may_reach(self, e: &Expr, word: i64) -> bool {
+        match e.frame_source(&|o| self.passed_still(o, word)) {
             FrameSource::Never => false,
             FrameSource::Memory => self.left,
             FrameSource::Frame => true,
         }
+    }
+
+    /// Tells whether a slot holds what the caller passed there still, or a
+    /// value that is no address into the frame either.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `word` - A word's size in bytes.
+    fn passed_still(self, o: i64, word: i64) -> bool {
+        self.caller.is_none()
+            && word_bit(o, word).is_some_and(|bit| (self.words | self.given) & bit == 0)
     }
 }
 
@@ -339,6 +369,7 @@ impl CalleeReach {
             caller,
             words,
             left: _,
+            given: _,
         } = self.escapes;
         let alone = (0..words.bit_width())
             .filter(move |n| (words >> n) & 1 == 1)
@@ -436,7 +467,9 @@ impl Exec<'_, '_> {
         let empty = matches!(e, Expr::Var(k) if is_register(*k)
             && (self.env.unset.contains(k)
                 || !(self.env.touched.contains(k) || self.written_here.contains(k))));
-        self.env.escapes.left |= !empty && e.frame_source() == FrameSource::Frame;
+        let (escapes, word) = (self.env.escapes, self.ctx.conv.word);
+        let source = e.frame_source(&|o| escapes.passed_still(o, word));
+        self.env.escapes.left |= !empty && source == FrameSource::Frame;
         if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
             let conv = self.ctx.conv;
@@ -446,6 +479,22 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Notes a write to words of the caller's frame, whose slots may hold an
+    /// address into this one after it ([`Escapes::passed_still`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `written` - The bytes written.
+    fn note_given(&mut self, written: Region) {
+        let word = self.ctx.conv.word;
+        self.env.escapes.given |= (0..u64::BITS)
+            .filter(|&n| {
+                let start = i64::from(n).saturating_mul(word);
+                written.covers(start, start.saturating_add(word))
+            })
+            .fold(0, |bits, n| bits | (1 << n));
+    }
+
     /// Notes the address a store to a slot keeps in the frame, as
     /// [`Exec::note_escape`] does: no memory outside the frame holds it yet,
     /// unless the slot may be a word passed to the next callee.
@@ -453,11 +502,16 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `k` - The slot's offset.
+    /// * `bytes` - The store's length.
     /// * `v` - The stored value.
-    pub(super) fn note_kept(&mut self, k: i64, v: &Expr) {
-        let left = self.env.escapes.left;
+    pub(super) fn note_kept(&mut self, k: i64, bytes: i64, v: &Expr) {
+        let (conv, escapes) = (self.ctx.conv, self.env.escapes);
+        let source = v.frame_source(&|o| escapes.passed_still(o, conv.word));
+        if source != FrameSource::Never {
+            self.note_given(Region::Span(k, k.saturating_add(bytes)));
+        }
+        let left = escapes.left;
         self.note_escape(v);
-        let conv = self.ctx.conv;
         let passed = conv.shadow.saturating_add(conv.word);
         if self.env.sp.is_some_and(|sp| k.saturating_sub(sp) >= passed) {
             self.env.escapes.left = left;
@@ -1796,7 +1850,9 @@ impl Exec<'_, '_> {
             self.clobber(Key::Slot(o));
         }
         self.clobber(Key::Slot(k));
-        self.fill_rooms(Region::Span(k, k.saturating_add(bytes)));
+        let written = Region::Span(k, k.saturating_add(bytes));
+        self.fill_rooms(written);
+        self.note_given(written);
         self.note_wide_store(k, bytes);
     }
 
@@ -1993,7 +2049,7 @@ impl Exec<'_, '_> {
         let open = !self.ctx.symbolic_only
             && reach.regions().next().is_some()
             && addr.frame_base(&self.env.pointers).is_none()
-            && self.env.escapes.may_reach(addr);
+            && reach.escapes.may_reach(addr, reach.word);
         open.then_some(reach)
     }
 
@@ -2056,7 +2112,7 @@ impl Exec<'_, '_> {
         let reads = |e: &Expr| writes && reach.read_by(e, &held, &wide);
         let handed_back = |read: &Expr| {
             matches!(read, Expr::Deref(a, _)
-                if a.frame_base(&held).is_none() && reach.escapes.may_reach(a))
+                if a.frame_base(&held).is_none() && reach.escapes.may_reach(a, reach.word))
         };
         let loads = |e: &Expr| !stores.is_empty() && e.any_read(&handed_back);
         let loaded: Vec<Key> = self

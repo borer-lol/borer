@@ -734,11 +734,19 @@ impl Expr {
     /// Tells whether the value is no address into this frame, whatever ran
     /// before ([`FrameSource::Never`]).
     pub(in crate::analysis::decompile) fn never_frame(&self) -> bool {
-        self.frame_source() == FrameSource::Never
+        self.frame_source(&|_| false) == FrameSource::Never
     }
 
     /// Returns where the value may have an address into this frame from.
-    pub(in crate::analysis::decompile) fn frame_source(&self) -> FrameSource {
+    ///
+    /// # Arguments
+    ///
+    /// * `passed` - Tells whether the slot at an offset holds what the caller
+    ///   passed there still, or a value that is no such address either.
+    pub(in crate::analysis::decompile) fn frame_source(
+        &self,
+        passed: &dyn Fn(i64) -> bool,
+    ) -> FrameSource {
         match self {
             Expr::Const(_)
             | Expr::Str(_)
@@ -747,15 +755,21 @@ impl Expr {
             | Expr::Var(Key::Param(_) | Key::Reg(Register::FS | Register::GS)) => {
                 FrameSource::Never
             }
+            Expr::Var(Key::Slot(o)) if passed(*o) => FrameSource::Never,
             Expr::Var(_) | Expr::Sp(_) => FrameSource::Frame,
-            Expr::Deref(a, _) => a.frame_source().max(FrameSource::Memory),
-            Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => a.frame_source().max(b.frame_source()),
+            Expr::Deref(a, _) => match **a {
+                Expr::Sp(o) if passed(o) => FrameSource::Never,
+                _ => a.frame_source(passed).max(FrameSource::Memory),
+            },
+            Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => {
+                a.frame_source(passed).max(b.frame_source(passed))
+            }
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.frame_source()
+                e.frame_source(passed)
             }
             Expr::Call(_, args) | Expr::Helper(_, args) => args
                 .iter()
-                .map(Expr::frame_source)
+                .map(|e| e.frame_source(passed))
                 .max()
                 .unwrap_or(FrameSource::Never),
         }

@@ -1110,7 +1110,7 @@ impl<'a> Exec<'_, 'a> {
         }
         self.note_wide_store(k, bytes);
         if !self.mixes_cookie(&v) {
-            self.note_kept(k, &v);
+            self.note_kept(k, bytes, &v);
         }
         self.env.note_store(k, ty);
         let v = self.bounded(v);

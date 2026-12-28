@@ -4,6 +4,7 @@
 use borer_engine::program::Arch;
 
 use crate::decompiled::{program64, runs_agree};
+use crate::raw;
 use crate::values::overlaps::{lifted, lifted_words, ordered};
 
 /// The entry of the x64 functions here.
@@ -277,4 +278,50 @@ fn an_address_kept_in_a_slot_is_none_loaded_from_elsewhere() {
     ordered(&text, "local_8 = a1;", " = 5;");
     assert!(text.contains("return local_8;"), "{text}");
     runs_agree(&p, ENTRY);
+}
+
+/// Returns a 32-bit function that keeps its second parameter in a local, hands
+/// the local's address out through the first, runs `between`, stores five
+/// through the first and returns the local.
+///
+/// # Arguments
+///
+/// * `between` - Run with the local's address in `eax`.
+fn with_a_stack_parameter(between: &[u8]) -> Vec<u8> {
+    let start = [
+        0x83, 0xec, 0x08, // ASM: sub esp,8
+        0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[esp+0x10]
+        0x89, 0x44, 0x24, 0x04, // ASM: mov [esp+4],eax
+        0x8d, 0x44, 0x24, 0x04, // ASM: lea eax,[esp+4]
+        0x8b, 0x4c, 0x24, 0x0c, // ASM: mov ecx,[esp+0xc]
+        0x89, 0x01, // ASM: mov [ecx],eax
+    ];
+    let end = [
+        0x8b, 0x4c, 0x24, 0x0c, // ASM: mov ecx,[esp+0xc]
+        0xc7, 0x01, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [ecx],5
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xc3, // ASM: ret
+    ];
+    [&start[..], between, &end].concat()
+}
+
+/// A parameter passed on the stack is no local's address, until the function
+/// writes one there.
+#[test]
+fn a_stack_parameter_reaches_no_local_until_it_is_written() {
+    let p = raw::image(Arch::X86, &with_a_stack_parameter(&[]), &[]);
+    let text = lifted(&p, 0x40_1000);
+    assert!(text.contains("return a2;"), "{text}");
+    assert!(!text.contains("local_0 = "), "{text}");
+    runs_agree(&p, 0x40_1000);
+    let on_one_path = [
+        0x83, 0x7c, 0x24, 0x14, 0x00, // ASM: cmp dword [esp+0x14],0
+        0x74, 0x04, // ASM: je 0x401020
+        0x89, 0x44, 0x24, 0x0c, // ASM: mov [esp+0xc],eax
+    ];
+    let p = raw::image(Arch::X86, &with_a_stack_parameter(&on_one_path), &[]);
+    let text = lifted(&p, 0x40_1000);
+    ordered(&text, "local_0 = a2;", " = 5;");
+    assert!(text.contains("return local_0;"), "{text}");
 }
