@@ -377,7 +377,7 @@ pub(super) struct SplitWatch {
     noreturn: Vec<u64>,
     /// The functions whose own `catch` or `__except` may take what they
     /// throw and resume them ([`crate::unwind::catching`]).
-    catching: FxHashSet<u64>,
+    catching: BTreeSet<u64>,
     /// The functions whose exception table was not read, which may do so too.
     pub(super) unread: BTreeSet<u64>,
 }
