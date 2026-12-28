@@ -1469,7 +1469,8 @@ pub(super) struct Known<'a> {
 ///
 /// A walk that reaches one is marked [`Walked::overlong`], and only what it
 /// took is charged to the worker's budget. A guess that does is always
-/// rejected ([`WalkState::commit`]), so what it found is dropped here.
+/// rejected ([`WalkState::commit`]), so what it found is dropped here. One a
+/// raised cancel flag ends spends the whole budget instead.
 ///
 /// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
 /// entries.
@@ -1488,9 +1489,11 @@ pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>
     worker.fuel = allowed;
     let mut walked = walk_function(worker, entry, known, extra, most);
     let left = worker.fuel;
-    worker.fuel = budget - (allowed - left);
+    let stopped = left == 0 && crate::cancel::Cancel::raised();
+    let spent = if stopped { budget } else { allowed - left };
+    worker.fuel = budget - spent;
     let full = from_usize(walked.recs.len()) >= most;
-    walked.overlong = full || left == 0 && allowed == WALK_MAX;
+    walked.overlong = full || left == 0 && allowed == WALK_MAX && !stopped;
     if guessed && walked.overlong {
         walked = walked.emptied();
     }
