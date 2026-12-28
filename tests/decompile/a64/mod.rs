@@ -402,10 +402,21 @@ const SYSTEM_WORDS: [u32; 6] = [
 /// * `words` - The routine, `ret` included.
 fn agrees(words: &[u32]) {
     let (p, a, text) = decompiled_words(words);
+    image_agrees(&p, &a, &text);
+}
+
+/// [`agrees`] of an image already decompiled.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `a` - Its analysis.
+/// * `text` - The text of the routine at its entry.
+fn image_agrees(p: &Program, a: &Analysis, text: &str) {
     assert!(!text.contains("/* asm"), "{text}");
     let entry = p.entry.expect("entry");
     for seed in 1..=8 {
-        let v = verify(&p, &a, &[entry], seed);
+        let v = verify(p, a, &[entry], seed);
         assert!(
             v.mismatches.is_empty(),
             "seed {seed}: {text}\n{}",
@@ -413,7 +424,7 @@ fn agrees(words: &[u32]) {
         );
         assert!(v.checked > 0, "seed {seed}: {text}\n{}", verify_tsv(&v));
         assert_eq!(v.unreadable, 0, "seed {seed}: {text}\n{}", verify_tsv(&v));
-        let r = replay_function(&p, &a, entry, seed);
+        let r = replay_function(p, a, entry, seed);
         assert!(r.checked > 0, "seed {seed}: {text}\n{}", replay_tsv(&r));
         assert!(
             r.wrong().is_empty(),

@@ -4,6 +4,7 @@
 //! [`states`] holds each text to its lines and to the machine.
 
 use super::*;
+use crate::raw;
 
 /// `ret`, the last word of every routine here.
 const RET: u32 = 0xd65f_03c0;
@@ -378,4 +379,141 @@ fn a_select_states_what_it_does_to_its_second_register() {
             &["return ((a1 & 4) != 0 ? a2 : a3);"],
         ),
     ]);
+}
+
+/// A loop closed or left on a register or bit test is a loop in the text,
+/// and each of its blocks agrees with the machine.
+#[test]
+fn a_loop_on_a_register_or_bit_test_is_structured() {
+    let left_on_zero = [
+        0xaa1f_03e8, // ASM: mov x8, xzr
+        0x9240_0800, // ASM: and x0, x0, #0x7
+        0xb400_0080, // ASM: cbz x0, 0x401018
+        0x8b00_0108, // ASM: add x8, x8, x0
+        0xd100_0400, // ASM: sub x0, x0, #0x1
+        0x17ff_fffd, // ASM: b 0x401008
+        0xaa08_03e0, // ASM: mov x0, x8
+    ];
+    let until_the_low_bit = [
+        0xaa1f_03e8, // ASM: mov x8, xzr
+        0xb241_0000, // ASM: orr x0, x0, #0x8000000000000000
+        0x9100_0508, // ASM: add x8, x8, #0x1
+        0xd341_fc00, // ASM: lsr x0, x0, #1
+        0x3607_ffc0, // ASM: tbz w0, #0x0, 0x401008
+        0xaa08_03e0, // ASM: mov x0, x8
+    ];
+    let while_the_sign_bit = [
+        0xaa1f_03e8, // ASM: mov x8, xzr
+        0x9100_0508, // ASM: add x8, x8, #0x1
+        0x531f_7800, // ASM: lsl w0, w0, #1
+        0x37ff_ffc0, // ASM: tbnz w0, #0x1f, 0x401004
+        0xaa08_03e0, // ASM: mov x0, x8
+    ];
+    states(&[
+        (
+            &left_on_zero,
+            &[
+                "(uint64_t a1)\n",
+                "uint64_t var1, var2;\n",
+                concat!(
+                    "var1 = a1 & 7;\n",
+                    "var2 = 0;\n",
+                    "while (var1 != 0) {\n",
+                    "  var2 += var1;\n",
+                    "  var1 -= 1;\n",
+                    "}\n",
+                    "return var2;\n",
+                ),
+            ],
+        ),
+        (
+            &until_the_low_bit,
+            &[
+                "(uint64_t a1)\n",
+                "uint64_t var1, var2;\n",
+                concat!(
+                    "var1 = a1 | 0x8000000000000000;\n",
+                    "var2 = 0;\n",
+                    "do {\n",
+                    "  var1 >>= 1;\n",
+                    "  var2 += 1;\n",
+                    "} while ((var1 & 1) == 0);\n",
+                    "return var2;\n",
+                ),
+            ],
+        ),
+        (
+            &while_the_sign_bit,
+            &[
+                "(uint32_t a1)\n",
+                "uint64_t var2;\n",
+                "uint32_t var1;\n",
+                concat!(
+                    "var1 = a1;\n",
+                    "var2 = 0;\n",
+                    "do {\n",
+                    "  var1 <<= 1;\n",
+                    "  var2 += 1;\n",
+                    "} while ((int32_t)var1 < 0);\n",
+                    "return var2;\n",
+                ),
+            ],
+        ),
+    ]);
+}
+
+/// A table of halfwords counts words from its first case, and a table of
+/// signed words counts bytes from itself.
+#[test]
+fn a_halfword_and_a_word_table_are_switches() {
+    let cases = [
+        0x5280_0140, // ASM: mov w0, #0xa
+        RET,
+        0x5280_0280, // ASM: mov w0, #0x14
+        RET,
+        0x5280_03c0, // ASM: mov w0, #0x1e
+        RET,
+        0x5280_0500, // ASM: mov w0, #0x28
+        RET,
+        0x2a1f_03e0, // ASM: mov w0, wzr
+        RET,
+    ];
+    let halfwords = [
+        0xf100_0c1f, // ASM: cmp x0, #0x3
+        0x5400_01c8, // ASM: b.hi 0x40103c
+        0xb000_0009, // ASM: adrp x9, 0x402000
+        0x7860_792a, // ASM: ldrh w10, [x9, x0, lsl #1]
+        0x1000_006b, // ASM: adr x11, 0x40101c
+        0x8b0a_096b, // ASM: add x11, x11, x10, lsl #2
+        0xd61f_0160, // ASM: br x11
+    ];
+    let words = [
+        0xf100_0c1f, // ASM: cmp x0, #0x3
+        0x5400_01a8, // ASM: b.hi 0x401038
+        0xb000_0009, // ASM: adrp x9, 0x402000
+        0xb8a0_792a, // ASM: ldrsw x10, [x9, x0, lsl #2]
+        0x8b0a_0129, // ASM: add x9, x9, x10
+        0xd61f_0120, // ASM: br x9
+    ];
+    let by_halfword = [0u16, 2, 4, 6].map(u16::to_le_bytes).concat();
+    let by_word = [-0xfe8i32, -0xfe0, -0xfd8, -0xfd0]
+        .map(i32::to_le_bytes)
+        .concat();
+    let arms: String = [(0, 10), (1, 20), (2, 30), (3, 40)]
+        .map(|(case, value)| format!("case {case}: {{\n  return {value};\n}}\n"))
+        .concat();
+    let switch = format!("switch (a1) {{\n{arms}default: {{\n  return 0;\n}}\n}}\n");
+    for (dispatch, table) in [(&halfwords[..], by_halfword), (&words[..], by_word)] {
+        let code: Vec<u8> = [dispatch, &cases]
+            .concat()
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let p = raw::image(Arch::Arm64, &code, &table);
+        let a = Analysis::compute(&p);
+        let text = decompile(&p, &a, &Overlay::default(), 0x40_1000).unwrap_or_default();
+        assert!(text.contains(&switch), "no {switch} in {text}");
+        image_agrees(&p, &a, &text);
+        crate::replays_clean(&p, &a, &[0x40_1000]);
+    }
 }
