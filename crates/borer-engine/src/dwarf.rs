@@ -2016,6 +2016,7 @@ fn read_in(
         globals,
         skipped: text.skipped,
         unread: text.unread || text.spent() || units == UNITS_MAX,
+        capped: text.capped,
         unparsed: text.unparsed,
     }
 }
@@ -2329,12 +2330,15 @@ pub struct Debug {
     /// Entries left out because the file stated more than its size allows the
     /// walk to hold ([`budget::HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
-    /// Whether the walk stopped before the end, or left out the rest of a list.
+    /// Whether the walk stopped before the end of a unit or of the units.
     ///
     /// The rest costs more to read than the file's size allows
     /// ([`budget::WORK_PER_FILE_BYTE`]), states more text than a load copies, or
-    /// has more units, levels, types, members or variables than are read.
+    /// has more units or levels than are read.
     pub unread: bool,
+    /// Whether the rest of a list is left out: the file has more types, typedefs
+    /// or variables, or a type more members or values, than are read.
+    pub capped: bool,
     /// Whether a unit was left before its end, as its header, its abbreviations
     /// or an entry's form is not one that is read.
     pub unparsed: bool,
@@ -2351,7 +2355,7 @@ impl Debug {
         let past = match (self.skipped, self.unread) {
             (0, false) => None,
             (_, true) => {
-                Some("debug info past the work or the text a file of this size may take".to_owned())
+                Some("debug info past the work, text, units or levels a load may take".to_owned())
             }
             (1, false) => {
                 Some("1 debug info entry past the memory a file of this size may take".to_owned())
@@ -2363,11 +2367,17 @@ impl Debug {
         let unparsed = self
             .unparsed
             .then(|| "debug info in a form not read".to_owned());
-        let what: Vec<String> = past.into_iter().chain(unparsed).collect();
+        let capped = self
+            .capped
+            .then(|| "a debug info type or list longer than is read".to_owned());
+        let lost = if past.is_none() && unparsed.is_none() {
+            "types, members and variables"
+        } else {
+            "functions, parameters, types, array lengths and inlined names"
+        };
+        let what: Vec<String> = [past, unparsed, capped].into_iter().flatten().collect();
         let what = (!what.is_empty()).then(|| what.join(" and "))?;
-        Some(format!(
-            "{what} left out, so some functions, parameters, types, array lengths and inlined names read as unknown"
-        ))
+        Some(format!("{what} left out, so some {lost} read as unknown"))
     }
 }
 
