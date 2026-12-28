@@ -394,6 +394,18 @@ const LEVELED: [u8; 31] = [
     0xfc, 0xff, 0xeb, 0x00, 0x8b, 0x4d, 0xf4, 0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, 0xc9,
 ];
 
+/// Checks that a text returns and holds none of the levels [`LEVELED`] stores.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+fn without_levels(text: &str) {
+    assert!(text.contains("return "), "{text}");
+    for store in ["= 0;", "= 1;", "= -1;", "= 0xffffffff;"] {
+        assert!(!text.contains(store), "{store}: {text}");
+    }
+}
+
 /// Checks that the text of a frame's function holds no store of its level.
 ///
 /// # Arguments
@@ -425,11 +437,7 @@ fn leveled(prologue: &[u8], helper: Option<(&[u8], &str)>) {
         })
         .into_iter()
         .collect();
-    let text = decompiled(&p, 0x401000);
-    assert!(text.contains("return "), "{text}");
-    for store in ["= 0;", "= 1;", "= -1;", "= 0xffffffff;"] {
-        assert!(!text.contains(store), "{store}: {text}");
-    }
+    without_levels(&decompiled(&p, 0x401000));
     let a = Analysis::compute(&p);
     let header = checked_header(&p, &a, &Overlay::default(), 0x401000);
     let agrees = header.as_ref().is_some_and(|h| !h.contains("disagree"));
@@ -548,6 +556,23 @@ fn the_level_of_a_frame_a_helper_builds_renders_as_nothing() {
     leveled(&sized, Some((&eh_prolog3[..], "__EH_prolog3")));
     leveled(&tabled, Some((&seh_prolog[..], "__SEH_prolog")));
     leveled(&tabled, Some((&SEH_PROLOG4_HANDLER[..], "")));
+}
+
+/// So does that of a frame the CRT in a DLL builds, whose `_EH_prolog` is
+/// called through a thunk.
+#[test]
+fn the_state_of_a_frame_an_imported_helper_builds_renders_as_nothing() {
+    let mut code = vec![
+        0xb8, 0x00, 0x11, 0x40, 0x00, // ASM: mov eax, 0x401100
+        0xe8, 0x76, 0x00, 0x00, 0x00, // ASM: call 0x401080
+    ];
+    code.extend_from_slice(&LEVELED);
+    code.push(0xc3); // ASM: ret
+    code.resize(0x80, 0xcc);
+    code.extend_from_slice(&[0xff, 0x25, 0x00, 0x20, 0x40, 0x00]); // ASM: jmp [0x402000]
+    code.resize(0x100, 0xcc);
+    code.push(0xc3); // ASM: ret
+    without_levels(&dc_with(&code, &[(0x402000, "MSVCRT40.dll!_EH_prolog")]));
 }
 
 /// A `mov` of a word is no compiler's store of the level, and stays in the

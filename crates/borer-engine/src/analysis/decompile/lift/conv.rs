@@ -206,7 +206,7 @@ fn unread_level(
     }
     let level = Level::unread(ctx.program, ctx.analysis, f)?;
     let known = match level.builder {
-        Builder::Helper { past, esp } => Some((past, esp)),
+        Builder::Helper { past, esp } | Builder::Unseen { past, esp } => Some((past, esp)),
         Builder::Inline | Builder::Parent => None,
     };
     let depths = block_depths(ctx, code, succs, ctx.entry_block, known);

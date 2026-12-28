@@ -36,6 +36,10 @@ const CATCHES_MAX: u32 = 64;
 const PROLOGUE_MAX: usize = 64;
 /// Bytes of a stack word.
 const WORD: i64 = 4;
+/// The stack probe's names; discovery gives its code the first.
+const PROBES: [&str; 4] = ["__chkstk", "_chkstk", "__alloca_probe", "_alloca_probe"];
+/// The helper the CRT exports to build a C++ frame.
+const EH_PROLOG: [&str; 1] = ["_EH_prolog"];
 /// The index outside every region: -1, or -2 for `_except_handler4`.
 const OUTERMOST: [u32; 2] = [0xffff_ffff, 0xffff_fffe];
 
@@ -48,6 +52,15 @@ pub(super) enum Builder {
     /// the call does not show.
     Helper {
         /// The address the helper returns to.
+        past: u64,
+        /// The stack pointer's offset there.
+        esp: i64,
+    },
+    /// The prologue around a call that moves the stack pointer unseen by the
+    /// lifter too: the imported `_EH_prolog`, or a stack probe. Only `ebp`
+    /// names the slot for sure.
+    Unseen {
+        /// The address the call returns to.
         past: u64,
         /// The stack pointer's offset there.
         esp: i64,
@@ -79,6 +92,10 @@ impl Level {
     /// the record is linked, so a store to `fs:[0]` with no record by then
     /// ends the search.
     ///
+    /// `_EH_prolog` of a CRT in a DLL is known by its import's name: `push -1;
+    /// push eax; push fs:[0]`, `ebp` over the return address and one more word
+    /// pushed. A stack probe takes `eax` bytes off the stack pointer.
+    ///
     /// The prologue is followed from the entry to its first jump, into the
     /// first function it calls while there is no record yet. That callee is a
     /// helper that builds the frame when the whole record outlives its `ret`;
@@ -87,12 +104,13 @@ impl Level {
     /// # Arguments
     ///
     /// * `program` - The loaded image.
+    /// * `analysis` - Discovery results, for the callees' names.
     /// * `f` - The function.
     ///
     /// # Returns
     ///
     /// The slot, or `None` when no such record is built.
-    pub(super) fn of(program: &Program, f: &Function) -> Option<Level> {
+    pub(super) fn of(program: &Program, analysis: &Analysis, f: &Function) -> Option<Level> {
         if !matches!(program.arch.isa(), Some(Isa::X86 { bits: 32 })) {
             return None;
         }
@@ -100,6 +118,7 @@ impl Level {
         let mut slot = None;
         let mut at = f.entry;
         let mut back = None;
+        let mut builder = Builder::Inline;
         for _ in 0..PROLOGUE_MAX {
             let Some(i) = super::functions::decode_at(program, 32, at) else {
                 break;
@@ -107,6 +126,25 @@ impl Level {
             at = i.next_ip();
             match (i.flow_control(), back) {
                 (FlowControl::Next, _) => prologue.step(&i),
+                (FlowControl::Call, None)
+                    if slot.is_none() && callee_among(program, analysis, &i, &PROBES) =>
+                {
+                    let esp = prologue.probe()?;
+                    builder = Builder::Unseen { past: at, esp };
+                }
+                (FlowControl::Call, None)
+                    if slot.is_none() && callee_among(program, analysis, &i, &EH_PROLOG) =>
+                {
+                    let esp = prologue.frame_in(Register::ESP)?;
+                    return Some(Level {
+                        slot: esp.checked_sub(2 * WORD)?,
+                        frame: Some(esp - WORD).filter(|_| keeps_frame(program, f, at)),
+                        builder: Builder::Unseen {
+                            past: at,
+                            esp: esp.checked_sub(4 * WORD)?,
+                        },
+                    });
+                }
                 (FlowControl::Call, None)
                     if slot.is_none() && i.op0_kind() == OpKind::NearBranch32 =>
                 {
@@ -142,14 +180,14 @@ impl Level {
                 return Some(Level {
                     slot,
                     frame: keeps_frame(program, f, at).then_some(ebp),
-                    builder: Builder::Inline,
+                    builder,
                 });
             }
         }
         slot.map(|slot| Level {
             slot,
             frame: None,
-            builder: Builder::Inline,
+            builder,
         })
     }
 
@@ -165,7 +203,7 @@ impl Level {
     /// * `analysis` - Discovery results, for the funclets.
     /// * `f` - The function.
     pub(super) fn unread(program: &Program, analysis: &Analysis, f: &Function) -> Option<Level> {
-        let level = Level::of(program, f)?;
+        let level = Level::of(program, analysis, f)?;
         let funclets = analysis.derived.get_or_build("funclets_by_parent", (), || {
             let mut by_parent: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for g in &analysis.functions {
@@ -227,11 +265,12 @@ impl Level {
     ///
     /// * `i` - The instruction.
     /// * `at` - The offset from the function's own entry stack pointer it is
-    ///   known to store at. `ebp` names the slot only where there is none.
+    ///   known to store at. `ebp` names the slot only where there is none, or
+    ///   none to rely on ([`Builder::Unseen`]).
     pub(super) fn kept_by(self, i: &Instruction, at: Option<i64>) -> bool {
         let known = match self.builder {
             Builder::Inline | Builder::Helper { .. } => at,
-            Builder::Parent => None,
+            Builder::Unseen { .. } | Builder::Parent => None,
         };
         keeps_index(i) && known.map_or_else(|| self.named_by(i), |at| at == self.slot)
     }
@@ -300,6 +339,28 @@ impl Level {
             _ => None,
         }
     }
+}
+
+/// Tells whether a direct call goes to a function of one of some names: the
+/// import its thunk jumps to, or one of the image's.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results.
+/// * `i` - The call.
+/// * `names` - The names, without a module.
+fn callee_among(program: &Program, analysis: &Analysis, i: &Instruction, names: &[&str]) -> bool {
+    let callee = (i.op0_kind() == OpKind::NearBranch32)
+        .then(|| analysis.function(i.near_branch_target()))
+        .flatten();
+    callee.is_some_and(|callee| {
+        let import = (callee.thunk).and_then(|slot| analysis.import_at(program, slot));
+        import
+            .map(|s| s.name.as_str())
+            .or(callee.name.as_deref())
+            .is_some_and(|name| names.contains(&super::bare_name(name)))
+    })
 }
 
 /// Returns the frame offset a memory operand addresses from its base, any
@@ -558,6 +619,19 @@ impl Prologue {
         Some((from, to))
     }
 
+    /// Runs a stack probe, which takes `eax` bytes off the stack pointer and
+    /// leaves nothing in `eax`.
+    ///
+    /// # Returns
+    ///
+    /// The stack pointer's offset after it, or `None` when `eax` is unknown.
+    fn probe(&mut self) -> Option<i64> {
+        let Some(Word::Const(bytes)) = self.registers.remove(&Register::EAX) else {
+            return None;
+        };
+        self.move_stack(-i64::from(bytes)).map(|(_, to)| to)
+    }
+
     /// Pushes a value.
     ///
     /// # Arguments
@@ -657,7 +731,7 @@ pub(super) fn guards(program: &Program, analysis: &Analysis, f: &Function) -> Ve
         Frame::Seh(_, level) => *level,
         Frame::Cxx(_) => -1,
     };
-    let Some(level) = Level::of(program, f) else {
+    let Some(level) = Level::of(program, analysis, f) else {
         return Vec::new();
     };
     let Some(spans) = spans(program, f, level, outermost) else {
@@ -894,7 +968,7 @@ fn slot_of(code: Vec<u8>) -> Option<i64> {
     let p = Program::raw(code, crate::program::Arch::X86, 0, Some(0x1000), vec![text]);
     let analysis = Analysis::compute(&p);
     let f = analysis.function(0x1000)?;
-    Level::of(&p, f).map(|level| level.slot)
+    Level::of(&p, &analysis, f).map(|level| level.slot)
 }
 
 /// Checks that a record a callee builds for itself and takes down again is
@@ -969,6 +1043,42 @@ fn a_record_popped_below_an_argument_is_not_the_callers() {
     code.extend_from_slice(&linked);
     code.extend_from_slice(&popped);
     assert_eq!(slot_of(code), None);
+}
+
+/// The probe of a large frame moves the stack pointer by `eax`, so the record
+/// pushed after it lies that much lower.
+///
+/// # Panics
+///
+/// When the record is missed or placed as if nothing moved.
+#[test]
+fn a_stack_probe_before_the_record_is_stepped_over() {
+    let mut code = vec![
+        0x55, // ASM: push ebp
+        0x8d, 0xac, 0x24, 0x00, 0xf0, 0xff, 0xff, // ASM: lea ebp, [esp-0x1000]
+        0xb8, 0x00, 0x10, 0, 0, // ASM: mov eax, 0x1000
+        0xe8, 0x2e, 0, 0, 0, // ASM: call 0x1040
+    ];
+    code.extend_from_slice(&[
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x00, 0x20, 0, 0, // ASM: push 0x2000
+        0x64, 0xff, 0x35, 0, 0, 0, 0, // ASM: push dword fs:[0]
+        0x64, 0x89, 0x25, 0, 0, 0, 0, // ASM: mov fs:[0], esp
+    ]);
+    code.extend_from_slice(&[0xc9, 0xc3]); // ASM: leave; ret
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x51, // ASM: push ecx
+        0x8d, 0x4c, 0x24, 0x04, // ASM: lea ecx, [esp+4]
+        0x2b, 0xc8, // ASM: sub ecx, eax
+        0x8b, 0xc4, // ASM: mov eax, esp
+        0x8b, 0xe1, // ASM: mov esp, ecx
+        0x8b, 0x08, // ASM: mov ecx, [eax]
+        0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
+        0x50, // ASM: push eax
+        0xc3, // ASM: ret
+    ]);
+    assert_eq!(slot_of(code), Some(-0x1008));
 }
 
 /// Checks which operands count as reads of the index.
