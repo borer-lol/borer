@@ -1,6 +1,7 @@
 //! Final text passes: `x ?: y`, temporary names, float returns, and the source
 //! file a function cites.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::origin::Traced;
@@ -210,13 +211,13 @@ pub(super) fn polish_skipping(
             let line = if skip.runs(Pass::CompoundAssign) {
                 compound_assign(line)
             } else {
-                line.to_owned()
+                Cow::Borrowed(line)
             };
-            out.push_str(&if skip.runs(Pass::Elvis) {
-                elvis(&line)
+            if skip.runs(Pass::Elvis) {
+                out.push_str(&elvis(&line));
             } else {
-                line
-            });
+                out.push_str(&line);
+            }
         }
         out.push('\n');
         out
@@ -772,16 +773,16 @@ fn split_return_at(lines: &mut Vec<String>, r: usize) -> Option<usize> {
 /// # Arguments
 ///
 /// * `line` - One line of pseudo-C.
-pub(super) fn compound_assign(line: &str) -> String {
+pub(super) fn compound_assign(line: &str) -> Cow<'_, str> {
     let trimmed = line.trim_start();
     let Some(stmt) = trimmed.strip_suffix(';') else {
-        return line.to_owned();
+        return Cow::Borrowed(line);
     };
     let Some((lhs, rhs)) = stmt.split_once(" = ") else {
-        return line.to_owned();
+        return Cow::Borrowed(line);
     };
     if !is_ident(lhs) || stmt.contains('(') {
-        return line.to_owned();
+        return Cow::Borrowed(line);
     }
     const OPS: [&str; 7] = [" + ", " - ", " << ", " >> ", " & ", " | ", " ^ "];
     for op in OPS {
@@ -789,13 +790,13 @@ pub(super) fn compound_assign(line: &str) -> String {
             continue;
         };
         if !primary(rest) {
-            return line.to_owned();
+            return Cow::Borrowed(line);
         }
         let pad = line.len() - trimmed.len();
         let sym = op.trim();
-        return format!("{}{lhs} {sym}= {rest};", " ".repeat(pad));
+        return Cow::Owned(format!("{}{lhs} {sym}= {rest};", " ".repeat(pad)));
     }
-    line.to_owned()
+    Cow::Borrowed(line)
 }
 
 /// A name or an integer literal, the only right-hand side a compound
@@ -824,9 +825,12 @@ fn primary(text: &str) -> bool {
 /// # Arguments
 ///
 /// * `line` - One line of pseudo-C.
-pub(super) fn elvis(line: &str) -> String {
+pub(super) fn elvis(line: &str) -> Cow<'_, str> {
     /// What joins the tested value to the value used when it is set.
     const TEST: &str = " != 0 ? ";
+    if !line.contains(TEST) {
+        return Cow::Borrowed(line);
+    }
     let mut out = line.to_owned();
     let mut from = 0;
     while let Some(i) = out.get(from..).and_then(|t| t.find(TEST)).map(|i| from + i) {
@@ -861,7 +865,7 @@ pub(super) fn elvis(line: &str) -> String {
         out.replace_range(open..end, &replacement);
         from = open + replacement.len();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Threshold above which a `tmp_N` is a lift-pass materialization temporary.
