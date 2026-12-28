@@ -175,7 +175,7 @@ impl Exec<'_, '_> {
             }
             match value {
                 Some(e) => {
-                    let e = strip_own_merge(&e, r);
+                    let e = self.register_argument(target, &e, r);
                     let passed = self.cut_argument(target, out.len(), &e, k);
                     out.push(self.argument_text(target, out.len(), &e, &passed, Some(k)));
                     if emit {
