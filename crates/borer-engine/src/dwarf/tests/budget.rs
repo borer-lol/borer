@@ -541,6 +541,19 @@ fn a_walk_without_work_drops_no_type() {
     assert!(text.types.is_empty());
 }
 
+/// Structs a unit states again count once against the most a file may state.
+#[test]
+fn structs_stated_again_leave_room_for_a_new_one() {
+    let mut built = Built::default();
+    built.start();
+    built.structs(0..4500);
+    built.start();
+    built.structs(0..4501);
+    let debug = built.read(1 << 24);
+    assert_eq!((debug.types.len(), debug.skipped), (4501, 0));
+    assert_eq!(debug.note(), None);
+}
+
 /// Structs past the most a file may state are left out, and the walk says so.
 #[test]
 fn structs_past_the_most_of_a_file_are_said_to_be_left_out() {
