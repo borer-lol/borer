@@ -805,7 +805,7 @@ pub(super) struct BlockOut {
 }
 
 /// Which slots a read of the frame may see.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SlotUse {
     /// Any slot: the read's own address may name each. With the offset the
     /// address starts at where its index only steps up, `i64::MIN` where

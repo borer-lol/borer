@@ -1571,6 +1571,23 @@ mod tests {
         frame
     }
 
+    /// A read that sees what another saw since the last store is noted once,
+    /// and again after a store.
+    #[test]
+    fn a_frame_read_is_noted_once_between_two_stores() {
+        let mut frame = FrameReads::default();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                frame.push_read(SlotUse::Escaped(-8));
+                frame.push_read(SlotUse::Window(-8, 0));
+            }
+            frame.push_store(-8, 8);
+        }
+        let seen: Vec<SlotUse> = frame.reads().iter().map(|(seen, _)| seen.clone()).collect();
+        let once = [SlotUse::Escaped(-8), SlotUse::Window(-8, 0)];
+        assert_eq!(seen, [once.clone(), once].concat());
+    }
+
     /// The bit-vector liveness agrees with the plain one over loops, calls
     /// reading a window or everything, and more slots than one word holds.
     #[test]

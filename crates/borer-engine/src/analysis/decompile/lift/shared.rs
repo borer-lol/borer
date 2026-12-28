@@ -21,6 +21,8 @@ pub(in crate::analysis::decompile) struct FrameReads {
     /// Each read in order: the slots it may see, and how many of
     /// [`FrameReads::stores`] precede it.
     reads: Vec<(SlotUse, StoreCount)>,
+    /// What the reads since the last store may see, each noted once.
+    since_store: BTreeSet<SlotUse>,
     /// Each slot the stores cover whole, with how many of them first do;
     /// empty until [`FrameReads::cover`] and after a later store.
     covered: BTreeMap<i64, StoreCount>,
@@ -44,16 +46,20 @@ impl FrameReads {
     /// * `bytes` - The store's length.
     pub(in crate::analysis::decompile) fn push_store(&mut self, offset: i64, bytes: i64) {
         self.stores.push((offset, bytes));
+        self.since_store.clear();
         self.covered.clear();
     }
 
-    /// Records the block's next frame read, after the stores so far.
+    /// Records the block's next frame read, after the stores so far. One that
+    /// may see what a read since the last store saw says nothing more.
     ///
     /// # Arguments
     ///
     /// * `seen` - The slots the read may see.
     pub(in crate::analysis::decompile) fn push_read(&mut self, seen: SlotUse) {
-        self.reads.push((seen, StoreCount(self.stores.len())));
+        if self.since_store.insert(seen.clone()) {
+            self.reads.push((seen, StoreCount(self.stores.len())));
+        }
     }
 
     /// Tells whether another block run stored and read the same in the same
