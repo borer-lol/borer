@@ -18,17 +18,26 @@ pub(crate) struct Shown {
     /// The signature's parameters, by place, the code shows to be a whole
     /// machine word ([`wide_params`]), which no narrow use makes narrower.
     pub(crate) wide: BTreeSet<usize>,
-    /// The names a reader the text does not show sees: each global's the text
-    /// reads or writes, the register a second result comes back in, and what
-    /// an instruction left as `/* asm */` reads.
-    pub(crate) seen: BTreeSet<String>,
+    /// The names a reader the text does not show sees.
+    pub(crate) seen: Seen,
+}
+
+/// The names a reader the text does not show sees.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Seen {
+    /// Every one: [`Self::returned`], and what an instruction left as
+    /// `/* asm */` reads.
+    pub(crate) all: BTreeSet<String>,
+    /// Those read once the function returned: each global's the text reads or
+    /// writes, and the register a second result comes back in.
+    pub(crate) returned: BTreeSet<String>,
 }
 
 /// Returns what a reader outside the function sees of its registers and
 /// globals.
 ///
 /// The register a second result comes back in is first, where the cleanup
-/// keeps it live at a `return`. The set is [`Shown::seen`]: each global
+/// keeps it live at a `return`. The names are [`Shown::seen`]: each global
 /// the lift read or wrote, whatever its spelling, an import's and a TLS
 /// slot's included, the second result's register whenever the function
 /// hands one back, though its `return` lines do not name it, and each
@@ -45,17 +54,18 @@ pub(super) fn outside<'s>(
     f: &Function,
     bitness: u32,
     second: &'s str,
-) -> (Option<&'s str>, BTreeSet<String>) {
+) -> (Option<&'s str>, Seen) {
     let live = ctx.ret_rdx || (bitness == 32 && f.hands_back_rdx);
     let names = ctx.names();
-    let seen = ctx
+    let returned: BTreeSet<String> = ctx
         .globals
         .iter()
         .map(|(a, ty)| names.key(Key::Global(*a, ty.bits())))
         .chain(f.hands_back_rdx.then(|| second.to_owned()))
-        .chain(ctx.memo.asm_reads.iter().map(|k| names.key(*k)))
         .collect();
-    (live.then_some(second), seen)
+    let mut all = returned.clone();
+    all.extend(ctx.memo.asm_reads.iter().map(|k| names.key(*k)));
+    (live.then_some(second), Seen { all, returned })
 }
 
 /// What a function's text names its parameters and stack locals by.

@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::wrap::{count, each, jumps, lists, weighs};
 use super::{
-    Arm, ArmBody, Body, CaseLabel, Else, Expr, ExprKind, Label, LitKind, Stmt, StmtKind, UnOp,
+    Arm, ArmBody, Body, CaseLabel, Else, Expr, ExprKind, Label, LitKind, Seen, Stmt, StmtKind, UnOp,
 };
 use early::flattens;
 use hoist::lifts;
@@ -76,28 +76,29 @@ const RUN_MAX: usize = 400;
 /// # Arguments
 ///
 /// * `body` - The structured body, rewritten in place.
-/// * `ends` - The start addresses of the blocks that end in a call the
-///   binary never returns from.
+/// * `known` - The start addresses of the blocks that end in a call the
+///   binary never returns from, and the names a reader the text does not
+///   show sees.
 /// * `tails` - Whether a tail ending in `return <expr>` is copied to every
 ///   jump that reaches it or written once where that leaves no more jumps.
 pub(in crate::analysis::decompile) fn fold_jumps(
     body: &mut Body,
-    ends: &BTreeSet<u64>,
+    known: (&BTreeSet<u64>, &Seen),
     tails: Tails,
 ) {
     let valued = match tails {
         Tails::Copied => Valued::Ignored,
         Tails::Once => Valued::Watched,
     };
-    let Some(fork) = fold_rounds(body, ends, Tails::Copied, ROUNDS, valued) else {
+    let Some(fork) = fold_rounds(body, known, Tails::Copied, ROUNDS, valued) else {
         return;
     };
     let mut once = Body {
         stmts: fork.stmts,
         prov: std::mem::take(&mut body.prov),
     };
-    fold_rounds(&mut once, ends, Tails::Once, fork.rounds, Valued::Ignored);
-    fold_rounds(&mut once, ends, Tails::Copied, ROUNDS, Valued::Ignored);
+    fold_rounds(&mut once, known, Tails::Once, fork.rounds, Valued::Ignored);
+    fold_rounds(&mut once, known, Tails::Copied, ROUNDS, Valued::Ignored);
     if goto_count(&once) <= goto_count(body) {
         *body = once;
     } else {
@@ -135,7 +136,8 @@ enum Valued {
 /// # Arguments
 ///
 /// * `body` - The structured body, rewritten in place.
-/// * `ends` - The blocks that end in a call that never returns.
+/// * `(ends, seen)` - The blocks that end in a call that never returns, and
+///   the names a reader the text does not show sees.
 /// * `tails` - Whether a tail ending in `return <expr>` is copied.
 /// * `rounds` - The most rounds to run.
 /// * `valued` - Whether the tree before the first such copy is wanted.
@@ -145,7 +147,7 @@ enum Valued {
 /// That tree, or `None` when it is not wanted or no such tail was copied.
 fn fold_rounds(
     body: &mut Body,
-    ends: &BTreeSet<u64>,
+    (ends, seen): (&BTreeSet<u64>, &Seen),
     tails: Tails,
     rounds: usize,
     mut valued: Valued,
@@ -176,6 +178,7 @@ fn fold_rounds(
         let facts = Facts {
             refs,
             ends,
+            returned: &seen.returned,
             sets: &body.prov,
         };
         let stmts = &mut body.stmts;
@@ -243,6 +246,8 @@ struct Facts<'f> {
     /// The start addresses of the blocks that end in a call the binary
     /// never returns from.
     ends: &'f BTreeSet<u64>,
+    /// The names read once the function returned, a global's among them.
+    returned: &'f BTreeSet<String>,
     /// The addresses each provenance id stands for.
     sets: &'f [Vec<u64>],
 }
@@ -895,7 +900,7 @@ fn has_effect(e: &Expr) -> bool {
 fn local(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>) -> bool {
     let mut changed = guards(list) | ladders(list) | rejoins(list) | exits(list, cx);
     changed |= falls(list, cx);
-    changed |= dead(list, f) | returns(list) | bare_elses(list);
+    changed |= dead(list, f) | returns(list, f.returned) | bare_elses(list);
     changed || skips(list, cx, f) || flattens(list, f)
 }
 
@@ -1040,11 +1045,13 @@ fn hoists(list: &mut Vec<Stmt>) -> bool {
 /// # Arguments
 ///
 /// * `list` - The statements, rewritten in place.
+/// * `returned` - The names read once the function returned, whose store
+///   stays.
 ///
 /// # Returns
 ///
 /// Whether any pair merged.
-fn returns(list: &mut Vec<Stmt>) -> bool {
+fn returns(list: &mut Vec<Stmt>, returned: &BTreeSet<String>) -> bool {
     let mut changed = false;
     let mut k = 0;
     while k + 1 < list.len() {
@@ -1053,6 +1060,7 @@ fn returns(list: &mut Vec<Stmt>) -> bool {
             && let (ExprKind::Assign(None, place, value), ExprKind::Name(back)) = (&e.kind, &r.kind)
             && place.kind == ExprKind::Name(back.clone())
             && crate::analysis::decompile::line::is_plain_var(back.as_str())
+            && !returned.contains(back.as_str())
         {
             merged = Some((**value).clone());
         }

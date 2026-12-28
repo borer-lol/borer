@@ -39,6 +39,10 @@ mod gotos;
 mod print;
 mod wrap;
 
+use std::collections::BTreeSet;
+
+use super::declared::Seen;
+
 pub(super) use crate::analysis::utypes::KEYWORDS;
 pub(super) use build::{build, expression};
 pub(super) use check::{Holds, Violation, check};
@@ -49,8 +53,9 @@ pub(super) use check::{Holds, Violation, check};
 ///
 /// * `text` - The structurer's text.
 /// * `regions` - The guarded regions to wrap.
-/// * `ends` - The blocks that end in a call that never returns
-///   ([`gotos::fold_jumps`]), or `None` to leave the jumps as written.
+/// * `known` - The blocks that end in a call that never returns and the
+///   names a reader the text does not show sees ([`gotos::fold_jumps`]),
+///   or `None` to leave the jumps as written.
 /// * `tails` - What becomes of a short tail ending in `return <expr>`:
 ///   [`Tails::Copied`] copies it to every jump that reaches it;
 ///   [`Tails::Once`] writes it once wherever that leaves no more jumps
@@ -66,12 +71,12 @@ pub(super) use check::{Holds, Violation, check};
 pub(super) fn fold(
     text: &str,
     regions: &[Region],
-    ends: Option<&std::collections::BTreeSet<u64>>,
+    known: Option<(&BTreeSet<u64>, &Seen)>,
     tails: Tails,
 ) -> String {
     let (mut tree, _) = wrap(build(text), regions);
-    if let Some(ends) = ends {
-        gotos::fold_jumps(&mut tree, ends, tails);
+    if let Some(known) = known {
+        gotos::fold_jumps(&mut tree, known, tails);
     }
     print(&tree)
 }

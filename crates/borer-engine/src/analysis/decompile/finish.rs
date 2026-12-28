@@ -255,7 +255,9 @@ fn before_types(
     POLISHES.set(POLISHES.get() + 1);
     let streams = packs.list("types", "stream");
     let word_bits = word_width(bitness);
-    let text = skip.apply(Pass::SplitReturns, text, split_returns);
+    let text = skip.apply(Pass::SplitReturns, text, |t| {
+        split_returns(t, &shown.seen.returned)
+    });
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
     let text = skip.apply(Pass::WireFormat, text, |t| wire_format(t, &streams));
@@ -264,12 +266,12 @@ fn before_types(
         loops::decided_loops(t.to_owned(), word_bits)
     });
     let text = skip.apply(Pass::GuardedLoops, text, |t| {
-        loops::guarded_loops(t.to_owned(), word_bits, &shown.seen)
+        loops::guarded_loops(t.to_owned(), word_bits, &shown.seen.all)
     });
     let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
     skip.apply(Pass::LaneLocals, text, |t| {
-        lane_locals(t, word_bits, &shown.seen)
+        lane_locals(t, word_bits, &shown.seen.all)
     })
 }
 
@@ -826,17 +828,19 @@ const SPLIT_TAIL_MAX: usize = 3;
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
+/// * `returned` - The names read once the function returned
+///   ([`Seen::returned`]), a named global's among them.
 ///
 /// # Returns
 ///
 /// The text with the merged returns split.
-pub(super) fn split_returns(text: &str) -> String {
+pub(super) fn split_returns(text: &str, returned: &BTreeSet<String>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut changed = false;
     let mut r = lines.len();
     while r > 0 {
         r -= 1;
-        if let Some(at) = split_return_at(&mut lines, r) {
+        if let Some(at) = split_return_at(&mut lines, r, returned) {
             changed = true;
             r = at.min(lines.len());
         }
@@ -844,7 +848,7 @@ pub(super) fn split_returns(text: &str) -> String {
     if !changed {
         return text.to_owned();
     }
-    merge_return_assignments(&mut lines);
+    merge_return_assignments(&mut lines, returned);
     rejoin(&lines, text)
 }
 
@@ -855,14 +859,19 @@ pub(super) fn split_returns(text: &str) -> String {
 ///
 /// * `lines` - The function's lines, rewritten in place.
 /// * `r` - The line of a `return v;`.
+/// * `returned` - The names whose `return` stays shared.
 ///
 /// # Returns
 ///
 /// The chain's first line when the `return` was split, else `None`.
-fn split_return_at(lines: &mut Vec<String>, r: usize) -> Option<usize> {
+fn split_return_at(
+    lines: &mut Vec<String>,
+    r: usize,
+    returned: &BTreeSet<String>,
+) -> Option<usize> {
     let ret = lines.get(r)?;
     let v = ret.trim().strip_prefix("return ")?.strip_suffix(';')?;
-    if !is_plain_var(v) || v.starts_with("local_") {
+    if !is_plain_var(v) || v.starts_with("local_") || returned.contains(v) {
         return None;
     }
     let ind = indent_of(ret);

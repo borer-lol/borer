@@ -1,6 +1,7 @@
 //! Structured control flow after moving or rewriting statements.
 
 use crate::*;
+use borer_engine::program::Program;
 
 /// When the call in the other arm falls through, the run must follow.
 /// The loop after the run keeps the shared tail from being copied.
@@ -161,4 +162,32 @@ fn a_counter_loaded_before_a_store_is_not_moved_below_it() {
     let store = out.find("*(uint64_t*)a4 = ");
     assert!(load.is_some() && load < store, "{out}");
     assert!(!out.contains("for ("), "{out}");
+}
+
+/// `counter = f(); return counter;` keeps its store: the global's name is
+/// no local's, whoever gives it.
+#[test]
+fn a_named_global_returned_keeps_its_store() {
+    const GLOBAL: u64 = 0x1_4000_3000;
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x08, // ASM: sub rsp,8
+        0xe8, 0x17, 0x00, 0x00, 0x00, // ASM: call f
+        0x89, 0x05, 0xf1, 0x1f, 0x00, 0x00, // ASM: mov [rip+0x1ff1],eax
+        0x8b, 0x05, 0xeb, 0x1f, 0x00, 0x00, // ASM: mov eax,[rip+0x1feb]
+        0x48, 0x83, 0xc4, 0x08, // ASM: add rsp,8
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[0x8d, 0x47, 0x01, 0xc3]); // ASM: f: lea eax,[rdi+1]; ret
+    let kept = |p: &Program, o: &Overlay, name: &str| {
+        let text = decompile(p, &Analysis::compute(p), o, 0x1_4000_1000).unwrap_or_default();
+        assert!(text.contains(&format!("{name} = ")), "{text}");
+    };
+    let mut o = Overlay::default();
+    let p = program64_with_globals(&code, false, &[]);
+    kept(&p, &o, "g32_140003000");
+    o.names.insert(GLOBAL, "counter".to_owned());
+    kept(&p, &o, "counter");
+    let p = program64_with_globals(&code, false, &[("counter", GLOBAL)]);
+    kept(&p, &Overlay::default(), "counter");
 }
