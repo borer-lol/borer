@@ -5,6 +5,7 @@
 //! a walk over `.debug_info` is linear in the file only where it is held to a
 //! budget. Each file here once cost far more than its size.
 
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use borer_engine::num::from_usize;
@@ -288,6 +289,12 @@ fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
     let _one = serial();
     /// Links of the pointer chain, each an entry of two bytes.
     const LINKS: u8 = 15;
+    /// Structs kept. One takes 424 bytes while its unit is read, so 6 bytes of
+    /// heap per byte of the file read 1708. Their 144 each in the map of types
+    /// still stand when the rest pays for the kept ones, 776 each.
+    const STRUCTS: RangeInclusive<usize> = 600..=640;
+    /// Enums kept: all that are read, at 616 bytes each and 304 when kept.
+    const ENUMS: RangeInclusive<usize> = 2300..=2400;
     let base = b"\x01i\0\x04\x07";
     let first = 11u8;
     let structs = (0..8000u32).flat_map(|k| {
@@ -339,7 +346,10 @@ fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
         [p.debug_types.len(), locals.count(), p.debug_globals.len()]
     });
     let [structs, enums, functions, globals] = kept;
-    assert!(structs[0] > 0 && enums[0] > 0, "{structs:?} {enums:?}");
+    assert!(
+        STRUCTS.contains(&structs[0]) && ENUMS.contains(&enums[0]),
+        "{structs:?} {enums:?}"
+    );
     assert!(
         functions[1] > 0 && globals[2] > 0,
         "{functions:?} {globals:?}"

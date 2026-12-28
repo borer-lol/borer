@@ -1160,7 +1160,9 @@ fn read_entry<'a>(
             (AT_NAME, Value::Text(name)) if name.len() <= STRING_MAX => {
                 entry.name = Some(Arc::from(String::from_utf8_lossy(name)));
             }
-            (AT_NAME, Value::Stored { lines, at }) => entry.name = text.at(strings, lines, at),
+            (AT_NAME, Value::Stored { lines, at }) => {
+                entry.name = text.at(strings, lines, at, abbreviation.tag);
+            }
             (_, v) => entry.take(&a, v, unit_base),
         }
     }
@@ -1244,7 +1246,7 @@ fn record_type_node(
             | TAG_ENUMERATOR
             | TAG_SUBRANGE
     ) && !entry.name_unread
-        && text.maps(NODE_HEAP)
+        && text.maps(tag, NODE_HEAP)
     {
         nodes.insert(
             here,
@@ -1256,6 +1258,18 @@ fn record_type_node(
             },
         );
     }
+}
+
+/// Tells whether an entry is a struct or an enum, or a part of one.
+///
+/// # Arguments
+///
+/// * `tag` - `DW_TAG_*` of the entry.
+fn lays_out(tag: u64) -> bool {
+    matches!(
+        tag,
+        TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_ENUMERATION | TAG_MEMBER | TAG_ENUMERATOR
+    )
 }
 
 /// Tells whether [`type_name`] spells a type around the one it is built from,
@@ -1741,7 +1755,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             }
             if abbreviation.tag == TAG_SUBRANGE
                 && let (Some(Some(array)), Some(n)) = (array_scopes.last(), entry.count)
-                && text.maps(COUNT_HEAP)
+                && text.maps(abbreviation.tag, COUNT_HEAP)
             {
                 counts.insert(*array, n);
             }

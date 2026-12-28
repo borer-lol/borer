@@ -956,7 +956,9 @@ fn one_long_name_named_everywhere_stops_at_the_budget() {
     let budget = text.intern_left;
     let mut read = 0usize;
     for k in 0..name_len {
-        read += text.at(&strings, false, k).map_or(0, |s| s.len());
+        read += text
+            .at(&strings, false, k, super::TAG_SUBPROGRAM)
+            .map_or(0, |s| s.len());
     }
     assert!(read <= budget, "{read} bytes read past {budget}");
     let tails = read_in(&unit(&dies), &abbrev, &strings).subprograms;
@@ -1768,4 +1770,22 @@ fn a_unit_left_before_its_end_says_so() {
         let said = note.as_deref().and_then(|n| n.split_once(", so"));
         assert_eq!(said.map(|(what, _)| what), expected);
     }
+}
+
+/// A unit with more structs than the heap holds keeps those that fit, less what
+/// the functions after them take.
+///
+/// A struct takes 1136 bytes of the 360,000 while its unit is read, 520 of them
+/// for the strings, and 776 when it is kept. The ten functions take 4942.
+#[test]
+fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
+    let mut built = Built::default();
+    built.start();
+    built.structs(0..2000);
+    built.functions(10, 1, 0);
+    let debug = built.read(60_000);
+    assert_eq!(counts(&debug), (10, 10, 0));
+    let kept = debug.types.len();
+    assert!((280..=316).contains(&kept), "{kept} structs");
+    assert!(debug.skipped > 0);
 }
