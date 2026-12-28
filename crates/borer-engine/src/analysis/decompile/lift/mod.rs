@@ -871,8 +871,9 @@ pub(super) struct Exec<'c, 'a> {
     pub(super) at: u64,
     /// What the flags register holds right now.
     pub(super) flags: Flags,
-    /// Switch index captured at a jump-table dispatch (protected like flags).
-    pub(in crate::analysis::decompile) switch_idx: Option<Expr>,
+    /// Switch index captured at a jump-table dispatch (protected like flags),
+    /// and how many of its low bits the dispatch reads.
+    pub(in crate::analysis::decompile) switch_idx: Option<(Expr, u8)>,
     /// Recording declarations and temporaries only in the emission pass.
     pub(super) emit: bool,
     /// Temporary counter of the dataflow pass (the emission pass counts in
@@ -1334,7 +1335,7 @@ pub(super) fn exec_block(
         out.branch = Some(Branch { cond, target, fall });
     }
     out.local_flags = ex.leave_flags(flags_out);
-    out.switch_idx = ex.switch_idx.take();
+    out.switch_idx = ex.switch_idx.take().map(|(idx, _)| idx);
     if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
         ex.record(EffectKind::Switch(idx.clone()));
     }

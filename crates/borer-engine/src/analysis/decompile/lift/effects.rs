@@ -1958,7 +1958,7 @@ impl Exec<'_, '_> {
         if self.flags_needed != 0 {
             timestamp_flags(&self.flags, &mut out);
         }
-        if let Some(idx) = &self.switch_idx {
+        if let Some((idx, _)) = &self.switch_idx {
             timestamp_calls(idx, &mut out);
         }
         out
@@ -2059,8 +2059,8 @@ impl Exec<'_, '_> {
                 self.flags = next;
             }
         }
-        if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(idx.subst(helper, name));
+        if let Some((idx, bits)) = self.switch_idx.take() {
+            self.switch_idx = Some((idx.subst(helper, name), bits));
         }
     }
 
@@ -2086,12 +2086,9 @@ impl Exec<'_, '_> {
         if self.flags_needed != 0 && self.flags.any_var(&|k| k == home) {
             self.protect_flags(&|e: &Expr| e.mentions(home));
         }
-        if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(if idx.mentions(home) {
-                self.tmp_if(idx, &|e: &Expr| e.mentions(home))
-            } else {
-                idx
-            });
+        if let Some((idx, bits)) = self.switch_idx.take() {
+            let idx = self.tmp_if(idx, &|e: &Expr| e.mentions(home));
+            self.switch_idx = Some((idx, bits));
         }
     }
 
@@ -2119,7 +2116,7 @@ impl Exec<'_, '_> {
         let jumped = self
             .switch_idx
             .as_ref()
-            .is_some_and(|idx| holds(idx, helper));
+            .is_some_and(|(idx, _)| holds(idx, helper));
         let shared = keys.len() + usize::from(flags) + usize::from(jumped) > 1;
         if shared || (jumped && keys.is_empty()) {
             let saved = self.tmp_of(helper, self.word_ty());

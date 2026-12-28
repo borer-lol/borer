@@ -21,6 +21,7 @@ use super::super::floats::float_lane;
 use super::super::helper::Helper;
 use super::super::lift::EffectKind;
 use super::super::lift::bits::whole;
+use super::super::liveness::WHOLE;
 use super::float::packed_name;
 use super::simd::lane_of;
 use super::{Lift, low, shifted};
@@ -575,7 +576,7 @@ impl Lift<'_, '_> {
         let (rt, bits) = register(i, 0)?;
         let (addr, _) = self.address(i.operands[1])?;
         if self.table_load == Some(i.va) {
-            self.ex.switch_idx = self.table_index(i.operands[1]);
+            self.ex.switch_idx = self.table_index(i.operands[1]).map(|idx| (idx, WHOLE));
         }
         let (ty, signed) = access(width, rt, bits);
         let v = self.ex.read_at(addr, ty);

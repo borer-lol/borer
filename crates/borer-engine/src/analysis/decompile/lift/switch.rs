@@ -42,12 +42,16 @@ impl Exec<'_, '_> {
     /// * `jmp` - The indirect jump.
     /// * `instrs` - This block's instructions.
     /// * `prev` - The previous block's instructions, if any.
+    ///
+    /// # Returns
+    ///
+    /// The index, and how many of its low bits the dispatch reads.
     pub(super) fn switch_index(
         &mut self,
         jmp: &Instruction,
         instrs: &[Instruction],
         prev: Option<&[Instruction]>,
-    ) -> Option<Expr> {
+    ) -> Option<(Expr, u8)> {
         let target = match jmp.op0_kind() {
             OpKind::Register => Some(self.reg_read(jmp.op0_register())),
             OpKind::Memory => Some(self.addr(jmp, 0)),
@@ -56,12 +60,12 @@ impl Exec<'_, '_> {
         if let Some(t) = &target
             && let Some(idx) = table_index(t)
         {
-            return Some(self.byte_table_index(idx, jmp, instrs));
+            return Some((self.byte_table_index(idx, jmp, instrs), WHOLE));
         }
         if let Some(Expr::Var(k)) = &target
             && let Some(idx) = self.big_written.get(k).and_then(table_index)
         {
-            return Some(self.byte_table_index(idx, jmp, instrs));
+            return Some((self.byte_table_index(idx, jmp, instrs), WHOLE));
         }
         let compared = match instrs.iter().rposition(is_register_cmp) {
             Some(at) => instrs
@@ -72,12 +76,13 @@ impl Exec<'_, '_> {
         if let Some((reg, after)) = compared {
             let value = self.reg_read(reg);
             let key = Key::Reg(canon(reg, self.bitness()));
+            let bits = u8::try_from(8 * reg.size()).unwrap_or(WHOLE);
             if after.iter().any(|i| self.rewrites(i, key)) {
-                return Some(self.byte_table_index(value, jmp, instrs));
+                return Some((self.byte_table_index(value, jmp, instrs), bits));
             }
-            return Some(value);
+            return Some((value, bits));
         }
-        target
+        target.map(|t| (t, WHOLE))
     }
 
     /// Tells whether an instruction writes canonical register `key` in any

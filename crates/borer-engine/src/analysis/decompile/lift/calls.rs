@@ -1597,9 +1597,10 @@ impl Exec<'_, '_> {
     /// value about to be written out under its own name: once `rdi = rdi +
     /// rax;` is in the text, an argument `(int32_t)(rdi + rax) + a1` is
     /// `(int32_t)rdi + a1`. An argument that reads the variable outside
-    /// that value, or reads another variable with a value pending (which
-    /// the write-out may write out too), stays as it is, for the write-out
-    /// to protect.
+    /// that value, reads bits of it the write does not keep
+    /// ([`Exec::named`]), or reads another variable with a value pending
+    /// (which the write-out may write out too), stays as it is, for the
+    /// write-out to protect.
     ///
     /// # Arguments
     ///
@@ -1616,13 +1617,13 @@ impl Exec<'_, '_> {
             return Vec::new();
         };
         let marker = Expr::Var(Key::Tmp(u32::MAX));
-        let var = Expr::Var(k);
+        let var = self.written_name(k, &v);
         let mut out = Vec::new();
         for a in args.iter().filter(|a| **a != k) {
             let Some(e) = self.env.vals.get(a).filter(|e| e.mentions(k)) else {
                 continue;
             };
-            let swapped = e.subst(&v, &marker);
+            let swapped = self.named(e, (k, &v), self.kept_bits(*a), &marker);
             let settled = !swapped.any_var(&|x| x != k && self.env.vals.contains_key(&x));
             if swapped != *e && !swapped.mentions(k) && settled {
                 out.push((*a, swapped.subst(&marker, &var)));

@@ -553,7 +553,7 @@ impl Lift<'_, '_> {
             out.branch = Some(Branch { cond, target, fall });
         }
         let mut ex = self.ex;
-        out.switch_idx = ex.switch_idx.take();
+        out.switch_idx = ex.switch_idx.take().map(|(idx, _)| idx);
         if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
             ex.record(EffectKind::Switch(idx.clone()));
         }

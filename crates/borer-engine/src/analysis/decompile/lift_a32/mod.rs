@@ -526,7 +526,7 @@ impl Lift<'_, '_> {
                 self.table_idx.take()
             };
             if let Some(idx) = index {
-                self.ex.switch_idx = Some(idx);
+                self.ex.switch_idx = Some((idx, 32));
                 out.switch_target = None;
                 return;
             }
@@ -641,7 +641,7 @@ impl Lift<'_, '_> {
         }
         self.ex.flags_needed = u32::MAX;
         let tested = match jcc {
-            Some((Test::Zero { reg, .. }, ..)) => Some(self.ex.env.get(Key::A32(reg))),
+            Some((Test::Zero { reg, .. }, ..)) => Some((self.ex.env.get(Key::A32(reg)), 32)),
             Some((Test::Flags(_), ..)) | None => None,
         };
         let holds = tested.is_some();
@@ -654,7 +654,7 @@ impl Lift<'_, '_> {
             }
         }
         let tested = if holds {
-            self.ex.switch_idx.take()
+            self.ex.switch_idx.take().map(|(idx, _)| idx)
         } else {
             None
         };
@@ -666,7 +666,7 @@ impl Lift<'_, '_> {
             out.branch_tail = self.tail_text(target);
         }
         let mut ex = self.ex;
-        out.switch_idx = ex.switch_idx.take();
+        out.switch_idx = ex.switch_idx.take().map(|(idx, _)| idx);
         if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
             ex.record(EffectKind::Switch(idx.clone()));
         }
