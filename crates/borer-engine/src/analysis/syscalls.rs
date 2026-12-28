@@ -382,25 +382,26 @@ pub fn syscall_sites(p: &Program, a: &Analysis) -> Arc<Vec<SyscallSite>> {
 ///
 /// # Returns
 ///
-/// The sites, none where [`syscall_sites`] has none in its blocks.
-pub(crate) fn sites_of(p: &Program, a: &Analysis, f: &Function) -> Vec<SyscallSite> {
+/// The sites, kept with the analysis once found, and none where
+/// [`syscall_sites`] has none in its blocks.
+pub(crate) fn sites_of(p: &Program, a: &Analysis, f: &Function) -> Arc<Vec<SyscallSite>> {
     let known = syscall_sites(p, a);
-    let Some(isa) = p.arch.isa() else {
-        return Vec::new();
-    };
     let holds_one = |b: &&BasicBlock| {
         let next = known.partition_point(|s| s.at < b.start);
         known.get(next).is_some_and(|s| s.at < b.end)
     };
-    let read = f.blocks.iter().filter(holds_one);
-    let mut out: Vec<SyscallSite> = read
-        .flat_map(|b| entries(p, isa, b))
-        .map(SyscallSite::of)
-        .collect();
-    out.sort_by_key(|s| s.at);
-    out.dedup_by_key(|s| s.at);
-    out.truncate(SITES_MAX);
-    out
+    let read: Vec<&BasicBlock> = f.blocks.iter().filter(holds_one).collect();
+    let Some(isa) = p.arch.isa().filter(|_| !read.is_empty()) else {
+        return Arc::default();
+    };
+    a.derived.get_or_build("function_syscalls", f.entry, || {
+        let read = read.iter().flat_map(|b| entries(p, isa, b));
+        let mut out: Vec<SyscallSite> = read.map(SyscallSite::of).collect();
+        out.sort_by_key(|s| s.at);
+        out.dedup_by_key(|s| s.at);
+        out.truncate(SITES_MAX);
+        out
+    })
 }
 
 /// Counts the instructions [`syscall_sites`] leaves out because the ELF
