@@ -53,12 +53,12 @@ crates/borer-engine/src/analysis/decompile/mir/eval.rs::value#1	116
 crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	694
 crates/borer-engine/src/analysis/decompile/params.rs::param_types#1	132
 crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	104
-crates/borer-engine/src/analysis/decompile/replay.rs	2664
+crates/borer-engine/src/analysis/decompile/replay.rs	2663
 crates/borer-engine/src/analysis/decompile/replay.rs::packed_op#1	134
 crates/borer-engine/src/analysis/decompile/replay.rs::replay_effect#1	192
 crates/borer-engine/src/analysis/decompile/replay.rs::successor#1	280
 crates/borer-engine/src/analysis/decompile/replay.rs::trial#1	172
-crates/borer-engine/src/analysis/decompile/replay/prove.rs	1939
+crates/borer-engine/src/analysis/decompile/replay/prove.rs	1937
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::prove_or#1	295
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::step#1	248
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::successor_claims#1	129

@@ -1090,12 +1090,18 @@ fn a_stack_probe_before_the_record_is_stepped_over() {
 
 /// Checks that a funclet's read of the index counts as its parent's.
 ///
+/// The parent's call stands for the table that names a funclet, so that
+/// discovery finds it. The funclet lies before the parent: one called from
+/// above is a `__finally` block, whose code is the parent's own.
+///
 /// # Panics
 ///
 /// When the parent's index is taken for unread.
 #[test]
 fn a_funclet_that_reads_the_index_reads_its_parents() {
-    let mut code = vec![
+    let mut code = vec![0x8b, 0x45, 0xfc, 0xc3]; // ASM: mov eax, [ebp-4]; ret
+    code.resize(0x10, 0xcc);
+    code.extend_from_slice(&[
         0x55, // ASM: push ebp
         0x8b, 0xec, // ASM: mov ebp, esp
         0x6a, 0xff, // ASM: push -1
@@ -1103,23 +1109,21 @@ fn a_funclet_that_reads_the_index_reads_its_parents() {
         0x64, 0xa1, 0, 0, 0, 0,    // ASM: mov eax, fs:[0]
         0x50, // ASM: push eax
         0x64, 0x89, 0x25, 0, 0, 0, 0, // ASM: mov fs:[0], esp
-        0xe8, 0x13, 0, 0, 0,    // ASM: call 0x1030
+        0xe8, 0xd3, 0xff, 0xff, 0xff, // ASM: call 0x1000
         0xc9, // ASM: leave
         0xc3, // ASM: ret
-    ];
-    code.resize(0x30, 0xcc);
-    code.extend_from_slice(&[0x8b, 0x45, 0xfc, 0xc3]); // ASM: mov eax, [ebp-4]; ret
-    let text = crate::program::Section::mapped(".text", 0x1000, 0, 0x34, false, true);
-    let p = Program::raw(code, crate::program::Arch::X86, 0, Some(0x1000), vec![text]);
+    ]);
+    let text = crate::program::Section::mapped(".text", 0x1000, 0, 0x2f, false, true);
+    let p = Program::raw(code, crate::program::Arch::X86, 0, Some(0x1010), vec![text]);
     let mut analysis = Analysis::compute(&p);
     let slot = |analysis: &Analysis| {
-        let f = analysis.function(0x1000)?;
+        let f = analysis.function(0x1010)?;
         Level::unread(&p, analysis, f).map(|level| level.slot)
     };
     assert_eq!(slot(&analysis.clone()), Some(-8));
     for f in &mut analysis.functions {
-        f.funclet = (f.entry == 0x1030).then_some(super::Funclet {
-            parent: 0x1000,
+        f.funclet = (f.entry == 0x1000).then_some(super::Funclet {
+            parent: 0x1010,
             role: super::FuncletRole::Catch(0, 0),
         });
     }
