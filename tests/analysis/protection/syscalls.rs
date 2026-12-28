@@ -172,6 +172,45 @@ fn a_syscall_is_tagged_with_its_name() {
     );
 }
 
+/// A system call in code that functions share is each one's, with the number
+/// that function's own block sets: one that jumps past the `mov` has none.
+#[test]
+fn a_syscall_in_shared_code_is_listed_for_each_function() {
+    let p = raw_elf(
+        Arch::X86_64,
+        &[
+            0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x1010
+            0xe8, 0x0d, 0x00, 0x00, 0x00, // ASM: call 0x1017
+            0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x101e
+            0xc3, // ASM: ret
+            0x31, 0xff, // ASM: 0x1010: xor edi, edi
+            0xe9, 0x0f, 0x00, 0x00, 0x00, // ASM: jmp 0x1026
+            0x31, 0xf6, // ASM: 0x1017: xor esi, esi
+            0xe9, 0x08, 0x00, 0x00, 0x00, // ASM: jmp 0x1026
+            0x31, 0xd2, // ASM: 0x101e: xor edx, edx
+            0xe9, 0x06, 0x00, 0x00, 0x00, // ASM: jmp 0x102b
+            0xcc, // ASM: int3
+            0xb8, 0x3b, 0x00, 0x00, 0x00, // ASM: 0x1026: mov eax, 59
+            0x0f, 0x05, // ASM: 0x102b: syscall
+            0xc3, // ASM: ret
+        ],
+    );
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    for (entry, label) in [
+        (0x1010, "syscall execve"),
+        (0x1017, "syscall execve"),
+        (0x101e, "syscall ?"),
+    ] {
+        let summary = function_summary(&p, &a, &o, entry).expect("a summary");
+        assert!(summary.contains(label), "{entry:#x}: {summary}");
+        let listing = disasm_function(&p, &a, &o, entry, 64, false).expect("a listing");
+        let line = format!("0x102b  syscall  ; {label}\n");
+        assert!(listing.contains(&line), "{entry:#x}: {listing}");
+    }
+    assert_eq!(sites(&p, &a).len(), 1);
+}
+
 /// An ELF that states another system has no Linux call.
 ///
 /// FreeBSD's numbers name other ones. A file's note outweighs the dynamic
