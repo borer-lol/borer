@@ -283,6 +283,52 @@ fn the_first_state_that_differs_is_given() {
     }
 }
 
+/// A claim about a value deeper than the proof's budget lets a block of
+/// `bswap rax; add rax, rcx` write is searched on the stack a check runs
+/// on, called from a small one.
+///
+/// Every pair makes `rax` two levels deeper, and the proof spends the whole
+/// value at each instruction.
+///
+/// # Panics
+///
+/// When the budget holds more pairs, the search overflows the stack or it
+/// finds no state.
+#[test]
+fn a_claim_deeper_than_the_budget_is_searched() {
+    use super::super::super::expr::UnOp;
+    /// Pairs of a swap and an addition.
+    const PAIRS: usize = 600;
+    let search_deep = || {
+        let mut left = super::PROOF_NODES;
+        let mut fits = true;
+        let mut deep = term::Term::In(Key::Tmp(0), 64);
+        for _ in 0..PAIRS {
+            let swapped = term::un(UnOp::Bswap, 64, &deep);
+            deep = term::add(64, &swapped, &term::Term::In(Key::Tmp(1), 64));
+            fits = fits && swapped.spend(&mut left) && deep.spend(&mut left);
+        }
+        assert!(!fits, "a block may write a deeper value: {left} nodes left");
+        let claim = Claimed {
+            machine: term::add(64, &deep, &term::Term::Const(1)),
+            text: deep,
+            bits: 64,
+        };
+        let owned = Owned {
+            lo: 0,
+            len: 0,
+            mask: u64::MAX,
+        };
+        search(&claim, 64, owned).map(|state| state.len())
+    };
+    let found = std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(move || super::super::super::stack::roomy(search_deep))
+        .expect("a thread")
+        .join();
+    assert_eq!(found.expect("no panic"), Some(2));
+}
+
 /// Claims made twice find the states they find made once, and the same
 /// state found through two claims is given once.
 ///
