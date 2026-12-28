@@ -6,10 +6,10 @@
 //! the run. Nothing but the file bounds how many do, so the walks stop once
 //! they keep more than its code can say without being shared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::GUESS_WALK_MAX;
-use crate::analysis::Function;
+use crate::analysis::{Analysis, Function};
 use crate::num::from_usize;
 use crate::program::Program;
 
@@ -39,14 +39,17 @@ const AHEAD_MIN: u64 = 1 << 16;
 /// some hundred bytes each.
 const AHEAD_MAX: u64 = 1 << 20;
 
+/// Instructions between two looks at the cancel flag inside a walk.
+pub(super) const CANCEL_STEPS: u64 = 1 << 12;
+
 /// What the walks may still keep, and what each function's last walk does.
 pub(in crate::analysis) struct Room {
     /// Records left.
     left: u64,
     /// Records each function's last kept walk holds, by entry.
     kept: BTreeMap<u64, u64>,
-    /// Whether a function was kept that its walk's own cap cut short.
-    pub(super) cut: bool,
+    /// Entries of the functions whose last kept walk was cut short.
+    pub(super) cut: BTreeSet<u64>,
 }
 
 impl Room {
@@ -60,7 +63,7 @@ impl Room {
         Self {
             left: left.max(KEPT_MIN),
             kept: BTreeMap::new(),
-            cut: false,
+            cut: BTreeSet::new(),
         }
     }
 
@@ -74,20 +77,40 @@ impl Room {
     ///   call or reference, or for each instruction where those are kept,
     ///   and one for each case of its jump tables. The function counts for
     ///   [`KEPT_PER_FUNCTION`] more.
+    /// * `cut` - Whether [`super::WALK_MAX`] or the budget of all walks ended the
+    ///   walk before it was done.
     ///
     /// # Returns
     ///
     /// Whether there was room; where there was not, the walk is to be
     /// dropped and discovery to end.
-    pub(in crate::analysis) fn keep(&mut self, entry: u64, records: usize) -> bool {
+    pub(in crate::analysis) fn keep(&mut self, entry: u64, records: usize, cut: bool) -> bool {
         let records = from_usize(records.saturating_add(KEPT_PER_FUNCTION));
         let before = self.kept.get(&entry).copied().unwrap_or(0);
         let left = self.left.saturating_add(before).checked_sub(records);
         if let Some(left) = left {
             self.left = left;
             self.kept.insert(entry, records);
+            if cut {
+                self.cut.insert(entry);
+            } else {
+                self.cut.remove(&entry);
+            }
         }
         left.is_some()
+    }
+
+    /// Starts the analysis the walks fill, with the functions they cut short.
+    ///
+    /// # Arguments
+    ///
+    /// * `incomplete` - Whether discovery ended early for another reason.
+    pub(in crate::analysis) fn analysis(self, incomplete: bool) -> Analysis {
+        Analysis {
+            incomplete: incomplete || !self.cut.is_empty(),
+            cut_walks: self.cut,
+            ..Analysis::default()
+        }
     }
 }
 
@@ -100,24 +123,67 @@ pub(in crate::analysis) fn block_records(func: &Function) -> usize {
     func.blocks.iter().map(|b| 1 + b.successors.len()).sum()
 }
 
-/// Takes from what a walk may still cost, one for each instruction and each
-/// case of a jump table.
+/// What one walk may still cost, one for each instruction and each case of a
+/// jump table.
 ///
 /// Any number of jumps may dispatch through one table, and each holds all of
 /// its cases.
-///
-/// # Arguments
-///
-/// * `left` - What is left. Nothing is once it is asked for more.
-/// * `cost` - What to take.
-///
-/// # Returns
-///
-/// Whether there was as much to take.
-pub(in crate::analysis) fn charge(left: &mut u64, cost: usize) -> bool {
-    let rest = left.checked_sub(from_usize(cost));
-    *left = rest.unwrap_or(0);
-    rest.is_some()
+pub(in crate::analysis) struct Fuel {
+    /// What is left. Nothing is once it is asked for more.
+    pub(in crate::analysis) left: u64,
+    /// Whether it was asked for more than was left: the walk left something out.
+    pub(in crate::analysis) short: bool,
+}
+
+impl Fuel {
+    /// Starts a walk's budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `left` - What the walk may cost.
+    pub(in crate::analysis) fn new(left: u64) -> Self {
+        Self { left, short: false }
+    }
+
+    /// Takes from the budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `cost` - What to take.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was as much to take.
+    pub(in crate::analysis) fn take(&mut self, cost: usize) -> bool {
+        let rest = self.left.checked_sub(from_usize(cost));
+        self.left = rest.unwrap_or(0);
+        self.short |= rest.is_none();
+        rest.is_some()
+    }
+
+    /// Takes one instruction from the budget, and the whole budget once the
+    /// cancel flag is raised, which it reads every [`CANCEL_STEPS`]
+    /// instructions.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was one to take.
+    pub(super) fn step(&mut self) -> bool {
+        if self.left.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised() {
+            self.left = 0;
+        }
+        self.take(1)
+    }
+}
+
+/// What ended a walk that left something out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cut {
+    /// Its own cap, past the length of any function: a guess decoded its way
+    /// out of one, and any other is cut there.
+    OwnCap,
+    /// The budget of all walks, or a raised cancel flag.
+    Budget,
 }
 
 /// Returns how many instructions a batch of walks may hold before they are

@@ -39,11 +39,12 @@ mod tests;
 
 use super::functions::helpers::{exits_on_status_name, is_noreturn_name};
 use super::functions::room::Room;
-use super::functions::{build_callers_and_names, fuel_for, mix, push_site};
+use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, seeds};
 use crate::isa::a32::{
     self, Cond, DpKind, Flow, Index, Insn, ItState, Mode, Offset, Op, Operand, PC,
 };
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
 /// Rounds of gap guessing: a guess the walks found after it show to be
@@ -52,8 +53,6 @@ const GAP_ROUNDS: usize = 2;
 /// Rounds of tail-call promotion ([`outline::outlines`]): a promoted block walked as
 /// a function of its own can tail-call on into another.
 const OUTLINE_ROUNDS: usize = 4;
-/// Most instructions and jump table cases one walk takes.
-const WALK_MAX: usize = 1 << 18;
 /// Most times a walk is made again with the paths that ran into its own
 /// literals ended there ([`walk`]).
 const POOL_ROUNDS: usize = 2;
@@ -578,6 +577,8 @@ struct Walked {
     /// The entries read of every jump table it reached, one refused or left
     /// out for the cap included.
     cases: usize,
+    /// Whether a path or a jump table was left out at a cap.
+    cut: bool,
     /// Whether a path ran into bytes that decode to no instruction.
     bad: bool,
     /// Whether a path leaves the function: a return, a jump through a
@@ -609,11 +610,12 @@ impl Walked {
     ///
     /// * `limit` - The most instructions it may hold.
     fn full(&self, limit: usize) -> bool {
-        self.seen.len() >= limit || self.cost() >= WALK_MAX
+        self.seen.len() >= limit || from_usize(self.cost()) >= WALK_MAX
     }
 
-    /// Follows the cases of a jump table, unless reading it took the walk to
-    /// a cap: the table is then left out, and the walk ends.
+    /// Follows the cases of a jump table, unless the walk is at `limit` or
+    /// reading it took the walk past [`WALK_MAX`]: the table is then left out,
+    /// and the walk ends.
     ///
     /// # Arguments
     ///
@@ -621,11 +623,13 @@ impl Walked {
     /// * `limit` - The most instructions the walk may hold.
     /// * `pending` - Takes the cases.
     fn follow_table(&mut self, table: Table, limit: usize, pending: &mut Vec<(u64, ItState)>) {
-        if !self.full(limit) {
-            self.followed.extend(&table.targets);
-            pending.extend(table.targets.iter().map(|&t| (t, ItState::default())));
-            self.tables.insert(table.site, table);
+        if self.seen.len() >= limit || from_usize(self.cost()) > WALK_MAX {
+            self.cut = true;
+            return;
         }
+        self.followed.extend(&table.targets);
+        pending.extend(table.targets.iter().map(|&t| (t, ItState::default())));
+        self.tables.insert(table.site, table);
     }
 }
 
@@ -772,14 +776,19 @@ fn walk_until(
     stops: &BTreeSet<u64>,
 ) -> Walked {
     let mut w = Walked::default();
-    let limit = if guess.is_some() { GUESS_MAX } else { WALK_MAX };
+    let limit = if guess.is_some() {
+        GUESS_MAX
+    } else {
+        usize::MAX
+    };
     let mut pending: Vec<(u64, ItState)> = vec![(entry, ItState::default())];
     let leaves = |t: u64| t != entry && starts.contains(&t);
     while let Some((va, mut it)) = pending.pop() {
-        if w.seen.contains_key(&va)
-            || w.full(limit)
-            || (guess.is_some() && (w.bad || !w.into.is_empty()))
-        {
+        if w.seen.contains_key(&va) || (guess.is_some() && (w.bad || !w.into.is_empty())) {
+            continue;
+        }
+        if w.full(limit) {
+            w.cut |= !stops.contains(&va);
             continue;
         }
         if guess.is_some_and(|c| guess::covers(c, va).is_some()) {
@@ -1618,10 +1627,9 @@ impl Walks<'_> {
     /// * `w` - The walk.
     /// * `queue` - Takes the callees not yet walked.
     fn keep(&mut self, e: u64, w: Walked, queue: &mut Vec<u64>) {
-        self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
-        self.incomplete |= w.cost() >= WALK_MAX;
+        self.fuel = self.fuel.saturating_sub(from_usize(w.spent));
         let cases: usize = w.tables.values().map(|t| t.targets.len()).sum();
-        if !self.room.keep(e, w.seen.len() + cases) {
+        if !self.room.keep(e, w.seen.len() + cases, w.cut) {
             self.fuel = 0;
             self.incomplete = true;
             return;
@@ -1790,7 +1798,7 @@ impl Walks<'_> {
 /// * `noreturn` - The functions known never to return.
 fn never_returns(w: &Walked, noreturn: &BTreeSet<u64>) -> bool {
     !w.bad
-        && w.cost() < WALK_MAX
+        && !w.cut
         && w.tails.iter().all(|t| noreturn.contains(t))
         && w.seen.values().all(|i| match i.flow() {
             Flow::Return | Flow::Invalid => false,
@@ -1868,31 +1876,22 @@ pub(crate) fn discover(program: &Program) -> Analysis {
             break;
         }
     }
-    let Walks {
-        walked, incomplete, ..
-    } = walks;
-    let mut analysis = Analysis {
-        incomplete,
-        ..Analysis::default()
-    };
-    let kept: Vec<(u64, &Walked)> = walked
+    let mut analysis = walks.room.analysis(walks.incomplete);
+    let kept: Vec<(u64, &Walked)> = walks
+        .walked
         .iter()
         .filter(|(_, w)| !w.seen.is_empty())
         .map(|(&e, w)| (e, w))
         .collect();
     let built = super::striped(&kept, |&(entry, w)| {
-        let (f, sites) = assemble(entry, w);
-        let mut data = Vec::new();
-        data_refs(program, w, &mut |t, va| data.push((t, va)));
-        (f, sites, data)
+        let (f, mut sites) = assemble(entry, w);
+        data_refs(program, w, &mut |t, va| sites.push((t, va, RefKind::Data)));
+        (f, sites)
     });
     let mut functions = Vec::with_capacity(kept.len());
-    for ((entry, w), (f, sites, data)) in kept.iter().zip(built) {
+    for ((entry, w), (f, sites)) in kept.iter().zip(built) {
         for (t, va, kind) in sites {
             push_site(&mut analysis.xrefs, t, va, kind, Some(*entry));
-        }
-        for (t, va) in data {
-            push_site(&mut analysis.xrefs, t, va, RefKind::Data, Some(*entry));
         }
         for t in w.tables.values() {
             analysis.jump_tables.insert(t.site, t.targets.clone());

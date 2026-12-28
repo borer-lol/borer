@@ -8,14 +8,16 @@
 
 use std::num::NonZeroUsize;
 
-use super::room::{block_records, code_bytes, per_lane};
+use super::room::{CANCEL_STEPS, Cut, block_records, code_bytes, per_lane};
 use super::sets::AddrSet;
-use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Worker, walk_capped};
+use super::walk::{Known, VISITED_KEPT, Worker, walk_capped};
 use super::{
     Analysis, BlockTerm, Cursors, GUESS_WALK_MAX, Lanes, OPEN_CURSORS_MAX, WALK_MAX, decode_at,
     decode_block, discover,
 };
 use crate::analysis::reads::Handle;
+use crate::analysis::render::certify_tsv;
+use crate::analysis::{Function, Overlay};
 use crate::cancel::Cancel;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::Mnemonic;
@@ -192,7 +194,7 @@ fn a_lane_hands_back_an_overlong_guess_empty() {
                 let walks = lanes.recv(batch.len(), 2, &sent);
                 assert_eq!(walks.iter().flatten().count(), 3);
                 for (walked, spent) in walks.iter().flatten() {
-                    assert!(walked.overlong && *spent == GUESS_WALK_MAX);
+                    assert!(walked.cut == Some(Cut::OwnCap) && *spent == GUESS_WALK_MAX);
                     assert!(walked.recs.is_empty() && walked.func.blocks.is_empty());
                 }
                 lanes.stop();
@@ -232,7 +234,7 @@ fn a_guess_with_many_cases_is_not_overlong() {
             ..*known
         };
         let walked = walk_capped(&mut Worker::new(&p, 32, u64::MAX), 0x1000, &known);
-        assert!(!walked.overlong);
+        assert_eq!(walked.cut, None);
         assert_eq!((walked.recs.len(), walked.tables.len()), (63, 20));
     });
 }
@@ -254,7 +256,7 @@ fn a_lane_hands_back_an_overlong_function_cut_at_its_cap() {
                 let walks = lanes.recv(2, 2, &sent);
                 assert_eq!(walks.iter().flatten().count(), 2);
                 for (walked, spent) in walks.iter().flatten() {
-                    assert!(walked.overlong);
+                    assert_eq!(walked.cut, Some(Cut::OwnCap));
                     assert_eq!(
                         (*spent, from_usize(walked.recs.len())),
                         (WALK_MAX, WALK_MAX)
@@ -321,6 +323,29 @@ fn spent_fuel_cuts_the_same_walks_at_any_lane_count() {
             assert!(many.2 == one.2, "{leaves} leaves on {lanes} lanes");
         }
     }
+}
+
+/// The function the budget runs out in is told as cut short, and no grade
+/// vouches for the part of it that was read.
+///
+/// The leaves are one `jmp`, 40,000 `nop`s and a `ret`. The part of the last one
+/// walked does what the whole does, so every run of its text agrees.
+///
+/// # Panics
+///
+/// When another function is told as cut, or the one that is grades as agreeing.
+#[test]
+fn a_function_the_budget_ends_in_is_told_as_cut() {
+    let p = sled(128, 40_000);
+    let a = Analysis::compute(&p);
+    let short = |f: &&Function| f.entry != 0x1000 && f.instr_count < 40_002;
+    let cut: Vec<u64> = a.functions.iter().filter(short).map(|f| f.entry).collect();
+    assert_eq!(cut.len(), 1);
+    assert_eq!(a.cut_walks.iter().copied().collect::<Vec<_>>(), cut);
+    let spec = format!("{:#x},count=2,steps=50000", cut[0]);
+    let graded = certify_tsv(&p, &a, &Overlay::default(), &spec).expect("an answer");
+    assert!(graded.contains("this function was cut short"), "{graded}");
+    assert!(!graded.contains("\ngrade\tagrees"), "{graded}");
 }
 
 /// Discovery of arm64 code finds the same functions, cut at the same

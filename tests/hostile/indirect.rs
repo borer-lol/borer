@@ -916,6 +916,94 @@ fn a_long_compact_unwind_table_is_read_to_its_end() {
     assert_eq!(Analysis::compute(&p).throw_sites[&0x1040].len(), 1);
 }
 
+/// Where the second function of [`long_functions`] starts.
+const LONG: u64 = 0x1010;
+
+/// Builds an image of a short function and a straight one of a given length for
+/// each architecture, x86-64 first.
+///
+/// # Arguments
+///
+/// * `instructions` - The instructions of the second function, its return
+///   included.
+///
+/// # Panics
+///
+/// When the code is longer than 64 bits state.
+fn long_functions(instructions: usize) -> [Program; 4] {
+    let mut x86 = vec![0xb8, 1, 0, 0, 0, 0xc3]; // ASM: mov eax, 1; ret
+    x86.resize(0x10 + instructions - 1, 0x90); // ASM: nop
+    x86.push(0xc3); // ASM: ret
+    let words = |ret: u32, filler: u32| {
+        let mut code = vec![ret; 4];
+        code.resize(4 + instructions - 1, filler);
+        code.push(ret);
+        code.into_iter().flat_map(u32::to_le_bytes).collect()
+    };
+    [
+        (Arch::X86_64, x86),
+        (Arch::Arm64, words(0xd65f_03c0, 0xaa00_03e0)), // ASM: ret; mov x0, x0
+        (Arch::Arm, words(0xe12f_ff1e, 0xe1a0_0000)),   // ASM: bx lr; mov r0, r0
+        (Arch::RiscV64, words(0x0000_8067, 0x0005_0513)), // ASM: ret; mv a0, a0
+    ]
+    .map(|(arch, code)| {
+        let size = u64::try_from(code.len()).expect("fits");
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let mut p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
+        p.symbols = [0x1000, LONG]
+            .map(|addr| Symbol {
+                name: format!("at_{addr:x}"),
+                addr,
+                kind: SymbolKind::Export,
+            })
+            .into();
+        p
+    })
+}
+
+/// A function as long as one walk goes is read whole and nothing is said of it,
+/// and one of an instruction more is cut, on every architecture.
+#[test]
+fn a_function_that_just_fits_the_walk_cap_is_not_cut() {
+    let _held = serial();
+    for (instructions, cut) in [(262_144, false), (262_145, true)] {
+        for p in long_functions(instructions) {
+            let a = Analysis::compute(&p);
+            assert_eq!(a.cut_walks.contains(&LONG), cut, "{:?}", p.arch);
+            assert_eq!(a.incomplete, cut, "{:?}", p.arch);
+            let f = a.function(LONG).expect("a function");
+            assert_eq!(f.instr_count, 262_144, "{:?}", p.arch);
+        }
+    }
+}
+
+/// A function longer than one walk goes is told as cut short on every
+/// architecture, and the function before it is not.
+///
+/// What is said of it names the cap, and no grade vouches for its text.
+#[test]
+fn a_function_cut_at_the_walk_cap_is_told() {
+    const NOTE: &str = "warning: this function was cut short at 262144 instructions";
+    let _held = serial();
+    for p in long_functions(300_000) {
+        let arch = p.arch;
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        assert_eq!(a.cut_walks.iter().collect::<Vec<_>>(), [&LONG], "{arch:?}");
+        assert!(a.incomplete, "{arch:?}");
+        if arch != Arch::X86_64 {
+            continue;
+        }
+        let header = |entry| answer_header(&p, &a, &o, entry, None).unwrap_or_default();
+        assert!(header(LONG).contains(NOTE), "{}", header(LONG));
+        assert!(!header(0x1000).contains(NOTE), "{}", header(0x1000));
+        let one = certify_tsv(&p, &a, &o, "0x1010,count=2").expect("an answer");
+        assert!(one.contains(NOTE), "{one}");
+        assert!(!one.contains("\ngrade\tagrees"), "{one}");
+        let page = certify_tsv(&p, &a, &o, "*at_1010,count=2").expect("a page");
+        assert!(page.contains("it was cut short"), "{page}");
+    }
+}
+
 /// What is said of a function whose exception table was not read tells so:
 /// no grade vouches for its text, and the summary and the C export name it.
 ///

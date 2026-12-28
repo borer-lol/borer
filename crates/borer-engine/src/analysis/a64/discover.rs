@@ -40,7 +40,7 @@ use super::refs::{self, Tracker};
 use super::switch::{self, Table};
 use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
-use crate::analysis::functions::room::{Room, block_records, merged};
+use crate::analysis::functions::room::{Fuel, Room, block_records, merged};
 use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, WALK_MAX, build_callers_and_names,
     fuel_for, mix, push_site,
@@ -469,7 +469,7 @@ struct Walked {
     enters_covered: bool,
     /// The entry's own word is not code.
     bad_entry: bool,
-    /// The walk reached its instruction cap.
+    /// The walk left something out at its cap.
     overlong: bool,
 }
 
@@ -560,14 +560,14 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut ends: Vec<(u64, Vec<u64>)> = Vec::new();
     let (mut junk, mut terminated, mut fell_into_start, mut bad_entry, mut overlong) =
         (false, false, false, false, false);
-    let (mut enters_covered, mut rounds, mut left) = (false, 0, cap);
+    let (mut enters_covered, mut rounds, mut left) = (false, 0, Fuel::new(cap));
     let (mut dispatches, mut tables) = (Vec::new(), Vec::new());
     loop {
         while let Some((va, via)) = pending.pop().or_else(|| reopen(&mut ends, &followed)) {
             if seen.contains(&va) {
                 continue;
             }
-            if left == 0 || guess && from_usize(insns.len()) >= GUESS_WALK_MAX {
+            if left.left == 0 || guess && from_usize(insns.len()) >= GUESS_WALK_MAX {
                 overlong = true;
                 break;
             }
@@ -584,7 +584,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             };
             seen.insert(va);
             insns.push(insn);
-            left -= 1;
+            left.left -= 1;
             let next = va.wrapping_add(STEP);
             if prologue::tears_down(insn.word) {
                 torn_down.insert(next);
@@ -709,13 +709,13 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         after_calls: after_calls.into_iter().collect(),
         found_noreturn: found_noreturn.into_iter().collect(),
         tables,
-        spent: cap - left,
+        spent: cap - left.left,
         junk,
         terminated,
         fell_into_start,
         enters_covered,
         bad_entry,
-        overlong: overlong || left == 0,
+        overlong: overlong || left.short,
     }
 }
 
@@ -1024,8 +1024,7 @@ struct Discovery<'a> {
     fuel: u64,
     /// What the walks may still keep.
     room: Room,
-    /// The fuel or the room ran out, or a walk reached its cap, before
-    /// discovery finished.
+    /// The fuel or the room ran out before discovery finished.
     incomplete: bool,
     /// Function starts: the seeds and every callee found so far. A `b`
     /// into one is a tail call.
@@ -1238,7 +1237,7 @@ impl Discovery<'_> {
         }
         let cases: usize = w.tables.iter().map(|t| t.targets.len()).sum();
         let records = block_records(&w.func) + w.sites.len() + cases;
-        if !self.room.keep(entry, records) {
+        if !self.room.keep(entry, records, w.overlong) {
             self.fuel = 0;
             return;
         }
@@ -1246,7 +1245,6 @@ impl Discovery<'_> {
             self.guessed_blocks
                 .extend(w.func.blocks.iter().map(|b| (b.start, b.end)));
         }
-        self.incomplete |= w.overlong;
         self.done.insert(entry);
         self.claimed.extend(w.found_noreturn);
         self.queue.extend(w.func.callees.iter().copied());
@@ -1506,10 +1504,8 @@ pub(crate) fn discover(program: &Program) -> Analysis {
             break;
         }
     }
-    let mut analysis = Analysis {
-        incomplete: d.incomplete || !tables.unread.is_empty(),
-        ..Analysis::default()
-    };
+    let incomplete = d.incomplete || !tables.unread.is_empty();
+    let mut analysis = d.room.analysis(incomplete);
     for (&entry, k) in &d.walked {
         for &(target, va, kind) in &k.sites {
             push_site(&mut analysis.xrefs, target, va, kind, Some(entry));

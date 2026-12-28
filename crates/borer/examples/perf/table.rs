@@ -107,7 +107,7 @@ fn program_hash(p: &Program) -> u64 {
 /// # Arguments
 ///
 /// * `a` - The analysis.
-fn analysis_fields(a: &Analysis) -> [Field<'_>; 24] {
+fn analysis_fields(a: &Analysis) -> [Field<'_>; 25] {
     [
         ("functions", &a.functions),
         ("xrefs", &a.xrefs),
@@ -115,6 +115,7 @@ fn analysis_fields(a: &Analysis) -> [Field<'_>; 24] {
         ("indexed_tables", &a.indexed_tables),
         ("throw_sites", &a.throw_sites),
         ("unread_tables", &a.unread_tables),
+        ("cut_walks", &a.cut_walks),
         ("param_values", &a.param_values),
         ("wide_args", &a.wide_args),
         ("packs", &a.packs),

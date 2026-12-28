@@ -17,7 +17,7 @@
 
 use super::discover::{Text, falls_through};
 use super::refs::{Tracker, Val, any_reg, gpr, mem, writes, x_reg};
-use crate::analysis::functions::room::charge;
+use crate::analysis::functions::room::Fuel;
 use crate::analysis::functions::tables::{TABLE_ENTRIES_MAX, accept_table};
 use crate::isa::a64::{self, Cond, Insn, Mnemonic, Op, Opnd, Shift, Width};
 use crate::num::{from_usize, lo8, lo16, lo32, sext32};
@@ -482,7 +482,7 @@ pub(super) fn resolve(
     text: &Text<'_>,
     tracker: &Tracker<'_>,
     s: &Shape,
-    left: &mut u64,
+    left: &mut Fuel,
 ) -> Option<Table> {
     let addr = |va: u64, reg: usize| match tracker.before(va)?.get(reg).copied().flatten()? {
         Val::Addr(a) => Some(a),
@@ -498,7 +498,7 @@ pub(super) fn resolve(
         Some((va, reg, ..)) => Some(addr(va, reg)?),
         None => None,
     };
-    if !charge(left, usize::try_from(s.entries).ok()?) {
+    if !left.take(usize::try_from(s.entries).ok()?) {
         return None;
     }
     let targets: Vec<u64> = bytes

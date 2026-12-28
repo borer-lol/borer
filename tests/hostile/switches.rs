@@ -221,6 +221,125 @@ fn thumb_switches_on_one_table_stay_bounded() {
     bounded(&p, THUMB_CASES, 100_000_000);
 }
 
+/// Builds a function whose walk ends on a jump table of four cases, for 32-bit
+/// x86, arm64, ARM32 and RISC-V.
+///
+/// It branches to its switch, else runs a stretch of fillers into a return, which
+/// is every case and the default. The table follows the switch.
+///
+/// # Arguments
+///
+/// * `cost` - The instructions and the cases.
+///
+/// # Panics
+///
+/// When `cost` is less than the switch's.
+fn ending_on_a_table(cost: u32) -> [Program; 4] {
+    let whole = |arch, code: Vec<u8>| {
+        let size = u64::try_from(code.len()).expect("fits");
+        let text = Section::mapped(".text", CODE.into(), 0, size, false, true);
+        Program::raw(code, arch, 0, Some(CODE.into()), vec![text])
+    };
+    let words =
+        |arch, head: Vec<u32>, (filler, ret), switch: &[u32], cases: &dyn Fn(u32) -> Vec<u32>| {
+            let own = u32::try_from(head.len() + 1 + switch.len()).expect("fits") + 4;
+            let mut code = head;
+            code.resize(
+                code.len() + usize::try_from(cost - own).expect("fits"),
+                filler,
+            );
+            let at = CODE + 4 * u32::try_from(code.len()).expect("fits");
+            code.push(ret);
+            code.extend(switch);
+            code.extend(cases(at));
+            whole(arch, bytes_of(&code))
+        };
+
+    let fillers = cost - 9;
+    let mut x86 = vec![0x0f, 0x84]; // ASM: je switch
+    x86.extend((fillers + 1).to_le_bytes());
+    x86.resize(6 + usize::try_from(fillers).expect("fits"), 0x40); // ASM: inc eax
+    let ret = CODE + 6 + fillers;
+    x86.push(0xc3); // ASM: ret
+    x86.extend([0x83, 0xf8, 0x03]); // ASM: cmp eax, 3
+    x86.extend([0x77, 0xfa]); // ASM: ja ret
+    x86.extend([0xff, 0x24, 0x85]); // ASM: jmp [eax*4+table]
+    x86.extend((ret + 13).to_le_bytes());
+    x86.extend(ret.to_le_bytes().repeat(4));
+
+    let arm64 = [
+        0xf100_0c1f, // ASM: cmp x0, #3
+        0x54ff_ffc8, // ASM: b.hi ret
+        0x1000_0061, // ASM: adr x1, table
+        0xf860_7822, // ASM: ldr x2, [x1, x0, lsl #3]
+        0xd61f_0040, // ASM: br x2
+    ];
+    let arm = [
+        0xe350_0003, // ASM: cmp r0, #3
+        0x8aff_fffc, // ASM: bhi ret
+        0xe79f_f100, // ASM: ldr pc, [pc, r0, lsl #2]
+    ];
+    let riscv = [
+        0x0030_0793, // ASM: li a5, 3
+        0xfea7_ece3, // ASM: bltu a5, a0, ret
+        0x0000_0717, // ASM: auipc a4, 0
+        0x01c7_0713, // ASM: addi a4, a4, 28
+        0x0025_1693, // ASM: slli a3, a0, 2
+        0x00e6_86b3, // ASM: add a3, a3, a4
+        0x0006_a683, // ASM: lw a3, 0(a3)
+        0x00e6_86b3, // ASM: add a3, a3, a4
+        0x0006_8067, // ASM: jr a3
+    ];
+    let over = 4 * (cost - 15);
+    let jump =
+        (((over >> 1) & 0x3ff) << 21) | (((over >> 11) & 1) << 20) | ((over >> 12) << 12) | 0x6f;
+    [
+        whole(Arch::X86, x86),
+        words(
+            Arch::Arm64,
+            vec![0x5400_0000 | ((cost - 9) << 5)], // ASM: b.eq switch
+            (0xaa00_03e0, 0xd65f_03c0),            // ASM: mov x0, x0; ret
+            &arm64,
+            &|ret| [ret, 0].repeat(4),
+        ),
+        words(
+            Arch::Arm,
+            vec![0x0a00_0000 | (cost - 9)], // ASM: beq switch
+            (0xe1a0_0000, 0xe12f_ff1e),     // ASM: mov r0, r0; bx lr
+            &arm,
+            &|ret| [vec![0xe1a0_0000], vec![ret; 4]].concat(), // ASM: mov r0, r0
+        ),
+        words(
+            Arch::RiscV64,
+            vec![0x0005_8463, 0x0080_006f, jump], // ASM: beqz a1, .+8; j .+8; j switch
+            (0x0005_0513, 0x0000_8067),           // ASM: mv a0, a0; ret
+            &riscv,
+            &|_| vec![0u32.wrapping_sub(40); 4],
+        ),
+    ]
+}
+
+/// A walk whose last jump table takes the last of what it may cost is whole, and
+/// one of an instruction more leaves the table out and is told as cut.
+#[test]
+fn a_table_that_just_fits_the_walk_cap_is_not_cut() {
+    let _held = serial();
+    for (cost, cut) in [(262_144, false), (262_145, true)] {
+        for p in ending_on_a_table(cost) {
+            let a = Analysis::compute(&p);
+            assert_eq!(a.cut_walks.contains(&u64::from(CODE)), cut, "{:?}", p.arch);
+            assert_eq!(a.jump_tables.is_empty(), cut, "{:?}", p.arch);
+            let entry = a.function(CODE.into()).map(|f| f.instr_count);
+            assert_eq!(
+                entry,
+                Some(usize::try_from(cost - 4).expect("fits")),
+                "{:?}",
+                p.arch
+            );
+        }
+    }
+}
+
 /// Checks that the entry's walk is whole when a few of its switches read a
 /// table that is refused, and cut when many do.
 ///

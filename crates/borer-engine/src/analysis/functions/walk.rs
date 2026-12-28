@@ -15,7 +15,7 @@ use super::guess::{
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
 };
-use super::room::{Room, block_records, charge, per_lane};
+use super::room::{Cut, Fuel, Room, block_records, per_lane};
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
 use super::tables::{ResolvedTable, TableRead, resolve_jump_table};
@@ -84,10 +84,9 @@ pub(super) struct Walked {
     /// a function that began earlier - the unreached rest of the one
     /// before, entered through a padding seed.
     pub(super) unbalanced: bool,
-    /// The walk reached its own cap ([`walk_capped`]), past the length of any
-    /// function: a guess decoded its way out of one, and any other is cut
-    /// there.
-    pub(super) overlong: bool,
+    /// What ended the walk before it was done ([`walk_capped`]), `None` for a
+    /// whole one.
+    pub(super) cut: Option<Cut>,
     /// The first instruction is one a function opens with: a callee-saved
     /// push, an argument homed to the stack, the frame taken, a hotpatch
     /// `mov edi, edi`, an `endbr`. The middle of a function opens with none
@@ -457,7 +456,7 @@ impl WalkState<'_> {
         if self.seed == Seed::Fact || !self.guessed.contains(&w.func.entry) {
             return None;
         }
-        if w.overlong {
+        if w.cut == Some(Cut::OwnCap) {
             return Some("ran longer than any function");
         }
         if self.seed != Seed::Pointer && self.on_callers_frame(w.func.entry) {
@@ -1248,11 +1247,11 @@ impl WalkState<'_> {
             self.rejected.insert(entry);
             return;
         }
-        if !self.room.keep(entry, walked.records()) {
+        let cut = walked.cut.is_some();
+        if !self.room.keep(entry, walked.records(), cut) {
             self.worker.fuel = 0;
             return;
         }
-        self.room.cut |= walked.overlong;
         if self.guessed.contains(&entry) {
             self.accepted_guesses.insert(entry);
         }
@@ -1279,7 +1278,7 @@ impl WalkState<'_> {
             followed,
             followed_calls,
             junk: _,
-            overlong: _,
+            cut: _,
             terminated: _,
             fell_into_start: _,
             zero_bytes: _,
@@ -1315,7 +1314,6 @@ impl WalkState<'_> {
             self.frame_helpers.insert(h);
         }
 
-        let from = Some(entry);
         for (va, rec) in &recs {
             let Some(target) = rec.target else { continue };
             let kind = match rec.flow {
@@ -1335,10 +1333,10 @@ impl WalkState<'_> {
                 | FlowControl::Exception
                 | FlowControl::XbeginXabortXend => continue,
             };
-            self.record_site(target, *va, kind, from);
+            self.record_site(target, *va, kind, Some(entry));
         }
         for r in data_refs {
-            self.record_site(r.target, r.va, r.kind, from);
+            self.record_site(r.target, r.va, r.kind, Some(entry));
         }
         let cases = tables.into_iter().map(|t| (t.site, t.targets));
         self.jump_tables.extend(cases);
@@ -1468,10 +1466,11 @@ pub(super) struct Known<'a> {
 /// [`walk_function`] held to caps: [`WALK_MAX`] instructions and jump table
 /// entries, and of a guessed entry [`GUESS_WALK_MAX`] instructions.
 ///
-/// A walk that reaches one is marked [`Walked::overlong`], and only what it
-/// took is charged to the worker's budget. A guess that does is always
-/// rejected ([`WalkState::commit`]), so what it found is dropped here. One a
-/// raised cancel flag ends spends the whole budget instead.
+/// A guess that reaches one, or any other walk that would go past it, is marked
+/// [`Cut::OwnCap`], and only what it took is charged to the worker's
+/// budget. Such a guess is always rejected ([`WalkState::commit`]), so what it
+/// found is dropped here. One a raised cancel flag ends spends the whole budget
+/// instead.
 ///
 /// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
 /// entries.
@@ -1484,42 +1483,25 @@ pub(super) struct Known<'a> {
 pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>) -> Walked {
     let extra = known.extra_roots.get(&entry).map_or(&[][..], Vec::as_slice);
     let guessed = known.guessed.contains(&entry);
-    let most = if guessed { GUESS_WALK_MAX } else { WALK_MAX };
-    let allowed = worker.fuel.min(WALK_MAX);
-    let budget = std::mem::replace(&mut worker.fuel, allowed);
-    let mut walked = walk_function(worker, entry, known, extra, most);
-    let left = worker.fuel;
-    let stopped = left == 0 && crate::cancel::Cancel::raised();
-    let spent = if stopped { budget } else { allowed - left };
+    let most = if guessed { GUESS_WALK_MAX } else { u64::MAX };
+    let budget = worker.fuel;
+    let allowed = budget.min(WALK_MAX);
+    let mut fuel = Fuel::new(allowed);
+    let mut walked = walk_function(worker, &mut fuel, entry, known, extra, most);
+    let stopped = fuel.left == 0 && crate::cancel::Cancel::raised();
+    let spent = if stopped { budget } else { allowed - fuel.left };
     worker.fuel = budget - spent;
     let full = from_usize(walked.recs.len()) >= most;
-    walked.overlong = full || left == 0 && allowed == WALK_MAX && !stopped;
-    if guessed && walked.overlong {
+    walked.cut = if full || fuel.short && allowed == WALK_MAX && !stopped {
+        Some(Cut::OwnCap)
+    } else {
+        fuel.short.then_some(Cut::Budget)
+    };
+    if guessed && walked.cut == Some(Cut::OwnCap) {
         walked = walked.emptied();
     }
     worker.visited.shrink_to(VISITED_KEPT);
     walked
-}
-
-/// Instructions between two looks at the cancel flag inside a walk.
-pub(super) const CANCEL_STEPS: u64 = 1 << 12;
-
-/// Takes one instruction from a walk's budget, and the whole budget once the
-/// cancel flag is raised, which it reads every [`CANCEL_STEPS`]
-/// instructions.
-///
-/// # Arguments
-///
-/// * `fuel` - The budget.
-///
-/// # Returns
-///
-/// Whether there was one to take.
-fn spend(fuel: &mut u64) -> bool {
-    if fuel.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised() {
-        *fuel = 0;
-    }
-    charge(fuel, 1)
 }
 
 /// How a pending address was reached.
@@ -1784,10 +1766,10 @@ fn past_bad(cursors: &mut Cursors<'_>, instr: &Instruction, pending: &mut Vec<(u
 ///
 /// # Arguments
 ///
-/// * `worker` - The walk's decoders (they hold the image and its bitness),
-///   its decoded-address set (empty on entry and on return) and its
-///   instruction budget, decremented per decoded instruction and per case of
-///   a jump table.
+/// * `worker` - The walk's decoders, which hold the image and its bitness, and
+///   its decoded-address set, empty on entry and on return.
+/// * `fuel` - Its budget, taken from per decoded instruction and per case of a
+///   jump table.
 /// * `entry` - Address to start at.
 /// * `known` - What every walk reads: the starts (a jump into one other
 ///   than `entry` is a tail call, and one right after a call ends the path
@@ -1798,6 +1780,7 @@ fn past_bad(cursors: &mut Cursors<'_>, instr: &Instruction, pending: &mut Vec<(u
 /// * `most` - Most instructions the walk keeps.
 pub(super) fn walk_function(
     worker: &mut Worker<'_>,
+    fuel: &mut Fuel,
     entry: u64,
     known: &Known<'_>,
     extra_roots: &[u64],
@@ -1812,9 +1795,7 @@ pub(super) fn walk_function(
         ..
     } = *known;
     let Worker {
-        cursors,
-        visited,
-        fuel,
+        cursors, visited, ..
     } = worker;
     let program = cursors.program;
     let bitness = cursors.bitness;
@@ -1861,7 +1842,7 @@ pub(super) fn walk_function(
     loop {
         while let Some((addr, via)) = pending.pop().or_else(|| recorded.reopen(&mut ended)) {
             recorded.arrive(addr, via);
-            if visited.contains(&addr) || from_usize(recs.len()) >= most || !spend(fuel) {
+            if visited.contains(&addr) || from_usize(recs.len()) >= most || !fuel.step() {
                 continue;
             }
             let linear = via == Via::Fall;
@@ -2246,7 +2227,7 @@ pub(super) fn walk_function(
         followed,
         followed_calls,
         junk,
-        overlong: false,
+        cut: None,
         terminated,
         fell_into_start,
         unbalanced,
