@@ -109,7 +109,7 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
                     x_typed.bits + u8::from(*op == UnOp::Neg),
                     true,
                 ),
-                (Some(_), UnOp::Popcnt | UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Bsf | UnOp::Bsr) => {
+                (Some(_), UnOp::Popcnt | UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Bsf | UnOp::Bsr(_)) => {
                     Typed::ranged(unsigned_cast(x, x_typed), COUNT_BITS, false)
                 }
                 (Some(_), _) => Typed::whole(unsigned_cast(x, x_typed)),

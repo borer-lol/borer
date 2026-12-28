@@ -573,7 +573,7 @@ impl Lift<'_, '_> {
             | UnOp::Tzcnt
             | UnOp::Popcnt
             | UnOp::Bsf
-            | UnOp::Bsr => return None,
+            | UnOp::Bsr(_) => return None,
         };
         let v = super::mem::bear_width(v, t);
         self.note(dst, t);

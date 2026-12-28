@@ -239,7 +239,7 @@ pub(super) fn float_un(op: UnOp, v: u64, bits: u8) -> Option<u64> {
         | UnOp::Lzcnt
         | UnOp::Popcnt
         | UnOp::Bsf
-        | UnOp::Bsr => None,
+        | UnOp::Bsr(_) => None,
     }
 }
 

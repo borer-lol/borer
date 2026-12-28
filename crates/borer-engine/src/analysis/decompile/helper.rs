@@ -467,17 +467,21 @@ impl Helper {
 
     /// The bit operator over one operand this helper prints, if it is one.
     ///
+    /// # Arguments
+    ///
+    /// * `bits` - The operand's width.
+    ///
     /// # Returns
     ///
     /// The [`UnOp`] whose constant folding is this helper's value, or `None`.
-    fn unop(self) -> Option<UnOp> {
+    fn unop(self, bits: u8) -> Option<UnOp> {
         match self {
             Helper::Bswap => Some(UnOp::Bswap),
             Helper::Tzcnt => Some(UnOp::Tzcnt),
             Helper::Lzcnt => Some(UnOp::Lzcnt),
             Helper::Popcnt => Some(UnOp::Popcnt),
             Helper::Bsf => Some(UnOp::Bsf),
-            Helper::Bsr => Some(UnOp::Bsr),
+            Helper::Bsr => Some(UnOp::Bsr(bits)),
             Helper::Lsl32
             | Helper::Lsr32
             | Helper::Asr32
@@ -661,7 +665,7 @@ impl Helper {
         if let Some(op) = self.op() {
             return const_bits(&fold(op, Expr::Const(a?), Expr::Const(b?), self.width()?));
         }
-        if let Some(op) = self.unop() {
+        if let Some(op) = self.unop(bits) {
             return match unary(op, Expr::Const(a?), bits) {
                 Expr::Const(c) => Some(c),
                 Expr::Var(_)

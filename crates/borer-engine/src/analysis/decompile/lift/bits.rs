@@ -65,7 +65,7 @@ pub(in crate::analysis::decompile) fn whole(e: Expr, bits: u8) -> Expr {
 /// * `e` - The operand.
 /// * `bits` - The operation's width.
 pub(super) fn counted(op: UnOp, e: Expr, bits: u8) -> Expr {
-    let any_width = matches!(op, UnOp::Popcnt | UnOp::Bsf | UnOp::Bsr);
+    let any_width = matches!(op, UnOp::Popcnt | UnOp::Bsf | UnOp::Bsr(_));
     let e = if any_width && !typed(&e, true, None).negative {
         e
     } else {

@@ -55,7 +55,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
         UnOp::Lzcnt,
         UnOp::Popcnt,
         UnOp::Bsf,
-        UnOp::Bsr,
+        UnOp::Bsr(w),
     ];
     for op in unops {
         for &c in xs {

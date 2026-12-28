@@ -241,39 +241,47 @@ fn op_of(code: u8, w: impl FnOnce() -> Option<u8>) -> Option<Op> {
     })
 }
 
-/// The packed code of a unary operator.
+/// The packed code of a unary operator and its width operand.
 ///
 /// # Arguments
 ///
 /// * `op` - The operator.
-fn unop_code(op: UnOp) -> u8 {
+fn unop_code(op: UnOp) -> (u8, Option<u8>) {
     match op {
-        UnOp::Neg => 0,
-        UnOp::Not => 1,
-        UnOp::Bswap => 2,
-        UnOp::Tzcnt => 3,
-        UnOp::Lzcnt => 4,
-        UnOp::Popcnt => 5,
-        UnOp::Sqrt => 6,
-        UnOp::Fabs => 7,
-        UnOp::Bsf => 8,
-        UnOp::Bsr => 9,
+        UnOp::Neg => (0, None),
+        UnOp::Not => (1, None),
+        UnOp::Bswap => (2, None),
+        UnOp::Tzcnt => (3, None),
+        UnOp::Lzcnt => (4, None),
+        UnOp::Popcnt => (5, None),
+        UnOp::Sqrt => (6, None),
+        UnOp::Fabs => (7, None),
+        UnOp::Bsf => (8, None),
+        UnOp::Bsr(w) => (9, Some(w)),
     }
 }
 
-/// The unary operators by packed code.
-const UNOPS: [UnOp; 10] = [
-    UnOp::Neg,
-    UnOp::Not,
-    UnOp::Bswap,
-    UnOp::Tzcnt,
-    UnOp::Lzcnt,
-    UnOp::Popcnt,
-    UnOp::Sqrt,
-    UnOp::Fabs,
-    UnOp::Bsf,
-    UnOp::Bsr,
-];
+/// The unary operator a packed code names.
+///
+/// # Arguments
+///
+/// * `code` - The code.
+/// * `w` - Its width operand, read only for the operator that takes one.
+fn unop_of(code: u8, w: impl FnOnce() -> Option<u8>) -> Option<UnOp> {
+    Some(match code {
+        0 => UnOp::Neg,
+        1 => UnOp::Not,
+        2 => UnOp::Bswap,
+        3 => UnOp::Tzcnt,
+        4 => UnOp::Lzcnt,
+        5 => UnOp::Popcnt,
+        6 => UnOp::Sqrt,
+        7 => UnOp::Fabs,
+        8 => UnOp::Bsf,
+        9 => UnOp::Bsr(w()?),
+        _ => return None,
+    })
+}
 
 /// The packed code of how a call shows.
 ///
@@ -308,6 +316,19 @@ impl Writer<'_> {
     /// * `b` - The byte.
     fn byte(&mut self, b: u8) {
         self.out.push(b);
+    }
+
+    /// Writes an operator's code and the width operand it takes, if any.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The code.
+    /// * `w` - The width operand.
+    fn operator(&mut self, (code, w): (u8, Option<u8>)) {
+        self.byte(code);
+        if let Some(w) = w {
+            self.byte(w);
+        }
     }
 
     /// Writes an unsigned number in seven-bit groups, low first, the top
@@ -421,17 +442,13 @@ impl Writer<'_> {
             }
             Expr::Bin(op, l, r) => {
                 self.byte(4);
-                let (code, w) = op_code(*op);
-                self.byte(code);
-                if let Some(w) = w {
-                    self.byte(w);
-                }
+                self.operator(op_code(*op));
                 self.expr(l);
                 self.expr(r);
             }
             Expr::Un(op, x) => {
                 self.byte(5);
-                self.byte(unop_code(*op));
+                self.operator(unop_code(*op));
                 self.expr(x);
             }
             Expr::Deref(a, ty) => {
@@ -809,7 +826,8 @@ impl Reader<'_> {
                 Expr::Bin(op, l, self.boxed()?)
             }
             5 => {
-                let op = *UNOPS.get(usize::from(self.byte()?))?;
+                let code = self.byte()?;
+                let op = unop_of(code, || self.byte())?;
                 Expr::Un(op, self.boxed()?)
             }
             6 => {
@@ -988,8 +1006,8 @@ mod tests {
     use crate::isa::x86::{ConditionCode, Register};
 
     use super::{
-        Packed, ROUTINES, SHOWNS, TYS, UNOPS, conv_code, conv_of, op_code, op_of, pack, shown_code,
-        ty_code, unop_code,
+        Packed, ROUTINES, SHOWNS, TYS, conv_code, conv_of, op_code, op_of, pack, shown_code,
+        ty_code, unop_code, unop_of,
     };
     use crate::analysis::decompile::expr::{
         CastKind, Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Op, Sign, Ty, UnOp,
@@ -1050,8 +1068,21 @@ mod tests {
                 ) => assert_eq!(conv_of(conv_code(conv)), Some(conv)),
             }
         }
-        for op in UNOPS {
-            assert_eq!(UNOPS[usize::from(unop_code(op))], op);
+        let unops = [
+            UnOp::Neg,
+            UnOp::Not,
+            UnOp::Bswap,
+            UnOp::Tzcnt,
+            UnOp::Lzcnt,
+            UnOp::Popcnt,
+            UnOp::Sqrt,
+            UnOp::Fabs,
+            UnOp::Bsf,
+            UnOp::Bsr(16),
+        ];
+        for op in unops {
+            let (code, w) = unop_code(op);
+            assert_eq!(unop_of(code, || w), Some(op));
         }
         for shown in SHOWNS {
             assert_eq!(SHOWNS[usize::from(shown_code(shown))], shown);
