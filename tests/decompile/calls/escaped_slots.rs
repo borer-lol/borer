@@ -234,3 +234,47 @@ fn a_store_to_an_escaped_local_is_written_before_an_unmodeled_one() {
     assert!(text.contains("local_8 = a1;"), "{text}");
     assert!(text.contains("return local_8;"), "{text}");
 }
+
+/// Returns an x64 function that stores its first parameter to a local, keeps
+/// the local's address in another one and returns the first after `store`.
+///
+/// # Arguments
+///
+/// * `store` - Run between the two.
+fn with_a_kept_address(store: &[&[u8]]) -> Vec<u8> {
+    let start = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x89, 0x4c, 0x24, 0x28, // ASM: mov [rsp+0x28],rcx
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x44, 0x24, 0x30, // ASM: mov [rsp+0x30],rax
+    ];
+    let end = [
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    [&start[..], &store.concat(), &end].concat()
+}
+
+/// An address kept in a slot alone is none that memory outside the frame
+/// holds, until the slot is handed out itself.
+#[test]
+fn an_address_kept_in_a_slot_is_none_loaded_from_elsewhere() {
+    let kept = program64(&with_a_kept_address(&[&STORE_THROUGH_LOADED]));
+    let text = lifted(&kept, ENTRY);
+    assert!(text.contains("return a1;"), "{text}");
+    assert!(!text.contains("local_8 = "), "{text}");
+    let hand_out = [
+        0x4c, 0x8d, 0x5c, 0x24, 0x30, // ASM: lea r11,[rsp+0x30]
+        0x4c, 0x89, 0x1a, // ASM: mov [rdx],r11
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x4d, 0x8b, 0x12, // ASM: mov r10,[r10]
+        0x49, 0xc7, 0x02, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [r10],5
+        0x48, 0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rdx],0
+    ];
+    let p = program64(&with_a_kept_address(&[&hand_out]));
+    let text = lifted(&p, ENTRY);
+    ordered(&text, "local_8 = a1;", " = 5;");
+    assert!(text.contains("return local_8;"), "{text}");
+    runs_agree(&p, ENTRY);
+}

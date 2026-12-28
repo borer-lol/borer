@@ -18,6 +18,20 @@ pub(in crate::analysis::decompile) enum FrameRead {
     From(i64),
 }
 
+/// Where a value may have an address into the stack frame from, the least
+/// first ([`Expr::frame_source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::decompile) enum FrameSource {
+    /// Nowhere: it is made of parameters, constants, strings, truth values and
+    /// the bases of a thread's segments alone.
+    Never,
+    /// Memory outside the frame, which holds such an address only once one was
+    /// stored there or handed to a callee.
+    Memory,
+    /// The frame itself: one of its slots, a register, or its own address.
+    Frame,
+}
+
 /// Where in the stack frame an address points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct FramePointer {
@@ -718,22 +732,32 @@ impl Expr {
     }
 
     /// Tells whether the value is no address into this frame, whatever ran
-    /// before: it is made of parameters, constants, strings, truth values and
-    /// the bases of a thread's segments alone, where a load or a register may
-    /// hand back an address stored earlier.
+    /// before ([`FrameSource::Never`]).
     pub(in crate::analysis::decompile) fn never_frame(&self) -> bool {
+        self.frame_source() == FrameSource::Never
+    }
+
+    /// Returns where the value may have an address into this frame from.
+    pub(in crate::analysis::decompile) fn frame_source(&self) -> FrameSource {
         match self {
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
             | Expr::Cond(_)
-            | Expr::Var(Key::Param(_) | Key::Reg(Register::FS | Register::GS)) => true,
-            Expr::Var(_) | Expr::Sp(_) | Expr::Deref(..) => false,
-            Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => a.never_frame() && b.never_frame(),
-            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.never_frame()
+            | Expr::Var(Key::Param(_) | Key::Reg(Register::FS | Register::GS)) => {
+                FrameSource::Never
             }
-            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().all(Expr::never_frame),
+            Expr::Var(_) | Expr::Sp(_) => FrameSource::Frame,
+            Expr::Deref(a, _) => a.frame_source().max(FrameSource::Memory),
+            Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => a.frame_source().max(b.frame_source()),
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
+                e.frame_source()
+            }
+            Expr::Call(_, args) | Expr::Helper(_, args) => args
+                .iter()
+                .map(Expr::frame_source)
+                .max()
+                .unwrap_or(FrameSource::Never),
         }
     }
 

@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use super::state::{memory_len, operand_bytes};
 use super::*;
-use crate::analysis::decompile::expr::reach::FrameRead;
+use crate::analysis::decompile::expr::reach::{FrameRead, FrameSource};
 use crate::analysis::decompile::expr::{CastKind, min_opt};
 use crate::analysis::prototypes::Prototype;
 
@@ -240,6 +240,9 @@ pub(in crate::analysis::decompile) struct Escapes {
     /// The words of the caller's frame handed out each as an object of its
     /// own ([`Conv::lone_params`]), a bit per word from offset zero up.
     words: u64,
+    /// One may lie outside the frame, stored there or handed to a callee,
+    /// where the others are in slots alone ([`Exec::note_kept`]).
+    left: bool,
 }
 
 impl Escapes {
@@ -275,6 +278,7 @@ impl Escapes {
             local: (lowest < 0).then_some(lowest),
             caller: above.then_some(lowest.max(0)),
             words: word.unwrap_or(0),
+            left: true,
         }
     }
 
@@ -288,6 +292,21 @@ impl Escapes {
             local: min_opt(self.local, other.local),
             caller: min_opt(self.caller, other.caller),
             words: self.words | other.words,
+            left: self.left || other.left,
+        }
+    }
+
+    /// Tells whether a value that is no frame address by itself may be one of
+    /// those that escaped.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    fn may_reach(self, e: &Expr) -> bool {
+        match e.frame_source() {
+            FrameSource::Never => false,
+            FrameSource::Memory => self.left,
+            FrameSource::Frame => true,
         }
     }
 }
@@ -319,6 +338,7 @@ impl CalleeReach {
             local,
             caller,
             words,
+            left: _,
         } = self.escapes;
         let alone = (0..words.bit_width())
             .filter(move |n| (words >> n) & 1 == 1)
@@ -402,6 +422,48 @@ impl Env {
 }
 
 impl Exec<'_, '_> {
+    /// Lowers the escape floor when a stack address flows somewhere a callee can see it.
+    ///
+    /// Everything from that offset up to the caller frame may then be read by
+    /// calls anywhere in the function, and the calls this point reaches may
+    /// write what the address does ([`Env::escapes`]). A register no path here
+    /// set hands out nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value that escaped (an argument or a stored value).
+    pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
+        let empty = matches!(e, Expr::Var(k) if is_register(*k)
+            && (self.env.unset.contains(k)
+                || !(self.env.touched.contains(k) || self.written_here.contains(k))));
+        self.env.escapes.left |= !empty && e.frame_source() == FrameSource::Frame;
+        if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
+            self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
+            let conv = self.ctx.conv;
+            let joined = self.ctx.frame.reaches_parameters_from(conv);
+            let reached = Escapes::of(e, k, &self.env.pointers, conv, joined);
+            self.env.escapes = self.env.escapes.join(reached);
+        }
+    }
+
+    /// Notes the address a store to a slot keeps in the frame, as
+    /// [`Exec::note_escape`] does: no memory outside the frame holds it yet,
+    /// unless the slot may be a word passed to the next callee.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `v` - The stored value.
+    pub(super) fn note_kept(&mut self, k: i64, v: &Expr) {
+        let left = self.env.escapes.left;
+        self.note_escape(v);
+        let conv = self.ctx.conv;
+        let passed = conv.shadow.saturating_add(conv.word);
+        if self.env.sp.is_some_and(|sp| k.saturating_sub(sp) >= passed) {
+            self.env.escapes.left = left;
+        }
+    }
+
     /// Notes the addresses argument registers hand a callee
     /// ([`Exec::note_escape`]), before the call decides which values the
     /// callee may change.
@@ -1325,6 +1387,7 @@ impl Exec<'_, '_> {
         place: Option<&Place>,
         touch: Touch,
     ) {
+        self.env.escapes.left = true;
         let (reads, writes) = match touch {
             Touch::Read => (true, false),
             Touch::Write => (false, true),
@@ -1846,6 +1909,7 @@ impl Exec<'_, '_> {
         writes: bool,
     ) {
         if let Some(region) = self.region(addr, len, backward) {
+            self.env.escapes.left |= !writes;
             self.settle_region(region, writes);
         } else if let Some(reach) = self.escaped(addr) {
             let touch = if writes { Touch::Write } else { Touch::Read };
@@ -1918,8 +1982,8 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// `None` when nothing escaped, or the address is made of what the caller
-    /// passed alone ([`Expr::never_frame`]).
+    /// `None` when nothing escaped, or the address can be none that did
+    /// ([`Escapes::may_reach`]).
     fn escaped(&self, addr: &Expr) -> Option<CalleeReach> {
         let reach = CalleeReach {
             escapes: self.env.escapes,
@@ -1929,7 +1993,7 @@ impl Exec<'_, '_> {
         let open = !self.ctx.symbolic_only
             && reach.regions().next().is_some()
             && addr.frame_base(&self.env.pointers).is_none()
-            && !addr.never_frame();
+            && self.env.escapes.may_reach(addr);
         open.then_some(reach)
     }
 
@@ -1992,7 +2056,7 @@ impl Exec<'_, '_> {
         let reads = |e: &Expr| writes && reach.read_by(e, &held, &wide);
         let handed_back = |read: &Expr| {
             matches!(read, Expr::Deref(a, _)
-                if a.frame_base(&held).is_none() && !a.never_frame())
+                if a.frame_base(&held).is_none() && reach.escapes.may_reach(a))
         };
         let loads = |e: &Expr| !stores.is_empty() && e.any_read(&handed_back);
         let loaded: Vec<Key> = self
