@@ -70,11 +70,14 @@ const WALK_MAX: u64 = 1 << 18;
 const TABLE_ROUNDS_MAX: usize = 32;
 /// Walks committed per batch of a wave; only one batch's results are held
 /// at a time.
-const WAVE_BATCH: usize = 256;
+const WAVE_BATCH: usize = 1 << 10;
+/// Fewest walks of a batch the cores share: with fewer, starting the threads
+/// costs more than the walks.
+const SHARED_WALKS_MIN: usize = 256;
 /// Most instructions a batch's walks decode at first, so that a batch holds a
 /// million at most. A longer walk is dropped and made again
 /// ([`WHOLE_WALKS`]); few functions are.
-const FIRST_WALK_MAX: u64 = 1 << 12;
+const FIRST_WALK_MAX: u64 = 1 << 10;
 /// Walks longer than [`FIRST_WALK_MAX`] made at a time.
 const WHOLE_WALKS: usize = 4;
 /// Fewest instructions a guessed function holds: a single word between
@@ -1231,7 +1234,11 @@ impl Discovery<'_> {
             covered,
             throw_sites: &self.tables.found,
         };
-        let fewest = if most > FIRST_WALK_MAX { 2 } else { WAVE_BATCH };
+        let fewest = if most > FIRST_WALK_MAX {
+            2
+        } else {
+            SHARED_WALKS_MIN
+        };
         let one =
             |(): &(), &e: &u64| walk(&known, e, self.cap(e).min(most), self.guessed.contains(&e));
         striped_with(entries, fewest, || (), one)
