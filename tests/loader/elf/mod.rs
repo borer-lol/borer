@@ -1312,6 +1312,36 @@ fn a_unit_without_signatures_states_no_parameters() {
     }
 }
 
+/// A type that does not resolve is said to be unread, not `void`.
+///
+/// The return type is `int`, or stands at an offset no entry has, and the
+/// parameter is a pointer to the same. Abbreviations: 1 a base type, 2 a
+/// pointer, 3 a prototyped function with children, 4 a parameter.
+#[test]
+fn a_type_that_does_not_resolve_is_not_void() {
+    use borer_engine::analysis::render::why_tsv;
+    let abbrev = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x0f, 0x00, 0x49,
+        0x13, 0x00, 0x00, 0x03, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49, 0x13, 0x27, 0x19, 0x00,
+        0x00, 0x04, 0x05, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x00,
+    ];
+    for (to, signature) in [
+        (12u32, " int g(int *x)\n"),
+        (0x7777, " (return unresolved) g(x)\n"),
+    ] {
+        let mut dies = b"\x01int\0\x04\x05\x02".to_vec();
+        dies.extend_from_slice(&to.to_le_bytes());
+        dies.extend(named_die(0x03, b"g", false));
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        dies.extend_from_slice(&to.to_le_bytes());
+        dies.extend_from_slice(b"\x04x\0\x13\0\0\0\0");
+        let p = debug_elf(vec![0xc3], abbrev.clone(), &dies);
+        let a = Analysis::compute(&p);
+        let why = why_tsv(&p, &a, &Overlay::default(), "0x1000").expect("it is found");
+        assert!(why.contains(signature), "{why}");
+    }
+}
+
 /// Only a loaded image's explicit stack flags describe its stack.
 #[test]
 fn an_elf_without_stack_flags_has_no_stack_verdict() {
