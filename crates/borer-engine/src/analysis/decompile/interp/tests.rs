@@ -816,3 +816,32 @@ fn a_variable_read_at_another_type_is_its_bytes() {
     let wider = ends("uint32_t a1", "return *(uint64_t*)&a1;");
     assert!(matches!(wider, End::Unchecked(_)), "{wider:?}");
 }
+
+/// A store of a variable's low half does not set it: C does not say what the
+/// rest holds. ISO mode refuses the read after it, and the machine's reading
+/// names the variable as one no line set.
+///
+/// # Panics
+///
+/// When the store counts as setting the variable, or one after a whole store
+/// is refused.
+#[test]
+fn a_variable_set_in_part_is_not_set() {
+    let half = "// signature: uint64_t f(uint64_t a1)
+uint64_t rax;
+
+*(uint32_t*)&rax = a1;
+return rax;
+";
+    assert_eq!(
+        run_iso(half, &[7]),
+        End::Refused(Undefined::Variable("rax".to_owned()))
+    );
+    let p = Program::raw_x64(&[0x8b, 0xc1, 0xc3]); // ASM: mov eax,ecx; ret
+    let a = Analysis::compute(&p);
+    let machine = Script::read(&p, &a, &Overlay::default(), 0x1000, half).unwrap();
+    let run = machine.run(&[7], &[], 100).unwrap();
+    assert_eq!(run.sources, [("rax".to_owned(), 0)]);
+    let whole = half.replace("*(uint32_t*)", "rax = 0;\n*(uint32_t*)");
+    assert_eq!(run_iso(&whole, &[7]), End::Returned(Some(7)));
+}
