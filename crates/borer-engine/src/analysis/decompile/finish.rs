@@ -205,6 +205,7 @@ pub(super) fn polish_skipping(
     let text = skip.apply(Pass::SelectStatements, text, |t| {
         let known = selects::Known {
             word,
+            model,
             taken: &taken,
             fields: &shown.fields.types,
         };

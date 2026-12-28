@@ -227,7 +227,7 @@ impl<'p> Declared<'p> {
     /// * `most` - The bits.
     pub(super) fn fits(&self, name: &str, most: u8) -> bool {
         let ty = self.stated(name, ALL_BITS);
-        ty.is_some_and(|ty| !ty.is_ptr() && matches!(ty.base, Base::Int(bits, _) if bits <= most))
+        ty.is_some_and(|ty| is_integer_within(ty, most))
     }
 
     /// Tells whether the text declares a name a `uint32_t`, a pointer to one or
@@ -302,7 +302,17 @@ impl Given {
 ///
 /// * `ty` - The type.
 pub(super) fn is_narrow(ty: CTy) -> bool {
-    !ty.is_ptr() && matches!(ty.base, Base::Int(..=32, _))
+    is_integer_within(ty, 32)
+}
+
+/// Tells whether a type is an integer of at most some bits.
+///
+/// # Arguments
+///
+/// * `ty` - The type.
+/// * `most` - The bits.
+fn is_integer_within(ty: CTy, most: u8) -> bool {
+    !ty.is_ptr() && matches!(ty.base, Base::Int(bits, _) if bits <= most)
 }
 
 /// Tells whether a word is a decimal number that fits 64 bits whatever its

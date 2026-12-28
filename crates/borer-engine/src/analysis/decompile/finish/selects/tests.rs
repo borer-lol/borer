@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Facts, Known, RULES, Rule};
+use super::{DataModel, Facts, Known, RULES, Rule, integer_bits};
+use crate::program::BinaryFormat;
 
 /// Runs [`super::select_statements`] on a text that types all its fields.
 ///
@@ -20,6 +21,7 @@ pub(in crate::analysis::decompile::finish) fn select_statements(
     let fields = &BTreeMap::new();
     let known = Known {
         word,
+        model: DataModel::unknown(integer_bits(word).unwrap_or(64)),
         taken,
         fields,
     };
@@ -39,6 +41,7 @@ fn fires(rule: &Rule, text: &str, k: usize) -> bool {
     let fields = &BTreeMap::new();
     let known = Known {
         word: "uint64_t",
+        model: DataModel::unknown(64),
         taken: &[],
         fields,
     };
@@ -350,6 +353,30 @@ fn a_value_in_a_nested_test_is_read_as_its_variable() {
     ] {
         assert_nested(ty, value, test, want);
     }
+}
+
+/// A parameter a nested test reads is as wide as its type's name means in the
+/// file: `LONG` is 32 bits in a PE, as the variable it was put in is.
+#[test]
+fn a_value_in_a_nested_test_has_the_type_the_file_gives_its_name() {
+    let fields = &BTreeMap::new();
+    let known = Known {
+        word: "uint64_t",
+        model: DataModel {
+            format: BinaryFormat::Pe,
+            ..DataModel::unknown(64)
+        },
+        taken: &[],
+        fields,
+    };
+    let head = "// signature: uint64_t f(uint64_t a1, LONG a2)\nint32_t var1;\n\n";
+    let text = format!(
+        "{head}if (a1 != 0) {{\n  var1 = a2;\n  if (var1 > 5) {{\n    sub_2();\n  }}\n}}\nreturn 0;\n"
+    );
+    assert_eq!(
+        super::select_statements(&text, &known),
+        format!("{head}if (a1 != 0 && a2 > 5) {{\n  sub_2();\n}}\nreturn 0;\n")
+    );
 }
 
 /// Checks the test two nested `if`s become when the second reads a variable.

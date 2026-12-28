@@ -319,10 +319,7 @@ pub(super) fn with_values(
     held: &[(String, String)],
     known: &Known<'_>,
 ) -> Option<String> {
-    let declared = Declared::read(
-        lines,
-        DataModel::unknown(integer_bits(known.word).unwrap_or(ALL_BITS)),
-    );
+    let declared = Declared::read(lines, known.model);
     held.iter().try_fold(test, |test, (variable, value)| {
         let simple = value
             .replace("->", ".")

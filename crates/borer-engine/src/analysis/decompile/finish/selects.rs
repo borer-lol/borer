@@ -211,6 +211,8 @@ enum Step {
 pub(super) struct Known<'a> {
     /// The machine word's type, which the `min` and `max` helpers compare at.
     pub(super) word: &'a str,
+    /// What the names of the text's types mean.
+    pub(super) model: DataModel<'a>,
     /// The helpers' names a function of the image holds, whose calls are no
     /// helper's.
     pub(super) taken: &'a [&'a str],
