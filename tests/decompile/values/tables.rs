@@ -278,3 +278,66 @@ fn a_declared_table_defines_its_element_once() {
     assert_eq!(text.matches("struct item items[2];").count(), 1, "{text}");
     assert!(text.contains("items[0].id"), "{text}");
 }
+
+/// The first element of a declared table's place is added to the whole index,
+/// in the 64 bits the machine adds it in.
+#[test]
+fn an_index_past_the_start_of_a_declared_table_is_one_sum() {
+    use borer_engine::analysis::utypes::TypeExpr;
+    use borer_engine::dwarf::Global;
+    let cases: [(&[u8], &str); 5] = [
+        (
+            &[
+                0x83, 0xe1, 0x07, // ASM: and ecx,7
+                0x48, 0x8d, 0x05, 0xfe, 0x1f, 0, 0, // ASM: lea rax,[rip+0x1ffe]
+                0x8b, 0x04, 0x88, 0xc3, // ASM: mov eax,[rax+rcx*4]; ret
+            ],
+            "items[(a1 & 7) + 2]",
+        ),
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax,[rcx]
+                0x48, 0x8d, 0x15, 0xff, 0x1f, 0, 0, // ASM: lea rdx,[rip+0x1fff]
+                0x8b, 0x04, 0x82, 0xc3, // ASM: mov eax,[rdx+rax*4]; ret
+            ],
+            "items[(uint64_t)*(uint32_t*)a1 + 2]",
+        ),
+        (
+            &[
+                0x48, 0x63, 0x01, // ASM: movsxd rax,[rcx]
+                0x48, 0x8d, 0x15, 0xfe, 0x1f, 0, 0, // ASM: lea rdx,[rip+0x1ffe]
+                0x8b, 0x04, 0x82, 0xc3, // ASM: mov eax,[rdx+rax*4]; ret
+            ],
+            "items[(int64_t)*(int32_t*)a1 + 2]",
+        ),
+        (
+            &[
+                0x83, 0xe1, 0x07, // ASM: and ecx,7
+                0x48, 0x8d, 0x05, 0xf6, 0x1f, 0, 0, // ASM: lea rax,[rip+0x1ff6]
+                0x8b, 0x04, 0x88, 0xc3, // ASM: mov eax,[rax+rcx*4]; ret
+            ],
+            "items[a1 & 7]",
+        ),
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax,[rcx]
+                0x48, 0x8d, 0x15, 0xf7, 0x1f, 0, 0, // ASM: lea rdx,[rip+0x1ff7]
+                0x8b, 0x04, 0x82, 0xc3, // ASM: mov eax,[rdx+rax*4]; ret
+            ],
+            "items[*(uint32_t*)a1]",
+        ),
+    ];
+    for (code, element) in cases {
+        let addr = 0x1_4000_3000;
+        let mut p = program64_with_globals(code, true, &[("items", addr)]);
+        p.format = borer_engine::program::BinaryFormat::Pe;
+        p.debug_globals.push(Global {
+            name: "items".into(),
+            addr: Some(addr),
+            type_name: None,
+            ty: Some(TypeExpr::Array(Box::new(TypeExpr::U32), 16)),
+        });
+        let text = decompiled(&p, TEXT);
+        assert!(text.contains(element), "{element}\n{text}");
+    }
+}
