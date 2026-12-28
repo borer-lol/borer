@@ -12,13 +12,14 @@ use super::room::{block_records, code_bytes};
 use super::sets::AddrSet;
 use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Walked, Worker, walk_capped};
 use super::{
-    Analysis, BlockTerm, Cursors, GUESS_WALK_MAX, Lanes, OPEN_CURSORS_MAX, decode_at, decode_block,
-    discover,
+    Analysis, BlockTerm, Cursors, GUESS_WALK_MAX, Lanes, OPEN_CURSORS_MAX, WALK_MAX, decode_at,
+    decode_block, discover,
 };
 use crate::analysis::reads::Handle;
 use crate::cancel::Cancel;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::Mnemonic;
+use crate::num::from_usize;
 use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
 use crate::progress::Workers;
 
@@ -185,6 +186,35 @@ fn a_lane_hands_back_an_overlong_guess_empty() {
                 for (walked, spent) in walks.iter().flatten() {
                     assert!(walked.overlong && *spent == GUESS_WALK_MAX);
                     assert!(walked.recs.is_empty() && walked.func.blocks.is_empty());
+                }
+                lanes.stop();
+            });
+        });
+    });
+}
+
+/// A lane hands back a function known to start where it does whole up to its
+/// cap, marked, and charges it to the budget.
+///
+/// # Panics
+///
+/// When a walk is missing, unmarked or empty, or goes past the cap.
+#[test]
+fn a_lane_hands_back_an_overlong_function_cut_at_its_cap() {
+    let p = sled(2, 300_000);
+    with_known(&p, |known| {
+        Handle::scope(|here| {
+            std::thread::scope(|scope| {
+                let lanes = Lanes::start(scope, 2, here, &p, 64, known);
+                let sent = lanes.send(&[0x100b, 0x1010], 2, 2 * WALK_MAX);
+                let walks = lanes.recv(2, 2, &sent);
+                assert_eq!(walks.iter().flatten().count(), 2);
+                for (walked, spent) in walks.iter().flatten() {
+                    assert!(walked.overlong);
+                    assert_eq!(
+                        (*spent, from_usize(walked.recs.len())),
+                        (WALK_MAX, WALK_MAX)
+                    );
                 }
                 lanes.stop();
             });
