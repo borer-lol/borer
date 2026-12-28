@@ -514,6 +514,59 @@ impl Exec<'_, '_> {
             .unwrap_or_else(|| self.ty_of(key))
     }
 
+    /// Returns the width of the float a value is in C, a variable at the type
+    /// the text declares it.
+    ///
+    /// A float operation is as wide as either operand says, since the
+    /// instruction it comes from reads both at one width.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    ///
+    /// # Returns
+    ///
+    /// 32 or 64, or `None` for an integer and for a float no operand of which
+    /// has a declared width.
+    fn float_width(&self, v: &Expr) -> Option<u8> {
+        match v {
+            Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).map(|ty| ty.bits()),
+            Expr::Var(key) if v.load_ty().is_none() => self
+                .declared_float(*key)
+                .then(|| self.declared_ty(*key).bits()),
+            Expr::Bin(op, l, r) if op.is_float() => self.float_width(l).max(self.float_width(r)),
+            Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, x) => self.float_width(x),
+            Expr::Ternary(_, a, b) => self.float_width(a).max(self.float_width(b)),
+            Expr::Helper(Helper::Fabs, args) => args.first().and_then(|x| self.float_width(x)),
+            _ => float_lane(v),
+        }
+    }
+
+    /// The value a store of an integer type writes: the bits of a single and the
+    /// zeros above them, where a `movq` stores one as a quadword.
+    ///
+    /// A scalar operation keeps the zeros above its first operand. Any other value
+    /// is itself, and so is a single whose bits above nothing says.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The stored value.
+    /// * `ty` - The type of the instruction's store.
+    pub(super) fn stored_quadword(&self, v: Expr, ty: Ty) -> Expr {
+        let mut first = &v;
+        while let Expr::Bin(op, l, _) = first
+            && op.is_float()
+        {
+            first = l;
+        }
+        let zeros = lane_zeros_above(first);
+        if ty == Ty::U64 && zeros && self.float_width(&v) == Some(32) {
+            IntCast::Zext.cast(bitcast(v, Ty::U32), ty)
+        } else {
+            v
+        }
+    }
+
     /// The type of a width the text gives a value: `float` or `double` where C
     /// reads it as a number, else the unsigned integer.
     ///
@@ -525,8 +578,8 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` where the store converts nothing whatever the types (zero), or
-    /// where the type is not certain: a float of another width, a
-    /// register that held a float but is declared an integer.
+    /// where the type is not certain: a float of another width or of one no
+    /// operand says, a register that held a float but is declared an integer.
     pub(super) fn text_ty(&self, v: &Expr, bits: u8) -> Option<Ty> {
         let integer = Ty::from_bits(bits);
         let ty = match v {
@@ -536,10 +589,7 @@ impl Exec<'_, '_> {
             Expr::Var(k) if self.declared_float(*k) => self.declared_ty(*k),
             Expr::Var(k) if self.ctx.reg_ty.get(k).is_some_and(|ty| ty.is_float()) => return None,
             Expr::Var(_) => integer,
-            _ if v.is_float() => match float_lane(v) {
-                Some(lane) if lane != bits => return None,
-                Some(_) | None => Ty::from_size(usize::from(bits / 8), true),
-            },
+            _ if v.is_float() => Ty::from_size(usize::from(self.float_width(v)? / 8), true),
             _ if integer_bits(v) => integer,
             _ => return None,
         };
