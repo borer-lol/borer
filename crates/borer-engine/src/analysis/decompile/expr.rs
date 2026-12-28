@@ -520,8 +520,12 @@ pub(super) enum Flags {
     Add(Expr, Expr, u8),
     /// CF = OF = (expr != 0): the overflow of `mul` and `imul`.
     ///
-    /// An instruction that sets CF alone (`bt`, a rotate) leaves this only
-    /// where nothing reads OF, else a [`Flags::Truth`] of the carry.
+    /// An instruction that sets CF alone leaves this only where nothing
+    /// reads OF: `bt` and its kin, else a [`Flags::Truth`] of the carry, a
+    /// rotate by a constant, else [`Flags::Unknown`], and `inc` and `dec`,
+    /// which pass on the carry of the flags before them. The arm lifters
+    /// keep a whole flags word here, N, Z, C and V in bits 31 to 28, and
+    /// take each condition from its bits.
     Carry(Expr),
     /// A shift by a constant: the result (for ZF/SF conditions, as
     /// [`Flags::Result`]) and the bit shifted out last (CF, as

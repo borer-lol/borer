@@ -206,8 +206,8 @@ pub(super) fn arm_under(cond: &Cond, holds: bool, arm: Expr) -> Expr {
 /// the zero and sign flags alone: an A32 logical instruction leaves C and V
 /// as earlier instructions set them, and x86 `inc`, `dec` and the shifts
 /// leave or define the carry and overflow apart from the result.
-/// [`Flags::Carry`] holds the carry alone (x86 `adc` and `sbb` do not model
-/// the overflow it claims, and an A32 flags word is read for its carry).
+/// [`Flags::Carry`] holds the carry alone (an x86 `bt` leaves it with the
+/// overflow undefined, and an arm flags word is read bit by bit).
 /// [`Flags::Shift`] holds the result and the carry. [`Flags::Truth`]
 /// answers its own code and that code's inverse. [`Flags::Unknown`] holds
 /// nothing.
