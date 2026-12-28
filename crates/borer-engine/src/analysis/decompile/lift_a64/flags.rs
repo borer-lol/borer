@@ -339,7 +339,7 @@ fn sub_overflow(a: &Expr, b: &Expr, bits: u8) -> Expr {
         64,
     );
     let top = fold(
-        Op::Shr,
+        Op::Shr(64),
         signs,
         Expr::Const(u64::from(bits.saturating_sub(1))),
         64,
@@ -661,7 +661,7 @@ fn pack_nzcv(n: Expr, z: Expr, c: Expr, v: Expr) -> Expr {
 fn flag_bit(word: &Expr, at: u64) -> Expr {
     fold(
         Op::And,
-        fold(Op::Shr, word.clone(), Expr::Const(at), 64),
+        fold(Op::Shr(64), word.clone(), Expr::Const(at), 64),
         Expr::Const(1),
         64,
     )

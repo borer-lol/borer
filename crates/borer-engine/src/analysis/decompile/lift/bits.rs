@@ -187,8 +187,8 @@ impl Exec<'_, '_> {
             bits,
         );
         let (op, l) = match instr.mnemonic() {
-            Mnemonic::Shrx if bits < 64 => (Op::Shr, mask(l, mask_bits(bits))),
-            Mnemonic::Shrx => (Op::Shr, l),
+            Mnemonic::Shrx if bits < 64 => (Op::Shr(bits), mask(l, mask_bits(bits))),
+            Mnemonic::Shrx => (Op::Shr(bits), l),
             Mnemonic::Sarx if bits < 64 => (Op::Sar, sign_extend(l, bits)),
             Mnemonic::Sarx => (Op::Sar, l),
             Mnemonic::Rorx => (Op::Ror(bits), l),
@@ -256,7 +256,7 @@ impl Exec<'_, '_> {
                     } else {
                         a
                     };
-                    let shifted = fold(Op::Shr, whole, Expr::Const(start), bits);
+                    let shifted = fold(Op::Shr(bits), whole, Expr::Const(start), bits);
                     let len = u8::try_from(len).unwrap_or(u8::MAX);
                     if len >= bits {
                         shifted

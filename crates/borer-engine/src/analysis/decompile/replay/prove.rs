@@ -247,7 +247,7 @@ fn byte_value(b: &Byte) -> Term {
         Byte::Of(t, 0) => narrow(t, 8),
         Byte::Of(_, i) if *i >= 8 => Term::Const(0),
         Byte::Of(t, i) => narrow(
-            &term::bin(Op::Shr, 64, t, &Term::Const(8 * u64::from(*i))),
+            &term::bin(Op::Shr(64), 64, t, &Term::Const(8 * u64::from(*i))),
             8,
         ),
         Byte::Was(x) => Term::Mem(Rc::new(Term::Const(*x)), 1, Rc::from([])),
@@ -324,7 +324,7 @@ fn assemble(bytes: &[Byte], mask: u64) -> Term {
             let shifted = if *k == 0 {
                 Term::clone(t)
             } else {
-                term::bin(Op::Shr, 64, t, &Term::Const(8 * u64::from(*k)))
+                term::bin(Op::Shr(64), 64, t, &Term::Const(8 * u64::from(*k)))
             };
             return narrow(&shifted, bits);
         }
@@ -1470,7 +1470,7 @@ impl Machine {
             return Err("a register lane the lift does not state");
         }
         let v = if high {
-            term::bin(Op::Shr, 64, v, &Term::Const(8))
+            term::bin(Op::Shr(64), 64, v, &Term::Const(8))
         } else {
             v.clone()
         };

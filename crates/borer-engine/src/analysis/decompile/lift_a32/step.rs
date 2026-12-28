@@ -6,7 +6,6 @@
 //! answers `None` for a form it does not model, which leaves the
 //! instruction unmodeled. Values are folded at 32 bits.
 
-use super::super::expr::rotate::joined_shifts;
 use super::super::expr::{
     Expr, Flags, IntCast, Key, Op, Ty, UnOp, fold, mask, sign_extend, ternary,
 };
@@ -28,14 +27,14 @@ use crate::isa::a32::{Cond, DpKind, Insn, Op as AOp, Operand, PC, Reg, SP, Shift
 /// * `carry` - The carry flag in, 1 or 0, for `rrx`.
 fn shift_by(x: Expr, shift: Shift, n: u8, carry: &dyn Fn() -> Expr) -> (Expr, Option<Expr>) {
     let k = |v: u64| Expr::Const(v);
-    let bit_at = |e: Expr, at: u64| fold(Op::And, fold(Op::Shr, e, k(at), 32), k(1), 32);
+    let bit_at = |e: Expr, at: u64| fold(Op::And, fold(Op::Shr(32), e, k(at), 32), k(1), 32);
     let n64 = u64::from(n);
     match (shift, n) {
         (Shift::Rrx, _) => (
             fold(
                 Op::Or,
                 fold(Op::Shl, carry(), k(31), 32),
-                fold(Op::Shr, x.clone(), k(1), 32),
+                fold(Op::Shr(32), x.clone(), k(1), 32),
                 32,
             ),
             Some(bit_at(x, 0)),
@@ -48,7 +47,7 @@ fn shift_by(x: Expr, shift: Shift, n: u8, carry: &dyn Fn() -> Expr) -> (Expr, Op
         ),
         (Shift::Lsr, 32) => (k(0), Some(bit_at(x, 31))),
         (Shift::Lsr, _) => (
-            fold(Op::Shr, x.clone(), k(n64), 32),
+            fold(Op::Shr(32), x.clone(), k(n64), 32),
             Some(bit_at(x, n64 - 1)),
         ),
         (Shift::Asr, 32) => (sar(x.clone(), k(31)), Some(bit_at(x, 31))),
@@ -200,7 +199,7 @@ impl Lift<'_, '_> {
                 let swapped = fold(
                     Op::Or,
                     fold(Op::Shl, mask(x.clone(), 0xff), Expr::Const(8), 32),
-                    mask(fold(Op::Shr, x, Expr::Const(8), 32), 0xff),
+                    mask(fold(Op::Shr(32), x, Expr::Const(8), 32), 0xff),
                     32,
                 );
                 self.put(rd, sign_extend(swapped, 16))
@@ -216,7 +215,7 @@ impl Lift<'_, '_> {
                 let shifted = if lsb == 0 {
                     x
                 } else {
-                    fold(Op::Shr, x, Expr::Const(u64::from(lsb)), 32)
+                    fold(Op::Shr(32), x, Expr::Const(u64::from(lsb)), 32)
                 };
                 let v = if signed {
                     sign_extend(shifted, width)
@@ -408,7 +407,7 @@ impl Lift<'_, '_> {
                     ),
                     Shift::Lsr => ternary(
                         small,
-                        fold(Op::Shr, x.clone(), by.clone(), 32),
+                        fold(Op::Shr(32), x.clone(), by.clone(), 32),
                         Expr::Const(0),
                     ),
                     Shift::Asr => ternary(
@@ -429,7 +428,7 @@ impl Lift<'_, '_> {
                 let bit_at = |at: Expr| {
                     fold(
                         Op::And,
-                        fold(Op::Shr, x.clone(), at, 32),
+                        fold(Op::Shr(32), x.clone(), at, 32),
                         Expr::Const(1),
                         32,
                     )
@@ -480,7 +479,7 @@ impl Lift<'_, '_> {
         let r = match kind {
             DpKind::And | DpKind::Tst => fold(Op::And, a.clone(), b.clone(), 32),
             DpKind::Eor | DpKind::Teq => fold(Op::Xor, a.clone(), b.clone(), 32),
-            DpKind::Orr => joined_shifts(a.clone(), b.clone(), 32),
+            DpKind::Orr => fold(Op::Or, a.clone(), b.clone(), 32),
             DpKind::Orn => fold(Op::Or, a.clone(), not(b.clone()), 32),
             DpKind::Bic => fold(Op::And, a.clone(), not(b.clone()), 32),
             DpKind::Mov => b.clone(),

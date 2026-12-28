@@ -173,7 +173,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let full = self.assumed(self.env.get(key), read.min(bits));
         match r.size() {
-            1 if is_high_byte(r) => mask(fold(Op::Shr, full, Expr::Const(8), 64), 0xff),
+            1 if is_high_byte(r) => mask(fold(Op::Shr(64), full, Expr::Const(8), 64), 0xff),
             1 if narrow <= 8 => full,
             1 => mask(full, 0xff),
             2 if narrow <= 16 => full,
@@ -628,7 +628,7 @@ impl<'a> Exec<'_, 'a> {
             {
                 let shift = u64::try_from(k - d).ok()?.checked_mul(8)?;
                 let whole = self.slot_bits_of(d, dbits)?;
-                let high = fold(Op::Shr, whole, Expr::Const(shift), dbits);
+                let high = fold(Op::Shr(dbits), whole, Expr::Const(shift), dbits);
                 Some(mask(high, mask_bits(bits)))
             }
             [(lo, lbits), (hi, hbits)]

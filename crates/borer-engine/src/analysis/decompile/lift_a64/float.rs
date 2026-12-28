@@ -940,7 +940,7 @@ impl Lift<'_, '_> {
                     if at == 0 {
                         all
                     } else {
-                        fold(Op::Shr, all, Expr::Const(u64::from(at)), 64)
+                        fold(Op::Shr(64), all, Expr::Const(u64::from(at)), 64)
                     },
                     lane,
                 )

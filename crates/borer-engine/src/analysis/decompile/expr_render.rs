@@ -1087,7 +1087,7 @@ impl Expr {
                 let left_cast = (!address || !modular)
                     .then(|| typed::left_cast(*op, l, r, wide, hexo, n))
                     .flatten();
-                let widen = left_cast.filter(|_| !matches!(op, Op::Shr | Op::Div | Op::Rem));
+                let widen = left_cast.filter(|_| !matches!(op, Op::Shr(_) | Op::Div | Op::Rem));
                 let widened = |(s, sp): (String, u8)| match widen {
                     Some(ty) => {
                         let s = if sp < UNARY { format!("({s})") } else { s };
@@ -1124,7 +1124,7 @@ impl Expr {
                     _ => e.render_in(n, hexo, sum, inner),
                 };
                 let (ls, lp) = match (op, l) {
-                    (Op::Shr, Expr::Const(v)) if negative_magnitude(*v, n.word).is_some() => {
+                    (Op::Shr(_), Expr::Const(v)) if negative_magnitude(*v, n.word).is_some() => {
                         (render_const_in(*v, true, n.word), ATOM)
                     }
                     _ => extended(l, widened(operand(l))),
@@ -1176,9 +1176,9 @@ impl Expr {
                             p,
                         )
                     }
-                    Op::Shr | Op::Div | Op::Rem if let Some(to) = left_cast => {
+                    Op::Shr(_) | Op::Div | Op::Rem if let Some(to) = left_cast => {
                         let rs = match *r {
-                            Expr::Const(c) if *op != Op::Shr => c.to_string(),
+                            Expr::Const(c) if !matches!(op, Op::Shr(_)) => c.to_string(),
                             _ => rs,
                         };
                         let ls = cast::unsigned_left(l, to, |ty| cast(ty, ls));

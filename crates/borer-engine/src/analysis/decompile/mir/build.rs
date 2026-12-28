@@ -649,7 +649,7 @@ impl<'a> Builder<'a> {
             | Op::Or
             | Op::Xor
             | Op::Shl
-            | Op::Shr
+            | Op::Shr(_)
             | Op::Sar
             | Op::Rol(_)
             | Op::Ror(_)
@@ -700,7 +700,7 @@ impl<'a> Builder<'a> {
             Op::Or => (plain(BinOp::Or), word),
             Op::Xor => (plain(BinOp::Xor), word),
             Op::Shl => (plain(BinOp::Shl), word),
-            Op::Shr => (plain(BinOp::LShr), word),
+            Op::Shr(_) => (plain(BinOp::LShr), word),
             Op::Sar => (plain(BinOp::AShr), word),
             Op::Rol(w) => (Some((BinOp::Rotl, w)), w),
             Op::Ror(w) => (Some((BinOp::Rotr, w)), w),

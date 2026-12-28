@@ -887,7 +887,8 @@ fn bit_test(c: &expr::Cond, inverted: bool) -> Option<(&Expr, u64, u64, bool)> {
     let Flags::Carry(Expr::Bin(expr::Op::And, shifted, one)) = &c.flags else {
         return None;
     };
-    let (Expr::Bin(expr::Op::Shr, set, index), Expr::Const(1)) = (shifted.as_ref(), one.as_ref())
+    let (Expr::Bin(expr::Op::Shr(_), set, index), Expr::Const(1)) =
+        (shifted.as_ref(), one.as_ref())
     else {
         return None;
     };

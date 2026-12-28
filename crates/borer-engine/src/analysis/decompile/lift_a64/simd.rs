@@ -344,7 +344,7 @@ pub(super) fn lane_of(v: Expr, index: u32, bits: u16) -> Expr {
     match at {
         0 => low(low64(v), bits),
         1..64 => low(
-            fold(Op::Shr, low64(v), Expr::Const(u64::from(at)), 64),
+            fold(Op::Shr(64), low64(v), Expr::Const(u64::from(at)), 64),
             bits,
         ),
         _ => Expr::Call(

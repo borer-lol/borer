@@ -74,7 +74,7 @@ impl Running<'_, '_> {
         let lop = match (op, ty.signed()) {
             (Bin::Shl, _) => Op::Shl,
             (_, true) => Op::Sar,
-            (_, false) => Op::Shr,
+            (_, false) => Op::Shr(bits),
         };
         match fold(
             lop,

@@ -724,7 +724,7 @@ impl Exec<'_, '_> {
                     Mnemonic::Or => Op::Or,
                     Mnemonic::Xor => Op::Xor,
                     Mnemonic::Shl | Mnemonic::Sal => Op::Shl,
-                    Mnemonic::Shr => Op::Shr,
+                    Mnemonic::Shr => Op::Shr(bits),
                     Mnemonic::Sar => Op::Sar,
                     Mnemonic::Rol => Op::Rol(bits),
                     _ => Op::Ror(bits),
@@ -746,12 +746,12 @@ impl Exec<'_, '_> {
                 }
                 let l = self.val(instr, 0);
                 let l = match (op, bits) {
-                    (Op::Shr, b) if b < 64 => mask(l, (1u64 << b) - 1),
+                    (Op::Shr(_), b) if b < 64 => mask(l, (1u64 << b) - 1),
                     (Op::Sar, b) if b < 64 => sign_extend(l, b),
                     _ => l,
                 };
                 let r = match (op, self.val(instr, 1)) {
-                    (Op::Shl | Op::Shr | Op::Sar, r) => {
+                    (Op::Shl | Op::Shr(_) | Op::Sar, r) => {
                         fold(Op::And, r, Expr::Const(count_mask(bits)), bits)
                     }
                     (_, r) => bits::subtrahend(op, &l, r, bits),
@@ -1008,7 +1008,7 @@ impl Exec<'_, '_> {
                         fold(
                             Op::Or,
                             fold(Op::Shl, cf, top, bits),
-                            fold(Op::Shr, x.clone(), Expr::Const(1), bits),
+                            fold(Op::Shr(bits), x.clone(), Expr::Const(1), bits),
                             bits,
                         ),
                         fold(Op::And, x, Expr::Const(1), bits),
@@ -1021,7 +1021,7 @@ impl Exec<'_, '_> {
                             cf,
                             bits,
                         ),
-                        fold(Op::And, fold(Op::Shr, x, top, bits), Expr::Const(1), bits),
+                        bit_at(x, top, bits),
                     )
                 };
                 self.flags = Flags::Truth(out, Cc(ConditionCode::b));
@@ -1078,7 +1078,7 @@ impl Exec<'_, '_> {
                         (self.val(instr, 0), n)
                     }
                 };
-                let bit = fold(Op::And, fold(Op::Shr, v, n, bits), Expr::Const(1), bits);
+                let bit = bit_at(v, n, bits);
                 self.flags = Flags::Carry(bit);
             }
             Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
@@ -1098,12 +1098,7 @@ impl Exec<'_, '_> {
                         (self.val(instr, 0), n)
                     }
                 };
-                let old = fold(
-                    Op::And,
-                    fold(Op::Shr, v.clone(), n.clone(), bits),
-                    Expr::Const(1),
-                    bits,
-                );
+                let old = bit_at(v.clone(), n.clone(), bits);
                 let bit = fold(Op::Shl, Expr::Const(1), n, bits);
                 let result = match mn {
                     Mnemonic::Bts => fold(Op::Or, v, bit, bits),
@@ -1526,12 +1521,7 @@ impl Exec<'_, '_> {
                 } else {
                     u64::from(bits) - 1
                 };
-                let bit = fold(
-                    Op::And,
-                    fold(Op::Shr, v.clone(), Expr::Const(at), bits),
-                    Expr::Const(1),
-                    bits,
-                );
+                let bit = bit_at(v.clone(), Expr::Const(at), bits);
                 Flags::Carry(bit)
             }
             Expr::Const(_) if needed & (RflagsBits::CF | RflagsBits::OF) == 0 => self.flags.clone(),
