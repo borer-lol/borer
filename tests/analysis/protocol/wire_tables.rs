@@ -395,6 +395,42 @@ fn a_float_of_a_buffer_cleared_whole_is_one() {
     assert_eq!(writes(&code, &Overlay::default()), want);
 }
 
+/// A float keeps its type beside a part stated as a type the wire has no
+/// kind for, which is declared first.
+#[test]
+fn a_part_of_a_stated_type_hides_no_float() {
+    let code = [
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x40, // ASM: sub rsp,0x40
+        0x48, 0x89, 0xcb, // ASM: mov rbx,rcx
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+        0xf3, 0x0f, 0x10, 0x42, 0x10, // ASM: movss xmm0,[rdx+0x10]
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x24, // ASM: movss [rsp+0x24],xmm0
+        0x8b, 0x42, 0x18, // ASM: mov eax,[rdx+0x18]
+        0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],eax
+        0x48, 0x8b, 0x03, // ASM: mov rax,[rbx]
+        0x48, 0x8d, 0x54, 0x24, 0x24, // ASM: lea rdx,[rsp+0x24]
+        0x41, 0xb8, 0x20, 0x00, 0x00, 0x00, // ASM: mov r8d,32
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x89, 0xd9, // ASM: mov rcx,rbx
+        0x48, 0x8b, 0x03, // ASM: mov rax,[rbx]
+        0x48, 0x8d, 0x54, 0x24, 0x28, // ASM: lea rdx,[rsp+0x28]
+        0x41, 0xb8, 0x20, 0x00, 0x00, 0x00, // ASM: mov r8d,32
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x83, 0xc4, 0x40, // ASM: add rsp,0x40
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    let mut named = Overlay::default();
+    let vars = named.vars.entry(START).or_default();
+    let count = Var::parse("int count").expect("a variable");
+    vars.insert(VarKey::Slot(-0x20), count);
+    let want = [("f32", "a2+0x10"), ("u32", "a2+0x18")];
+    let want = want.map(|(kind, source)| (kind.to_owned(), source.to_owned()));
+    assert_eq!(writes(&code, &named), want);
+}
+
 /// Bytes of which a later store replaced some come from no one field, neither
 /// the one stored first nor the one stored last.
 #[test]

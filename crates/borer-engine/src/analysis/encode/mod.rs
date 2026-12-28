@@ -142,22 +142,19 @@ struct Site {
 /// * `lines` - The function's lines, trimmed.
 fn declared_types(lines: &[&str]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for line in lines {
-        if line.starts_with("//") || line.is_empty() {
+    let declared = lines
+        .iter()
+        .skip_while(|line| line.starts_with("//") || line.is_empty())
+        .take_while(|line| !line.is_empty());
+    for line in declared {
+        let Some((ty, names)) = line
+            .strip_suffix(';')
+            .filter(|decl| !decl.contains(['=', '(']))
+            .and_then(|decl| decl.split_once(' '))
+            .filter(|(ty, _)| ty.ends_with("_t") || matches!(*ty, "float" | "double"))
+        else {
             continue;
-        }
-        let Some(decl) = line.strip_suffix(';') else {
-            break;
         };
-        if decl.contains('=') || decl.contains('(') {
-            break;
-        }
-        let Some((ty, names)) = decl.split_once(' ') else {
-            break;
-        };
-        if !(ty.ends_with("_t") || matches!(ty, "float" | "double")) {
-            break;
-        }
         for name in names.split(',') {
             out.insert(name.trim().to_owned(), ty.to_owned());
         }
