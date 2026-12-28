@@ -1755,7 +1755,9 @@ pub(super) fn type_locals(text: &str, model: DataModel<'_>) -> String {
 /// the variable was an `int`; [`narrow_declarations`] then drops them,
 /// since C converts an `int` the same way. A write stores the same 32
 /// bits in either type. A local the text reads any other way (its
-/// address, a partial read, an unsigned operation) keeps its type.
+/// address, a partial read, an unsigned operation) keeps its type, and so
+/// does one it reads through ([`address_use`]): a 32-bit image's pointer is
+/// 32 bits wide and has no sign.
 ///
 /// PERF: each local's occurrences are read on the lines that hold it as a
 /// word ([`IndexedLines::words`]), not on every line: a function of thousands of
@@ -1790,8 +1792,8 @@ fn sign_signed_reads(lines: &mut Vec<String>, model: DataModel<'_>) -> bool {
                 let tail = line.get(at + name.len()..).unwrap_or("");
                 let returned = returns32 && head.trim() == "return" && tail.starts_with(';');
                 let written =
-                    WRITES.iter().any(|w| tail.starts_with(w)) && !head.ends_with(['*', '&']);
-                if CASTS.iter().any(|c| head.ends_with(c)) {
+                    WRITES.iter().any(|w| tail.starts_with(w)) && !address_use(head, tail);
+                if CASTS.iter().any(|c| head.ends_with(c)) && !reads_through(tail) {
                     read = true;
                 } else if !returned && !written {
                     return false;

@@ -442,7 +442,8 @@ fn cast_around<'t>(
 /// type does not make redundant: `a1 & 0xffffffff` of an `int32_t`. The mask of
 /// `~a1` is judged beside the name.
 /// A name inside a literal or a comment is no read, and neither is a field of
-/// that name.
+/// that name. A cast in front of a name the line reads through
+/// ([`reads_through`]) takes what is read there, so it stays.
 ///
 /// Equality with a constant other than zero keeps its width cast: that
 /// cast is the partial register the compare read, and a zero test is the
@@ -472,7 +473,8 @@ fn strips<'t>(
     let mut strips = Vec::new();
     let mut from = 0;
     for at in word_positions(line, name) {
-        if at < from || !read(at) {
+        let through = line.get(at + name.len()..).is_some_and(reads_through);
+        if at < from || through || !read(at) {
             continue;
         }
         let (named, cast) = cast_around(line, at..at + name.len(), casts);

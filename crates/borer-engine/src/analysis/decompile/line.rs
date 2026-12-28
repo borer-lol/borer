@@ -455,6 +455,93 @@ pub(super) fn word_positions(line: &str, word: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Tells whether a line reads through the name `tail` follows, with `->`,
+/// `[` or a member's `.`, which C does before any cast in front of the name.
+///
+/// # Arguments
+///
+/// * `tail` - The line after the name.
+pub(super) fn reads_through(tail: &str) -> bool {
+    tail.starts_with("->") || tail.starts_with(['[', '.'])
+}
+
+/// Tells whether the name between `head` and `tail` is used as an address.
+///
+/// It is where `->`, `[` or a member's `.` reads from it, a `*` loads or stores
+/// through it, alone or with constants added to it, or a `&` takes its address.
+///
+/// `(int32_t)a1->field_0x8`, `*(int16_t*)(a1 + 4) & 0xffff` and
+/// `((uint8_t*)a1)[i]` all use `a1` whole: the cast and the mask take the
+/// value read, not the name. A name beside another one
+/// (`*(uint8_t*)(a2 + a1)`) may be the index, one inside brackets is, and
+/// one cut before the read (`*(uint8_t*)(uint32_t)a1`) gives only its low
+/// bits, so none of those is one. The text writes a dereference and an
+/// address taken against their operand, a product and a mask with spaces.
+///
+/// # Arguments
+///
+/// * `head` - The line up to the name.
+/// * `tail` - The line after it.
+pub(super) fn address_use(head: &str, tail: &str) -> bool {
+    let (mut head, mut tail) = (head, tail);
+    loop {
+        if reads_through(tail) {
+            return true;
+        }
+        while let Some(before) = before_address_cast(head) {
+            head = before;
+        }
+        if head.ends_with(['*', '&']) {
+            return true;
+        }
+        let Some(before) = head.strip_suffix('(') else {
+            return false;
+        };
+        let called = before.ends_with(|c: char| is_ident_char(c) || matches!(c, ']' | '>'))
+            || before.ends_with(')') && before_address_cast(before).is_none();
+        let Some(after) = past_constants(tail).strip_prefix(')').filter(|_| !called) else {
+            return false;
+        };
+        (head, tail) = (before, after);
+    }
+}
+
+/// The text before the cast `head` ends with, when that cast keeps a whole
+/// address: one to a pointer or to a 64-bit integer.
+///
+/// # Arguments
+///
+/// * `head` - The text up to an operand.
+fn before_address_cast(head: &str) -> Option<&str> {
+    let close = head.strip_suffix(')')?.len();
+    let open = opening_paren(head, close)?;
+    let ty = head.get(open + 1..close)?;
+    let whole = ty.ends_with('*') || matches!(ty, "uint64_t" | "int64_t" | "uintptr_t");
+    head.get(..open).filter(|_| whole)
+}
+
+/// The text after the constants a sum adds to the operand before it:
+/// `) & 0xff` of ` + 4 - 1) & 0xff`.
+///
+/// # Arguments
+///
+/// * `tail` - The text after an operand.
+fn past_constants(tail: &str) -> &str {
+    let mut tail = tail;
+    while let Some(rest) = tail
+        .strip_prefix(" + ")
+        .or_else(|| tail.strip_prefix(" - "))
+    {
+        let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+        let (constant, after) = rest.split_at(end);
+        if parse_const(constant).is_none() {
+            break;
+        }
+        tail = after;
+    }
+    tail
+}
+
 /// Renames whole identifiers in code and signature parameters, preserving literals and notes.
 ///
 /// # Arguments
@@ -1405,8 +1492,8 @@ pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::{
-        IndexedLines, callee_before, drawn_lines, ends_in_assignment, impure, is_scratch_slot,
-        tokens, word_positions, words_among,
+        IndexedLines, address_use, callee_before, drawn_lines, ends_in_assignment, impure,
+        is_scratch_slot, tokens, word_positions, words_among,
     };
     use std::collections::BTreeSet;
 
@@ -1443,6 +1530,46 @@ mod tests {
                     .collect();
                 let found = words_among(&text, asked.iter().copied(), is_scratch_slot);
                 assert_eq!(found, expected, "{text}");
+            }
+        }
+    }
+
+    /// A name is an address where the line reads through it, whatever cast or
+    /// mask the value read takes, and not where it is an index, an argument,
+    /// a factor or cut first.
+    ///
+    /// # Panics
+    ///
+    /// When a use is taken for the other kind.
+    #[test]
+    fn a_name_the_line_reads_through_is_an_address() {
+        for (line, expected) in [
+            ("x = (int32_t)v->field_0x8;", true),
+            ("v->vtable[11](a1);", true),
+            ("x = v[2];", true),
+            ("x = *(uint8_t*)v & 0xff;", true),
+            ("x = (int32_t)*(uint16_t*)(v + 4);", true),
+            ("x = (*(int16_t*)(v + 4) & 0xffffffff) + a2;", true),
+            ("x = *(uint32_t*)((uint8_t*)v + 0x10 - 4);", true),
+            ("x = ((uint8_t*)v)[a2];", true),
+            ("x = ((Node*)(v + 8))->next;", true),
+            ("*v = 0;", true),
+            ("x = *(uint32_t*)&v & 0xff;", true),
+            ("x = a2 & v;", false),
+            ("x = *(uint8_t*)(a2 + v);", false),
+            ("x = *(uint8_t*)(v + a2);", false),
+            ("x = a1[v];", false),
+            ("x = *(uint8_t*)(uint32_t)v;", false),
+            ("x = *(uint8_t*)((v + 4) & 0xffffffff);", false),
+            ("x = *(uint8_t*)get(v);", false),
+            ("x = (*var1)(v)[2];", false),
+            ("x = a2 * v;", false),
+            ("x = (v + 4) & 0xffff;", false),
+            ("x = (uint8_t*)v;", false),
+        ] {
+            for at in word_positions(line, "v") {
+                let (head, tail) = (&line[..at], &line[at + 1..]);
+                assert_eq!(address_use(head, tail), expected, "{line}");
             }
         }
     }

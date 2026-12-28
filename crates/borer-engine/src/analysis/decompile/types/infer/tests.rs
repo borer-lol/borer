@@ -754,6 +754,29 @@ fn narrow_uses_agree_on_an_int() {
     assert_eq!(inferred_type_on(&Casts::of(&text), text.iter(), "a1"), None);
 }
 
+/// A mask or a cast of what is read through a name says nothing of the
+/// name, where the same mask over the name itself does.
+#[test]
+fn a_mask_over_a_load_does_not_type_its_address() {
+    for (line, expected) in [
+        ("v = *(int16_t*)(a1 + 4) & 0xffffffff;", None),
+        ("v = *(uint8_t*)a1 & 0xff;", None),
+        ("v = (uint8_t)a1->field_0x8;", None),
+        ("v = (a1 + 4) & 0xffff;", Some("uint16_t")),
+    ] {
+        let text = lines(line);
+        assert_eq!(
+            inferred_type_on(&Casts::of(&text), text.iter(), "a1"),
+            expected,
+            "{line}"
+        );
+    }
+    let load = lines("*(uint8_t*)a2 = *(uint32_t*)var1 & 0xff;");
+    assert!(!var_reads_are_byte(&Casts::of(&load), "var1", 1));
+    let value = lines("*(uint8_t*)a2 = var1 & 0xff;");
+    assert!(var_reads_are_byte(&Casts::of(&value), "var1", 1));
+}
+
 /// A string the calls agree on is a `char *`, whatever else reads it;
 /// a stream is a `FILE *` only while every use passes it on whole.
 #[test]

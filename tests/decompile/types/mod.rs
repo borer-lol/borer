@@ -5,7 +5,7 @@ use super::{
     Analysis, Overlay, decompile, decompile_scenario, polish, program64, replays_clean, runs_agree,
 };
 use borer_engine::pack::Packs;
-use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 mod classes;
 mod hkey;
@@ -1234,4 +1234,51 @@ fn an_unmatched_cast_keeps_the_order_of_its_address() {
     let out = polish(text, 64, &Packs::default());
     assert!(out.contains("*(char*)(8 + a1)"), "{out}");
     assert!(out.contains("a1->field_0x8"), "{out}");
+}
+
+/// A pointer loaded from memory stays 64 bits wide where the word read
+/// through it is cut to 32.
+#[test]
+fn a_loaded_pointer_keeps_its_width_under_a_cut_load() {
+    let p = program64(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rcx],0
+        0x0f, 0xbf, 0x40, 0x04, // ASM: movsx eax,word [rax+4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xc3, // ASM: ret
+    ]);
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), ENTRY).unwrap_or_default();
+    assert!(text.contains("uint64_t var1;"), "{text}");
+    assert!(text.contains("*(int16_t*)(var1 + 4)"), "{text}");
+}
+
+/// The same load through a pointer the image holds runs as the binary
+/// does: the global at 0x140003000 points at 0x140003010.
+#[test]
+fn a_pointer_kept_in_a_global_is_followed_whole() {
+    let code = [
+        0x48, 0x8b, 0x05, 0xf9, 0x1f, 0x00, 0x00, // ASM: mov rax,[rip+0x1ff9]
+        0x48, 0xc7, 0x05, 0xee, 0x1f, 0x00, 0x00, // ASM: mov qword [rip+0x1fee],0
+        0x00, 0x00, 0x00, 0x00, // ASM: (the 0)
+        0x0f, 0xbf, 0x40, 0x04, // ASM: movsx eax,word [rax+4]
+        0x48, 0x01, 0xc8, // ASM: add rax,rcx
+        0xc3, // ASM: ret
+    ];
+    let mut bytes = vec![0u8; 0x2000];
+    bytes[..code.len()].copy_from_slice(&code);
+    bytes[0x1000..0x1008].copy_from_slice(&0x1_4000_3010u64.to_le_bytes());
+    bytes[0x1014..0x1016].copy_from_slice(&0x8001u16.to_le_bytes());
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0x1_4000_0000,
+        Some(ENTRY),
+        vec![
+            Section::mapped(".text", ENTRY, 0, 0x1000, false, true),
+            Section::mapped(".data", 0x1_4000_3000, 0x1000, 0x1000, true, false),
+        ],
+    );
+    p.format = BinaryFormat::Pe;
+    runs_agree(&p, ENTRY);
 }

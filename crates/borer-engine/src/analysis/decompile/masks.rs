@@ -416,6 +416,9 @@ fn small_equality(line: &str, at: usize, name: &str) -> bool {
 /// Tells whether the use of `name` at `at` is a 32-bit one: its own write,
 /// a width cast, or a read under a truncating mask.
 ///
+/// A name used as an address ([`address_use`]) is none: the cast or the mask
+/// takes what is read there.
+///
 /// # Arguments
 ///
 /// * `line` - The line.
@@ -423,16 +426,13 @@ fn small_equality(line: &str, at: usize, name: &str) -> bool {
 /// * `name` - The variable.
 /// * `sinks` - The locals only the low 32 bits of a value reach.
 fn lane_use(line: &str, at: usize, name: &str, sinks: &BTreeSet<&str>) -> bool {
-    if for_part_use(line, at, name) {
-        return true;
-    }
     let head = line.get(..at).unwrap_or("");
     let tail = line.get(at + name.len()..).unwrap_or("");
-    if head.ends_with("(int32_t)")
-        || head.ends_with("(uint32_t)")
-        || head.ends_with("(int64_t)(int32_t)")
-    {
-        return true;
+    if for_part_use(line, at, name) {
+        return !address_use(head, tail);
+    }
+    if head.ends_with("(int32_t)") || head.ends_with("(uint32_t)") {
+        return !reads_through(tail);
     }
     if const_chain(line.trim()).is_some_and(|names| names.contains(&name)) {
         return true;
@@ -452,9 +452,8 @@ fn lane_use(line: &str, at: usize, name: &str, sinks: &BTreeSet<&str>) -> bool {
     }
     if let Some((_, _)) = masked_assign(trimmed) {
         let eq = trimmed.find(" = ").unwrap_or(0);
-        return at > eq;
+        return at > eq && !address_use(head, tail);
     }
-    let _ = tail;
     masked_read(line, at, at + name.len(), sinks)
 }
 
@@ -489,8 +488,8 @@ fn masked_read(line: &str, mut from: usize, mut to: usize, sinks: &BTreeSet<&str
         let after = line.get(to..).unwrap_or("");
         if before.ends_with([')', '*', '&', '!', '.'])
             || before.ends_with("->")
-            || after.starts_with(['[', '(', '.'])
-            || after.starts_with("->")
+            || after.starts_with('(')
+            || reads_through(after)
         {
             return false;
         }
@@ -696,7 +695,8 @@ fn low_demand(
 ///
 /// It does as a plain write of it, an update by an operator that keeps low
 /// bits low, a cast to 32 bits or narrower, or a read [`masked_read`]
-/// accepts.
+/// accepts. A cast takes what is read through the name ([`reads_through`]),
+/// not the name.
 ///
 /// # Arguments
 ///
@@ -723,7 +723,7 @@ fn low_read(line: &str, at: usize, name: &str, sinks: &BTreeSet<&str>) -> bool {
     ]
     .iter()
     .any(|c| head.ends_with(c));
-    narrow_cast || masked_read(line, at, at + name.len(), sinks)
+    narrow_cast && !reads_through(tail) || masked_read(line, at, at + name.len(), sinks)
 }
 
 /// The value side of `name = value`, or the whole text when it assigns
@@ -1655,6 +1655,62 @@ mod lane_tests {
             let out = lane_locals(&text, DataModel::unknown(64), &BTreeSet::new());
             assert!(out.contains("uint32_t var1;"), "{out}");
             assert!(out.contains("var1 = *(uint32_t*)&a1;"), "{out}");
+        }
+    }
+
+    /// A local read through is a whole address, though each of its uses has
+    /// a cast to 32 bits in front.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_cast_of_what_an_address_holds_does_not_narrow_the_address() {
+        let text = concat!(
+            "// signature: uint64_t f(uint64_t a1, uint64_t a2)\n",
+            "uint64_t var1, var2;\n",
+            "\n",
+            "var1 = *(uint64_t*)a1;\n",
+            "var2 = *(uint64_t*)a2;\n",
+            "if ((int32_t)var1->field_0x8 < 5) {\n",
+            "  return (uint32_t)var1->field_0xc;\n",
+            "}\n",
+            "return (uint32_t)var2;\n",
+        );
+        let lanes = lane_locals(text, DataModel::unknown(64), &BTreeSet::new());
+        let out = super::type_locals(&lanes, DataModel::unknown(64));
+        assert!(!out.contains("int32_t var1"), "{out}");
+        assert!(out.contains("uint32_t var2;"), "{out}");
+        assert!(out.contains("(int32_t)var1->field_0x8 < 5"), "{out}");
+        assert!(out.contains("return (uint32_t)var1->field_0xc;"), "{out}");
+    }
+
+    /// A cast or a mask of what is read through a name is no 32-bit use of
+    /// it, in a `for` header or under a mask over the whole value.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_name_read_through_is_no_32_bit_use() {
+        for (line, expected) in [
+            (
+                "for (v = 0; (int32_t)v < 5; v = (v + 1) & 0xffffffff) {",
+                true,
+            ),
+            (
+                "for (v = 0; (int32_t)v->field_0x8 < 5; v = (v + 1) & 0xffffffff) {",
+                false,
+            ),
+            ("x = (v + 4) & 0xffffffff;", true),
+            ("x = (*(int16_t*)(v + 4) + 1) & 0xffffffff;", false),
+            ("x = (uint32_t)v;", true),
+            ("x = (uint32_t)v[2];", false),
+        ] {
+            let used = super::word_positions(line, "v")
+                .into_iter()
+                .all(|at| super::lane_use(line, at, "v", &BTreeSet::new()));
+            assert_eq!(used, expected, "{line}");
         }
     }
 
