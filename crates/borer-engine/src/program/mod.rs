@@ -1568,7 +1568,7 @@ impl Program {
         };
         phases.mark("load headers+symbols");
         loosened.restore(&mut bytes, &mut headers.checksum);
-        let debug = crate::dwarf::read_budgeted(&sections, &unmapped, &bytes, &mut names);
+        let debug = crate::dwarf::read_budgeted(&sections, &unmapped, &bytes, arch, &mut names);
         headers.lenient = lenient.into_iter().chain(debug.note()).collect();
         let pdb_record = late.and_then(|l| l.read(&bytes, &mut headers));
         headers.dropped_sections = fit.dropped;

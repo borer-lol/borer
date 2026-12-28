@@ -22,8 +22,9 @@ use crate::analysis::utypes::{
     ARRAY_LEN_MAX, CONTROL_WORDS, ENUM_VALUES_MAX, FIELDS_MAX, TypeExpr, UserField, UserStruct,
     UserType, build_enum, check_type_name, is_ident,
 };
+use crate::isa::Isa;
 use crate::num::from_usize;
-use crate::program::Section;
+use crate::program::{Arch, Section};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -342,8 +343,8 @@ impl Walked {
     /// * `at` - The entry's section offset.
     /// * `name` - Its name, or where it is.
     /// * `entry` - Its attributes.
-    /// * `address_size` - The unit's address size in bytes.
-    fn read(at: u64, name: Naming, entry: &Entry, address_size: usize) -> Self {
+    /// * `pushed` - Bytes a call pushes.
+    fn read(at: u64, name: Naming, entry: &Entry, pushed: i64) -> Self {
         Self {
             at,
             low_pc: entry.low_pc.unwrap_or(0),
@@ -357,7 +358,7 @@ impl Walked {
             frame_base: entry
                 .frame_base
                 .as_deref()
-                .and_then(|expr| frame_base(expr, i64::try_from(address_size).ok()?)),
+                .and_then(|expr| frame_base(expr, pushed)),
             defined: entry.low_pc.is_some(),
         }
     }
@@ -1450,12 +1451,13 @@ fn type_name(nodes: &BTreeMap<u64, TypeNode>, at: Option<u64>, depth: u32) -> Op
 /// expression it states names one the decompiler's own slots cross to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameBase {
-    /// `DW_OP_call_frame_cfa`: the caller's stack pointer just above the
-    /// pushed return address, a word above the entry slot zero.
+    /// `DW_OP_call_frame_cfa`: the caller's stack pointer before the call, above
+    /// the entry slot zero by what the call pushed
+    /// ([`Isa::pushed_by_call`]).
     Caller,
-    /// `DW_OP_regN` naming the frame pointer register: `rbp` on the 64-bit
-    /// targets, `ebp` on the 32-bit ones, a word below the entry slot
-    /// zero once the prologue pushes it.
+    /// `DW_OP_regN` naming x86's frame pointer: `rbp` or `ebp`, a word below the
+    /// entry slot zero once the prologue pushes it. Elsewhere the prologue
+    /// alone says where in the frame the register points.
     FramePointer,
 }
 
@@ -1471,19 +1473,18 @@ enum FrameBase {
 /// # Arguments
 ///
 /// * `expr` - The expression's bytes.
-/// * `word` - The stack word in bytes, which picks the frame pointer's
-///   register number.
+/// * `pushed` - Bytes a call pushes, which tell x86 and its two widths apart.
 ///
 /// # Returns
 ///
 /// The base, or `None` when the expression names none this reads.
-fn frame_base(expr: &[u8], word: i64) -> Option<FrameBase> {
+fn frame_base(expr: &[u8], pushed: i64) -> Option<FrameBase> {
     match expr {
         [OP_CALL_FRAME_CFA] => Some(FrameBase::Caller),
         [reg] if matches!(reg, OP_REG0..=OP_REG_LAST) => {
-            frame_pointer(u64::from(*reg - OP_REG0), word)
+            frame_pointer(u64::from(*reg - OP_REG0), pushed)
         }
-        [OP_REGX, reg] => frame_pointer(u64::from(*reg), word),
+        [OP_REGX, reg] => frame_pointer(u64::from(*reg), pushed),
         _ => None,
     }
 }
@@ -1493,14 +1494,14 @@ fn frame_base(expr: &[u8], word: i64) -> Option<FrameBase> {
 /// # Arguments
 ///
 /// * `reg` - The register number the expression states.
-/// * `word` - The stack word in bytes, which picks the target's mapping.
+/// * `pushed` - Bytes a call pushes, which tell x86 and its two widths apart.
 ///
 /// # Returns
 ///
-/// [`FrameBase::FramePointer`] when the register is `rbp` (6) on a 64-bit
-/// target or `ebp` (5) on a 32-bit one, else `None`.
-fn frame_pointer(reg: u64, word: i64) -> Option<FrameBase> {
-    let fp = match word {
+/// [`FrameBase::FramePointer`] when the register is `rbp` (6) on x86-64 or
+/// `ebp` (5) on x86, else `None`.
+fn frame_pointer(reg: u64, pushed: i64) -> Option<FrameBase> {
+    let fp = match pushed {
         8 => 6,
         4 => 5,
         _ => return None,
@@ -1680,12 +1681,19 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 /// * `info` - `.debug_info`.
 /// * `abbrev` - `.debug_abbrev`.
 /// * `strings` - The string sections.
+/// * `pushed` - Bytes a call pushes, by which a frame's slots are counted.
 /// * `text` - The interned-string and copy budgets for this read.
 ///
 /// # Returns
 ///
 /// The named functions, and the stated types by name.
-fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -> Debug {
+fn read_in(
+    info: &[u8],
+    abbrev: &[u8],
+    strings: &Strings<'_>,
+    pushed: i64,
+    text: &mut Text,
+) -> Debug {
     let mut out: Vec<Walked> = Vec::new();
     let mut types: BTreeMap<String, UserType> = BTreeMap::new();
     let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
@@ -1801,7 +1809,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     open_level.extend(abbreviation.children.then_some(depth.len()));
                 }
                 if let Some(name) = name {
-                    keep(&mut out, Walked::read(here, name, &entry, sizes.address));
+                    keep(&mut out, Walked::read(here, name, &entry, pushed));
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
                 && open_level.last().is_some_and(|l| l + 1 == depth.len())
@@ -1816,15 +1824,14 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && let (Some(name), Some(expr)) = (&entry.name, &entry.location)
                 && let Some(owner) = open.last().copied()
             {
-                let word = i64::try_from(sizes.address).unwrap_or(8);
                 let slot = out
                     .get(owner)
                     .and_then(|f| f.frame_base)
                     .zip(fbreg(expr))
                     .and_then(|(base, off)| match base {
-                        FrameBase::Caller => slot_held(off.checked_add(word)?),
+                        FrameBase::Caller => slot_held(off.checked_add(pushed)?),
                         FrameBase::FramePointer => {
-                            frame_slot(i32::try_from(off).ok()?, true, word, 0)
+                            frame_slot(i32::try_from(off).ok()?, true, pushed, 0)
                         }
                     });
                 if local_name_ok(name)
@@ -2130,17 +2137,19 @@ impl Debug {
 /// * `sections` - The image's mapped sections, named or stripped.
 /// * `unmapped` - Sections the file holds that no segment maps.
 /// * `bytes` - The whole file.
+/// * `arch` - The architecture its functions are for.
 ///
 /// # Returns
 ///
 /// The named functions and the stated types. Empty when the program
 /// carries no debug information.
 #[must_use]
-pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8]) -> Debug {
+pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8], arch: Arch) -> Debug {
     read_budgeted(
         sections,
         unmapped,
         bytes,
+        arch,
         &mut crate::text::Names::with_budget(TEXT_MAX),
     )
 }
@@ -2152,6 +2161,7 @@ pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8]) -> Debug {
 /// * `sections` - The image's mapped sections, named or stripped.
 /// * `unmapped` - Sections the file holds that no segment maps.
 /// * `bytes` - The whole file.
+/// * `arch` - The architecture its functions are for.
 /// * `names` - The load's remaining name budget, charged with what DWARF copies.
 ///
 /// # Returns
@@ -2161,6 +2171,7 @@ pub(crate) fn read_budgeted(
     sections: &[Section],
     unmapped: &[Section],
     bytes: &[u8],
+    arch: Arch,
     names: &mut crate::text::Names,
 ) -> Debug {
     let all: Vec<&Section> = sections.iter().chain(unmapped).collect();
@@ -2177,7 +2188,8 @@ pub(crate) fn read_budgeted(
     let cap = names.left().min(TEXT_MAX);
     text.copy_left = cap;
     text.stopped = cap == 0;
-    let out = read_in(info, abbrev, &strings, &mut text);
+    let pushed = i64::from(arch.isa().map_or(0, Isa::pushed_by_call));
+    let out = read_in(info, abbrev, &strings, pushed, &mut text);
     names.spend(cap - text.copy_left);
     out
 }
