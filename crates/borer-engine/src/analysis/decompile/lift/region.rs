@@ -947,7 +947,8 @@ impl Exec<'_, '_> {
     ///
     /// The word is the callee's own parameter, so in C the caller cannot read
     /// it back. Like `flags_b(x)`, the name is one nothing defines, and says
-    /// the text does not know the value.
+    /// the text does not know the value. A slot inside the word holds its bits
+    /// from there up, `arg_after_call(0x140001019, 0) >> 32`.
     ///
     /// # Arguments
     ///
@@ -957,30 +958,33 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` for a slot the callee is not known to change, and for one that
-    /// holds a float or more than a word.
+    /// holds a float or does not lie in one word.
     fn left_by_callee(&self, o: i64, rendered: StackWords) -> Option<Expr> {
         if rendered.changed == 0 || !self.rendered_arg(o, rendered.shown) {
             return None;
         }
         let (first, word) = (self.env.sp? + self.ctx.conv.shadow, self.ctx.conv.word);
-        let nth = |at: i64| u32::try_from((at - first).div_euclid(word)).ok();
-        let (low, high) = (nth(o)?, nth(self.stored_end(o) - 1)?);
-        let stored = |n: u32| rendered.changed.checked_shr(n).unwrap_or(0) & 1 == 1;
+        let nth = u32::try_from((o - first).div_euclid(word)).ok()?;
+        let below = (o - first).rem_euclid(word) * 8;
         let ty = self.ty_of(Key::Slot(o));
         let float = matches!(ty, Ty::F32 | Ty::F64)
             || self.env.vals.get(&Key::Slot(o)).is_some_and(Expr::is_float);
         let bits = *self.env.slot_bits.get(&o)?;
-        if float || bits > self.word_ty().bits() || !(low..=high).any(stored) {
+        let within = below + i64::from(bits) <= word * 8;
+        if float || !within || rendered.changed.checked_shr(nth).unwrap_or(0) & 1 == 0 {
             return None;
         }
+        let full = self.word_ty().bits();
         let whole = Expr::Call(
             ARG_AFTER_CALL.to_owned(),
-            vec![Expr::Const(self.at), Expr::Const(u64::from(low))],
+            vec![Expr::Const(self.at), Expr::Const(u64::from(nth))],
         );
-        Some(if bits < self.word_ty().bits() {
-            mask(whole, mask_bits(bits))
+        let below = Expr::Const(u64::try_from(below).ok()?);
+        let part = fold(Op::Shr(full), whole, below, full);
+        Some(if bits < full {
+            mask(part, mask_bits(bits))
         } else {
-            whole
+            part
         })
     }
 

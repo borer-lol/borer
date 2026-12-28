@@ -1,11 +1,42 @@
 //! Stack arguments read again after the call that took them: the word is the
 //! callee's own, and holds what the callee left in it.
 
-use borer_engine::num::from_usize;
+use borer_engine::num::{from_usize, lo8};
 use borer_engine::program::{Arch, Program};
 
 use crate::decompiled::{program64, runs_agree};
 use crate::raw;
+
+/// Returns a 64-bit caller that for an odd `ecx` runs `stores`, calls its
+/// callee and runs `reads`, and returns 0 for an even one, before that callee.
+///
+/// # Arguments
+///
+/// * `stores` - What it stores for the call, which follows at
+///   `0x140001009` and their length.
+/// * `reads` - What it reads into `eax` after the call.
+/// * `callee` - The callee's code, at `0x140001040`.
+fn calls_when_odd(stores: &[u8], reads: &[u8], callee: &[u8]) -> Vec<u8> {
+    const RETURN: [u8; 5] = [
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xf6, 0xc1, 0x01, // ASM: test cl,1
+        0x74, 0x00, // ASM: jz past the first ret
+    ];
+    code.extend_from_slice(stores);
+    code.extend([0xe8, lo8(from_usize(0x40 - code.len() - 5)), 0, 0, 0]); // ASM: call 0x140001040
+    code.extend_from_slice(reads);
+    code.extend(RETURN);
+    code[8] = lo8(from_usize(code.len() - 9));
+    code.extend([0x31, 0xc0]); // ASM: xor eax,eax
+    code.extend(RETURN);
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(callee);
+    code
+}
 
 /// Returns a 64-bit caller that passes 1 as its fifth argument for an odd
 /// `ecx` and returns that word after the call, before its callee.
@@ -14,22 +45,15 @@ use crate::raw;
 ///
 /// * `callee` - The callee's code, at `0x140001040`.
 fn returns_its_fifth_argument(callee: &[u8]) -> Vec<u8> {
-    let mut code = vec![
-        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
-        0xf6, 0xc1, 0x01, // ASM: test cl,1
-        0x74, 0x16, // ASM: jz 0x14000101f
-        0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],1
-        0xe8, 0x2a, 0x00, 0x00, 0x00, // ASM: call 0x140001040
-        0x8b, 0x44, 0x24, 0x20, // ASM: mov eax,[rsp+0x20]
-        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
-        0xc3, // ASM: ret
-        0x31, 0xc0, // ASM: xor eax,eax
-        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
-        0xc3, // ASM: ret
-    ];
-    code.resize(0x40, 0xcc);
-    code.extend_from_slice(callee);
-    code
+    calls_when_odd(
+        &[
+            0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],1
+        ],
+        &[
+            0x8b, 0x44, 0x24, 0x20, // ASM: mov eax,[rsp+0x20]
+        ],
+        callee,
+    )
 }
 
 /// Returns a 32-bit caller that pushes 1 for an odd argument and pops that
@@ -64,6 +88,53 @@ fn a_fifth_argument_its_callee_changes_is_not_read_as_stored() {
     ]);
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+}
+
+/// A callee that changes its second stack word alone leaves the first one
+/// known.
+#[test]
+fn only_the_stack_word_its_callee_changes_is_not_read_as_stored() {
+    let code = calls_when_odd(
+        &[
+            0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],1
+            0xc7, 0x44, 0x24, 0x28, 0x02, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x28],2
+        ],
+        &[
+            0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+            0x03, 0x44, 0x24, 0x20, // ASM: add eax,[rsp+0x20]
+        ],
+        &[
+            0x01, 0x4c, 0x24, 0x30, // ASM: add [rsp+0x30],ecx
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("arg_after_call(0x140001019, 1)"), "{text}");
+    assert!(!text.contains("arg_after_call(0x140001019, 0)"), "{text}");
+}
+
+/// A store in the upper half of a word reads that half back, not the lower.
+#[test]
+fn the_upper_half_of_a_changed_argument_is_read_as_that_half() {
+    let code = calls_when_odd(
+        &[
+            0xc7, 0x44, 0x24, 0x20, 0x02, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],2
+            0xc7, 0x44, 0x24, 0x24, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x24],1
+        ],
+        &[
+            0x8b, 0x44, 0x24, 0x24, // ASM: mov eax,[rsp+0x24]
+        ],
+        &[
+            0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+            0x01, 0x4c, 0x24, 0x2c, // ASM: add [rsp+0x2c],ecx
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(
+        text.contains("arg_after_call(0x140001019, 0) >> 32"),
+        "{text}"
+    );
 }
 
 /// The same for a pushed word on a 32-bit target.
