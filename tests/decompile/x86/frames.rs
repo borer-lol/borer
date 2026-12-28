@@ -786,7 +786,8 @@ fn an_argument_above_a_popped_record_is_no_try_level() {
 }
 
 /// A pushed -1 below which the function links a handler is a variable where
-/// the function reads it, through `ebp` or `esp`: its stores stay.
+/// the function reads it, through `ebp`, `esp`, a segment that starts at 0 or a
+/// copy it adds to: its stores stay.
 #[test]
 fn a_level_the_function_reads_is_a_local() {
     let record = [
@@ -796,9 +797,17 @@ fn a_level_the_function_reads_is_a_local() {
         0x50, // ASM: push eax
         0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
     ];
-    let framed = [
+    let store = [
         0xc7, 0x45, 0xfc, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-4], 5
-        0x8b, 0x45, 0xfc, // ASM: mov eax, [ebp-4]
+    ];
+    let plain = [0x8b, 0x45, 0xfc]; // ASM: mov eax, [ebp-4]
+    let prefixed = [0x36, 0x8b, 0x45, 0xfc]; // ASM: mov eax, ss:[ebp-4]
+    let copied = [
+        0x8d, 0x4d, 0xf4, // ASM: lea ecx, [ebp-0xc]
+        0x83, 0xc1, 0x08, // ASM: add ecx, 8
+        0x8b, 0x01, // ASM: mov eax, [ecx]
+    ];
+    let unlink = [
         0x8b, 0x4d, 0xf4, // ASM: mov ecx, [ebp-0xc]
         0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
         0xc9, // ASM: leave
@@ -814,7 +823,9 @@ fn a_level_the_function_reads_is_a_local() {
     ];
     let opened = [0x55, 0x8b, 0xec]; // ASM: push ebp; mov ebp, esp
     for code in [
-        [&opened[..], &record, &framed].concat(),
+        [&opened[..], &record, &store, &plain, &unlink].concat(),
+        [&opened[..], &record, &store, &prefixed, &unlink].concat(),
+        [&opened[..], &record, &store, &copied, &unlink].concat(),
         [&record[..], &frameless].concat(),
     ] {
         let text = dc(&code);

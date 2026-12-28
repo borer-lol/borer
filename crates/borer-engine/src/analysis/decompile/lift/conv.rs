@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::{block_depths, sp_after};
-use crate::analysis::seh32::{Builder, Level, Reader, is_seh_link, kept_past_unlink};
+use crate::analysis::seh32::{Builder, Level, index_read, is_seh_link, kept_past_unlink};
 use crate::analysis::{FuncletRole, Function};
 
 /// Returns the canonical register a text variable is named after.
@@ -215,14 +215,16 @@ fn unread_level(
     };
     let depths = block_depths(ctx, code, succs, ctx.entry_block, known);
     let mut factory = InstructionInfoFactory::new();
-    let mut reader = Reader::new(level, code, succs, ctx.entry_block);
-    let read = code.iter().enumerate().any(|(b, block)| {
-        let mut esp = depths.get(b).copied().flatten();
-        reader.any_read(block, |i| {
-            let before = esp;
+    let mut before: BTreeMap<u64, i64> = BTreeMap::new();
+    for (block, start) in code.iter().zip(depths) {
+        let mut esp = start;
+        for i in block {
+            before.extend(esp.map(|at| (i.ip(), at)));
             esp = sp_after(ctx, &mut factory, i, esp, known);
-            before
-        })
+        }
+    }
+    let read = index_read(level, code, succs, ctx.entry_block, |i| {
+        before.get(&i.ip()).copied()
     });
     (!read).then_some(level)
 }

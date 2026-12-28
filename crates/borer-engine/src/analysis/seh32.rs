@@ -16,7 +16,7 @@ mod uses;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) use uses::{Reader, kept_past_unlink};
+pub(super) use uses::{index_read, kept_past_unlink};
 
 use super::guards::{Clause, ClauseKind, Dialect, Guard, merged};
 use super::{Analysis, Function, read_u32};
@@ -205,7 +205,7 @@ impl Level {
     /// a funclet on its frame reads it through `ebp`.
     ///
     /// Where `ebp` holds no frame, the function's own reads are left to a
-    /// caller that follows its stack pointer ([`Reader::any_read`]).
+    /// caller that follows its stack pointer ([`index_read`]).
     ///
     /// # Arguments
     ///
@@ -239,8 +239,7 @@ impl Level {
             let Some(&entry) = index.get(&g.entry) else {
                 return true;
             };
-            let mut reader = Reader::new(level, &code, &succs, entry);
-            code.iter().any(|block| reader.any_read(block, |_| None))
+            index_read(level, &code, &succs, entry, |_| None)
         };
         let read = funclets
             .get(&f.entry)
@@ -359,9 +358,9 @@ fn callee_among(program: &Program, analysis: &Analysis, i: &Instruction, names: 
 ///
 /// # Returns
 ///
-/// The offset, or `None` with a segment.
+/// The offset, or `None` in a segment that does not start at 0: `fs` or `gs`.
 fn frame_offset(i: &Instruction, base: i64) -> Option<i64> {
-    (i.segment_prefix() == Register::None)
+    (!matches!(i.segment_prefix(), Register::FS | Register::GS))
         .then(|| base.checked_add(crate::disasm::displacement(i, 32)))
         .flatten()
 }
@@ -394,7 +393,7 @@ pub(super) fn is_seh_link(i: &Instruction) -> bool {
 /// of the whole or of its low byte, an `and` with 0 or an `or` with -1.
 ///
 /// An `and` with a register has the form too: it reads the index unless the
-/// register holds 0, which a caller asks of the code before it ([`Reader`]).
+/// register holds 0, which a caller asks of the code before it ([`index_read`]).
 ///
 /// # Arguments
 ///
