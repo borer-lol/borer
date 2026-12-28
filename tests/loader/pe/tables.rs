@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use crate::pegen::{CODE, DATA, HEADERS, IMAGE_BASE, Sec, pe, put16, put32, put64};
+use crate::pegen::{CODE, DATA, HEADERS, IMAGE_BASE, PE_AT, Sec, pe, put16, put32, put64};
 use borer_engine::program::{Program, SymbolKind};
 
 /// The export directory's slot.
@@ -135,6 +135,51 @@ fn a_damaged_relocation_block_ends_the_table() {
     ] {
         let words = relocated(&[sound.clone(), last.clone()], Some(size));
         assert_eq!(words, want, "a table of {what}");
+    }
+}
+
+/// A base relocation table that states more than its section holds gives the blocks
+/// that are there, and the summary says how much is missing.
+#[test]
+fn a_relocation_table_past_its_section_gives_what_it_holds() {
+    let mut table = block(TEXT, 12, &[0xa010, 0]);
+    table.resize(0x200, 0);
+    for (what, rva, size, words, held) in [
+        (
+            "whole",
+            TABLE,
+            0x200,
+            [IMAGE_BASE + 0x1010].as_slice(),
+            None,
+        ),
+        (
+            "a byte past",
+            TABLE,
+            0x201,
+            &[IMAGE_BASE + 0x1010],
+            Some(0x200),
+        ),
+        (
+            "all ones",
+            TABLE,
+            u32::MAX,
+            &[IMAGE_BASE + 0x1010],
+            Some(0x200),
+        ),
+        ("nowhere", NOWHERE, 12, &[], Some(0)),
+    ] {
+        let mut bytes = image(RELOCATION_DIR, vec![0; 0x200], table.clone(), size);
+        put32(&mut bytes, PE_AT + 24 + 112 + RELOCATION_DIR * 8, rva);
+        let p = load(bytes);
+        assert_eq!(p.relocated_words(), words, "{what}");
+        let note = held.map(|held| {
+            format!(
+                "the base relocation table states {size} bytes, its section holds {held}: the pointers past them are not known"
+            )
+        });
+        let notes = p.headers.lenient.iter();
+        let mut notes = notes.filter(|n| n.starts_with("the base relocation table"));
+        assert_eq!(notes.next(), note.as_ref(), "{what}");
     }
 }
 

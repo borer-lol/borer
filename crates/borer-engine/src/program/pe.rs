@@ -12,9 +12,9 @@ use loosen::Tangle;
 pub(super) use loosen::{Loosened, give_back, loosen_pe};
 pub(crate) use loosen::{raw_rows, section_count, section_table};
 
-use super::{Symbol, SymbolKind, caught};
+use super::{BinaryFormat, Program, Symbol, SymbolKind, caught};
 use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName, TableAllowance};
-use crate::num::{from_usize, u16_le, u32_le, word_le};
+use crate::num::{from_usize, saturating_usize, u16_le, u32_le, word_le};
 
 /// Most descriptors and entries an import or delay-load table may name
 /// before it is refused.
@@ -205,6 +205,46 @@ pub(super) fn sound_section_table(
 /// The address, or `None` when it does not fit 64 bits.
 pub(crate) fn rva_to_va(image_base: u64, rva: u32) -> Option<u64> {
     image_base.checked_add(u64::from(rva))
+}
+
+/// Returns a PE's base relocation table as far as its section's bytes hold it.
+///
+/// # Arguments
+///
+/// * `program` - The image, a PE.
+///
+/// # Returns
+///
+/// The bytes held and the size the data directory states; `None` when it states no
+/// table.
+pub(super) fn base_relocations(program: &Program) -> Option<(&[u8], u32)> {
+    let (entry, _) = directory_entry(&program.bytes, 5)?;
+    let rva = u32_le(&program.bytes, entry).filter(|rva| *rva != 0)?;
+    let size = u32_le(&program.bytes, entry + 4).filter(|size| *size != 0)?;
+    let held = rva_to_va(program.image_base, rva)
+        .and_then(|va| program.read_va_upto(va, saturating_usize(u64::from(size))));
+    Some((held.unwrap_or_default(), size))
+}
+
+/// Adds to the summary's warnings what the finished load knows was not read: the
+/// names past the budget, and the end of a PE's base relocation table.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `names` - The name budget's note ([`Names::note`](crate::text::Names::note)).
+pub(super) fn note_unread(program: &mut Program, names: Option<String>) {
+    let pe = program.format == BinaryFormat::Pe;
+    let cut = pe.then(|| base_relocations(program)).flatten();
+    let cut = cut.filter(|(held, size)| from_usize(held.len()) < u64::from(*size));
+    let cut = cut.map(|(held, size)| {
+        format!(
+            "the base relocation table states {size} bytes, its section holds {}: the pointers past them are not known",
+            held.len()
+        )
+    });
+    let notes = names.into_iter().chain(cut);
+    program.headers.lenient.extend(notes);
 }
 
 /// Splits a PE base relocation table into its blocks: each block's page
@@ -2138,7 +2178,7 @@ impl<'s> Layout<'s> {
         };
         Self {
             sections,
-            index: super::Program::index_sections(sections),
+            index: Program::index_sections(sections),
             base,
             unit: align(|w| w.file_alignment).min(PAGE),
             page: align(|w| w.section_alignment),

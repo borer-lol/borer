@@ -16,7 +16,7 @@ use anyhow::anyhow;
 use crate::entropy::shannon;
 use crate::headers::{ElfSystem, Headers, from_pe};
 use crate::isa::Isa;
-use crate::num::{from_usize, saturating_usize, u32_le};
+use crate::num::{from_usize, saturating_usize};
 use crate::text::{Names, head};
 
 mod arch;
@@ -33,8 +33,8 @@ pub use file::{
 use file::{Take, magic_name, parse_object, read_program_bytes};
 pub(crate) use owners::Owners;
 use pe::{
-    SANE_MAX, base_reloc_blocks, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va,
-    sound_section_table,
+    SANE_MAX, base_reloc_blocks, base_relocations, loosen_pe, name_imports, note_unread,
+    pe_symbols, rva_to_va, sound_section_table,
 };
 
 /// Container format of the loaded file.
@@ -1651,7 +1651,7 @@ impl Program {
         phases.mark("load go");
         program.read_clr(clr_dir, &mut names);
         phases.mark("load clr");
-        program.headers.lenient.extend(names.note());
+        note_unread(&mut program, names.note());
         Ok(program)
     }
 
@@ -1774,16 +1774,7 @@ impl Program {
         if self.format != BinaryFormat::Pe {
             return out;
         }
-        let bytes = &self.bytes;
-        let Some((entry, _)) = directory_entry(bytes, 5) else {
-            return out;
-        };
-        let (Some(rva), Some(size)) = (u32_le(bytes, entry), u32_le(bytes, entry + 4)) else {
-            return out;
-        };
-        let Some(table) = rva_to_va(self.image_base, rva)
-            .and_then(|va| self.read_va(va, saturating_usize(u64::from(size))))
-        else {
+        let Some((table, _)) = base_relocations(self) else {
             return out;
         };
         let wanted = if self.is_64 { DIR64 } else { HIGHLOW };
