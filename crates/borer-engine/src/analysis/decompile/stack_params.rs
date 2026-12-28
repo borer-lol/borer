@@ -105,14 +105,7 @@ pub(super) fn stack_params(
             {
                 let o = base + crate::disasm::displacement(i, ctx.bitness);
                 let access = factory.info(i).op_access(k);
-                let stores = matches!(
-                    access,
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                );
-                if stores && i.mnemonic() != Mnemonic::Pop {
+                if lift::access_writes(access) && i.mnemonic() != Mnemonic::Pop {
                     let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
                     found.changed |= words_over(o.saturating_sub(first), bytes, word);
                 }
