@@ -18,7 +18,7 @@ use borer_engine::analysis::edit::{self, Edit, Force, Line, commit, offer, plan}
 use borer_engine::analysis::protos::{Proto, VarKey, slot_words};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
-use borer_engine::program::{Arch, Program, Section};
+use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 use borer_engine::view::{Kind, Ref, USES_MAX};
 use std::collections::BTreeMap;
 
@@ -571,6 +571,64 @@ fn a_prototypes_parameter_named_like_a_register_renames() {
     }
     let named = o.vars.get(&TEXT).and_then(|vs| vs.get(&key));
     assert_eq!(named.map(|v| v.name.as_str()), Some("x1"));
+}
+
+/// A parameter named like a global its function stores to links and renames
+/// by the `count_` the text prints.
+///
+/// The bare name is the global's, in the view and in the edit path, and a plan
+/// that gives it says how it prints.
+#[test]
+fn a_parameter_named_like_a_global_renames_by_its_printed_name() {
+    let mut code = vec![0x89, 0x0d, 0xfa, 0x0f, 0x00, 0x00, 0xc3]; // ASM: mov [rip+0xffa], ecx; ret
+    code.resize(0x2000, 0);
+    let sections = vec![
+        Section::mapped(".text", TEXT, 0, 0x1000, false, true),
+        Section::mapped(".data", TEXT + 0x1000, 0x1000, 0x1000, true, false),
+    ];
+    let mut p = Program::raw(code, Arch::X86_64, 0, Some(TEXT), sections);
+    p.symbols = vec![Symbol {
+        name: "count".to_owned(),
+        addr: TEXT + 0x1000,
+        kind: SymbolKind::Data,
+    }];
+    let o = Overlay::default();
+    let a = Analysis::compute(&p);
+    let made = plan(&p, &a, &o, &rename("a1", None, "count"), Force::Refuse).expect("planned");
+    let [Line::Stated { would, .. }] = made.lines() else {
+        panic!("{:?}", made.lines());
+    };
+    assert!(would.ends_with("renders it as count_"), "{would}");
+    p.debug_functions = vec![recorded(vec![parameter("count")], BTreeMap::new())];
+    let a = Analysis::compute(&p);
+    let v = view(&p, &a, &o, TEXT).expect("a view");
+    let keys = |word: &str| -> Vec<Option<VarKey>> {
+        let named = tokens(&v).into_iter().filter(|(_, w, ..)| w == word);
+        named
+            .map(|(.., link)| match link {
+                Some(Ref::Variable { key, .. }) => key,
+                _ => None,
+            })
+            .collect()
+    };
+    let (own, global) = (keys("count_"), keys("count"));
+    let first = Some(VarKey::Param(0));
+    assert!(
+        !own.is_empty() && own.iter().all(|k| *k == first),
+        "{own:?}"
+    );
+    assert!(
+        !global.is_empty() && global.iter().all(Option::is_none),
+        "{global:?}"
+    );
+    let bare = plan(&p, &a, &o, &rename("count", None, "stored"), Force::Refuse);
+    assert!(bare.is_err(), "{bare:?}");
+    let (named, _) = committed(
+        (&p, &a),
+        &rename("count_", None, "stored"),
+        VarKey::Param(0),
+    );
+    assert_eq!(named.as_deref(), Some("stored"));
 }
 
 /// The signature line a text prints, stated as the function's prototype, is

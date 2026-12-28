@@ -258,6 +258,59 @@ fn a_parameter_named_like_a_printed_global_is_told_apart() {
     told_apart(&global("x1"), &o, "\nx1_ = x1__;\n");
 }
 
+/// A parameter named like a global its function refers to makes way for it,
+/// and so does the next one, whose name it takes. A global the function does
+/// not refer to is in no one's way.
+///
+/// `int count; void set(int count, int count_)` once read `count = count;`.
+#[test]
+fn a_parameter_named_like_a_global_is_told_apart() {
+    use borer_engine::analysis::protos::{Var, VarKey};
+    use borer_engine::dwarf::{Extent, Parameter, Subprogram};
+    const TEXT: u64 = 0x1_4000_1000;
+    const STORED: u64 = 0x1_4000_3000;
+    let code = [
+        0x89, 0x3d, 0xfa, 0x1f, 0x00, 0x00, // ASM: mov [rip+0x1ffa],edi
+        0xc3, // ASM: ret
+    ];
+    let holds = |p: &Program, o: &Overlay, wanted: &[&str]| {
+        let text = decompile(p, &Analysis::compute(p), o, TEXT).unwrap_or_default();
+        assert!(wanted.iter().all(|w| text.contains(w)), "{text}");
+    };
+    let recorded = |at: u64| {
+        let mut p = program64_with_globals(&code, false, &[("count", at)]);
+        p.debug_functions.push(Subprogram {
+            low_pc: TEXT,
+            name: "set".to_owned(),
+            extent: Extent::Whole,
+            parameters: ["count", "count_"]
+                .map(|name| Parameter {
+                    name: name.to_owned(),
+                    type_name: Some("int".to_owned()),
+                })
+                .to_vec(),
+            return_type: None,
+            locals: std::collections::BTreeMap::new(),
+        });
+        p
+    };
+    let mut o = Overlay::default();
+    let told = [" count_, ", " count__)", "\ncount = count_;\n"];
+    holds(&recorded(STORED), &o, &told);
+    let kept = [" count, ", " count_)", "\ng32_140003000 = count;\n"];
+    holds(&recorded(STORED + 8), &o, &kept);
+    let named = Var {
+        name: "count".to_owned(),
+        ty: None,
+    };
+    o.vars.insert(TEXT, [(VarKey::Param(0), named)].into());
+    let stated = program64_with_globals(&code, false, &[("count", STORED)]);
+    holds(&stated, &o, &["\ncount = count_;\n"]);
+    o.names.insert(STORED, "total".to_owned());
+    let renamed = program64_with_globals(&code, false, &[]);
+    holds(&renamed, &o, &["\ntotal = count;\n"]);
+}
+
 /// A name answers to the form the text prints it in, and is ambiguous where
 /// another symbol is stored so.
 #[test]

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::declared::Beside;
 use super::lexer;
 use super::types::is_declaration;
 use super::vars::is_var_name;
@@ -951,27 +952,30 @@ pub(super) fn apart(arch: Arch, name: Cow<'_, str>) -> Cow<'_, str> {
 /// stack local, as the text prints it.
 ///
 /// It is clear of control words ([`unreserved`]) and of every other
-/// variable's name ([`apart`]). The one the lifter gives this very variable
-/// stays as it is, and so does `this` for the first parameter, and `result`
-/// where the text calls no parameter so.
+/// variable's name ([`apart`]), and of the globals' ([`Beside::clear`]). The
+/// one the lifter gives this very variable stays as it is, and so does `this`
+/// for the first parameter, and `result` where the text calls no parameter
+/// so: no global prints as one of those.
 ///
 /// # Arguments
 ///
 /// * `arch` - What the code runs on.
 /// * `name` - The name.
 /// * `own` - What the text calls the variable when nothing names it.
+/// * `beside` - What tells the function's variables from its globals.
 /// * `lists_result` - Whether the function takes the address of its result,
 ///   which its text calls `result`; asked only of a name spelled so.
 pub(crate) fn variable_name<'n>(
     arch: Arch,
     name: &'n str,
     own: &str,
+    beside: &Beside,
     lists_result: impl FnOnce() -> bool,
 ) -> Cow<'n, str> {
     if name == own || (name == "this" && own == "a1") || (name == "result" && !lists_result()) {
         return name.into();
     }
-    apart(arch, unreserved(name.into()))
+    beside.clear(apart(arch, unreserved(name.into())))
 }
 
 /// Tells whether a trimmed line ends the program where it stands.

@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
 
 use super::decompile::abi::lists_result;
-use super::decompile::decompile_named;
 use super::decompile::line::variable_name;
+use super::decompile::{Beside, decompile_named};
 use super::protos::{self, Proto, Var, VarKey};
 use super::reads::{Tag, Tracked};
 use super::settable::{self, Annotation};
@@ -1064,10 +1064,13 @@ impl Draft {
         let (key, named) = plan_var((p, a), &self.overlay, entry, var, (name, ty))?;
         let (stack, shadow, frame) = protos::slot_words(p, entry);
         let spelled = key.spell(stack, shadow, frame);
+        let printed = |o: &Overlay, name: &str| {
+            let beside = Beside::of(p, a, o, entry, p.debug_function(entry));
+            let lists = || lists_result(p, a, o, entry);
+            variable_name(p.arch, name, &spelled, &beside, lists).into_owned()
+        };
         let o = &self.overlay;
         let fname = name_of(a, o, entry);
-        let lists = || lists_result(p, a, o, entry);
-        let printed = |name: &str| variable_name(p.arch, name, &spelled, lists).into_owned();
         let held = o.vars.get(&entry);
         if !held.is_some_and(|v| v.contains_key(&key))
             && let Some(text) = decompile_named(p, a, o, entry)
@@ -1075,24 +1078,26 @@ impl Draft {
             && !names_word(&text, &spelled)
             && !VarNames::of(p, a, o, entry)
                 .given(key)
-                .is_some_and(|n| names_word(&text, &printed(n)))
+                .is_some_and(|n| names_word(&text, &printed(o, n)))
         {
             return Err(format!(
                 "{fname} has no variable {spelled}: its text never names it, so a type there would invent a parameter the code does not take; decompile it for the variables it has"
             ));
         }
         let what = format!("{spelled} of {fname} ({entry:#x}) {}", named.spell());
-        let shown = Some(printed(&named.name)).filter(|shown| *shown != named.name);
+        let name = named.name.clone();
+        let types = &self.overlay.types;
+        let sized = named.ty.as_ref().is_some_and(|ty| ty.is_defined(types));
+        let noted = matches!(key, VarKey::Slot(_)) && !sized;
+        let unsized_slot = named.ty.clone().filter(|_| noted);
+        self.put(Change::Var(entry, key, to(Some(named))));
+        let shown = Some(printed(&self.overlay, &name)).filter(|shown| *shown != name);
         let shown = shown.map_or_else(|| "so".to_owned(), |shown| format!("as {shown}"));
         self.said(
             format!("name {what}; decompile then renders it {shown}"),
             format!("named {what}"),
         );
-        let types = &self.overlay.types;
-        let sized = named.ty.as_ref().is_some_and(|ty| ty.is_defined(types));
-        let noted = matches!(key, VarKey::Slot(_)) && !sized;
-        self.note_unknown(p, named.ty.iter().filter(|_| noted));
-        self.put(Change::Var(entry, key, to(Some(named))));
+        self.note_unknown(p, unsized_slot.iter());
         Ok(())
     }
 
@@ -1292,9 +1297,11 @@ pub(crate) struct VarNames<'a> {
     /// prototype is stated, and only where no statement names that variable
     /// otherwise. With it the name as it was given.
     debug: BTreeMap<Cow<'a, str>, (VarKey, &'a str)>,
-    /// The variable each of those names is for as it was given, `result` left
-    /// out: where the text prints another, it calls the address of the
-    /// function's result so.
+    /// The variable each of those names is for as it was given.
+    ///
+    /// `result` is left out, and so is a name that makes way for a global
+    /// ([`Beside::moves`]): where the text prints another, it calls the
+    /// address of the function's result or the global so.
     given: BTreeMap<&'a str, VarKey>,
 }
 
@@ -1313,13 +1320,15 @@ impl<'a> VarNames<'a> {
         let prototype = o.prototypes.get(&entry);
         let words = protos::slot_words(p, entry);
         let (word, shadow, frame) = words;
+        let beside = Beside::of(p, a, o, entry, record);
         let mut given = BTreeMap::new();
         let mut index =
             |names: &mut BTreeMap<Cow<'a, str>, (VarKey, &'a str)>, name: &'a str, key: VarKey| {
                 let own = key.spell(word, shadow, frame);
-                let printed = variable_name(p.arch, name, &own, || lists_result(p, a, o, entry));
+                let lists = || lists_result(p, a, o, entry);
+                let printed = variable_name(p.arch, name, &own, &beside, lists);
                 names.entry(printed).or_insert((key, name));
-                if name != "result" {
+                if name != "result" && !beside.moves(name) {
                     given.entry(name).or_insert(key);
                 }
             };

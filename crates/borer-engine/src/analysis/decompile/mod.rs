@@ -121,6 +121,7 @@ pub use asserts::*;
 pub use checked::{checked_header, text_check};
 pub use choice::{Choices, Site};
 use data_model::DataModel;
+pub(crate) use declared::Beside;
 use declared::{Seen, Shown};
 use emit::*;
 pub use enums::*;
@@ -791,7 +792,12 @@ fn new_ctx<'a>(
             None => debug.and_then(|d| d.return_type.clone()),
         },
         vars: std::sync::Arc::new(declared::Variables::of(
-            program, f.entry, stated, debug, vars,
+            program,
+            f.entry,
+            stated,
+            debug,
+            vars,
+            Beside::of(program, analysis, overlay, f.entry, debug),
         )),
         debug_source: pdb_sources(program, analysis)
             .get(&f.entry)

@@ -7,6 +7,8 @@
 //! of a local. A stated prototype is a claim the binary may contradict, and
 //! where it does the header says how ([`contradictions`]).
 
+use std::borrow::Cow;
+
 use super::places::Parts;
 use super::*;
 use crate::analysis::protos::{CType, Proto, Var, VarKey, frame_base, slot_words, unnamed_param};
@@ -93,6 +95,8 @@ pub(super) struct Variables {
     /// The stack locals, as slot offset to the name the text prints
     /// ([`locals`]).
     pub(super) locals: BTreeMap<i64, String>,
+    /// What tells them from the function's globals.
+    beside: std::sync::Arc<Beside>,
 }
 
 impl Variables {
@@ -107,17 +111,19 @@ impl Variables {
     /// * `proto` - The prototype stated for the function, if any.
     /// * `debug` - What the debug information records for it, if anything.
     /// * `vars` - The variables stated in it, if any.
+    /// * `beside` - What tells them from the function's globals.
     pub(super) fn of(
         program: &Program,
         entry: u64,
         proto: Option<&Proto>,
         debug: Option<&crate::dwarf::Subprogram>,
         vars: Option<&BTreeMap<VarKey, Var>>,
+        beside: std::sync::Arc<Beside>,
     ) -> Self {
         let mut params = params(proto, debug, vars);
         let mut locals = locals(debug, vars);
         let print = |name: &mut String, own: &str| {
-            *name = variable_name(program.arch, name, own, || false).into_owned();
+            *name = variable_name(program.arch, name, own, &beside, || false).into_owned();
         };
         for (i, p) in params.iter_mut().enumerate() {
             print(&mut p.name, &unnamed_param(i));
@@ -126,7 +132,11 @@ impl Variables {
         for (off, name) in &mut locals {
             print(name, &VarKey::Slot(*off).spell(word, shadow, frame));
         }
-        Self { params, locals }
+        Self {
+            params,
+            locals,
+            beside,
+        }
     }
 
     /// Tells a variable called `result` apart from the address of the
@@ -139,8 +149,133 @@ impl Variables {
         let params = self.params.iter_mut().map(|p| &mut p.name);
         for name in params.chain(self.locals.values_mut()) {
             if name == "result" {
-                *name = apart(arch, "result".into()).into_owned();
+                *name = self.beside.clear(apart(arch, "result".into())).into_owned();
             }
+        }
+    }
+}
+
+/// How many `_` tell a function's variables from the globals it refers to,
+/// for each word one of each is printed by.
+///
+/// The variables make way, since a global goes by one name in every function
+/// and is looked up by it. `void set(int count)` that stores to a global
+/// `count` prints `void set(int count_)` and `count = count_;`.
+#[derive(Debug, Default)]
+pub(crate) struct Beside {
+    /// The `_` to add, by the printed name without the ones it ends in.
+    ///
+    /// They are one more than any of the function's globals of that word ends
+    /// in, and every variable of the word takes them, so none meets a global
+    /// and no two that differ become one.
+    added: BTreeMap<String, usize>,
+}
+
+impl Beside {
+    /// Works out what tells the variables of a function from its globals,
+    /// once for the names in force.
+    ///
+    /// The globals are the ones an instruction of the function is known to
+    /// refer to ([`Analysis::refs_from`]). They are looked at only where
+    /// something names a variable.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    /// * `analysis` - Its analysis.
+    /// * `overlay` - Names in force.
+    /// * `entry` - The function.
+    /// * `debug` - What the debug information records for it, if anything.
+    pub(crate) fn of(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        entry: u64,
+        debug: Option<&crate::dwarf::Subprogram>,
+    ) -> std::sync::Arc<Self> {
+        let stated = overlay.prototypes.get(&entry);
+        let vars = overlay.vars.get(&entry);
+        let unnamed = stated.is_none() && vars.is_none() && debug.is_none();
+        if unnamed || !analysis.refs_by_function.contains_key(&entry) {
+            return std::sync::Arc::default();
+        }
+        let build = || {
+            let mut plain = Variables::of(
+                program,
+                entry,
+                stated,
+                debug,
+                vars,
+                std::sync::Arc::default(),
+            );
+            plain.beside_result(program.arch);
+            let params = plain.params.iter().map(|p| p.name.as_str());
+            let variables: BTreeSet<&str> = params
+                .chain(plain.locals.values().map(String::as_str))
+                .filter(|n| !n.is_empty())
+                .collect();
+            if variables.is_empty() {
+                return Self::default();
+            }
+            let refs = analysis.refs_from(entry).into_iter();
+            let targets: BTreeSet<u64> = refs
+                .map(|(target, _)| target)
+                .filter(|target| analysis.function(*target).is_none())
+                .collect();
+            let names = sites::standalone_names(program, analysis, overlay, entry);
+            let globals = targets.iter().flat_map(|at| names.global_spellings(*at));
+            Self::between(&variables, &globals.collect())
+        };
+        let weigh = |made: &Self| -> usize { made.added.keys().map(String::capacity).sum() };
+        analysis.derived.get_or_build_item(
+            "beside_globals",
+            overlay.fingerprint(),
+            entry,
+            build,
+            weigh,
+        )
+    }
+
+    /// Works out what tells variables from globals, both as printed.
+    ///
+    /// # Arguments
+    ///
+    /// * `variables` - The variables' names.
+    /// * `globals` - The globals' names.
+    fn between(variables: &BTreeSet<&str>, globals: &BTreeSet<String>) -> Self {
+        let mut added: BTreeMap<String, usize> = globals
+            .iter()
+            .filter(|n| variables.contains(n.as_str()))
+            .map(|n| (n.trim_end_matches('_').to_owned(), 0))
+            .collect();
+        for name in globals {
+            let word = name.trim_end_matches('_');
+            if let Some(most) = added.get_mut(word) {
+                *most = (*most).max(name.len() - word.len() + 1);
+            }
+        }
+        Self { added }
+    }
+
+    /// Tells whether a variable of this name makes way for a global.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    pub(crate) fn moves(&self, name: &str) -> bool {
+        !name.is_empty() && self.added.contains_key(name.trim_end_matches('_'))
+    }
+
+    /// Returns a variable's name as the text prints it, told from the
+    /// function's globals.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name, clear of every other variable's.
+    pub(super) fn clear<'n>(&self, name: Cow<'n, str>) -> Cow<'n, str> {
+        match self.added.get(name.trim_end_matches('_')) {
+            Some(&more) if !name.is_empty() => Cow::Owned(format!("{name}{}", "_".repeat(more))),
+            Some(_) | None => name,
         }
     }
 }
@@ -559,5 +694,37 @@ mod tests {
         let a = Analysis::compute(&p);
         let text = super::super::decompile(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default();
         assert!(text.contains("pt->y"), "{text}");
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::Beside;
+    use std::collections::BTreeSet;
+
+    /// Every variable of a word a global shares moves past all the globals of
+    /// that word, so two variables stay two. One no global is printed like
+    /// stays, whatever `_` it ends in.
+    #[test]
+    fn variables_of_a_shared_word_move_past_its_globals() {
+        let told = |variables: &[&str], globals: &[&str]| -> Vec<String> {
+            let globals: BTreeSet<String> = globals.iter().map(|n| (*n).to_owned()).collect();
+            let beside = Beside::between(&variables.iter().copied().collect(), &globals);
+            let clear = |n: &&str| beside.clear((*n).into()).into_owned();
+            variables.iter().map(clear).collect()
+        };
+        assert_eq!(told(&["count", "n"], &["count"]), ["count_", "n"]);
+        assert_eq!(
+            told(&["count", "count_"], &["count"]),
+            ["count_", "count__"]
+        );
+        assert_eq!(told(&["count"], &["count", "count_"]), ["count__"]);
+        assert_eq!(told(&["count_"], &["count"]), ["count_"]);
+        assert_eq!(told(&["", "_"], &["_"]), ["", "___"]);
+        assert_eq!(told(&["counts"], &["count"]), ["counts"]);
     }
 }

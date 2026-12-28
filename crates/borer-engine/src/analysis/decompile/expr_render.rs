@@ -357,17 +357,8 @@ impl Names<'_> {
                 None => format!("tls_{off:#x}"),
             };
         }
-        if let Some(n) = self.overlay.names.get(&addr) {
-            return apart(self.program.arch, n.into()).into_owned();
-        }
-        if let Some(n) = self.objc_ref(addr) {
+        if let Some(n) = self.stated_global(addr) {
             return n;
-        }
-        if let Some(n) = self.import_at(addr) {
-            return n;
-        }
-        if let Some(s) = self.analysis.symbol_at(self.program, addr) {
-            return symbol_spelling(self.program, self.analysis, s);
         }
         let homes = self.analysis.derived.get_or_build("id_homes", (), || {
             crate::analysis::messages::id_homes(self.program, self.analysis)
@@ -379,6 +370,48 @@ impl Names<'_> {
             return format!("{class}::{}", self.analysis.packs.name_for("class_info"));
         }
         format!("g{bits}_{addr:x}")
+    }
+
+    /// Returns the name the user or the file gives a global, as the text
+    /// prints it, or `None` where neither names it.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The global's address.
+    fn stated_global(&self, addr: u64) -> Option<String> {
+        if let Some(n) = self.overlay.names.get(&addr) {
+            return Some(apart(self.program.arch, n.into()).into_owned());
+        }
+        self.objc_ref(addr)
+            .or_else(|| self.import_at(addr))
+            .or_else(|| self.symbol_name(addr))
+    }
+
+    /// Returns the name of the symbol at an address as the text prints it, or
+    /// `None` where the file has none there.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address.
+    fn symbol_name(&self, addr: u64) -> Option<String> {
+        let symbol = self.analysis.symbol_at(self.program, addr)?;
+        Some(symbol_spelling(self.program, self.analysis, symbol))
+    }
+
+    /// Returns every name the text may print a global by that the user or the
+    /// file gives it: [`Self::key`]'s for its value, and the symbol's, which
+    /// its address prints as whatever the user calls it
+    /// ([`Self::const_name`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The global's address.
+    pub(super) fn global_spellings(&self, addr: u64) -> impl Iterator<Item = String> {
+        let value = self.stated_global(addr);
+        value
+            .map(|n| super::unreserved(n.into()).into_owned())
+            .into_iter()
+            .chain(self.symbol_name(addr))
     }
 
     /// Renders the name of the parameter at a position: its debug name,

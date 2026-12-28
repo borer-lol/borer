@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::abi::{self, function::Loc};
 use super::super::lexer::{Lex, lex};
 use super::super::line::{is_ident, is_register_name, is_temp_name, variable_name};
-use super::super::{Analysis, Origins, Program};
+use super::super::{Analysis, Beside, Origins, Program};
 use crate::analysis::Overlay;
 use crate::analysis::protos::{Var, VarKey, frame_base, slot_words};
 use crate::analysis::render::isa_is_register;
@@ -358,10 +358,12 @@ fn local_homes<'o>(
     realigned: &'o BTreeSet<i64>,
 ) -> impl Fn(&str) -> Home + 'o {
     let (word, shadow, frame) = slot_words(program, entry);
+    let debug = program.debug_function(entry);
+    let beside = Beside::of(program, analysis, overlay, entry, debug);
     let printed = |(k, v): (&VarKey, &'o Var)| {
         let own = k.spell(word, shadow, frame);
         (
-            variable_name(program.arch, &v.name, &own, || {
+            variable_name(program.arch, &v.name, &own, &beside, || {
                 abi::lists_result(program, analysis, overlay, entry)
             }),
             *k,
