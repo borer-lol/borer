@@ -1491,3 +1491,36 @@ fn parameters_past_the_file_s_cap_are_all_left_out() {
         assert_eq!(debug.skipped, skipped);
     }
 }
+
+/// Only a string an entry is named by takes heap.
+///
+/// The smallest file's heap holds 64 of the 100 linker names, of 120 bytes
+/// each, that stand before the function. Abbreviations: 1 a declaration with
+/// nothing but a `DW_AT_linkage_name`, 2 a function.
+#[test]
+fn a_string_that_names_no_entry_takes_no_heap() {
+    let abbrev = [
+        0x01, 0x2e, 0x00, 0x6e, 0x0e, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x0e, 0x11, 0x01, 0x00,
+        0x00, 0x00,
+    ];
+    let mut section = Vec::new();
+    let mut dies = Vec::new();
+    for k in 0..100u32 {
+        dies.push(0x01);
+        dies.extend_from_slice(&(k * 121).to_le_bytes());
+        section.extend_from_slice(format!("{k:0120}\0").as_bytes());
+    }
+    dies.push(0x02);
+    dies.extend_from_slice(&12_100u32.to_le_bytes());
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    section.extend_from_slice(b"kept\0");
+    let strings = Strings {
+        text: &section,
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+    let names: Vec<&str> = debug.subprograms.iter().map(|f| &*f.name).collect();
+    assert_eq!(names, ["kept"]);
+    assert_eq!(debug.skipped, 0);
+}
