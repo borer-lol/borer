@@ -268,6 +268,8 @@ fn an_unmodeled_a32_computation_names_its_operands() {
         (0xe14f_3000, "", "r3"),                   // ASM: mrs r3, spsr
         (0xe121_f000, "r0", ""),                   // ASM: msr cpsr_c, r0
         (0xe129_f000, "r0", ""),                   // ASM: msr cpsr_fc, r0
+        (0xe128_f200, "r0", ""),                   // ASM: msr r8_fiq, r0
+        (0xe100_0200, "", "r0"),                   // ASM: mrs r0, r8_usr
     ] {
         named(&word.to_le_bytes(), Mode::Arm, reads, writes);
     }
@@ -301,6 +303,8 @@ fn an_unmodeled_t32_computation_names_its_operands() {
         ([0xf380, 0x8100], "r0", ""),               // ASM: msr cpsr_c, r0
         ([0xf380, 0x8900], "r0", ""),               // ASM: msr cpsr_fc, r0
         ([0xf390, 0x8800], "r0", ""),               // ASM: msr spsr_f, r0
+        ([0xf380, 0x8820], "r0", ""),               // ASM: msr r8_fiq, r0
+        ([0xf3e0, 0x8020], "", "r0"),               // ASM: mrs r0, r8_usr
         ([0xf3af, 0x8640], "", ""),                 // ASM: cpsid.w i
     ] {
         named(&wide(halves), Mode::Thumb, reads, writes);
