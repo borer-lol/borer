@@ -169,7 +169,11 @@ impl Lift<'_, '_> {
             };
             self.ex.declare(Key::A64(r), ty);
         }
-        v
+        if matches!(r, Reg::V(_)) {
+            v.float_load()
+        } else {
+            v
+        }
     }
 
     /// The registers of one sequence the caller set for a call, from `from`
@@ -441,6 +445,7 @@ impl Lift<'_, '_> {
         let wide = ctx.ret_lane == 64 && !ctx.ret_float;
         let value = match self.ex.env.vals.get(&back).cloned() {
             _ if !hands_back => None,
+            Some(v) if ctx.ret_float => Some(self.ex.assumed(v, 64).float_load()),
             Some(v) => Some(self.ex.assumed(v, 64)),
             None => {
                 let ty = if ctx.ret_float { Ty::F64 } else { Ty::U64 };

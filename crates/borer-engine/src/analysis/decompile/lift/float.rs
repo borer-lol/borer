@@ -56,6 +56,50 @@ fn known_ps_mask(e: &Expr, depth: u8) -> Option<u64> {
 /// Bytes of an x87 extended-precision value in memory (`tword`).
 const EXTENDED_BYTES: u32 = 10;
 
+/// The value a float `return` hands back from xmm0.
+///
+/// A scalar single that kept the bits above its lane leaves a merged
+/// value, of which the caller reads only the low lane. An integer load is the
+/// float load ([`Expr::float_load`]).
+///
+/// # Arguments
+///
+/// * `v` - The register's value at the `ret`.
+pub(super) fn float_result(v: Expr) -> Expr {
+    match merged_parts(&v) {
+        Some((_, low)) => merged_low(low),
+        None => v.float_load(),
+    }
+}
+
+impl Expr {
+    /// Reads an integer load as the float of its width: a float instruction
+    /// takes the bits, where C would convert the number.
+    ///
+    /// Any other value is itself.
+    pub(in crate::analysis::decompile) fn float_load(self) -> Expr {
+        match self {
+            Expr::Deref(at, Ty::U32) => Expr::Deref(at, Ty::F32),
+            Expr::Deref(at, Ty::U64) => Expr::Deref(at, Ty::F64),
+            v => v,
+        }
+    }
+
+    /// Reads an integer load a float instruction takes at the load's own width
+    /// as that float ([`Expr::float_load`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The float type read; a load of another width stays as it is.
+    pub(in crate::analysis::decompile) fn float_load_at(self, ty: Ty) -> Expr {
+        if matches!(&self, Expr::Deref(_, from) if from.bits() == ty.bits()) {
+            self.float_load()
+        } else {
+            self
+        }
+    }
+}
+
 impl Exec<'_, '_> {
     /// Records the scalar float type a vector register holds after `instr`.
     ///
@@ -454,6 +498,23 @@ impl Exec<'_, '_> {
                 own.filter(|ty| ty.bits() == bits && n.stack_param(o).is_none())
             })
             .unwrap_or_else(|| Ty::from_size(usize::from(bits / 8), val.is_float()))
+    }
+
+    /// The value a slot was just stored, as a read of the same width takes it:
+    /// a float read as an integer is its bits, an integer read as a float the
+    /// float they are.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The stored value.
+    /// * `ty` - The type read.
+    pub(super) fn stored_as(&self, v: &Expr, ty: Ty) -> Expr {
+        match ty {
+            Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
+            Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
+            Ty::F32 | Ty::F64 => v.clone().float_load(),
+            Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => v.clone(),
+        }
     }
 
     /// The read of a stack slot that is the value just stored there: the slot's

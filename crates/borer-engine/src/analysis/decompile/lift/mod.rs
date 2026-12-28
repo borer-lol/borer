@@ -1415,7 +1415,8 @@ fn strip_partial_result(v: Expr) -> (Expr, u8) {
 /// `mov r8b, 1` before a call passes a `bool` or a `char`: the callee reads
 /// the byte and the rest of the register is whatever it held, so
 /// `(r8 & ~0xff) | 1` is `1`. A merge into anything but the register
-/// itself is a value the code computed and stays.
+/// itself is a value the code computed and stays. An integer load in a vector
+/// register is the float load ([`Expr::float_load`]).
 ///
 /// # Arguments
 ///
@@ -1430,7 +1431,11 @@ fn strip_own_merge(e: &Expr, r: Register) -> Expr {
     {
         return placed.as_ref().clone();
     }
-    e.clone()
+    if r.is_vector_register() {
+        e.clone().float_load()
+    } else {
+        e.clone()
+    }
 }
 
 /// Returns the operand width of an instruction in bits.
@@ -1553,7 +1558,8 @@ fn slot_method(method: &str) -> &str {
 /// reads `1.0f`, exactly. A single reads only the low 32 bits of any other
 /// integer ([`integer_bits`]), as `movd` cuts its source: `mov [rsp+8],
 /// ecx` then `movss xmm0, [rsp+8]` loads the 32 bits of `ecx`, not the
-/// 64-bit value the lifter holds `rcx` as. A double's integer is all 64
+/// 64-bit value the lifter holds `rcx` as. An integer load of the width read
+/// is the float load ([`Expr::float_load`]). A double's integer is all 64
 /// bits already, and a value that may be a float stays as it is.
 ///
 /// # Arguments
@@ -1561,7 +1567,7 @@ fn slot_method(method: &str) -> &str {
 /// * `v` - The operand's value.
 /// * `ty` - The float type the instruction reads.
 fn float_bits(v: Expr, ty: Ty) -> Expr {
-    match (v, ty) {
+    match (v.float_load_at(ty), ty) {
         (Expr::Const(bits), Ty::F32 | Ty::F64) => Expr::FConst(bits, ty),
         (v, Ty::F32) if integer_bits(&v) => mask(v, 0xffff_ffff),
         (other, _) => other,
@@ -1706,7 +1712,7 @@ const SIGN_ABOVE: u64 = 0x8000_0000_0000_0000;
 fn masked_lanes(abs: bool, ty: Ty, broadcast: Option<bool>, x: Expr) -> Expr {
     let plain = Expr::Un(
         if abs { UnOp::Fabs } else { UnOp::Neg },
-        Box::new(x.clone()),
+        Box::new(x.clone().float_load_at(ty)),
     );
     if ty != Ty::F32 {
         return plain;
@@ -1998,21 +2004,6 @@ fn merged_low(low: &Expr) -> Expr {
         low.clone()
     } else {
         low_single(low.clone())
-    }
-}
-
-/// The value a float `return` hands back from xmm0.
-///
-/// A scalar single that kept the bits above its lane leaves a merged
-/// value, of which the caller reads only the low lane.
-///
-/// # Arguments
-///
-/// * `v` - The register's value at the `ret`.
-pub(super) fn float_result(v: Expr) -> Expr {
-    match merged_parts(&v) {
-        Some((_, low)) => merged_low(low),
-        None => v,
     }
 }
 
@@ -2318,7 +2309,7 @@ fn scalar_moved(v: Expr, bits: u8) -> (Ty, Expr) {
         (Ty::F64, Ty::U64)
     };
     let Some(have) = float_lane(&v) else {
-        return (float, v);
+        return (float, v.float_load_at(float));
     };
     if have == bits {
         return (float, v);

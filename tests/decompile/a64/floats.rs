@@ -758,3 +758,18 @@ fn a_spilled_double_is_read_back_as_its_bits() {
     assert!(text.contains("*(double*)&local_8 = "), "{text}");
     assert!(text.contains("return local_8;"), "{text}");
 }
+
+/// A `double` loaded into a general register and moved to a vector one is the
+/// `double` an operation takes.
+#[test]
+fn a_double_loaded_through_an_arm64_general_register_stays_a_double() {
+    let words = [
+        0xf940_0008, // ASM: ldr x8,[x0]
+        0x9e67_0100, // ASM: fmov d0,x8
+        0x1e60_2800, // ASM: fadd d0,d0,d0
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (_, _, text) = decompiled_words(&words);
+    assert!(text.contains("*(double*)a1 + *(double*)a1"), "{text}");
+    agrees(&words);
+}

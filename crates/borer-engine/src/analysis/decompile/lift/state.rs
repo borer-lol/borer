@@ -570,17 +570,13 @@ impl<'a> Exec<'_, 'a> {
         if self.env.slot_bits.get(&k) == Some(&ty.bits())
             && let Some(v) = self.env.vals.get(&Key::Slot(k))
         {
-            let v = match ty {
-                Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
-                Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
-                Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::F32 | Ty::F64 => v.clone(),
-            };
+            let v = self.stored_as(v, ty);
             return self.assumed(v, ty.bits());
         }
         if let Some(&stored) = self.env.slot_bits.get(&k)
             && stored > ty.bits()
             && stored <= 64
-            && !matches!(ty, Ty::F32 | Ty::F64)
+            && !ty.is_float()
         {
             let whole = Expr::deref(Expr::Sp(k), Ty::from_bits(stored));
             return self.assumed(mask(whole, (1u64 << ty.bits()) - 1), ty.bits());
