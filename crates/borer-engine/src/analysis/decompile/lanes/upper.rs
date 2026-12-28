@@ -7,13 +7,16 @@
 //! [`super::Lanes`] says what the whole function does with it.
 //!
 //! What a call is handed or a return hands back is no read here, for most hand
-//! over the scalar alone.
+//! over the scalar alone. Nor is an instruction this does not know: scalar code
+//! goes through vector ones too (`cvtpd2ps` of one `double`), so it only passes on
+//! what is asked of its destination, and a read of the upper half is one listed
+//! here ([`uses_high`]).
 
 use std::collections::BTreeSet;
 
 use super::{Use, reg, result_width, uses};
 use crate::isa::x86::{
-    FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    EncodingKind, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
 };
 
 /// Most rounds over the blocks. Past it a read is missed, and the result stays
@@ -23,8 +26,17 @@ const ROUNDS_MAX: usize = 64;
 /// The selector bits of a four-lane shuffle that name an upper lane.
 const UPPER_SINGLES: u8 = 0xaa;
 
+/// Those of [`UPPER_SINGLES`] that move an upper lane into the low quadword.
+const UPPER_SINGLES_DOWN: u8 = 0xa;
+
 /// The selector bits of a two-lane shuffle, each naming an upper lane.
 const UPPER_DOUBLES: u8 = 0x3;
+
+/// The one of [`UPPER_DOUBLES`] that moves an upper lane into the low quadword.
+const UPPER_DOUBLES_DOWN: u8 = 0x1;
+
+/// The bytes of an `xmm` register.
+const XMM_BYTES: usize = 16;
 
 /// The vector registers a call changes under every convention, a bit each.
 const CALL_WRITES: u32 = 0x3f;
@@ -77,17 +89,24 @@ fn bit(i: &Instruction, op: u32) -> u32 {
     }
 }
 
-/// Tells whether an instruction writes the whole of an `xmm` register from
+/// Tells whether an instruction writes the whole of a vector register from
 /// nothing above the low quadword of its sources.
 ///
 /// # Arguments
 ///
 /// * `i` - The instruction.
 fn reads_low(i: &Instruction) -> bool {
-    if i.op0_kind() != OpKind::Register || !i.op0_register().is_xmm() {
+    if bit(i, 0) == 0 {
         return false;
     }
+    let one_lane = i.op0_register().is_xmm();
     match i.mnemonic() {
+        Mnemonic::Vbroadcastss
+        | Mnemonic::Vbroadcastsd
+        | Mnemonic::Vpbroadcastb
+        | Mnemonic::Vpbroadcastw
+        | Mnemonic::Vpbroadcastd
+        | Mnemonic::Vpbroadcastq => true,
         Mnemonic::Unpcklps
         | Mnemonic::Unpcklpd
         | Mnemonic::Punpcklbw
@@ -111,21 +130,82 @@ fn reads_low(i: &Instruction) -> bool {
         | Mnemonic::Vmovhpd
         | Mnemonic::Vmovddup
         | Mnemonic::Vcvtps2pd
-        | Mnemonic::Vcvtdq2pd
-        | Mnemonic::Vbroadcastss => true,
+        | Mnemonic::Vcvtdq2pd => one_lane,
         Mnemonic::Pshufd | Mnemonic::Vpshufd | Mnemonic::Shufps | Mnemonic::Vshufps => {
-            i.immediate8() & UPPER_SINGLES == 0
+            one_lane && i.immediate8() & UPPER_SINGLES == 0
         }
-        Mnemonic::Shufpd | Mnemonic::Vshufpd => i.immediate8() & UPPER_DOUBLES == 0,
+        Mnemonic::Shufpd | Mnemonic::Vshufpd => one_lane && i.immediate8() & UPPER_DOUBLES == 0,
         _ => false,
+    }
+}
+
+/// Tells whether an instruction [`uses`] does not model is known to take the
+/// upper half of a vector register it names: it stores that half, or moves it
+/// into a low quadword or a general register.
+///
+/// `movmskps` and `movmskpd` are left out, for compilers take the sign of one
+/// scalar with them.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn uses_high(i: &Instruction) -> bool {
+    match i.mnemonic() {
+        Mnemonic::Unpckhps
+        | Mnemonic::Unpckhpd
+        | Mnemonic::Punpckhbw
+        | Mnemonic::Punpckhwd
+        | Mnemonic::Punpckhdq
+        | Mnemonic::Punpckhqdq
+        | Mnemonic::Movhlps
+        | Mnemonic::Movhps
+        | Mnemonic::Movhpd
+        | Mnemonic::Haddps
+        | Mnemonic::Haddpd
+        | Mnemonic::Hsubps
+        | Mnemonic::Hsubpd
+        | Mnemonic::Dpps
+        | Mnemonic::Dppd
+        | Mnemonic::Psrldq
+        | Mnemonic::Palignr
+        | Mnemonic::Ptest
+        | Mnemonic::Pmovmskb
+        | Mnemonic::Vunpckhps
+        | Mnemonic::Vunpckhpd
+        | Mnemonic::Vpunpckhbw
+        | Mnemonic::Vpunpckhwd
+        | Mnemonic::Vpunpckhdq
+        | Mnemonic::Vpunpckhqdq
+        | Mnemonic::Vmovhlps
+        | Mnemonic::Vmovhps
+        | Mnemonic::Vmovhpd
+        | Mnemonic::Vhaddps
+        | Mnemonic::Vhaddpd
+        | Mnemonic::Vhsubps
+        | Mnemonic::Vhsubpd
+        | Mnemonic::Vdpps
+        | Mnemonic::Vdppd
+        | Mnemonic::Vpsrldq
+        | Mnemonic::Vpalignr
+        | Mnemonic::Vptest
+        | Mnemonic::Vpmovmskb => true,
+        Mnemonic::Pshufd | Mnemonic::Vpshufd | Mnemonic::Shufps | Mnemonic::Vshufps => {
+            i.immediate8() & UPPER_SINGLES_DOWN != 0
+        }
+        Mnemonic::Shufpd | Mnemonic::Vshufpd => i.immediate8() & UPPER_DOUBLES_DOWN != 0,
+        Mnemonic::Pextrq | Mnemonic::Vpextrq => i.immediate8() & 1 != 0,
+        Mnemonic::Pextrd | Mnemonic::Vpextrd | Mnemonic::Extractps | Mnemonic::Vextractps => {
+            i.immediate8() & 2 != 0
+        }
+        _ => i.op0_kind() == OpKind::Memory && i.memory_size().size() >= XMM_BYTES,
     }
 }
 
 /// Returns what a scalar instruction leaves above the low quadword of the
 /// vector register it writes.
 ///
-/// A load clears those bits, a legacy form and a fused multiply-add keep the
-/// destination's, and any other VEX form takes its first source's.
+/// A load clears those bits, a legacy form keeps the destination's, and a VEX
+/// form takes its first source's.
 ///
 /// # Arguments
 ///
@@ -133,63 +213,43 @@ fn reads_low(i: &Instruction) -> bool {
 ///
 /// # Returns
 ///
-/// The bits' flow, or `None` for an instruction that is no scalar one or
-/// writes no vector register.
+/// The bits' flow, or `None` for an instruction that is no scalar one listed
+/// here or writes no vector register.
 fn scalar(i: &Instruction) -> Option<Flow> {
-    let dst = bit(i, 0);
-    if dst == 0 {
-        return None;
-    }
     let mn = i.mnemonic();
-    let flow = Flow {
-        at: i.ip(),
-        scalar: dst,
-        dst,
-        ..Flow::default()
-    };
-    let first_source = Flow {
-        sources: bit(i, 1),
-        writes: dst,
-        ..flow
-    };
-    if matches!(
-        mn,
-        Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Vmovss | Mnemonic::Vmovsd
-    ) && i.op1_kind() == OpKind::Memory
-    {
-        return Some(Flow {
-            scalar: 0,
-            writes: dst,
-            ..flow
-        });
-    }
-    if result_width(mn).is_some() {
-        return Some(if i.op_count() == 3 {
-            first_source
-        } else {
-            flow
-        });
-    }
-    if matches!(
-        mn,
-        Mnemonic::Movlps | Mnemonic::Movlpd | Mnemonic::Vmovlps | Mnemonic::Vmovlpd
-    ) {
-        return Some(if i.op_count() == 3 {
-            first_source
-        } else {
-            flow
-        });
-    }
-    if uses(i).is_some() {
+    let dst = bit(i, 0);
+    let computes = result_width(mn).is_some()
+        || matches!(
+            mn,
+            Mnemonic::Cmpss
+                | Mnemonic::Cmpsd
+                | Mnemonic::Roundss
+                | Mnemonic::Roundsd
+                | Mnemonic::Rcpss
+                | Mnemonic::Rsqrtss
+                | Mnemonic::Vcmpss
+                | Mnemonic::Vcmpsd
+                | Mnemonic::Vroundss
+                | Mnemonic::Vroundsd
+                | Mnemonic::Vrcpss
+                | Mnemonic::Vrsqrtss
+        );
+    if dst == 0 || !computes {
         return None;
     }
-    let name = format!("{mn:?}");
-    (name.ends_with("ss") || name.ends_with("sd")).then(|| {
-        if name.starts_with('V') && !name.starts_with("Vf") {
-            first_source
-        } else {
-            flow
-        }
+    let loads = i.op1_kind() == OpKind::Memory
+        && matches!(
+            mn,
+            Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Vmovss | Mnemonic::Vmovsd
+        );
+    let vex = i.encoding() != EncodingKind::Legacy;
+    Some(Flow {
+        at: i.ip(),
+        scalar: if loads { 0 } else { dst },
+        dst,
+        sources: if vex { bit(i, 1) } else { 0 },
+        writes: if vex || loads { dst } else { 0 },
+        reads: 0,
     })
 }
 
@@ -221,26 +281,20 @@ fn flow(i: &Instruction, info: &mut InstructionInfoFactory) -> Option<Flow> {
     if let Some(scalar) = scalar(i) {
         return Some(scalar);
     }
-    let low_store = matches!(
-        i.mnemonic(),
-        Mnemonic::Movlps | Mnemonic::Movlpd | Mnemonic::Vmovlps | Mnemonic::Vmovlpd
-    );
-    if low_store {
-        return None;
-    }
+    let written = info.info(i).op0_access();
     let Some(modeled) = uses(i) else {
-        for u in info.info(i).used_registers() {
-            let r = super::index(u.register()).map_or(0, |r| 1 << r);
-            match u.access() {
-                OpAccess::Write => flow.writes |= r,
-                OpAccess::Read
-                | OpAccess::CondRead
-                | OpAccess::ReadWrite
-                | OpAccess::ReadCondWrite => flow.reads |= r,
-                _ => {}
-            }
+        let sources = (1..i.op_count()).fold(0, |all, op| all | bit(i, op));
+        let kept = if written == OpAccess::Write { 0 } else { dst };
+        flow.writes = dst & !kept;
+        if uses_high(i) {
+            let merges = i.mnemonic() == Mnemonic::Movhlps;
+            flow.reads = sources | if merges { 0 } else { kept };
+        } else if matches!(written, OpAccess::Read | OpAccess::CondRead) {
+            return None;
+        } else {
+            flow.sources = sources;
         }
-        return (flow.writes | flow.reads != 0).then_some(flow);
+        return Some(flow);
     };
     let mut zeroed = false;
     for used in modeled {
@@ -251,7 +305,7 @@ fn flow(i: &Instruction, info: &mut InstructionInfoFactory) -> Option<Flow> {
             Use::Read(..) => {}
         }
     }
-    if zeroed || dst != 0 && info.info(i).op0_access() == OpAccess::Write {
+    if zeroed || dst != 0 && written == OpAccess::Write {
         flow.writes = dst;
     }
     (flow.writes | flow.sources | flow.reads != 0).then_some(flow)
@@ -354,6 +408,40 @@ mod tests {
             (&[0x0f, 0x57, 0xc9, 0x0f, 0x29, 0x09], false),
             // ASM: call 0x2009; movaps [rcx],xmm1
             (&[0xe8, 0x00, 0x10, 0x00, 0x00, 0x0f, 0x29, 0x09], false),
+        ];
+        for (after, expected) in cases {
+            assert_eq!(read(after), expected, "{after:x?}");
+        }
+    }
+
+    /// A lane-wise instruction reads the upper half where its result's is read,
+    /// and one that only scalar code needs reads none.
+    #[test]
+    fn a_vector_instruction_passes_on_what_its_result_is_read_for() {
+        let store = [0x0f, 0x11, 0x19]; // ASM: movups [rcx],xmm3
+        let low = [0xf2, 0x0f, 0x11, 0x19]; // ASM: movsd [rcx],xmm3
+        let lanewise: [&[u8]; 3] = [
+            &[0x66, 0x0f, 0x51, 0xd9],             // ASM: sqrtpd xmm3,xmm1
+            &[0x0f, 0x58, 0xd9],                   // ASM: addps xmm3,xmm1
+            &[0xc4, 0xe3, 0x71, 0x4b, 0xda, 0x40], // ASM: vblendvpd xmm3,xmm1,xmm2,xmm4
+        ];
+        for work in lanewise {
+            assert!(read(&[work, &store].concat()), "{work:x?}");
+            assert!(!read(&[work, &low].concat()), "{work:x?}");
+        }
+        let cases: [(&[u8], bool); 8] = [
+            (&[0x66, 0x0f, 0x7c, 0xd9], true),        // ASM: haddpd xmm3,xmm1
+            (&[0x0f, 0x17, 0x09], true),              // ASM: movhps [rcx],xmm1
+            (&[0x66, 0x0f, 0x70, 0xd9, 0xee], true),  // ASM: pshufd xmm3,xmm1,0xee
+            (&[0x66, 0x0f, 0x70, 0xd9, 0x55], false), // ASM: pshufd xmm3,xmm1,0x55
+            (&[0x66, 0x0f, 0xe6, 0xd9], false),       // ASM: cvttpd2dq xmm3,xmm1
+            (&[0x66, 0x0f, 0x50, 0xc1], false),       // ASM: movmskpd eax,xmm1
+            (&[0x66, 0x0f, 0x3a, 0x0b, 0xd9, 0x03], false), // ASM: roundsd xmm3,xmm1,3
+            // ASM: vbroadcastsd ymm1,xmm1; vmovupd [rcx],ymm1
+            (
+                &[0xc4, 0xe2, 0x7d, 0x19, 0xc9, 0xc5, 0xfd, 0x11, 0x09],
+                false,
+            ),
         ];
         for (after, expected) in cases {
             assert_eq!(read(after), expected, "{after:x?}");

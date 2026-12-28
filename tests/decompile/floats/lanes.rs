@@ -1297,7 +1297,8 @@ fn a_movq_of_a_named_vector_is_its_low_quadword() {
 }
 
 /// The last `addsd` of a vector's sum is its lane alone, though the loop's
-/// `addpd` reads the register whole.
+/// `addpd` reads the register whole, and so is a scalar that goes through a
+/// vector instruction to its store.
 #[test]
 fn the_last_sum_of_a_reduction_is_a_double() {
     let text = decompiled(
@@ -1314,6 +1315,31 @@ fn the_last_sum_of_a_reduction_is_a_double() {
     );
     assert!(text.contains("*(double*)a1 = "), "{text}");
     assert!(!text.contains("movsd("), "{text}");
+    let through: [&[u8]; 2] = [
+        &[
+            0x66, 0x0f, 0x6e, 0xca, // ASM: movd xmm1,edx
+            0xf3, 0x0f, 0xe6, 0xc9, // ASM: cvtdq2pd xmm1,xmm1
+            0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
+            0x66, 0x0f, 0x5a, 0xc9, // ASM: cvtpd2ps xmm1,xmm1
+            0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
+            0xc3, // ASM: ret
+        ],
+        &[
+            0xc5, 0xf1, 0x58, 0x0a, // ASM: vaddpd xmm1,xmm1,[rdx]
+            0xc5, 0xf1, 0x15, 0xd9, // ASM: vunpckhpd xmm3,xmm1,xmm1
+            0xc5, 0xf3, 0x58, 0xcb, // ASM: vaddsd xmm1,xmm1,xmm3
+            0xc4, 0xe2, 0x7d, 0x19, 0xc9, // ASM: vbroadcastsd ymm1,xmm1
+            0xc5, 0xfd, 0x11, 0x09, // ASM: vmovupd [rcx],ymm1
+            0xc3, // ASM: ret
+        ],
+    ];
+    for code in through {
+        let text = decompiled(&program64(code), 0x1_4000_1000);
+        assert!(text.contains("double"), "{text}");
+        for part in ["movsd(", "uint128_t xmm1"] {
+            assert!(!text.contains(part), "`{part}`\n{text}");
+        }
+    }
 }
 
 /// Scalar arithmetic on a register two paths load whole and a later block
