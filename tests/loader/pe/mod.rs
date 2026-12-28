@@ -6,4 +6,5 @@ mod clr;
 mod clr_il;
 mod hashing;
 mod image;
+mod tables;
 mod toolchain;

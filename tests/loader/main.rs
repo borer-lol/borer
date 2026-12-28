@@ -2,7 +2,7 @@
 //! what is packed inside another file.
 
 use support::{
-    decompiled, dwarf_unit, elf_image, elfgen, lsda_image, macho_image, machogen, pe_image,
+    decompiled, dwarf_unit, elf_image, elfgen, lsda_image, macho_image, machogen, pe_image, pegen,
 };
 
 #[path = "../support/mod.rs"]
