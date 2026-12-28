@@ -574,6 +574,45 @@ fn a_sign_extension_handed_to_an_undeclared_function_stays() {
     assert!(text.contains("_g(a1, (int64_t)a2)"), "{text}");
 }
 
+/// A negative constant the machine sets all 64 bits of is handed over in 64 to a
+/// function nothing declares and to `...`, and as it is to a declared parameter.
+/// One set by a 32-bit write has no cast.
+#[test]
+fn a_negative_constant_no_declaration_converts_is_cast() {
+    let whole = vec![0x48, 0xc7, 0xc2, 0xfb, 0xff, 0xff, 0xff]; // ASM: mov rdx,-5
+    let low = vec![0xba, 0xfb, 0xff, 0xff, 0xff, 0x66, 0x90]; // ASM: mov edx,-5; nop
+    for (set, callee, argument) in [
+        (&whole, None, "(int64_t)-5"),
+        (&whole, Some("int64_t g(int a1, ...)"), "(int64_t)-5"),
+        (&whole, Some("int64_t g(int a1, int64_t a2)"), "-5"),
+        (&low, None, "0xfffffffb"),
+    ] {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,0x28
+        code.extend(set);
+        code.extend([
+            0xe8, 0x30, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
+        let mut o = Overlay::default();
+        let own = Proto::parse("int64_t f(int a1)").expect("a prototype");
+        o.prototypes.insert(ENTRY, own);
+        let name = if let Some(callee) = callee {
+            let proto = Proto::parse(callee).expect("a prototype");
+            o.prototypes.insert(ENTRY + 0x40, proto);
+            "sub_140001040"
+        } else {
+            o.names.insert(ENTRY + 0x40, "_g".to_owned());
+            "_g"
+        };
+        let text = runs_agree_under(&program64(&code), &o, ENTRY);
+        let call = format!("{name}(a1, {argument})");
+        assert!(text.contains(&call), "{call}: {text}");
+    }
+}
+
 /// The line of a callee's second result keeps the cast the line of its first
 /// does: both name one call.
 #[test]

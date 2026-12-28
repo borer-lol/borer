@@ -242,16 +242,15 @@ pub(super) fn polish_skipping(
     let text = skip.apply(Pass::CallablePointers, text, |t| callable_pointers(t, word));
     let text = skip.apply(Pass::FloatBitCopies, text, float_bit_copies);
     let text = skip.apply(Pass::RefoldJumps, text, refold_jumps);
-    let formats = open.as_ref().is_some_and(callees::Callees::has_format);
-    let text = text.map_if(formats, |t| callees::widened(t, model));
+    let text = text.map_if(open.is_some(), |t| callees::widened(t, model));
     skip.apply(Pass::SpellFloatRelations, text, spell_float_relations)
 }
 
 /// Returns the callees no declaration converts for ([`unit::unconverted`]), or
 /// `None` where no pass asks for them.
 ///
-/// 32-bit code passes words, and a text that hands no call a sign extension or a
-/// format has nothing to keep or to cast.
+/// 32-bit code passes words, and a text that hands no call a sign extension, a
+/// format or a negative constant has nothing to keep or to cast.
 ///
 /// # Arguments
 ///

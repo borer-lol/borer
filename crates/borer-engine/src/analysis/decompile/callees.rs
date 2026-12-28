@@ -4,13 +4,13 @@
 //! C converts an argument to the type its parameter is declared with. Without
 //! one it passes a `uint32_t` as 32 bits, whatever the callee reads. A format
 //! says what `printf` reads of each argument, so one it reads whole is cast to
-//! 64 bits ([`widened`]).
+//! 64 bits, as is a negative constant the machine set 64 bits of ([`widened`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::ctext::Ast;
+use super::ctext::{Ast, Un};
 use super::data_model::DataModel;
 use super::format::{Arg, Format, characters};
 use super::kept::{Declared, LINE_MAX, Wide};
@@ -135,11 +135,6 @@ impl Callees {
         Self { system, open }
     }
 
-    /// Tells whether one of the callees takes a format.
-    pub(super) fn has_format(&self) -> bool {
-        self.open.values().any(|open| open.format().is_some())
-    }
-
     /// Tells whether one of the callees has this last name: `Log` for
     /// `ns::Log`.
     ///
@@ -194,8 +189,23 @@ pub(super) fn first_result(callee: &str) -> Option<&str> {
     callee.strip_suffix("__rdx").filter(|name| !name.is_empty())
 }
 
+/// Tells whether a line may hand a call a negative constant, `f(-5)` or
+/// `f(a1, -5)`.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+fn hands_negative(line: &str) -> bool {
+    line.match_indices('-').any(|(at, _)| {
+        let (head, tail) = (line.get(..at), line.get(at + 1..));
+        head.is_some_and(|head| head.ends_with('(') || head.ends_with(", "))
+            && tail.is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 /// Tells whether a text may hand a callee something [`Callees`] decides: a string
-/// literal with a conversion, or a sign extension inside a call.
+/// literal with a conversion, or a sign extension or a negative constant inside a
+/// call.
 ///
 /// # Arguments
 ///
@@ -212,7 +222,8 @@ pub(super) fn may_matter(text: &str) -> bool {
             pairs.any(|(name, open)| open == b'(' && (name == b'_' || name.is_ascii_alphanumeric()))
         })
     };
-    text.lines().any(|line| formats(line) || extends(line))
+    text.lines()
+        .any(|line| formats(line) || extends(line) || hands_negative(line))
 }
 
 /// A call of a named callee.
@@ -296,12 +307,16 @@ fn called<'t>(text: &'t str, line: &Line<'_>, open: usize) -> Option<&'t str> {
 }
 
 /// Casts to 64 bits each argument that C passes narrower than the format says
-/// its callee reads.
+/// its callee reads, and each negative constant nothing converts.
+///
+/// Such a constant goes to a callee of the image that reads it by its own code, or
+/// that takes it in `...` with no format. One of a 32-bit write is spelled
+/// `0xfffffffb`, so `-5` is one the machine set all 64 bits of.
 ///
 /// The cast keeps the argument's sign, so it hands over the value the text
 /// gives it. A zero read as a pointer is spelled `nullptr`, which C passes as one
 /// where `NULL` may be an `int`. An argument the text gives no type is left as it
-/// is, and so is one whose reading nothing says: the machine moves any 32-bit
+/// is, and so is any other whose reading nothing says: the machine moves any 32-bit
 /// value with a zero-extending write, which shows no 64-bit read.
 ///
 /// # Arguments
@@ -327,13 +342,12 @@ pub(super) fn widened(text: &str, model: DataModel<'_>) -> String {
 /// * `callees` - The callees.
 /// * `declared` - The function's types.
 fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -> Cow<'t, str> {
-    if !line.contains('%') {
+    if !line.contains('%') && !hands_negative(line) {
         return Cow::Borrowed(line);
     }
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for call in calls(line) {
-        let open = callees.open.get(call.name);
-        if open.is_none_or(|open| open.format().is_none()) {
+        if !callees.open.contains_key(call.name) {
             continue;
         }
         let read = |span: &Range<usize>| declared.expression(line.get(span.clone())?);
@@ -347,6 +361,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
                 continue;
             };
             let pointer = match reads.of(place) {
+                Reads::Unknown | Reads::Undeclared if is_negative(value) => false,
                 Reads::Taken | Reads::Unknown | Reads::Unstated | Reads::Undeclared => continue,
                 Reads::Whole => false,
                 Reads::Pointer => true,
@@ -387,6 +402,15 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
     }
     out.push_str(line.get(from..).unwrap_or(""));
     Cow::Owned(out)
+}
+
+/// Tells whether an expression is a negative constant, `-5`.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+fn is_negative(e: &Ast) -> bool {
+    matches!(e, Ast::Un(Un::Neg, x) if matches!(**x, Ast::Int(..)))
 }
 
 /// Tells whether a cast before an expression would take its first operand only.
@@ -478,12 +502,45 @@ mod tests {
             (r#"printf("a\"b %d", a1);"#, true),
             ("var1 = g(a1, (int64_t)a2);", true),
             ("var1 = g(a1, 2 * (int64_t)a2);", true),
+            ("var1 = g(a1, -5);", true),
+            ("g(-5);", true),
+            ("var1 = a1 - 5;\ng(a1 -5, -a1);", false),
             ("var1 = a1 % 10;\ng(var1);", false),
             (r#"puts("done");"#, false),
             ("return (int64_t)a1 / 2;", false),
             ("if ((int64_t)a1 < 0) {\n    g(a1);", false),
         ] {
             assert_eq!(may_matter(text), expected, "{text}");
+        }
+    }
+
+    /// A negative constant is cast where nothing converts it, and not where the
+    /// callee declares the parameter or may, where it has 64 bits, or where it is
+    /// spelled as the 32 bits the machine set.
+    #[test]
+    fn a_negative_constant_nothing_converts_is_cast() {
+        const HEAD: &str = "// signature: void f(uint64_t a1)\n\n";
+        for (rest, line, expected) in [
+            (Rest::Undeclared, "g(a1, -5);", "g(a1, (int64_t)-5);"),
+            (Rest::Undeclared, "g(a1, 0xfffffffb);", "g(a1, 0xfffffffb);"),
+            (Rest::Undeclared, "g(a1, 5);", "g(a1, 5);"),
+            (
+                Rest::Undeclared,
+                "g(a1, -4294967291);",
+                "g(a1, -4294967291);",
+            ),
+            (Rest::Listed(None), "g(-1, -5);", "g(-1, (int64_t)-5);"),
+            (Rest::Unstated, "g(a1, -5);", "g(a1, -5);"),
+        ] {
+            let system = BinaryFormat::Pe;
+            let callees = Callees::new(system, [("g".to_owned(), Open { fixed: 1, rest })].into());
+            let model = DataModel {
+                format: system,
+                callees: Some(&callees),
+                ..DataModel::unknown(64)
+            };
+            let text = widened(&format!("{HEAD}{line}\n"), model);
+            assert_eq!(text, format!("{HEAD}{expected}\n"), "{rest:?}");
         }
     }
 
