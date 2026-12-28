@@ -18,10 +18,11 @@ use super::ctext::{Ast, Base, Bin, CTy, Clause, Tok, Un, clauses, expression, sp
 use super::expr::mask_bits;
 use super::helper::{Helper, Operands, Yields};
 use super::interp::header::{self, RESULT, Types};
-use super::line::{is_ident_char, is_param_name, opening_paren, word_positions};
+use super::line::{is_ident, is_ident_char, is_param_name, opening_paren, word_positions};
 use super::masks::{is_argument, level_open, whole_value};
 use super::signature::parameter;
 use super::types::{is_declaration, needs_parens};
+use super::vars::is_var_name;
 
 /// The longest line read, in bytes: each mask of one values it again.
 pub(super) const LINE_MAX: usize = 4096;
@@ -40,6 +41,8 @@ pub(super) struct Declared {
     retyped: Vec<(String, String)>,
     /// What the header gives.
     given: OnceCell<Given>,
+    /// Whether the header reads, found without its types where it is plain.
+    reads: OnceCell<bool>,
 }
 
 /// The types a header gives, and those its names took since.
@@ -90,7 +93,26 @@ impl Declared {
             head: head.join("\n") + "\n\n",
             retyped: Vec::new(),
             given: OnceCell::new(),
+            reads: OnceCell::new(),
         }
+    }
+
+    /// Tells whether the header reads.
+    ///
+    /// It does not where a declaration holds a character no token starts with,
+    /// or a literal that does not read. One of names, `*`, `,`, `;` and short
+    /// decimal array lengths alone holds neither, so a header of these is not
+    /// read for the answer.
+    fn reads(&self) -> bool {
+        let plain = |line: &str| {
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            code.split([' ', ',', ';', '*', '[', ']']).all(|word| {
+                let number = word.starts_with(|c: char| c.is_ascii_digit());
+                word.is_empty() || is_ident(word) && !number || is_short_decimal(word)
+            })
+        };
+        let read = || self.head.lines().all(plain) || self.given().types.is_some();
+        *self.reads.get_or_init(read)
     }
 
     /// Returns the types, reading the header the first time.
@@ -194,6 +216,18 @@ impl Given {
             self.long.extend(wide.and_then(|text| read(&text)));
         }
     }
+}
+
+/// Tells whether a word is a decimal number that fits 64 bits whatever its
+/// digits, without the leading zero of an octal one.
+///
+/// # Arguments
+///
+/// * `word` - The word.
+fn is_short_decimal(word: &str) -> bool {
+    const DIGITS_MAX: usize = 18;
+    let digits = word.bytes().all(|b| b.is_ascii_digit());
+    digits && (1..=DIGITS_MAX).contains(&word.len()) && (word == "0" || !word.starts_with('0'))
 }
 
 /// Returns the name a text ends in, empty when it ends in none.
@@ -306,8 +340,8 @@ pub(super) struct Fate {
 /// Decides what becomes of the masks and casts of a line: [`judged`], or
 /// [`unread`] where the line does not read.
 ///
-/// Both leave every name that is [`handed_on`] without a cast, so a line of
-/// such names is not read.
+/// Both leave every name that is [`handed_on`] without a cast, and the first
+/// every one that is [`plainly_read`], so a line of such names is not read.
 ///
 /// # Arguments
 ///
@@ -320,7 +354,8 @@ pub(super) struct Fate {
 /// One answer for each.
 pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Vec<Fate> {
     let bounded = cuts.len() <= CUTS_MAX && line.len() <= LINE_MAX;
-    if bounded && cuts.iter().all(|cut| handed_on(line, cut)) {
+    let handed = || cuts.iter().all(|cut| handed_on(line, cut));
+    if bounded && (handed() || plainly_read(line, cuts, declared)) {
         let bare = Fate {
             cast: None,
             stays: false,
@@ -388,6 +423,135 @@ fn handed_on(line: &str, cut: &Cut<'_>) -> bool {
         group.is_some_and(computed) && needs_parens(callee)
     };
     !name.is_empty() || callee.ends_with(']') || callee.strip_suffix(')').is_some_and(called)
+}
+
+/// Tells whether a line that reads takes no cast because all it does with the
+/// names is `return` one, or test them and compare them with a literal.
+///
+/// A `return` takes a name whole when its sign is the one the text read it
+/// with. A test takes nothing past a name's own bits. In a compare the text's
+/// type and C's both hold an unsigned name and the literal, so the two order
+/// and match alike. A signed name below zero matches no literal of at most 31
+/// bits in either, and is ordered alike where both types are signed.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `cuts` - The masks and casts, in the line's order, at least one.
+/// * `declared` - The function's types.
+fn plainly_read(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> bool {
+    let returned = || {
+        let [cut] = cuts else {
+            return false;
+        };
+        let Operand::Name { name, ty, was } = cut.operand else {
+            return false;
+        };
+        is_variable(name)
+            && line.get(cut.span.end..) == Some(";")
+            && (line.get(..cut.span.start)).is_some_and(|head| head.trim_start() == "return ")
+            && (!ty.signed() || was.ty().signed())
+    };
+    (returned() || only_tested(line, cuts)) && declared.reads()
+}
+
+/// Tells whether a line is one `if` or `while` whose test joins names and
+/// compares of a name with a literal, which C decides as the text did
+/// ([`plainly_read`]).
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `cuts` - The masks and casts, in the line's order.
+fn only_tested(line: &str, cuts: &[Cut<'_>]) -> bool {
+    const LEADS: [&str; 5] = ["if (", "while (", "} while (", "else if (", "} else if ("];
+    let code = line.trim_start();
+    let test = LEADS.iter().find_map(|lead| code.strip_prefix(lead));
+    let Some(test) =
+        test.and_then(|test| test.strip_suffix(") {").or_else(|| test.strip_suffix(");")))
+    else {
+        return false;
+    };
+    let mut at = line.len() - code.len() + code.find('(').map_or(0, |open| open + 1);
+    let mut cuts = cuts.iter().peekable();
+    for part in test.split(" && ").flat_map(|part| part.split(" || ")) {
+        let (from, to) = (at, at + part.len());
+        at = to + " && ".len();
+        let Some(cut) = cuts.next_if(|cut| cut.span.start < to) else {
+            let (name, compare) = part.split_at(part.find(' ').unwrap_or(part.len()));
+            if is_variable(name) && (compare.is_empty() || literal_compared(compare).is_some()) {
+                continue;
+            }
+            return false;
+        };
+        let Range { start, end } = cut.span;
+        let held = line.get(from..start) == Some("(");
+        let tail = line.get(end..to);
+        let compare = if held {
+            tail.and_then(|tail| tail.strip_prefix(')'))
+        } else {
+            tail
+        };
+        let whole = held || start == from;
+        if !whole || !compare.is_some_and(|compare| alike(cut, compare)) {
+            return false;
+        }
+    }
+    cuts.next().is_none()
+}
+
+/// Tells whether C decides a test of a name as the text did, alone or in a
+/// compare with a literal ([`plainly_read`]).
+///
+/// The text reads a signed name as a `uint32_t` only where that is the machine
+/// word, so the bits the two differ in are past the word.
+///
+/// # Arguments
+///
+/// * `cut` - The mask, the cast or the read of the name.
+/// * `compare` - What follows the name: nothing, or ` == 0x5`.
+fn alike(cut: &Cut<'_>, compare: &str) -> bool {
+    let Operand::Name { name, ty, was } = cut.operand else {
+        return false;
+    };
+    let compared = literal_compared(compare);
+    let agrees = match compared {
+        None => compare.is_empty(),
+        Some((op, literal)) => {
+            let ordered = !matches!(op, "==" | "!=");
+            !ty.signed() || literal == INT && (!ordered || was.ty().signed())
+        }
+    };
+    agrees && is_variable(name)
+}
+
+/// Returns the operator and the literal's type of ` op literal`, or `None` for
+/// any other text.
+///
+/// # Arguments
+///
+/// * `text` - The text after the left operand.
+fn literal_compared(text: &str) -> Option<(&str, CTy)> {
+    let (op, literal) = text.strip_prefix(' ')?.split_once(' ')?;
+    let digits = literal.starts_with(|c: char| c.is_ascii_digit())
+        && literal.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !digits || !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+        return None;
+    }
+    match tokens(literal).ok()?.as_slice() {
+        [Tok::Int(_, ty)] => Some((op, *ty)),
+        _ => None,
+    }
+}
+
+/// Tells whether a word is a name the text gives a parameter, a register's
+/// variable or a stack slot, which spells no type and no keyword.
+///
+/// # Arguments
+///
+/// * `word` - The word.
+fn is_variable(word: &str) -> bool {
+    is_param_name(word) || is_var_name(word) || word.starts_with("local_") && is_ident(word)
 }
 
 /// Decides what becomes of the masks and casts of a line that does not read.
@@ -1009,7 +1173,9 @@ impl Line<'_> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{ALL_BITS, CTy, Cut, Declared, Operand, Wide, handed_on, judged, unread};
+    use super::{
+        ALL_BITS, CTy, Cut, Declared, Operand, Wide, handed_on, judged, plainly_read, unread,
+    };
     use crate::analysis::decompile::line::word_positions;
     use crate::analysis::decompile::verify::Rng;
 
@@ -1105,6 +1271,127 @@ mod tests {
             }
         }
         assert!(handed > 100 && dropped > 10, "{handed} {dropped}");
+    }
+
+    /// A line that only returns or tests its names takes no cast by the full
+    /// answer, on drawn lines, for every type a name is read at.
+    #[test]
+    fn a_name_only_returned_or_tested_takes_no_cast() {
+        const LEADS: [&str; 5] = ["if (", "  while (", "} while (", "} else if (", "return "];
+        const TAILS: [&str; 3] = [") {", ");", ";"];
+        const TESTS: [&str; 5] = ["a1", "a1", "(a1)", "a2", "var1"];
+        const COMPARES: [&str; 16] = [
+            "",
+            "",
+            " == 0",
+            " != 0x5",
+            " == 0x7fffffff",
+            " != 0x80000000",
+            " == 0xffffffff",
+            " != 5u",
+            " == 5ll",
+            " < 0",
+            " >= 0x10",
+            " > 0x80000000",
+            " <= 0x7fffffffffffffff",
+            " < 0xffffffffffffffff",
+            " + 1",
+            " == a2",
+        ];
+        let mut draw = Rng(0x1f83_d9ab_fb41_bd6b);
+        let (mut returned, mut tested, mut signed) = (0, 0, 0);
+        for word in [32, 64] {
+            for (ty, was) in [(8, false), (16, true), (32, false), (32, true)]
+                .into_iter()
+                .flat_map(|ty| {
+                    [Wide::word(word), Wide::Uint64, Wide::Int64, Wide::Int].map(|was| (ty, was))
+                })
+            {
+                let ty = CTy::int(ty.0, ty.1);
+                let head = [
+                    "// signature: float f(uint64_t a1, uint64_t a2)".to_owned(),
+                    "int64_t var1, local_8[4];".to_owned(),
+                    String::new(),
+                ];
+                let types = Declared::read(&head, word);
+                for _ in 0..4_000 {
+                    let mut line = draw.pick(&LEADS).to_owned();
+                    for k in 0..1 + draw.below(3) {
+                        if k > 0 {
+                            line.push_str(draw.pick(&[" && ", " || "]));
+                        }
+                        line.push_str(draw.pick(&TESTS));
+                        line.push_str(draw.pick(&COMPARES));
+                    }
+                    line.push_str(draw.pick(&TAILS));
+                    let cut = |at: usize| Cut {
+                        span: at..at + "a1".len(),
+                        operand: Operand::Name {
+                            name: "a1",
+                            ty,
+                            was,
+                        },
+                    };
+                    let cuts: Vec<Cut<'_>> =
+                        word_positions(&line, "a1").into_iter().map(cut).collect();
+                    if cuts.is_empty() || !plainly_read(&line, &cuts, &types) {
+                        continue;
+                    }
+                    if line.starts_with("return") {
+                        returned += 1;
+                    } else {
+                        tested += 1;
+                    }
+                    signed += usize::from(ty.signed());
+                    let fates = judged(&line, &cuts, &types).expect("a line that reads");
+                    let bare = fates.iter().all(|f| f.cast.is_none() && !f.stays);
+                    assert!(bare, "{line} {ty:?} {was:?} {word}");
+                }
+            }
+        }
+        assert!(
+            returned > 10 && tested > 1_000 && signed > 100,
+            "{returned} {tested} {signed}"
+        );
+    }
+
+    /// A header is told to read exactly where its types do, and a line under
+    /// one that does not is no plain one.
+    #[test]
+    fn a_header_reads_where_its_types_do() {
+        let signature = "// signature: uint64_t f(uint32_t a1)";
+        for (declaration, reads) in [
+            ("uint64_t var1, *var2;", true),
+            ("uint32_t local_28[8];", true),
+            ("uint32_t local_28[0x8];", true),
+            ("uint32_t g32_d68; // @ 0xd68", true),
+            ("char const text[3] = \"a@\";", true),
+            ("struct s { @ };", true),
+            ("uint64_t var@;", false),
+            ("uint64_t var1[08];", false),
+            ("uint64_t var1[0x];", false),
+            ("uint64_t var1[99999999999999999999];", false),
+            ("char text = \"a;", false),
+        ] {
+            let head = [signature, declaration, ""].map(str::to_owned);
+            let types = Declared::read(&head, 64);
+            assert_eq!(types.reads(), reads, "{declaration}");
+            let read = Declared::read(&head, 64);
+            assert_eq!(read.given().types.is_some(), reads, "{declaration}");
+            let cut = Cut {
+                span: 4..6,
+                operand: Operand::Name {
+                    name: "a1",
+                    ty: CTy::int(32, false),
+                    was: Wide::Uint64,
+                },
+            };
+            assert_eq!(
+                plainly_read("if (a1 == 0) {", &[cut], &types),
+                reads,
+                "{declaration}"
+            );
+        }
     }
 
     /// A name takes the same type whether it is retyped before the header is
