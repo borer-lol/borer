@@ -11,7 +11,7 @@ use borer_engine::analysis::decompile::{decompile, decompile_all, decompile_name
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::dwarf::{self, Extent, Parameter, Subprogram};
+use borer_engine::dwarf::{self, Extent, Parameter, Subprogram, Typedefs};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 use borer_engine::progress::Workers;
 use decompiled::{program64, program64_with_data, replays_clean, runs_agree};
@@ -924,13 +924,11 @@ fn a_call_that_passes_a_name_of_two_meanings_is_not_declared() {
     }
 }
 
-/// A file whose typedefs have names the reader cannot reach keeps the C
-/// library's definition of a name, by value and behind a pointer.
+/// Returns the typedefs of a file whose names the reader cannot reach.
 ///
 /// The names are in the form `DW_FORM_strx1`, which clang writes for DWARF 5:
 /// a base type and a typedef of it, after the header of their unit.
-#[test]
-fn a_library_type_name_is_defined_beside_names_left_unread() {
+fn unread_typedefs() -> Typedefs {
     let abbrev = [
         0x01, 0x24, 0x00, 0x03, 0x25, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03, 0x25, 0x49, 0x13, 0x00,
         0x00, 0x00,
@@ -942,8 +940,15 @@ fn a_library_type_name_is_defined_beside_names_left_unread() {
         Section::mapped(".debug_info", 0, 0, 20, false, false),
         Section::mapped(".debug_abbrev", 0, 20, 17, false, false),
     ];
+    dwarf::read(&sections, &[], &[&info[..], &abbrev].concat(), Arch::X86_64).typedefs
+}
+
+/// A file whose typedefs have names the reader cannot reach keeps the C
+/// library's definition of a name, by value and behind a pointer.
+#[test]
+fn a_library_type_name_is_defined_beside_names_left_unread() {
     let mut p = calls_foo();
-    p.debug_typedefs = dwarf::read(&sections, &[], &[&info[..], &abbrev].concat()).typedefs;
+    p.debug_typedefs = unread_typedefs();
     for (proto, definition) in [
         ("int Foo(pid_t p)", "#define pid_t int\n"),
         ("int Foo(time_t *t)", "#define time_t long\n"),
@@ -952,4 +957,15 @@ fn a_library_type_name_is_defined_beside_names_left_unread() {
         assert!(text.contains(&format!("\nextern {proto};\n")), "{text}");
         assert!(text.contains(definition), "{text}");
     }
+}
+
+/// A name the file reads as one it left unread does not take the C library's
+/// definition, which may be of another width.
+#[test]
+fn a_type_name_that_leads_to_an_unread_one_is_not_the_library_s() {
+    let mut p = calls_foo();
+    p.debug_typedefs = unread_typedefs();
+    p.debug_typedefs.state("u_long", Some("my_u32".to_owned()));
+    let text = text_with_foo(&p, "int Foo(u_long n)");
+    assert!(!text.contains("#define u_long unsigned long"), "{text}");
 }
