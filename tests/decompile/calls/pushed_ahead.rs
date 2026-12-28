@@ -1,0 +1,94 @@
+//! Arguments pushed ahead of a call that does not take them, for a later call
+//! that does.
+
+use borer_engine::program::{Program, Symbol, SymbolKind};
+
+use crate::decompiled::decompiled;
+use crate::x86_image::image;
+
+/// Returns an image of `entry` at 0x401000, `body` at 0x401040 and a function
+/// that returns 5 at 0x401060, with `int __stdcall bar(int, int)` imported
+/// through the slot at 0x402000.
+///
+/// # Arguments
+///
+/// * `entry` - The caller's code, at most 0x40 bytes.
+/// * `body` - The code of the function it calls, at most 0x20 bytes.
+fn calls_bar(entry: &[u8], body: &[u8]) -> Program {
+    let mut code = entry.to_vec();
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(body);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(&[
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+        0xc3, // ASM: ret
+    ]);
+    let mut p = image(&code);
+    p.symbols = vec![Symbol {
+        name: "Foo.dll!?bar@@YGHHH@Z".to_owned(),
+        addr: 0x40_2000,
+        kind: SymbolKind::Import,
+    }];
+    p
+}
+
+/// A function that pushes `ecx`, then calls another for the argument above it.
+const PUSHES_AHEAD: [u8; 14] = [
+    0x51, // ASM: push ecx
+    0xe8, 0x1a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+    0x50, // ASM: push eax
+    0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+    0xc3, // ASM: ret
+];
+
+/// The register is the function's parameter, and its caller passes it.
+#[test]
+fn a_register_pushed_ahead_of_another_call_is_a_parameter() {
+    let p = calls_bar(
+        &[
+            0xb9, 0x44, 0x33, 0x22, 0x11, // ASM: mov ecx,0x11223344
+            0xe8, 0x36, 0x00, 0x00, 0x00, // ASM: call 0x401040
+            0xc3, // ASM: ret
+        ],
+        &PUSHES_AHEAD,
+    );
+    let text = decompiled(&p, 0x40_1040);
+    assert!(text.contains("(void *this)"), "{text}");
+    let passed = |l: &str| l.contains("bar(") && l.contains("this)");
+    assert!(text.lines().any(passed), "{text}");
+    let text = decompiled(&p, 0x40_1000);
+    assert!(text.contains("sub_401040(0x11223344)"), "{text}");
+}
+
+/// A wrapper that calls such a function straight on takes the register too.
+#[test]
+fn a_wrapper_hands_on_a_register_pushed_ahead() {
+    let p = calls_bar(
+        &[
+            0xe8, 0x3b, 0x00, 0x00, 0x00, // ASM: call 0x401040
+            0xc3, // ASM: ret
+        ],
+        &PUSHES_AHEAD,
+    );
+    let text = decompiled(&p, 0x40_1000);
+    assert!(text.contains("(void *this)"), "{text}");
+    assert!(text.contains("sub_401040(this)"), "{text}");
+}
+
+/// A push that only makes room for a value stored over it reads nothing.
+#[test]
+fn a_pushed_word_stored_over_is_no_parameter() {
+    let p = calls_bar(
+        &[
+            0x51, // ASM: push ecx
+            0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+            0x89, 0x04, 0x24, // ASM: mov [esp],eax
+            0x6a, 0x01, // ASM: push 1
+            0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+            0xc3, // ASM: ret
+        ],
+        &[],
+    );
+    let text = decompiled(&p, 0x40_1000);
+    assert!(!text.contains("this"), "{text}");
+}

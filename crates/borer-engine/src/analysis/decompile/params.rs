@@ -10,6 +10,7 @@ use crate::cancel::Cancel;
 use abi::{ArgReads, Elsewhere, Placement};
 use lanes::LaneRead;
 use lift::{Forwarded, Homes};
+use pushed_ahead::pushed_ahead;
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -1418,7 +1419,11 @@ pub(super) fn sp_after(
 /// # Returns
 ///
 /// The bytes added to the stack pointer, or `None` when nothing says.
-fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<i64> {
+pub(super) fn sp_move(
+    ctx: &Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+) -> Option<i64> {
     /// Largest constant an `add` or `sub` is believed to move it by.
     const ADJUST_MAX: i64 = 0x10_0000;
     match i.flow_control() {
@@ -1673,7 +1678,8 @@ impl Visits {
 /// method's wrapper through `ecx` the wrapper never names, and Windows'
 /// fast fail reads its code ([`reads_unnamed`]). A push of a
 /// register that the next call consumes as one of its arguments reads it
-/// too, while a push beyond the callee's arity only makes room.
+/// too, while a push beyond the callee's arity only makes room, unless a later
+/// call takes it ([`pushed_ahead`]).
 ///
 /// A raised cancel flag ([`Cancel`]) stops the walk at the next state.
 ///
@@ -1782,6 +1788,10 @@ pub(super) fn detect_params(
             let carried = Rc::new(path);
             work.extend(next.iter().map(|&s| (s, Rc::clone(&carried))));
         }
+    }
+    if let Some(first) = code.get(entry).and_then(|b| b.first()) {
+        let late = pushed_ahead(ctx, &mut factory, first.ip()).into_iter();
+        found.take(ctx, &BTreeSet::new(), Forwarded::plain(late.collect()));
     }
     one_per_slot(ctx, &mut found.regs, &valued);
     found

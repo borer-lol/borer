@@ -2,7 +2,7 @@
 //! which values a block needs.
 
 use super::*;
-use crate::analysis::decompile::liveness::settle_backward;
+use crate::analysis::decompile::{liveness::settle_backward, pushed_ahead::pushed_ahead};
 use crate::analysis::predecessors;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
@@ -743,7 +743,7 @@ pub(in crate::analysis::decompile) struct Leading {
 /// straight on hands its callee whatever argument registers the callee
 /// reads: `this` reaches a method's wrapper through `ecx` the wrapper
 /// never names. An import's prototype says what it reads; a function in
-/// the image is scanned ([`leading_reads`]), and a chain of such wrappers
+/// the image is scanned ([`leading_reads`], [`pushed_ahead`]), and a chain of such wrappers
 /// is followed up to four links.
 ///
 /// # Arguments
@@ -829,7 +829,9 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         else {
             break;
         };
-        for (r, how) in read.into_iter().filter(|(r, _)| !shadow.contains(r)) {
+        let late = pushed_ahead(ctx, info, at).into_iter();
+        let read = read.into_iter().chain(late.map(|r| (r, ReadAs::Operand)));
+        for (r, how) in read.filter(|(r, _)| !shadow.contains(r)) {
             let held = out.entry(r).or_insert(how);
             *held = (*held).max(how);
         }
