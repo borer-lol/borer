@@ -1211,6 +1211,23 @@ fn a_scalar_move_keeps_the_high_lane_of_a_packed_result() {
     }
 }
 
+/// Scalar work on the result of a vector instruction the text only names reads
+/// its lowest lane: `sqrtps(v) + a3` added the 128-bit integer.
+#[test]
+fn scalar_work_on_a_named_vector_reads_its_lane() {
+    let text = decompiled(
+        &program64(&[
+            0x0f, 0x51, 0x0a, // ASM: sqrtps xmm1,[rdx]
+            0xf2, 0x0f, 0x58, 0xca, // ASM: addsd xmm1,xmm2
+            0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains(")[0] + a3;"), "{text}");
+    assert!(!text.contains("movs"), "{text}");
+}
+
 /// A scalar move into a register another block stores whole declares the
 /// register whole, and a scalar read of it there names the lane.
 ///

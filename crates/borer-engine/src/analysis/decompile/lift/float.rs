@@ -221,6 +221,21 @@ fn keeps_vector(v: &Expr) -> bool {
     }
 }
 
+/// Tells whether a value is a vector of floats the text names by its
+/// instruction, `sqrtps(v)`.
+///
+/// It is a 128-bit integer in C, where one the text spells as vector code
+/// ([`crate::analysis::decompile::vector::packs`]) is not.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+fn named_floats(v: &Expr) -> bool {
+    matches!(v, Expr::Call(name, _)
+        if (name.ends_with("ps") || name.ends_with("pd"))
+            && !crate::analysis::decompile::vector::packs(name))
+}
+
 /// Returns the lane a scalar move put into a register, of a value that names
 /// the move for the bits above it: `x` of `movsd(v, x)`, for a read no wider
 /// than the lane.
@@ -670,7 +685,12 @@ impl Exec<'_, '_> {
         ty: Ty,
     ) -> Expr {
         self.note_float_read(instr, k, &v);
-        self.float_read(scalar_lane(self.whole_lane(v, ty.bits()), ty), ty)
+        let lane = if named_floats(&v) {
+            first_lane(v, ty.bits())
+        } else {
+            self.whole_lane(v, ty.bits())
+        };
+        self.float_read(scalar_lane(lane, ty), ty)
     }
 
     /// Returns operand `k` of a scalar float operation in the lane it
