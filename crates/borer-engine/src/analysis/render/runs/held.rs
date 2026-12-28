@@ -48,9 +48,11 @@ pub(super) fn held(verdict: Verdict, run: &TextRun<'_>) -> (Verdict, Vec<Fault>)
     (verdict, faults)
 }
 
-/// Returns what an agreement leaves open: an argument handed over in 32 bits to
-/// an import nothing states, or a negative one to an undeclared function that
-/// reached an import. `None` for another verdict or no such argument.
+/// Returns the argument whose width an agreement leaves open.
+///
+/// It is one handed over in 32 bits to an import nothing states, or a negative
+/// one to an undeclared function that reached an import. `None` for another
+/// verdict or no such argument.
 ///
 /// # Arguments
 ///

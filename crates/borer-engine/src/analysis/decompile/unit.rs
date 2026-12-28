@@ -332,10 +332,11 @@ fn callee_declarations(
     decls
 }
 
-/// Returns the callees of a text whose arguments no declaration the unit gives
-/// or the C library's headers have converts: a variadic one past its fixed
-/// parameters, and one that stays undeclared. A call of a second result is one of
-/// the function it names ([`callees::first_result`]).
+/// Returns the callees of a text whose arguments no declaration converts.
+///
+/// The unit gives none for them, nor do the C library's headers: a variadic one
+/// past its fixed parameters, and one that stays undeclared. A call of a second
+/// result is one of the function it names ([`callees::first_result`]).
 ///
 /// A callee is declared as [`callee_declarations`] does it, without the bodies
 /// it defines, which state the same parameters. One the image holds and the unit
