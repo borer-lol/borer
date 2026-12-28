@@ -1,7 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use super::region::{Region, STORE_BYTES_MAX, bytes_of, ranges_overlap};
+use super::region::{Region, STORE_BYTES_MAX, bits_read, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::expr_render::register_mask;
 use crate::analysis::decompile::frame::{Access, subnormal};
@@ -2277,47 +2277,6 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
-    /// Returns what reads a variable's pending value back once it is
-    /// written out: the variable itself, or a stack slot read at the width
-    /// the value was stored at when its name is declared at another.
-    ///
-    /// A slot's name reads as many bits as it is declared with, so a
-    /// `uint32_t local_58` holds only the low half of the qword stored to
-    /// it (`*(uint64_t*)&local_58 = x;`), and a dword stored to a `uint64_t`
-    /// leaves the name's high half what it was. A read at the store's width
-    /// is the value when the value is an integer the store keeps whole, or
-    /// when its reader looks at no bit above the store's; the name itself
-    /// is when its reader looks at exactly the bits it is declared with, all
-    /// of them stored. A slot declared wider than a word is named bare at
-    /// every width ([`Names::slot_at`]), so no read of it is spelled at the
-    /// store's.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The variable.
-    /// * `value` - Its pending value.
-    /// * `need` - The low bits of the value its reader looks at, when that
-    ///   is all it looks at: a compare of that width of the value itself.
-    ///
-    /// # Returns
-    ///
-    /// The read, or `None` when no read of the variable is the value: a
-    /// float, a slot declared wider than a word, or bits the store did not
-    /// keep.
-    fn read_back(&self, key: Key, value: &Expr, need: Option<u8>) -> Option<Expr> {
-        let Key::Slot(o) = key else {
-            return Some(Expr::Var(key));
-        };
-        let declared = self.ty_of(key).bits();
-        let stored = self.env.slot_bits.get(&o).copied().unwrap_or(declared);
-        if stored == declared || (need == Some(declared) && declared < stored) {
-            return Some(Expr::Var(key));
-        }
-        let kept = known_bits(value) & !mask_bits(stored) == 0 || need.is_some_and(|b| b <= stored);
-        (declared <= 64 && stored <= 64 && !value.is_float() && kept)
-            .then(|| Expr::deref(Expr::Sp(o), Ty::from_bits(stored)))
-    }
-
     /// Places a phi: writes `key = value;` at the block's end.
     ///
     /// The values that read the old `key` are written out first. Then
@@ -2351,12 +2310,19 @@ impl<'a> Exec<'_, 'a> {
         };
         let value = &value;
         let marker = Expr::Var(Key::Tmp(0));
-        let rewrite = |ex: &mut Self, e: Expr, bits: Option<u8>| -> Expr {
+        let rewrite = |ex: &mut Self, e: Expr, need: Option<u8>, bits: u8| -> Expr {
             if matches!(e, Expr::Const(_)) {
                 return e;
             }
             let back = (value.size() > 1)
-                .then(|| ex.read_back(key, value, bits.filter(|_| e == *value)))
+                .then(|| {
+                    ex.read_back(
+                        key,
+                        value,
+                        need.filter(|_| e == *value),
+                        bits_read(&e, value, bits),
+                    )
+                })
                 .flatten();
             let marked = match &back {
                 Some(_) => e.subst(value, &marker),
@@ -2368,47 +2334,49 @@ impl<'a> Exec<'_, 'a> {
                 None => marked,
             }
         };
-        let pair = |ex: &mut Self, l: Expr, r: Expr, bits: Option<u8>| -> (Expr, Expr) {
+        let pair = |ex: &mut Self, l: Expr, r: Expr, need: Option<u8>, bits: u8| -> (Expr, Expr) {
             let same = l == r;
-            let l = rewrite(ex, l, bits);
+            let l = rewrite(ex, l, need, bits);
             let r = if same {
                 l.clone()
             } else {
-                rewrite(ex, r, bits)
+                rewrite(ex, r, need, bits)
             };
             (l, r)
         };
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
         self.flags = match flags {
             Flags::Cmp(l, r, b) => {
-                let (l, r) = pair(self, l, r, Some(b));
+                let (l, r) = pair(self, l, r, Some(b), b);
                 Flags::Cmp(l, r, b)
             }
             Flags::Float(l, r, b) => {
-                let (l, r) = pair(self, l, r, None);
+                let (l, r) = pair(self, l, r, None, b);
                 Flags::Float(l, r, b)
             }
             Flags::FCmp(p, l, r, b) => {
-                let (l, r) = pair(self, l, r, None);
+                let (l, r) = pair(self, l, r, None, b);
                 Flags::FCmp(p, l, r, b)
             }
             Flags::Test(l, r, b) => {
-                let (l, r) = pair(self, l, r, Some(b));
+                let (l, r) = pair(self, l, r, Some(b), b);
                 Flags::Test(l, r, b)
             }
-            Flags::Result(e, b) => Flags::Result(rewrite(self, e, Some(b)), b),
+            Flags::Result(e, b) => Flags::Result(rewrite(self, e, Some(b), b), b),
             Flags::Shift(e, b, c) => {
-                Flags::Shift(rewrite(self, e, None), b, rewrite(self, c, None))
+                Flags::Shift(rewrite(self, e, None, b), b, rewrite(self, c, None, WHOLE))
             }
-            Flags::Add(l, r, b) => {
-                Flags::Add(rewrite(self, l, Some(b)), rewrite(self, r, Some(b)), b)
-            }
-            Flags::Carry(e) => Flags::Carry(rewrite(self, e, None)),
-            Flags::Truth(e, cc) => Flags::Truth(rewrite(self, e, None), cc),
+            Flags::Add(l, r, b) => Flags::Add(
+                rewrite(self, l, Some(b), b),
+                rewrite(self, r, Some(b), b),
+                b,
+            ),
+            Flags::Carry(e) => Flags::Carry(rewrite(self, e, None, WHOLE)),
+            Flags::Truth(e, cc) => Flags::Truth(rewrite(self, e, None, WHOLE), cc),
             Flags::Unknown => Flags::Unknown,
         };
         if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(rewrite(self, idx, None));
+            self.switch_idx = Some(rewrite(self, idx, None, WHOLE));
         }
         let Some(val) = self.env.vals.remove(&key) else {
             return;
