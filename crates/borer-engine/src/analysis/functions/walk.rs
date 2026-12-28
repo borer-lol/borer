@@ -371,6 +371,8 @@ pub(super) struct SplitWatch {
     /// The functions whose own `catch` or `__except` may take what they
     /// throw and resume them ([`crate::unwind::catching`]).
     catching: FxHashSet<u64>,
+    /// The functions whose exception table was not read, which may do so too.
+    pub(super) unread: BTreeSet<u64>,
 }
 
 impl SplitWatch {
@@ -379,9 +381,14 @@ impl SplitWatch {
     /// # Arguments
     ///
     /// * `program` - The image, for the functions that catch.
-    pub(super) fn of(program: &Program) -> Self {
+    /// * `unread` - The functions whose Itanium table was not read
+    ///   ([`crate::lsda::throw_sites`]).
+    pub(super) fn of(program: &Program, mut unread: BTreeSet<u64>) -> Self {
+        let mut catching = crate::unwind::catching(program);
+        unread.append(&mut catching.unread);
         Self {
-            catching: crate::unwind::catching(program),
+            catching: catching.found,
+            unread,
             ..Self::default()
         }
     }

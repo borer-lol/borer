@@ -28,13 +28,14 @@ impl WalkState<'_> {
     /// A function that catches is never proven so: the throw or fault its
     /// path ends in may be the one it catches, and it then goes on at code
     /// the walk may not have. `__CxxFrameHandler3` names that code only
-    /// through its catch funclets, found later.
+    /// through its catch funclets, found later. One whose table was not read
+    /// may be such a function.
     ///
     /// # Arguments
     ///
     /// * `f` - The walked function.
     pub(super) fn ends_every_path(&self, f: &Function) -> bool {
-        if self.split.catching.contains(&f.entry) {
+        if self.split.catching.contains(&f.entry) || self.split.unread.contains(&f.entry) {
             return false;
         }
         let inside: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();

@@ -46,13 +46,14 @@ use crate::analysis::functions::{
     mix, push_site,
 };
 use crate::analysis::{
-    Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
-    is_executable_va, read_word, seeds, striped_with,
+    Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, ThrowSite, bare_name,
+    dedup_sorted, is_executable_va, read_word, seeds, striped_with,
 };
 use crate::fxmap::FxHashSet;
 use crate::isa::a64::{self, Flow, Insn, Mode, Op, Opnd};
 use crate::num::{from_usize, lo32};
 use crate::program::{Program, SymbolKind};
+use crate::unwind::Read;
 
 /// Bytes from one instruction to the next: [`a64::INSN_LEN`].
 const STEP: u64 = 4;
@@ -175,9 +176,9 @@ struct Known<'a> {
     /// The code the functions kept so far cover, as sorted, disjoint
     /// extents ([`Discovery::covered`]); empty for a wave of facts.
     covered: &'a [(u64, u64)],
-    /// Each function's Itanium landing pads, by entry: labels of its own
-    /// that only the unwinder reaches ([`crate::lsda`]).
-    pads: &'a BTreeMap<u64, Vec<u64>>,
+    /// Each function's Itanium call sites, by entry: their landing pads are
+    /// labels of its own that only the unwinder reaches ([`crate::lsda`]).
+    throw_sites: &'a BTreeMap<u64, Vec<ThrowSite>>,
 }
 
 impl Known<'_> {
@@ -542,11 +543,11 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut pending: Vec<(u64, Via)> = vec![(entry, Via::Fall)];
     pending.extend(
         known
-            .pads
+            .throw_sites
             .get(&entry)
             .into_iter()
             .flatten()
-            .map(|&pad| (pad, Via::Branch)),
+            .filter_map(|site| Some((site.landing_pad?, Via::Branch))),
     );
     let mut torn_down: FxHashSet<u64> = FxHashSet::default();
     let mut callees: BTreeSet<u64> = BTreeSet::new();
@@ -1017,8 +1018,8 @@ fn rejected(w: &Walked, guess: bool, pointed: bool) -> bool {
 struct Discovery<'a> {
     /// The loaded image.
     program: &'a Program,
-    /// Each function's Itanium landing pads, by entry.
-    pads: &'a BTreeMap<u64, Vec<u64>>,
+    /// The Itanium call-site tables, and the functions whose own was not read.
+    tables: &'a Read<BTreeMap<u64, Vec<ThrowSite>>>,
     /// Instructions left to decode across every walk.
     fuel: u64,
     /// What the walks may still keep.
@@ -1202,7 +1203,7 @@ impl Discovery<'_> {
             declared: &self.program.function_ranges,
             fragments: &self.program.headers.chained_chunks,
             covered,
-            pads: self.pads,
+            throw_sites: &self.tables.found,
         };
         let fewest = if most > FIRST_WALK_MAX { 2 } else { WAVE_BATCH };
         let one =
@@ -1285,11 +1286,12 @@ impl Discovery<'_> {
     /// Makes the claimed callees known never to return, each unless its
     /// own code shows a way back: a return, an indirect jump (a dispatcher,
     /// or a jump table not resolved) or a tail call, which returns as its
-    /// callee does. A call followed by another function's start proves the
-    /// call site never returns, not always the callee.
+    /// callee does. One whose landing pads were not read may return through
+    /// them. A call followed by another function's start proves the call site
+    /// never returns, not always the callee.
     fn promote_noreturn(&mut self) {
         for t in std::mem::take(&mut self.claimed) {
-            let returns = self.walked.get(&t).is_some_and(|k| {
+            let shown = self.walked.get(&t).is_some_and(|k| {
                 k.func.blocks.iter().any(|b| match b.term {
                     BlockTerm::Ret | BlockTerm::Indirect => true,
                     BlockTerm::Jmp => b
@@ -1301,7 +1303,7 @@ impl Discovery<'_> {
                     }
                 })
             });
-            if !returns {
+            if !shown && !self.tables.unread.contains(&t) {
                 self.noreturn.insert(t);
             }
         }
@@ -1477,14 +1479,10 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         .map(|s| s.addr)
         .collect();
     let status_exits = crate::analysis::functions::helpers::status_exits(program);
-    let throw_sites = crate::lsda::throw_sites(program);
-    let pads: BTreeMap<u64, Vec<u64>> = throw_sites
-        .iter()
-        .map(|(&f, sites)| (f, sites.iter().filter_map(|s| s.landing_pad).collect()))
-        .collect();
+    let tables = crate::lsda::throw_sites(program);
     let mut d = Discovery {
         program,
-        pads: &pads,
+        tables: &tables,
         fuel: fuel_for(program),
         room: Room::of(program),
         incomplete: false,
@@ -1529,8 +1527,7 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         }
     }
     let mut analysis = Analysis {
-        incomplete: d.incomplete,
-        throw_sites,
+        incomplete: d.incomplete || !tables.unread.is_empty(),
         ..Analysis::default()
     };
     for (&entry, k) in &d.walked {
@@ -1547,6 +1544,8 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         .map(|k| k.func)
         .filter(|f| f.instr_count > 0)
         .collect();
+    analysis.throw_sites = tables.found;
+    analysis.unread_tables = tables.unread;
     build_callers_and_names(program, &mut analysis.functions);
     stubs::name(program, &text, &mut analysis.functions);
     refs::index(program, &text, &analysis.functions, &mut analysis.xrefs);
