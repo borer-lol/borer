@@ -572,13 +572,16 @@ impl Names<'_> {
     }
 
     /// Names an access of `ty` to the stack slot at `off`: the slot's name
-    /// where the access is as wide as its declaration, else a load or a
-    /// store of that width through its address.
+    /// where the access is as wide as its declaration and both are floats or
+    /// both integers, else a load or a store of the access's type through its
+    /// address.
     ///
     /// A C variable reads and writes as wide as it is declared, where the
     /// machine reads `mov edx, [rsp+4]` over a byte slot and the three
     /// bytes above it: `*(uint32_t*)&local_c`, not `local_c`, and the
-    /// low half of a 16-byte slot is `*(uint64_t*)&local_40`. A stack
+    /// low half of a 16-byte slot is `*(uint64_t*)&local_40`. The bits of a
+    /// slot declared `double` are `*(uint64_t*)&local_8`, where its name
+    /// would have C convert the number. A stack
     /// parameter read narrower than the word is its low bytes, `(uint16_t)
     /// a1`, and an access to bytes past its first reaches them through its
     /// address, `*(uint16_t*)((uint8_t*)&a2 + 2)`. An integer read of a
@@ -624,7 +627,9 @@ impl Names<'_> {
             };
         }
         match self.slot_types.get(&off) {
-            Some(declared) if declared.bits() != ty.bits() => {
+            Some(declared)
+                if declared.bits() != ty.bits() || declared.is_float() != ty.is_float() =>
+            {
                 (format!("*({}*)&{name}", ty.name()), UNARY)
             }
             _ => (name, ATOM),

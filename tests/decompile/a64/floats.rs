@@ -733,3 +733,28 @@ fn an_integer_moved_through_an_arm64_float_register_stays_an_integer() {
     assert!(text.contains("\n*(uint64_t*)a1 = 12;\n"), "{text}");
     agrees(&words);
 }
+
+/// A `double` spilled to the stack and read back as an integer after a call is
+/// its bits.
+#[test]
+fn a_spilled_double_is_read_back_as_its_bits() {
+    let (_, _, text) = decompiled_words(&[
+        0xa9be_7bfd, // ASM: stp x29,x30,[sp,#-0x20]!
+        0xf900_0bf3, // ASM: str x19,[sp,#0x10]
+        0xaa00_03f3, // ASM: mov x19,x0
+        0xf940_0260, // ASM: ldr x0,[x19]
+        0x9400_0009, // ASM: bl 0x401034
+        0xfd00_0fe0, // ASM: str d0,[sp,#0x18]
+        0xf940_0660, // ASM: ldr x0,[x19,#8]
+        0x9400_0006, // ASM: bl 0x401034
+        0xfd00_0660, // ASM: str d0,[x19,#8]
+        0xf940_0fe0, // ASM: ldr x0,[sp,#0x18]
+        0xf940_0bf3, // ASM: ldr x19,[sp,#0x10]
+        0xa8c2_7bfd, // ASM: ldp x29,x30,[sp],#0x20
+        0xd65f_03c0, // ASM: ret
+        0x9e62_0000, // ASM: scvtf d0,x0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    assert!(text.contains("*(double*)&local_8 = "), "{text}");
+    assert!(text.contains("return local_8;"), "{text}");
+}

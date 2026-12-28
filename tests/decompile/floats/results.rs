@@ -19,7 +19,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
 
-use crate::decompiled::{program64, replays_clean};
+use crate::decompiled::{program64, replays_clean, runs_agree};
 
 /// The single a function leaves in `xmm0` on its exits that return
 /// normally is its result, though another exit ends calling the error
@@ -575,6 +575,100 @@ fn a_text_call_passes_a_floating_argument() {
     ];
     code.resize(0x20, 0xcc);
     code.extend_from_slice(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
-    let text = crate::decompiled::runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("sub_140001020("), "{text}");
+}
+
+/// Calls a function that returns a `double`, spills the result, calls it again
+/// and reloads the first result.
+///
+/// # Arguments
+///
+/// * `reload` - The instruction that reads `[rsp+0x20]`.
+///
+/// # Returns
+///
+/// The text, once a run of it agrees with the machine.
+fn spilled_past_a_call(reload: &[u8]) -> String {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+        0x48, 0x8b, 0x0b, // ASM: mov rcx,[rbx]
+        0xe8, 0x50, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0x48, 0x8b, 0x4b, 0x08, // ASM: mov rcx,[rbx+8]
+        0xe8, 0x41, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf2, 0x0f, 0x11, 0x43, 0x08, // ASM: movsd [rbx+8],xmm0
+    ];
+    code.extend_from_slice(reload);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(&[
+        0xf2, 0x48, 0x0f, 0x2a, 0xc1, // ASM: cvtsi2sd xmm0,rcx
+        0xc3, // ASM: ret
+    ]);
+    runs_agree(&program64(&code), 0x1_4000_1000)
+}
+
+/// A spilled `double` read back as an integer is its bits, not the number
+/// converted.
+#[test]
+fn a_spilled_double_is_read_back_as_its_bits() {
+    let text = spilled_past_a_call(&[
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0xff, 0xc0, // ASM: inc rax
+        0x48, 0x89, 0x03, // ASM: mov [rbx],rax
+    ]);
+    assert!(text.contains("*(uint64_t*)&local_"), "{text}");
+}
+
+/// A spilled `double` read back as a `double` is the slot's name.
+#[test]
+fn a_spilled_double_is_read_back_by_its_name() {
+    let text = spilled_past_a_call(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+    ]);
+    assert!(text.contains("local_"), "{text}");
+    assert!(!text.contains("&local_"), "{text}");
+}
+
+/// An integer stored to a slot declared `double` stores its bits, and a
+/// comparison of the stored value reads them back as an integer.
+#[test]
+fn an_integer_stored_to_a_double_slot_stores_its_bits() {
+    let tails: [&[u8]; 2] = [
+        &[0x48, 0x89, 0x54, 0x24, 0x08], // ASM: mov [rsp+8],rdx
+        &[
+            0x48, 0x8d, 0x04, 0x12, // ASM: lea rax,[rdx+rdx]
+            0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+            0x48, 0x83, 0xf8, 0x05, // ASM: cmp rax,5
+            0x72, 0x03, // ASM: jb past the store
+            0x48, 0x89, 0x11, // ASM: mov [rcx],rdx
+        ],
+    ];
+    for tail in tails {
+        let past = u8::try_from(tail.len()).expect("a short tail");
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movsd [rsp+8],xmm0
+            0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+            0x74, past, // ASM: je past the tail
+        ];
+        code.extend_from_slice(tail);
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]);
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        let stores =
+            |l: &str| l.trim_start().starts_with("*(uint64_t*)&local_") && l.contains(" = ");
+        assert!(text.lines().any(stores), "{text}");
+    }
 }
