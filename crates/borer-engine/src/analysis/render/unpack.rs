@@ -1291,9 +1291,9 @@ pub(super) fn rebuild(p: &Program, emu: &Emulator<'_>, regions: &[(u64, u64)]) -
     let mut bytes = p.bytes.clone();
     p.relocs.bake(&mut bytes);
     let written = overlay_regions(emu, regions, &mut bytes, COPY_MAX, |va| {
-        let (s, end) = crate::program::stretch_at(&p.sections, &p.section_index, va)?;
+        let (s, at) = crate::program::stretch_at(&p.sections, &p.section_index, va)?;
         let rel = va.checked_sub(s.va.0)?;
-        let room = s.file_size.checked_sub(rel)?.min(end.checked_sub(va)?);
+        let room = s.file_size.checked_sub(rel)?.min(at.end.checked_sub(va)?);
         Some((s.file_off.0.checked_add(rel)?, room))
     });
     (written > 0).then(|| materialized(p, bytes, emu.oep(), p.sections.clone()))

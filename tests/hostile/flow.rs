@@ -10,7 +10,8 @@ use borer_engine::analysis::decompile::view::view_of;
 use borer_engine::analysis::decompile::{decompile, decompile_raw};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Parameter, Subprogram};
-use borer_engine::program::{Arch, BinaryFormat, Program};
+use borer_engine::num::from_usize;
+use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 use borer_engine::view::Ref;
 
 use super::shapes::{
@@ -686,6 +687,41 @@ fn a_chain_of_tail_calls_loads_in_linear_time() {
         assert_eq!(verdict, Some(true), "{links} links");
         took
     });
+}
+
+/// One function that runs through code sections over the same few file bytes
+/// is walked in time that grows with its sections.
+///
+/// In the first shape every section maps `je` to the next, 16 bytes on, and a
+/// `ret`. In the second the sections touch, and the function falls through one
+/// `push` in each. The last section maps the `ret` alone. A walker kept a
+/// decoder open for each section it had read and looked through all of them at
+/// every decode.
+#[test]
+fn a_function_through_many_sections_loads_in_linear_time() {
+    let _serial = super::serial();
+    let shapes = [
+        ("sections apart", vec![0x74, 0x0e, 0xc3], 16, 2), // ASM: je the next section; ret
+        ("sections touching", vec![0x50], 1, 1),           // ASM: push rax
+    ];
+    for (what, code, step, each) in shapes {
+        let len = from_usize(code.len());
+        assert_scales(what, 10_000, 4, 8, |count| {
+            let mut bytes = code.clone();
+            bytes.push(0xc3); // ASM: ret
+            bytes.resize(3 * count + 1, 0);
+            let at = |k: usize| ENTRY + step * from_usize(k);
+            let mut sections: Vec<Section> = (0..count)
+                .map(|k| Section::mapped(".text", at(k), 0, len, false, true))
+                .collect();
+            sections.push(Section::mapped(".text", at(count), len, 1, false, true));
+            let p = Program::raw(bytes, Arch::X86_64, 0, Some(ENTRY), sections);
+            let (a, took) = timed(|| Analysis::compute(&p));
+            let walked: Vec<usize> = a.functions.iter().map(|f| f.instr_count).collect();
+            assert_eq!(walked, [each * count + 1], "{what}");
+            took
+        });
+    }
 }
 
 /// The blocks between the entry of a callee [`callee_heap`] builds and the

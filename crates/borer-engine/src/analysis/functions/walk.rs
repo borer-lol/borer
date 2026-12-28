@@ -23,8 +23,8 @@ use super::{
     HANDLER_REACH, InstrRec, Lanes, PARAM_VALUES_MAX, Recorded, Registration, SEEDS_MAX,
     SPLIT_ROUNDS_MAX, Seed, Shared, WAVE_BATCH, WAVE_MIN, XREF_SITES_PER_TARGET, add_site,
     build_blocks, call_arg_consts, class_registration, decode_at, fingerprint, handler_lands_near,
-    mix, near_target, padding_end, seh_scope_roots, tears_frame_down, trace_seeds, unwind_nop,
-    widened_args,
+    mix, near_target, padding_end, section_leaders, seh_scope_roots, tears_frame_down, trace_seeds,
+    unwind_nop, widened_args,
 };
 use crate::analysis::{BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, is_imm};
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -2079,7 +2079,7 @@ pub(super) fn walk_function(
     }
     recs.sort_unstable_by_key(|(addr, _)| *addr);
     dedup_sorted(&mut ended);
-    let blocks = build_blocks(entry, &recs, &tables, &tail_nops, &ended);
+    let leaders = section_leaders(program, &recs);
     let start = recs.first().map_or(entry, |(addr, _)| *addr);
     let end = recs.iter().map(|(_, r)| r.next).max().unwrap_or(entry);
     let body_hash = recs.iter().fold(0xcbf2_9ce4_8422_2325, |h, (addr, r)| {
@@ -2106,7 +2106,7 @@ pub(super) fn walk_function(
         start,
         end,
         instr_count: recs.len(),
-        blocks,
+        blocks: build_blocks(entry, leaders, &recs, &tables, &tail_nops, &ended),
         callees: callees.into_iter().collect(),
         callers: Vec::new(),
         name: None,
