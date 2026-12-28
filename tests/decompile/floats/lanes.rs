@@ -1183,13 +1183,14 @@ fn a_scalar_move_keeps_the_high_lane_of_a_packed_result() {
         0x0f, 0x51, 0x0a, // ASM: sqrtps xmm1,[rdx]
         0xf3, 0x0f, 0x10, 0xca, // ASM: movss xmm1,xmm2
     ];
-    let cases: [(&[u8], &str); 4] = [
-        (&sse, " = movsd(sqrtps("),
-        (&vex, " = vmovsd(vsqrtps("),
-        (&add, " = vmovsd(vaddps("),
-        (&single, " = movss(sqrtps("),
+    let bits = "*(float*)a1 = ((union { uint32_t from; float to; }){ .from = *(uint64_t*)&a3 & 0xffffffff }).to;";
+    let cases: [(&[u8], &str, &str); 4] = [
+        (&sse, " = movsd(sqrtps(", bits),
+        (&vex, " = vmovsd(vsqrtps(", bits),
+        (&add, " = vmovsd(vaddps(", bits),
+        (&single, " = movss(sqrtps(", "*(float*)a1 = a3;"),
     ];
-    for (moved, merged) in cases {
+    for (moved, merged, stored) in cases {
         let ending = |store: &[u8]| {
             let code = [moved, store, &[0xc3]].concat(); // ASM: ret
             decompiled(&program64(&code), 0x1_4000_1000)
@@ -1200,6 +1201,7 @@ fn a_scalar_move_keeps_the_high_lane_of_a_packed_result() {
         // ASM: movss [rcx],xmm1
         let low = ending(&[0xf3, 0x0f, 0x11, 0x09]);
         assert!(!low.contains("sqrtps(") && !low.contains("movs"), "{low}");
+        assert!(low.contains(stored), "missing `{stored}`\n{low}");
         // ASM: movss [rcx],xmm1; movaps [rcx+10h],xmm1
         let both = ending(&[0xf3, 0x0f, 0x11, 0x09, 0x0f, 0x29, 0x49, 0x10]);
         assert_eq!(both.matches("movs").count(), 1, "{both}");

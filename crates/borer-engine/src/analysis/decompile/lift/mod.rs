@@ -2101,7 +2101,7 @@ fn moved_lane_mask(v: &Expr, bits: u8) -> Option<(Ty, Expr)> {
 /// * `ty` - The lane the instruction reads, [`Ty::F32`] or [`Ty::F64`].
 fn scalar_lane(v: Expr, ty: Ty) -> Expr {
     if let Some(low) = float::moved_lane(&v, ty.bits()) {
-        return scalar_lane(low.clone(), ty);
+        return scalar_lane(low, ty);
     }
     if let Some(masked) = lane_of_mask(&v, ty) {
         return masked;
@@ -2231,7 +2231,7 @@ fn compare_mask(m: &Expr) -> Option<(Cond, Ty)> {
 /// * `bits` - The store's width, 32 or 64.
 fn scalar_moved(v: Expr, bits: u8) -> (Ty, Expr) {
     if let Some(low) = float::moved_lane(&v, bits) {
-        return scalar_moved(low.clone(), bits);
+        return scalar_moved(low, bits);
     }
     if let Some(masked) = moved_lane_mask(&v, bits) {
         return masked;

@@ -225,11 +225,13 @@ fn keeps_vector(v: &Expr) -> bool {
 /// the move for the bits above it: `x` of `movsd(v, x)`, for a read no wider
 /// than the lane.
 ///
+/// A single read of a double lane is its low 32 bits ([`low_single`]).
+///
 /// # Arguments
 ///
 /// * `v` - The register's value.
 /// * `bits` - The width read.
-pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<&Expr> {
+pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<Expr> {
     let Expr::Call(name, args) = v else {
         return None;
     };
@@ -238,7 +240,8 @@ pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<&Expr> {
         "movsd" | "vmovsd" => 64,
         _ => return None,
     };
-    args.last().filter(|_| bits <= moved)
+    let lane = args.last().filter(|_| bits <= moved)?.clone();
+    Some(if bits < moved { low_single(lane) } else { lane })
 }
 
 impl Exec<'_, '_> {
