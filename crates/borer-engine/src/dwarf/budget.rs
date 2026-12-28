@@ -30,7 +30,7 @@ pub(super) const WORK_PER_FILE_BYTE: usize = 8;
 const WORK_MIN: usize = 1 << 16;
 
 /// Heap bytes one function costs the walk at its highest: 72 for the
-/// [`Walked`](super::Walked), 162 while the list grows by a quarter, and the shared copy of
+/// [`Walked`], 162 while the list grows by a quarter, and the shared copy of
 /// a name the entry holds itself.
 pub(super) const SUBPROGRAM_HEAP: usize = 192;
 
@@ -50,9 +50,8 @@ pub(super) const COUNT_HEAP: usize = 48;
 /// by a quarter, and 32 for the type it waits on, in a list up to half empty.
 pub(super) const PARAMETER_HEAP: usize = 172;
 
-/// Heap bytes one struct or enum costs its unit: 88 for the
-/// [`Stated`](super::Stated), 198 while the list grows by a quarter, and its
-/// place in [`Text::closed`].
+/// Heap bytes one struct or enum costs its unit: 88 for the [`Stated`], 198
+/// while the list grows by a quarter, and its place in [`Text::closed`].
 pub(super) const STATED_HEAP: usize = 232;
 
 /// Heap bytes one member or enumerator costs its unit while its type is open:
