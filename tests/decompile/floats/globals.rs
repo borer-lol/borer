@@ -195,8 +195,8 @@ fn a_dword_of_a_double_is_never_the_rounded_number() {
     }
 }
 
-/// A `movq` of a loaded single, and of its sum with a `float` parameter, stores
-/// the 32 bits and the zeros above them, not the number as a `double`.
+/// A `movq` of a loaded single, of its sum with a `float` parameter and of its
+/// square root stores the 32 bits and the zeros above them, not the number as a `double`.
 #[test]
 fn a_quadword_of_a_single_is_its_bits() {
     let sum = with_a_global(&[
@@ -208,6 +208,14 @@ fn a_quadword_of_a_single_is_its_bits() {
     let text = runs_agree(&sum, 0x1_4000_1000);
     assert!(text.contains("*(uint64_t*)a3 = "), "{text}");
     assert!(!text.contains("double"), "{text}");
+    let root = with_a_global(&[
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0xf3, 0x0f, 0x51, 0xc0, // ASM: sqrtss xmm0,xmm0
+        0x66, 0x0f, 0xd6, 0x02, // ASM: movq [rdx],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&root, 0x1_4000_1000);
+    assert!(text.contains("*(uint64_t*)a2 = "), "{text}");
     let load = with_a_global(&[
         0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
         0x66, 0x0f, 0xd6, 0x02, // ASM: movq [rdx],xmm0
