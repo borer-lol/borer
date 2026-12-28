@@ -28,6 +28,18 @@ pub(super) struct DataModel<'p> {
     pub(super) overlay: Option<&'p Overlay>,
 }
 
+/// What following a type through a file's names comes to.
+enum Reading {
+    /// This integer.
+    Integer(CTy),
+    /// No integer, or none the definitions agree on: a pointer, an enum, a
+    /// structure, a name of two meanings or one nothing defines.
+    Other,
+    /// A name whose definition may be among those the walk of the debug
+    /// information left out.
+    Unread,
+}
+
 impl<'p> DataModel<'p> {
     /// Returns a file's rules.
     ///
@@ -73,12 +85,24 @@ impl<'p> DataModel<'p> {
     /// The integer, or `None` for a pointer, an enum, a structure, a name
     /// nothing defines, and a type whose width the file does not settle.
     pub(super) fn integer(self, ty: &str) -> Option<CTy> {
+        match self.reading(ty) {
+            Reading::Integer(ty) => Some(ty),
+            Reading::Other | Reading::Unread => None,
+        }
+    }
+
+    /// Follows a type through its typedefs to its end ([`DataModel::integer`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type as a declaration spells it.
+    fn reading(self, ty: &str) -> Reading {
         let mut spelled = ty;
         for _ in 0..TYPEDEFS_MAX {
             let (base, stars) = base_of(spelled);
             let mut words = spelled.split_whitespace();
             if stars > 0 || words.any(|w| matches!(w, "struct" | "union" | "enum")) {
-                return None;
+                return Reading::Other;
             }
             if is_builtin(&base) {
                 return self.library(&base);
@@ -87,14 +111,17 @@ impl<'p> DataModel<'p> {
             let meaning = |typedefs: &'p Typedefs| typedefs.meaning(&base);
             spelled = match (user, self.typedefs.map_or(Meaning::Unstated, meaning)) {
                 (Some(UserType::Alias(TypeExpr::Named(to))), _) => to,
-                (Some(UserType::Alias(ty)), _) => return scalar(ty),
-                (Some(UserType::Struct(_) | UserType::Enum(_)), _) => return None,
+                (Some(UserType::Alias(ty)), _) => {
+                    return scalar(ty).map_or(Reading::Other, Reading::Integer);
+                }
+                (Some(UserType::Struct(_) | UserType::Enum(_)), _) => return Reading::Other,
                 (None, Meaning::Type(to)) => to,
-                (None, Meaning::Unsettled) => return None,
+                (None, Meaning::Unsettled) => return Reading::Other,
+                (None, Meaning::Unread) => return Reading::Unread,
                 (None, Meaning::Unstated) => return self.library(&base),
             };
         }
-        None
+        Reading::Other
     }
 
     /// Returns the fixed-width name of an integer type of at most 32 bits, or
@@ -127,7 +154,10 @@ impl<'p> DataModel<'p> {
     }
 
     /// Returns what the C library's headers define a name as, or `None` when they
-    /// do not or the name means another integer in this file.
+    /// do not or this file is read to mean something else by the name.
+    ///
+    /// A definition the walk of the debug information left out is no such
+    /// reading: the headers' one is what the file was most likely built with.
     ///
     /// # Arguments
     ///
@@ -138,7 +168,13 @@ impl<'p> DataModel<'p> {
             overlay: None,
             ..self
         };
-        type_definition(name, self.format).filter(|_| self.integer(name) == system.integer(name))
+        let known = system.integer(name);
+        let agrees = match self.reading(name) {
+            Reading::Integer(ty) => known == Some(ty),
+            Reading::Other => known.is_none(),
+            Reading::Unread => true,
+        };
+        type_definition(name, self.format).filter(|_| agrees)
     }
 
     /// Returns the integer the type library gives a name.
@@ -149,7 +185,7 @@ impl<'p> DataModel<'p> {
     /// # Arguments
     ///
     /// * `base` - The name, without qualifiers.
-    fn library(self, base: &str) -> Option<CTy> {
+    fn library(self, base: &str) -> Reading {
         let read = |format| {
             let system = if format == BinaryFormat::Pe {
                 32
@@ -169,7 +205,11 @@ impl<'p> DataModel<'p> {
         };
         let [ty, other] = systems.map(read);
         let foreign = base == "wchar_t" && self.format != BinaryFormat::Pe;
-        ty.filter(|_| ty == other && !foreign)
+        match ty.filter(|_| ty == other && !foreign) {
+            Some(ty) => Reading::Integer(ty),
+            None if self.typedefs.is_some_and(Typedefs::long_unread) => Reading::Unread,
+            None => Reading::Other,
+        }
     }
 }
 

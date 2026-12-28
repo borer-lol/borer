@@ -2412,11 +2412,13 @@ fn debug_section<'a>(sections: &[&Section], bytes: &'a [u8], want: &str) -> &'a 
 pub(crate) enum Meaning<'a> {
     /// This C type, by every definition of the name.
     Type(&'a str),
-    /// Nothing certain: the definitions disagree, one is a type C spells
-    /// around the name (a function, an array) or does not resolve, or the walk
-    /// left some out. No other source may answer for it, the type library
-    /// neither.
+    /// Nothing certain: the definitions disagree, or one is a type C spells
+    /// around the name (a function, an array) or does not resolve. No other
+    /// source may answer for it, the type library neither.
     Unsettled,
+    /// Nothing the walk read, which left some definitions out. The name may
+    /// have one there, so another source's answer is not certain.
+    Unread,
     /// Nothing, as the information does not define it.
     Unstated,
 }
@@ -2496,8 +2498,9 @@ impl Typedefs {
     pub(crate) fn meaning(&self, name: &str) -> Meaning<'_> {
         match self.types.get(name) {
             Some(Some(to)) => Meaning::Type(to),
-            None if !self.cut => Meaning::Unstated,
-            Some(None) | None => Meaning::Unsettled,
+            Some(None) => Meaning::Unsettled,
+            None if self.cut => Meaning::Unread,
+            None => Meaning::Unstated,
         }
     }
 
@@ -2513,6 +2516,12 @@ impl Typedefs {
             Long::Unstated => (!self.cut).then_some(system),
             Long::Unsettled => None,
         }
+    }
+
+    /// Tells whether the width of a `long` is not certain for want of an entry
+    /// the walk left out.
+    pub(crate) fn long_unread(&self) -> bool {
+        self.cut && self.long == Long::Unstated
     }
 
     /// Returns each type a name stands for, to be spelled anew.

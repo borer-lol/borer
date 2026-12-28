@@ -781,7 +781,7 @@ impl FieldCtx<'_, '_> {
                 Some(spec_from_expr(expr))
             } else if let Meaning::Type(spelled) = debug {
                 spec_from_str(spelled)
-            } else if debug == Meaning::Unsettled {
+            } else if matches!(debug, Meaning::Unsettled | Meaning::Unread) {
                 None
             } else if let Some(spelled) = typelib::type_definition(&spec.base, self.program.format)
             {
