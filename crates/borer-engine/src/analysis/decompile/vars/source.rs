@@ -291,7 +291,7 @@ mod tests {
             );
             text.push_str(draw.pick(&["uint64_t var5;\n", "uint64_t *var5;\n"]));
             text.push_str("uint64_t local_8;\n\n");
-            if k % 8 == 0 {
+            if k.is_multiple_of(8) {
                 text.push_str("var1 = a1 + 1;\nvar2 = var1;\nvar3 = var2;\nvar6 = var3;\n");
                 text.push_str("var7 = var6;\nvar8 = var7;\nvar9 = var8;\nrax = var9;\n");
                 text.push_str("return rax;\n");
