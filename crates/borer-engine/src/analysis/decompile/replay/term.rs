@@ -22,8 +22,8 @@
 //! agree in every state exactly when their sets do.
 //!
 //! Equal normal forms prove two values equal wherever both are defined.
-//! Different ones prove nothing; [`value`] then evaluates both at concrete
-//! points to look for a state that tells them apart.
+//! Different ones prove nothing; [`values`] then evaluates both in concrete
+//! states to look for one that tells them apart.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -1196,42 +1196,241 @@ fn const_of(e: &Expr) -> Option<u64> {
     }
 }
 
-/// A concrete state a term is evaluated in: the variables' values, and
-/// the bytes of memory drawn from a seed.
+/// How many states a term is evaluated in at once: one per bit of the words
+/// that say which of them take part.
+pub(super) const LANES: usize = 64;
+
+/// The states a term is evaluated in: the variables' values, and the bytes
+/// of memory drawn from a seed per state.
 #[derive(Debug)]
-pub(super) struct Point<'a> {
-    /// The values of the variables where the block starts; one absent
-    /// reads as drawn from the seed.
-    pub(super) ins: &'a FxHashMap<Key, u64>,
-    /// The seed of what is not given.
-    pub(super) seed: u64,
+pub(super) struct Points<'a> {
+    /// The values of the variables where the block starts, a state each,
+    /// sorted by variable; one absent has no value.
+    pub(super) ins: &'a [(Key, [u64; LANES])],
+    /// The seed of each state's memory.
+    pub(super) seeds: &'a [u64; LANES],
     /// The register width, 32 or 64, an address wraps at.
     pub(super) width: u8,
+    /// The states that take part, a bit each: no other is given a value.
+    pub(super) lanes: u64,
 }
 
-impl Point<'_> {
+impl Points<'_> {
     /// Returns a variable's value where the block starts.
     ///
     /// # Arguments
     ///
     /// * `k` - The variable.
-    /// * `bits` - The bits it fits in.
-    fn input(&self, k: Key, bits: u8) -> u64 {
-        let drawn = || {
-            let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&k, &mut h);
-            mix(self.seed ^ std::hash::Hasher::finish(&h))
-        };
-        self.ins.get(&k).copied().unwrap_or_else(drawn) & low(bits)
+    fn input(&self, k: Key) -> Column {
+        match self.ins.binary_search_by_key(&k, |(key, _)| *key) {
+            Ok(i) => Column {
+                values: self.ins[i].1.to_vec(),
+                known: self.lanes,
+            },
+            Err(_) => Column::unknown(),
+        }
     }
 
-    /// Returns a byte of memory where the block starts.
+    /// Returns a constant in every state that takes part.
     ///
     /// # Arguments
     ///
-    /// * `at` - The address.
-    fn byte(&self, at: u64) -> u64 {
-        mix(self.seed.rotate_left(29) ^ (at & low(self.width))) & 0xff
+    /// * `v` - The constant.
+    fn constant(&self, v: u64) -> Column {
+        Column {
+            values: vec![v; LANES],
+            known: self.lanes,
+        }
+    }
+
+    /// Reads bytes of memory, little-endian.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The first byte's address.
+    /// * `bytes` - How many bytes.
+    /// * `held` - The bytes written over memory, by address in order.
+    ///
+    /// # Returns
+    ///
+    /// The word, no value in a state where the bytes run past the top of
+    /// the address space or one of them has none.
+    fn read(&self, address: &Column, bytes: u8, held: &[(u64, Term)]) -> Column {
+        let mask = low(self.width);
+        let past = u64::from(bytes.saturating_sub(1));
+        let mut written: FxHashMap<usize, Column> = FxHashMap::default();
+        let mut out = Column::unknown();
+        for (lane, seed) in self.seeds.iter().enumerate() {
+            let Some(from) = address.lane(lane).filter(|a| past <= mask - (a & mask)) else {
+                continue;
+            };
+            let word = (0..u64::from(bytes)).rev().try_fold(0u64, |word, i| {
+                let x = from.wrapping_add(i) & mask;
+                let byte = match held.binary_search_by_key(&x, |(k, _)| *k) {
+                    Ok(j) => written
+                        .entry(j)
+                        .or_insert_with(|| values(&held[j].1, self))
+                        .lane(lane)?,
+                    Err(_) => mix(seed.rotate_left(29) ^ x),
+                };
+                Some(word << 8 | byte & 0xff)
+            });
+            if let Some(word) = word {
+                out.values[lane] = word;
+                out.known |= 1 << lane;
+            }
+        }
+        out
+    }
+}
+
+/// A term's value in each of [`LANES`] states.
+#[derive(Debug)]
+pub(super) struct Column {
+    /// The values, one for each of the [`LANES`] states.
+    values: Vec<u64>,
+    /// The states with a value, a bit each: the rest hold anything.
+    known: u64,
+}
+
+impl Column {
+    /// Returns a column with no value in any state.
+    fn unknown() -> Self {
+        Self {
+            values: vec![0; LANES],
+            known: 0,
+        }
+    }
+
+    /// Returns the value in one state, `None` where it has none.
+    ///
+    /// # Arguments
+    ///
+    /// * `lane` - The state, below [`LANES`].
+    fn lane(&self, lane: usize) -> Option<u64> {
+        (self.known >> lane & 1 == 1).then(|| self.values[lane])
+    }
+
+    /// Returns the low bits of each value.
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - How many.
+    fn cut(mut self, bits: u8) -> Self {
+        let mask = low(bits);
+        for v in &mut self.values {
+            *v &= mask;
+        }
+        self
+    }
+
+    /// Joins each value with the other column's in the same state.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other column.
+    /// * `join` - What makes one value of the two.
+    fn join(mut self, other: &Self, join: impl Fn(u64, u64) -> u64) -> Self {
+        for (v, o) in self.values.iter_mut().zip(other.values.iter()) {
+            *v = join(*v, *o);
+        }
+        self.known &= other.known;
+        self
+    }
+
+    /// Joins the values as [`Column::join`] does, where the two may make
+    /// none.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other column.
+    /// * `join` - What makes one value of the two, `None` for none.
+    fn try_join(mut self, other: &Self, join: impl Fn(u64, u64) -> Option<u64>) -> Self {
+        self.known &= other.known;
+        for (lane, (v, o)) in self.values.iter_mut().zip(other.values.iter()).enumerate() {
+            if self.known >> lane & 1 == 0 {
+                continue;
+            }
+            match join(*v, *o) {
+                Some(joined) => *v = joined,
+                None => self.known &= !(1 << lane),
+            }
+        }
+        self
+    }
+
+    /// Changes each value.
+    ///
+    /// # Arguments
+    ///
+    /// * `change` - What makes the new value, `None` for none.
+    fn try_map(mut self, change: impl Fn(u64) -> Option<u64>) -> Self {
+        for (lane, v) in self.values.iter_mut().enumerate() {
+            if self.known >> lane & 1 == 0 {
+                continue;
+            }
+            match change(*v) {
+                Some(changed) => *v = changed,
+                None => self.known &= !(1 << lane),
+            }
+        }
+        self
+    }
+
+    /// Tests each value.
+    ///
+    /// # Arguments
+    ///
+    /// * `test` - The test.
+    fn test(&self, test: impl Fn(u64) -> bool) -> Truths {
+        self.compare(self, |v, _| test(v))
+    }
+
+    /// Compares each value with the other column's in the same state.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other column.
+    /// * `test` - The comparison.
+    pub(super) fn compare(&self, other: &Self, test: impl Fn(u64, u64) -> bool) -> Truths {
+        let pairs = self.values.iter().zip(other.values.iter()).enumerate();
+        Truths {
+            holds: pairs.fold(0, |holds, (lane, (v, o))| {
+                holds | u64::from(test(*v, *o)) << lane
+            }),
+            known: self.known & other.known,
+        }
+    }
+}
+
+/// A predicate in each of [`LANES`] states.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Truths {
+    /// The states it holds in, a bit each; anything where it has no answer.
+    holds: u64,
+    /// The states it has an answer in, a bit each.
+    known: u64,
+}
+
+impl Truths {
+    /// Returns the states the predicate holds in, a bit each.
+    pub(super) fn holding(self) -> u64 {
+        self.known & self.holds
+    }
+
+    /// Returns the states the predicate does not hold in, a bit each.
+    fn failing(self) -> u64 {
+        self.known & !self.holds
+    }
+
+    /// Returns 1 in the states the predicate holds in, else 0.
+    fn column(self) -> Column {
+        let mut out = Column::unknown();
+        for (lane, v) in out.values.iter_mut().enumerate() {
+            *v = self.holds >> lane & 1;
+        }
+        out.known = self.known;
+        out
     }
 }
 
@@ -1248,110 +1447,171 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 32)
 }
 
-/// Evaluates a term in a concrete state.
+/// Evaluates a term in many states, walking it once for all of them.
+///
+/// # Arguments
+///
+/// * `t` - The term.
+/// * `at` - The states.
+///
+/// # Returns
+///
+/// The values, none in a state where the replay's evaluation has none.
+pub(super) fn values(t: &Term, at: &Points<'_>) -> Column {
+    let of = |t: &Term| values(t, at);
+    match t {
+        Term::Const(v) => at.constant(*v),
+        Term::In(k, b) => at.input(*k).cut(*b),
+        Term::Mem(a, n, held) => at.read(&of(a), *n, held),
+        Term::Undef => Column::unknown(),
+        Term::Poly(w, p) => p
+            .iter()
+            .map(|(atoms, k)| {
+                atoms.iter().fold(at.constant(*k), |product, a| {
+                    product.join(&of(a), u64::wrapping_mul)
+                })
+            })
+            .fold(at.constant(0), |sum, product| {
+                sum.join(&product, u64::wrapping_add)
+            })
+            .cut(*w),
+        Term::Logic(op, w, xs) => {
+            let start = match op {
+                Logic::And => u64::MAX,
+                Logic::Or | Logic::Xor => 0,
+            };
+            xs.iter()
+                .fold(at.constant(start), |acc, x| {
+                    acc.join(&of(x), |l, r| match op {
+                        Logic::And => l & r,
+                        Logic::Or => l | r,
+                        Logic::Xor => l ^ r,
+                    })
+                })
+                .cut(*w)
+        }
+        Term::Bin(op, w, a, b) => of(a).try_join(&of(b), |l, r| {
+            const_of(&fold(*op, Expr::Const(l), Expr::Const(r), *w))
+        }),
+        Term::Un(op, w, a) => of(a).try_map(|v| const_of(&unary(*op, Expr::Const(v), *w))),
+        Term::Sext(a, b) => of(a).try_map(|v| sext(v, *b)),
+        Term::Truth(p) => truths(p, at).column(),
+        Term::Ite(p, a, b) => {
+            let p = truths(p, at);
+            let side = |t: &Term, lanes: u64| {
+                if lanes == 0 {
+                    Column::unknown()
+                } else {
+                    values(t, &Points { lanes, ..*at })
+                }
+            };
+            let mut out = side(a, p.holding());
+            let other = side(b, p.failing());
+            for (lane, (v, o)) in out.values.iter_mut().zip(other.values.iter()).enumerate() {
+                if other.known >> lane & 1 == 1 {
+                    *v = *o;
+                }
+            }
+            out.known |= other.known;
+            out
+        }
+        Term::Float(op, fa, fb, a, b) => of(a).try_join(&of(b), |l, r| {
+            float_arith(*op, float_of(l, *fa), float_of(r, *fb), (*fa).max(*fb))
+        }),
+        Term::FloatUn(op, fb, a) => of(a).try_map(|v| float_un(*op, v, *fb)),
+        Term::ToInt(fb, bits, a) => of(a).try_map(|v| Some(float_to_int(v, *fb, *bits))),
+    }
+}
+
+/// Decides a predicate in many states, walking it once for all of them.
+///
+/// # Arguments
+///
+/// * `p` - The predicate.
+/// * `at` - The states.
+///
+/// # Returns
+///
+/// Where it holds, no answer in a state where the replay's evaluation has
+/// none.
+fn truths(p: &Pred, at: &Points<'_>) -> Truths {
+    let of = |t: &Term| values(t, at);
+    match p {
+        Pred::Is(b) => Truths {
+            holds: if *b { u64::MAX } else { 0 },
+            known: at.lanes,
+        },
+        Pred::Zero(t) => of(t).test(|v| v == 0),
+        Pred::Ult(a, b) => of(a).compare(&of(b), |l, r| l < r),
+        Pred::Slt(w, a, b) => {
+            let signed = |t: &Term| of(t).try_map(|v| sext(v, *w));
+            signed(a).compare(&signed(b), |l, r| l.cast_signed() < r.cast_signed())
+        }
+        Pred::Bit(i, t) => of(t).test(|v| v >> i & 1 == 1),
+        Pred::Float(set, fb, a, b) => of(a).compare(&of(b), |l, r| set & outcome(l, r, *fb) != 0),
+        Pred::Not(q) => {
+            let q = truths(q, at);
+            Truths {
+                holds: !q.holds,
+                ..q
+            }
+        }
+        Pred::Undef => Truths { holds: 0, known: 0 },
+    }
+}
+
+/// One state, for a test that evaluates in one at a time.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Point<'a> {
+    /// The values of the variables where the block starts.
+    pub(super) ins: &'a FxHashMap<Key, u64>,
+    /// The seed of the memory.
+    pub(super) seed: u64,
+    /// The register width, 32 or 64, an address wraps at.
+    pub(super) width: u8,
+}
+
+#[cfg(test)]
+impl Point<'_> {
+    /// Hands a reader the state as the only one that takes part.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The reader.
+    fn alone<T>(&self, read: impl FnOnce(&Points<'_>) -> T) -> T {
+        let mut ins: Vec<_> = self.ins.iter().map(|(&k, &v)| (k, [v; LANES])).collect();
+        ins.sort_unstable();
+        read(&Points {
+            ins: &ins,
+            seeds: &[self.seed; LANES],
+            width: self.width,
+            lanes: 1,
+        })
+    }
+}
+
+/// Evaluates a term in one state ([`values`]).
 ///
 /// # Arguments
 ///
 /// * `t` - The term.
 /// * `at` - The state.
-///
-/// # Returns
-///
-/// The value, `None` where the replay's evaluation has none.
-pub(super) fn value(t: &Term, at: &Point<'_>) -> Option<u64> {
-    let c = Expr::Const;
-    Some(match t {
-        Term::Const(v) => *v,
-        Term::In(k, b) => at.input(*k, *b),
-        Term::Mem(a, n, d) => {
-            let a = value(a, at)?;
-            let mask = low(at.width);
-            if u64::from(n.saturating_sub(1)) > mask - (a & mask) {
-                return None;
-            }
-            let mut v = 0u64;
-            for i in (0..u64::from(*n)).rev() {
-                let x = a.wrapping_add(i) & mask;
-                let byte = match d.binary_search_by_key(&x, |(k, _)| *k) {
-                    Ok(j) => value(&d[j].1, at)? & 0xff,
-                    Err(_) => at.byte(x),
-                };
-                v = v << 8 | byte;
-            }
-            v
-        }
-        Term::Undef => return None,
-        Term::Poly(w, p) => {
-            let mut sum = 0u64;
-            for (m, k) in p {
-                let mut prod = *k;
-                for a in m {
-                    prod = prod.wrapping_mul(value(a, at)?);
-                }
-                sum = sum.wrapping_add(prod);
-            }
-            sum & low(*w)
-        }
-        Term::Logic(op, w, xs) => {
-            let mut acc = match op {
-                Logic::And => u64::MAX,
-                Logic::Or | Logic::Xor => 0,
-            };
-            for x in xs {
-                let v = value(x, at)?;
-                acc = match op {
-                    Logic::And => acc & v,
-                    Logic::Or => acc | v,
-                    Logic::Xor => acc ^ v,
-                };
-            }
-            acc & low(*w)
-        }
-        Term::Bin(op, w, a, b) => const_of(&fold(*op, c(value(a, at)?), c(value(b, at)?), *w))?,
-        Term::Un(op, w, a) => const_of(&unary(*op, c(value(a, at)?), *w))?,
-        Term::Sext(a, b) => sext(value(a, at)?, *b)?,
-        Term::Truth(p) => u64::from(holds(p, at)?),
-        Term::Ite(p, a, b) => {
-            if holds(p, at)? {
-                value(a, at)?
-            } else {
-                value(b, at)?
-            }
-        }
-        Term::Float(op, fa, fb, a, b) => float_arith(
-            *op,
-            float_of(value(a, at)?, *fa),
-            float_of(value(b, at)?, *fb),
-            (*fa).max(*fb),
-        )?,
-        Term::FloatUn(op, fb, a) => float_un(*op, value(a, at)?, *fb)?,
-        Term::ToInt(fb, bits, a) => float_to_int(value(a, at)?, *fb, *bits),
-    })
+#[cfg(test)]
+fn value(t: &Term, at: &Point<'_>) -> Option<u64> {
+    at.alone(|at| values(t, at).lane(0))
 }
 
-/// Decides a predicate in a concrete state.
+/// Decides a predicate in one state ([`truths`]).
 ///
 /// # Arguments
 ///
 /// * `p` - The predicate.
 /// * `at` - The state.
-///
-/// # Returns
-///
-/// Whether it holds, `None` where the replay's evaluation has no answer.
+#[cfg(test)]
 pub(super) fn holds(p: &Pred, at: &Point<'_>) -> Option<bool> {
-    Some(match p {
-        Pred::Is(b) => *b,
-        Pred::Zero(t) => value(t, at)? == 0,
-        Pred::Ult(a, b) => value(a, at)? < value(b, at)?,
-        Pred::Slt(w, a, b) => {
-            sext(value(a, at)?, *w)?.cast_signed() < sext(value(b, at)?, *w)?.cast_signed()
-        }
-        Pred::Bit(i, t) => value(t, at)? >> i & 1 == 1,
-        Pred::Float(set, fb, a, b) => set & outcome(value(a, at)?, value(b, at)?, *fb) != 0,
-        Pred::Not(q) => !holds(q, at)?,
-        Pred::Undef => return None,
-    })
+    let p = at.alone(|at| truths(p, at));
+    (p.known & 1 == 1).then_some(p.holds & 1 == 1)
 }
 
 #[cfg(test)]
@@ -1361,8 +1621,8 @@ pub(super) fn holds(p: &Pred, at: &Point<'_>) -> Option<bool> {
 )]
 mod tests {
     use super::{
-        EQ, GT, LT, Point, Pred, Term, UN, add, bin, const_of, float_rel, int_bin, mul, narrow,
-        sign_extend, sub, un, value, zero,
+        EQ, GT, LANES, LT, Point, Points, Pred, Term, UN, add, bin, const_of, float_rel, int_bin,
+        ite, mul, narrow, sign_extend, sub, un, value, values, zero,
     };
     use crate::analysis::decompile::expr::{Expr, Key, Op, Ty, UnOp, fold, unary};
     use crate::analysis::decompile::verify::{low, sext};
@@ -1529,6 +1789,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A state evaluated beside others has the value the replay's own
+    /// arithmetic gives there, wherever that arithmetic has one.
+    #[test]
+    fn states_evaluated_together_keep_their_own_values() {
+        let mut d = Draw(11);
+        for _ in 0..500 {
+            let n = node(&mut d, 4);
+            let mut ins = KEYS.map(|k| (k, [0u64; LANES]));
+            ins.sort_unstable();
+            for v in ins.iter_mut().flat_map(|(_, column)| column) {
+                *v = d.next() >> d.below(64);
+            }
+            let of = |k: Key| ins.iter().find(|(key, _)| *key == k).expect("given").1;
+            let xs = KEYS.map(of);
+            let out = values(
+                &term(&n, 64),
+                &Points {
+                    ins: &ins,
+                    seeds: &[1; LANES],
+                    width: 64,
+                    lanes: u64::MAX,
+                },
+            );
+            for lane in 0..LANES {
+                let at = xs.map(|column| column[lane]);
+                if let Some(v) = bits(&n, at, 64) {
+                    assert_eq!(out.lane(lane), Some(v), "{n:?} at {at:x?}");
+                }
+            }
+        }
+    }
+
+    /// A state lacks a value only for what it reads itself: a choice takes
+    /// the side its own state picks, a read the bytes at its own address,
+    /// and a state left out has no value.
+    #[test]
+    fn a_state_without_a_value_leaves_the_others_theirs() {
+        let mut column = [2; LANES];
+        column[..4].copy_from_slice(&[0, 5, 8, u64::MAX]);
+        let seeds = [1; LANES];
+        let ins = [(KEYS[0], column)];
+        let at = Points {
+            ins: &ins,
+            seeds: &seeds,
+            width: 64,
+            lanes: !(1 << 4),
+        };
+        let first = |t: &Term| [0, 1, 2, 3, 4, 5].map(|lane| values(t, &at).lane(lane));
+        let x = Term::In(KEYS[0], 64);
+        let share = bin(Op::Div, 64, &Term::Const(40), &x);
+        assert_eq!(
+            first(&share),
+            [None, Some(8), Some(5), Some(0), None, Some(20)]
+        );
+        assert_eq!(
+            first(&ite(zero(x.clone()), Term::Const(7), share.clone())),
+            [Some(7), Some(8), Some(5), Some(0), None, Some(20)]
+        );
+        let held = [
+            (0, share),
+            (2, Term::Const(0x22)),
+            (3, Term::Const(0x133)),
+            (5, Term::Const(0x55)),
+            (6, Term::Const(0x66)),
+            (8, Term::Undef),
+        ];
+        assert_eq!(
+            first(&Term::Mem(x.into(), 2, held.into())),
+            [None, Some(0x6655), None, None, None, Some(0x3322)]
+        );
     }
 
     /// A right shift takes the high half of a 64-bit read in 32-bit code, and

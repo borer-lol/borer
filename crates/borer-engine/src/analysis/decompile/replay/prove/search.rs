@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use super::super::super::expr::Key;
 use super::super::super::verify::{FRAME_SPAN, low};
 use super::super::Witness;
-use super::super::term::{self, Point};
+use super::super::term::{self, LANES, Points};
 use super::Claimed;
 use crate::fxmap::FxHashMap;
-use crate::num::from_usize;
+use crate::num::{from_usize, saturating_usize};
 
 /// States tried per claim whose two sides differ, looking for one that
-/// tells them apart.
+/// tells them apart: whole batches of [`LANES`].
 const SEARCH_POINTS: u64 = 192;
 
 /// What the search adds to a value it starts from: nothing, or the sign
@@ -98,7 +98,7 @@ impl Owned {
 ///
 /// # Returns
 ///
-/// The variables' values in such a state, if one is found.
+/// The variables' values in the first such state, if one is found.
 pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<Key, u64>> {
     let mut inputs = BTreeMap::new();
     c.text.inputs(&mut inputs);
@@ -112,38 +112,64 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
     }
     near.sort_unstable();
     near.dedup();
-    let len = from_usize(near.len()).max(1);
-    let mut ins: FxHashMap<Key, u64> = FxHashMap::default();
-    'points: for p in 0..SEARCH_POINTS {
-        for ((k, bits), j) in inputs.iter().zip(0u64..) {
-            let h = splitmix(p.wrapping_mul(0x9e37) ^ j.rotate_left(17));
-            let v = if p > 0 && h & 3 == 0 {
-                h
-            } else {
-                near[usize::try_from((h >> 2) % len).unwrap_or(0)]
-            };
-            let lift = SIGNS[usize::try_from((h >> 3) % from_usize(SIGNS.len())).unwrap_or(0)];
-            let mut value = v.wrapping_add(lift) & low(*bits);
-            if owned.holds(value) {
-                value = splitmix(h) & low(*bits);
-                if owned.holds(value) {
-                    continue 'points;
+    let mut ins: Vec<(Key, [u64; LANES])> = inputs.keys().map(|&k| (k, [0; LANES])).collect();
+    for start in (0..SEARCH_POINTS).step_by(LANES) {
+        let mut seeds = [0; LANES];
+        for (seed, p) in seeds.iter_mut().zip(start..) {
+            *seed = splitmix(p);
+        }
+        let mut lanes = u64::MAX;
+        for (((_, values), &bits), j) in ins.iter_mut().zip(inputs.values()).zip(0..) {
+            for (lane, (value, p)) in values.iter_mut().zip(start..).enumerate() {
+                match draw(p, j, &near, low(bits), owned) {
+                    Some(v) => *value = v,
+                    None => lanes &= !(1 << lane),
                 }
             }
-            ins.insert(*k, value);
         }
-        let at = Point {
+        let at = Points {
             ins: &ins,
-            seed: splitmix(p),
+            seeds: &seeds,
             width,
+            lanes,
         };
-        if let (Some(x), Some(y)) = (term::value(&c.text, &at), term::value(&c.machine, &at))
-            && (x ^ y) & low(c.bits) != 0
-        {
-            return Some(ins);
+        let differ = term::values(&c.text, &at)
+            .compare(&term::values(&c.machine, &at), |x, y| {
+                (x ^ y) & low(c.bits) != 0
+            })
+            .holding();
+        if let Some(lane) = (0..LANES).find(|lane| differ >> lane & 1 == 1) {
+            return Some(ins.iter().map(|(k, values)| (*k, values[lane])).collect());
         }
     }
     None
+}
+
+/// Draws one variable's value in one state of the search.
+///
+/// # Arguments
+///
+/// * `p` - The state's number.
+/// * `j` - The variable's place among the claim's.
+/// * `near` - The values to start next to, at least one.
+/// * `mask` - The mask of the bits the variable fits in.
+/// * `owned` - The function's own frame.
+///
+/// # Returns
+///
+/// The value, `None` when it lies in the frame and so does its redraw.
+fn draw(p: u64, j: u64, near: &[u64], mask: u64, owned: Owned) -> Option<u64> {
+    let h = splitmix(p.wrapping_mul(0x9e37) ^ j.rotate_left(17));
+    let pick = |from: &[u64], h: u64| from[saturating_usize(h % from_usize(from.len()))];
+    let v = if p > 0 && h & 3 == 0 {
+        h
+    } else {
+        pick(near, h >> 2)
+    };
+    let value = v.wrapping_add(pick(&SIGNS, h >> 3)) & mask;
+    [value, splitmix(h) & mask]
+        .into_iter()
+        .find(|&value| !owned.holds(value))
 }
 
 /// Mixes bits for the search's draws.
@@ -217,6 +243,44 @@ fn a_state_found_after_rejected_ones_is_whole() {
         assert_ne!(point.get(&keys[0]), point.get(&keys[1]), "{len}");
     }
     assert!(found > 128, "{found}");
+}
+
+/// The search gives the first state that tells the sides apart, wherever
+/// among the states tried it comes: the seventh, the ninth and the 134th.
+///
+/// The sides differ where every variable has its sign bit set.
+///
+/// # Panics
+///
+/// When a later state, another one or none is given.
+#[test]
+fn the_first_state_that_differs_is_given() {
+    let keys = [0, 1, 2].map(Key::Tmp);
+    let first: [&[u64]; 3] = [
+        &[0x8000_0000_ffff_ffff],
+        &[0xbf07_eac4_5722_07d4, 0x8000_0000_ffff_ffff],
+        &[
+            0x8000_0000_ffff_ffff,
+            0xe50c_be66_449a_fb98,
+            0xaf77_ba7c_48a1_0c7c,
+        ],
+    ];
+    let owned = Owned {
+        lo: 0,
+        len: 0,
+        mask: u64::MAX,
+    };
+    for values in first {
+        let signs = keys[..values.len()].iter().map(|&k| term::Term::In(k, 64));
+        let all = term::logic(term::Logic::And, 64, signs.collect());
+        let claim = Claimed {
+            text: term::truth(term::bit(63, &all)),
+            machine: term::Term::Const(0),
+            bits: 64,
+        };
+        let want: FxHashMap<Key, u64> = keys.into_iter().zip(values.iter().copied()).collect();
+        assert_eq!(search(&claim, 64, owned), Some(want));
+    }
 }
 
 /// Claims made twice find the states they find made once, and the same
