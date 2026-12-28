@@ -546,7 +546,7 @@ impl Lift<'_, '_> {
         {
             Some(self.get(i, rm))
         } else {
-            None
+            self.dispatched(i)
         };
         let Some(target) = target else {
             return self.unmodeled(i);

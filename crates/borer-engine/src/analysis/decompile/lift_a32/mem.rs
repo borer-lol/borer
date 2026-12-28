@@ -15,7 +15,9 @@ use super::super::lift::region::Place;
 use super::flags::zero_test;
 use super::float::{self, bits};
 use super::{Lift, offset};
-use crate::isa::a32::{Addr, Block, Index, Insn, Offset, Op as AOp, PC, Reg, Shift, Width};
+use crate::isa::a32::{
+    Addr, Block, DpKind, Index, Insn, Offset, Op as AOp, Operand, PC, Reg, Shift, Width,
+};
 
 /// The type a load or store of `width` moves.
 ///
@@ -503,6 +505,55 @@ impl Lift<'_, '_> {
             return None;
         };
         Some(self.get(i, rm))
+    }
+
+    /// Where a jump that computes its own target goes: `ldr pc`, `tbb`,
+    /// `tbh` and `add pc`, a dispatch whose table the analysis left out.
+    ///
+    /// The Thumb bit of the target is cleared, as the machine does.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The jump.
+    ///
+    /// # Returns
+    ///
+    /// The address, or `None` for any other jump and for a load that writes
+    /// its base back.
+    pub(super) fn dispatched(&mut self, i: &Insn) -> Option<Expr> {
+        let to = if let AOp::Load {
+            width: Width::Word,
+            addr,
+            ..
+        } = i.op
+            && addr.index == Index::Offset
+        {
+            let (at, _) = self.address(i, addr);
+            self.ex.read_at(at, Ty::U32)
+        } else if let AOp::Tb { half, rn, rm } = i.op {
+            let (ty, by) = if half { (Ty::U16, 1) } else { (Ty::U8, 0) };
+            let index = scaled(self.get(i, rm), Shift::Lsl, by);
+            let at = fold(Op::Add, self.get(i, rn), index, 32);
+            let entry = scaled(self.ex.read_at(at, ty), Shift::Lsl, 1);
+            fold(Op::Add, self.get(i, PC), entry, 32)
+        } else if let AOp::Dp {
+            kind: DpKind::Add,
+            rn,
+            src:
+                Operand::Reg {
+                    rm,
+                    shift: Shift::Lsl,
+                    amount,
+                },
+            ..
+        } = i.op
+        {
+            let by = scaled(self.get(i, rm), Shift::Lsl, amount);
+            fold(Op::Add, self.get(i, rn), by, 32)
+        } else {
+            return None;
+        };
+        Some(mask(to, super::WORD & !1))
     }
 
     /// A store under a condition: memory takes the value when the

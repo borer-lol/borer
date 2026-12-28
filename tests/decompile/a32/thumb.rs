@@ -4,6 +4,7 @@ use crate::a32_image::{Code, image};
 use crate::*;
 use borer_engine::analysis::decompile::replay::{Claim, Replayed, replay_function, replay_tsv};
 use borer_engine::analysis::decompile::verify::{verify, verify_tsv};
+use borer_engine::analysis::decompile::warnings;
 
 /// Where each routine is placed and entered.
 pub(crate) const AT: u64 = 0x2_0000;
@@ -232,5 +233,56 @@ fn a_store_an_index_below_its_base_is_compared() {
         assert_eq!(r.unreadable.get(&Claim::Return), None, "{}", replay_tsv(&r));
         let compared = r.compared.get(&Claim::Return).copied();
         assert!(compared.is_some_and(|n| n > 0), "{}", replay_tsv(&r));
+    }
+}
+
+/// A switch of more cases than a table may hold is shown as a jump whose
+/// targets were not recovered, and the jump agrees with the emulator.
+///
+/// Every form of dispatch is guarded by a compare with 4,096, one case too
+/// many.
+///
+/// # Panics
+///
+/// When a table is read in part, or the text does not say so.
+#[test]
+fn an_arm32_switch_past_the_cap_is_told() {
+    let forms = [
+        Code::Arm(&[
+            0xe350_0a01, // ASM: cmp r0, #4096
+            0x8a00_0000, // ASM: bhi 0x2000c
+            0xe79f_f100, // ASM: ldr pc, [pc, r0, lsl #2]
+            0xe12f_ff1e, // ASM: bx lr
+            0x0002_000c, // ASM: .word 0x2000c
+        ]),
+        Code::Arm(&[
+            0xe350_0a01, // ASM: cmp r0, #4096
+            0x8a00_0002, // ASM: bhi 0x20014
+            0xe28f_1008, // ASM: adr r1, 0x20018
+            0xe791_2100, // ASM: ldr r2, [r1, r0, lsl #2]
+            0xe081_f002, // ASM: add pc, r1, r2
+            0xe12f_ff1e, // ASM: bx lr
+            0xffff_fffc, // ASM: .word -4
+        ]),
+        Code::Thumb(&[
+            0xf5b0, 0x5f80, // ASM: cmp.w r0, #4096
+            0xd802, // ASM: bhi 0x2000c
+            0xe8df, 0xf010, // ASM: tbh [pc, r0, lsl #1]
+            0x0001, // ASM: .short 1
+            0x4770, // ASM: bx lr
+        ]),
+    ];
+    for code in forms {
+        let p = image(AT, code);
+        let a = Analysis::compute(&p);
+        assert!(a.jump_tables.is_empty(), "{:?}", a.jump_tables);
+        let text = agreed_in(code);
+        assert!(text.contains("goto *"), "{text}");
+        let told = warnings(&p, &a, &Overlay::default(), AT, &text, None);
+        assert!(
+            told.is_some_and(|w| w.contains("targets were not recovered")),
+            "{text}"
+        );
+        assert!(!text.contains("switch ("), "{text}");
     }
 }
