@@ -1789,3 +1789,34 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     assert!((280..=316).contains(&kept), "{kept} structs");
     assert!(debug.skipped > 0);
 }
+
+/// A string refused while the heap is spent is read once it is back.
+///
+/// The first unit's pointers take the heap of a file of no bytes, so the name
+/// its three typedefs share is refused each time. The next unit's function has
+/// the same name. Abbreviations: 1 a pointer, 2 a typedef, 3 a function.
+#[test]
+fn a_string_refused_for_heap_is_read_later() {
+    let abbrev = [
+        0x01, 0x0f, 0x00, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03, 0x0e, 0x00, 0x00, 0x03, 0x2e, 0x00,
+        0x03, 0x0e, 0x11, 0x01, 0x00, 0x00, 0x00,
+    ];
+    let name = "n".repeat(100);
+    let mut section = Vec::new();
+    named(&mut section, &name);
+    let strings = Strings {
+        text: &section,
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    let mut read = |dies: &[u8]| {
+        let indexes = IndexSections::default();
+        let debug = super::read_in(&unit(dies), &abbrev, &strings, indexes, &mut text);
+        (debug.subprograms, text.interned.len())
+    };
+    let types = [vec![0x01; 100], [0x02, 0, 0, 0, 0].repeat(3)].concat();
+    assert_eq!(read(&types), (vec![], 0));
+    let (functions, strings_read) = read(&[0x03, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0]);
+    let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!((names, strings_read), (vec![name.as_str()], 1));
+}
