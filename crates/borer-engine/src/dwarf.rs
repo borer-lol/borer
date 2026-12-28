@@ -1542,6 +1542,9 @@ struct Stated {
     values: Vec<(u64, String)>,
     /// Whether this is an enumeration rather than a struct.
     is_enum: bool,
+    /// Whether one of its members is not read, so none is kept: a list with a
+    /// gap would pass for the whole type.
+    cut: bool,
 }
 
 impl Stated {
@@ -1608,7 +1611,7 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 /// The names and type text copied out are held to `text`'s copy budget, and
 /// what is read again to its work budget: the walk stops at the entry that
 /// spends one. A function whose children are not all read, for that or as its
-/// unit ends before them, lists no parameters.
+/// unit ends before them, lists no parameters, and such a type is left out.
 ///
 /// # Arguments
 ///
@@ -1787,6 +1790,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     members: Vec::new(),
                     values: Vec::new(),
                     is_enum: abbreviation.tag == TAG_ENUMERATION,
+                    cut: false,
                 };
                 keep(&mut text.stated, stated, LIST_STEP);
                 Some(text.stated.len() - 1)
@@ -1803,11 +1807,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
-        for owner in open {
-            if let Some(f) = out.get_mut(owner) {
-                cut_parameters(f.children.get_or_insert_default(), text);
-            }
-        }
+        end_scopes(&mut out, &open, &type_scopes, text);
         resolve_unit(&mut out[first..], &nodes, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         for (owner, slot, type_ref) in unresolved_params {
@@ -1852,6 +1852,26 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         globals,
         skipped: text.skipped,
         unread: text.unread || text.spent() || units == UNITS_MAX,
+    }
+}
+
+/// Leaves out the parameters of the functions, and the types, that a unit ends
+/// inside.
+///
+/// # Arguments
+///
+/// * `out` - The functions.
+/// * `functions` - The places in `out` of those still open.
+/// * `types` - The types still open, by their places in [`Text::stated`].
+/// * `text` - The walk's budgets.
+fn end_scopes(out: &mut [Walked], functions: &[usize], types: &[Option<usize>], text: &mut Text) {
+    for &owner in functions {
+        if let Some(f) = out.get_mut(owner) {
+            cut_parameters(f.children.get_or_insert_default(), text);
+        }
+    }
+    for &at in types.iter().flatten() {
+        text.cut_type(at);
     }
 }
 
@@ -1943,8 +1963,8 @@ fn collect_typedefs(
     }
 }
 
-/// Adds a member or an enumerator to the type it is in, when both budgets have
-/// room for it.
+/// Adds a member or an enumerator to the type it is in, which is left out whole
+/// when a budget has no room for one ([`Text::cut_type`]).
 ///
 /// # Arguments
 ///
@@ -1954,28 +1974,33 @@ fn collect_typedefs(
 /// * `text` - The walk's budgets.
 /// * `floor` - Bytes of the name budget left for the types.
 fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor: usize) {
-    let value = match tag {
-        TAG_MEMBER => entry.member_off,
-        TAG_ENUMERATOR => entry.const_value,
+    let (value, most) = match tag {
+        TAG_MEMBER => (entry.member_off, FIELDS_MAX),
+        TAG_ENUMERATOR => (entry.const_value, ENUM_VALUES_MAX),
         _ => return,
     };
-    let most = if tag == TAG_MEMBER {
-        FIELDS_MAX
-    } else {
-        ENUM_VALUES_MAX
+    if entry.name_unread {
+        text.cut_type(owner);
+        return;
+    }
+    let (Some(name), Some(value)) = (&entry.name, value) else {
+        return;
     };
-    if let (Some(name), Some(value)) = (&entry.name, value)
-        && member_name_ok(name, tag)
-        && text.stated.get(owner).is_some_and(|s| s.entries() < most)
-        && text.copy_above(name.len(), floor)
-        && text.gathers(MEMBER_HEAP)
-        && let Some(s) = text.stated.get_mut(owner)
-    {
-        if tag == TAG_MEMBER {
-            keep(&mut s.members, (name.to_string(), value, entry.type_ref), 1);
-        } else {
-            keep(&mut s.values, (value, name.to_string()), 1);
-        }
+    let open = |s: &Stated| !s.cut && s.entries() < most;
+    if !member_name_ok(name, tag) || !text.stated.get(owner).is_some_and(open) {
+        return;
+    }
+    if !(text.copy_above(name.len(), floor) && text.gathers(MEMBER_HEAP)) {
+        text.cut_type(owner);
+        return;
+    }
+    let Some(s) = text.stated.get_mut(owner) else {
+        return;
+    };
+    if tag == TAG_MEMBER {
+        keep(&mut s.members, (name.to_string(), value, entry.type_ref), 1);
+    } else {
+        keep(&mut s.values, (value, name.to_string()), 1);
     }
 }
 
