@@ -860,7 +860,7 @@ pub(super) fn shape_of(
         .filter_map(|r| ctx.conv.param_pos(*r, &params))
         .max()
         .map_or(0, |p| p + 1);
-    let words = stack_params(ctx, code, succs, entry);
+    let words = stack_params(ctx, f, code, succs, entry);
     let own = f.stack_args.max(words.loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {

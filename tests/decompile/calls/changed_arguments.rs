@@ -5,7 +5,7 @@ use borer_engine::analysis::decompile::decompile_named;
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::{Analysis, EnumSource, Overlay};
 use borer_engine::num::{from_usize, lo8};
-use borer_engine::program::{Arch, Program, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 
 use crate::decompiled::{decompiled, program64, runs_agree};
 use crate::raw;
@@ -221,6 +221,28 @@ fn an_argument_changed_two_jumps_on_is_not_read_as_stored() {
         let text = decompiled(&p, entry);
         assert!(text.contains("a5"), "{entry:#x}: {text}");
     }
+}
+
+/// The words an import takes through its slot count two jumps on, though no
+/// block says where the jump through a slot goes.
+#[test]
+fn words_handed_on_to_an_import_slot_are_parameters() {
+    let mut code = WORKS.to_vec();
+    code.resize(0x10, 0xcc);
+    code.extend([
+        0xff, 0xc1, // ASM: inc ecx
+        0xff, 0x25, 0xe8, 0x0f, 0x00, 0x00, // ASM: jmp [0x402000]
+    ]);
+    let mut p = raw::image(Arch::X86_64, &code, &[0; 8]);
+    p.format = BinaryFormat::Pe;
+    p.function_ranges = vec![(0x40_1000, 0x40_1007), (0x40_1010, 0x40_1018)];
+    p.symbols = vec![Symbol {
+        name: "KERNEL32.dll!MultiByteToWideChar".to_owned(),
+        addr: 0x40_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x40_1000);
+    assert!(text.contains("a6"), "{text}");
 }
 
 /// Returns whether the caller's text tells that its argument changes in the

@@ -474,6 +474,22 @@ impl Function {
             .iter()
             .any(|b| b.successors.iter().any(|&s| s <= b.start))
     }
+
+    /// Returns where the function's direct jumps leave it for, in address
+    /// order, each once.
+    #[must_use]
+    pub(crate) fn tail_jumps(&self) -> Vec<u64> {
+        let mut tails: Vec<u64> = self
+            .blocks
+            .iter()
+            .filter(|b| b.term == BlockTerm::Jmp)
+            .flat_map(|b| &b.successors)
+            .copied()
+            .filter(|s| self.blocks.binary_search_by_key(s, |b| b.start).is_err())
+            .collect();
+        dedup_sorted(&mut tails);
+        tails
+    }
 }
 
 /// A function signature as its source declared it, from a `__FUNCSIG__` or

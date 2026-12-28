@@ -476,16 +476,8 @@ fn tail_pop(
     if crate::cancel::Cancel::seen() {
         return None;
     }
-    let mut tails: Vec<u64> = f
-        .blocks
-        .iter()
-        .filter(|b| b.term == BlockTerm::Jmp)
-        .flat_map(|b| &b.successors)
-        .copied()
-        .filter(|s| f.blocks.binary_search_by_key(s, |b| b.start).is_err())
-        .collect();
-    crate::analysis::dedup_sorted(&mut tails);
-    let mut pops = tails
+    let mut pops = f
+        .tail_jumps()
         .into_iter()
         .map(|t| pop_within(analysis, analysis.function(t)?, fewer));
     let pop = pops.next()??;

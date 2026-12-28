@@ -44,25 +44,34 @@ const TARGETS_MAX: usize = 16;
 /// entry ([`Scan::tails`]). A target's own scan holds nothing of the targets
 /// after it, so a cycle of jumps ends.
 ///
+/// PERF: a scan decodes the target, so no target is scanned where neither the
+/// function nor anything it reaches takes a stack word ([`reaches_taker`]).
+///
 /// # Arguments
 ///
 /// * `ctx` - The function's context, for the convention and the callees.
+/// * `f` - The function.
 /// * `code` - Decoded instructions per block.
 /// * `succs` - Successor block indices per block.
 /// * `entry` - Index of the entry block.
 pub(super) fn stack_params(
     ctx: &Ctx<'_>,
+    f: &Function,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
     entry: usize,
 ) -> StackParams {
     let own = scan(ctx, code, succs, entry);
-    let jumps = code.iter().filter_map(|b| tail_target(ctx, b));
+    let jumps: BTreeSet<u64> = code.iter().filter_map(|b| tail_target(ctx, b)).collect();
     let mut found = StackParams {
         loaded: own.loaded,
-        handed: jumps.map(|t| taken(ctx, t)).max().unwrap_or(0),
+        handed: jumps.iter().map(|t| taken(ctx, *t)).max().unwrap_or(0),
         changed: own.changed,
     };
+    let takes = f.stack_args.max(found.loaded).max(found.handed) > 0;
+    if !takes && !reaches_taker(ctx, &own.tails) {
+        return found;
+    }
     let (mut targets, mut seen) = (own.tails, BTreeSet::new());
     for _ in 0..lift::TAIL_DEPTH {
         let mut next = BTreeSet::new();
@@ -70,7 +79,9 @@ pub(super) fn stack_params(
             if seen.len() >= TARGETS_MAX || !seen.insert(t) {
                 continue;
             }
-            found.handed = found.handed.max(taken(ctx, t));
+            if !jumps.contains(&t) {
+                found.handed = found.handed.max(taken(ctx, t));
+            }
             if let Some(f) = ctx.analysis.function(t) {
                 let target = scanned(ctx, f);
                 found.changed |= target.changed;
@@ -80,6 +91,54 @@ pub(super) fn stack_params(
         targets = next;
     }
     found
+}
+
+/// Tells whether a function past the ones a function jumps to takes a stack
+/// word, following the jumps the walk recorded in their blocks.
+///
+/// It passes over no function [`stack_params`] would scan: a jump counts
+/// wherever the stack pointer stands, and more than [`TARGETS_MAX`] functions
+/// count as taking one.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the imports.
+/// * `tails` - Where the function jumps to, none of which takes a word.
+fn reaches_taker(ctx: &Ctx<'_>, tails: &BTreeSet<u64>) -> bool {
+    let (mut targets, mut seen) = (tails.clone(), tails.clone());
+    for _ in 1..lift::TAIL_DEPTH {
+        let past = targets.iter().filter_map(|t| ctx.analysis.function(*t));
+        let mut next: BTreeSet<u64> = past.flat_map(|f| jumped_to(ctx, f)).collect();
+        next.retain(|t| seen.insert(*t));
+        if seen.len() > TARGETS_MAX || next.iter().any(|t| taken(ctx, *t) > 0) {
+            return true;
+        }
+        targets = next;
+    }
+    false
+}
+
+/// Returns the functions and the import slots a function jumps out to.
+///
+/// A jump through a slot has no successor in its block, so that block is
+/// decoded for it. A thunk's slot is left out: the thunk already counts as its
+/// import does.
+///
+/// # Arguments
+///
+/// * `ctx` - The context of a function that reaches it, for the image.
+/// * `f` - The function.
+fn jumped_to(ctx: &Ctx<'_>, f: &Function) -> Vec<u64> {
+    let unread = |b: &&BasicBlock| {
+        f.thunk.is_none() && b.term == BlockTerm::Indirect && b.successors.is_empty()
+    };
+    let slot = |b| {
+        let code = crate::analysis::functions::decode_block(ctx.program, ctx.bitness, b);
+        code.last().and_then(lift::static_target)
+    };
+    let mut out = f.tail_jumps();
+    out.extend(f.blocks.iter().filter(unread).filter_map(slot));
+    out
 }
 
 /// Returns how many stack words the target of a jump out of a function takes.
