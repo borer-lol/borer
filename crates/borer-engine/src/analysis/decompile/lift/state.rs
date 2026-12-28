@@ -1419,8 +1419,8 @@ impl<'a> Exec<'_, 'a> {
         let class = self.env.class_of_expr(self.ctx, val);
         let (array, block) = (self.env.is_tls_array(val), self.env.is_tls_block(val));
         let pointer = self.env.pointers.of(val);
-        self.env.forget_object(key);
-        self.env.pointers.join(key, pointer);
+        self.env.forget_class(key);
+        self.env.pointers.set(key, pointer);
         if let Some(c) = class {
             self.env.classes.insert(key, c);
         }

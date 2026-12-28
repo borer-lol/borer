@@ -1888,11 +1888,8 @@ impl Exec<'_, '_> {
         self.protect_flags(&reads);
         self.env.wide_reads = wide;
         for o in stores {
-            let slot = Key::Slot(o);
-            let pointer = self.env.pointers.of(&Expr::Var(slot));
-            self.env.vals.remove(&slot);
-            self.env.forget_object(slot);
-            self.env.pointers.join(slot, pointer);
+            self.env.vals.remove(&Key::Slot(o));
+            self.env.forget_class(Key::Slot(o));
             self.env.slot_bits.remove(&o);
         }
     }

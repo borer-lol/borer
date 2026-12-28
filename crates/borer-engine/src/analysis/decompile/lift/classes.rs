@@ -35,6 +35,17 @@ impl Edge<'_> {
         }
     }
 
+    /// Returns which variables point into the stack frame past the edge, each
+    /// with where: what the block leaves, with what it assigns at its end.
+    fn pointers(&self) -> FramePointers {
+        let held = &self.out.pointers;
+        let mut left = held.clone();
+        for (&k, v) in &self.assigned {
+            left.set(k, held.of(v));
+        }
+        left
+    }
+
     /// Returns the class variable `k` has past the edge: the one of the
     /// value assigned to it there, or the one it had.
     ///
@@ -231,6 +242,18 @@ impl Env {
         self.tls_blocks = joined(|env| &env.tls_blocks, Env::is_tls_block);
     }
 
+    /// Forgets the class of the object a text variable points at, and that it
+    /// holds the TLS array or block, once its text value is another.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    pub(super) fn forget_class(&mut self, k: Key) {
+        self.classes.remove(&k);
+        self.tls_arrays.remove(&k);
+        self.tls_blocks.remove(&k);
+    }
+
     /// Tells whether the end of the block may change which variables point
     /// into the stack frame, or where: a value the join does not carry is
     /// such an address, or is for a variable that holds one on some path.
@@ -265,33 +288,27 @@ impl Env {
         edges: Option<&[Edge<'_>]>,
         last: Option<&Env>,
     ) {
-        if edges.is_some() {
+        if let Some(edges) = edges {
+            let left: Vec<FramePointers> = edges.iter().map(Edge::pointers).collect();
             self.pointers = FramePointers::default();
-        }
-        for edge in edges.into_iter().flatten() {
-            let held = &edge.out.pointers;
-            for (k, at) in held.entries() {
-                if !edge.assigned.contains_key(&k) {
-                    self.pointers.join(k, Some(at));
-                }
+            for held in &left {
+                self.pointers.unite(held);
             }
-            for (&k, v) in &edge.assigned {
-                self.pointers.join(k, held.of(v));
+            let short: Vec<&Edge<'_>> = edges
+                .iter()
+                .zip(&left)
+                .filter(|(_, held)| held.count() < self.pointers.count())
+                .map(|(edge, _)| edge)
+                .collect();
+            let hidden = |k: &Key| short.iter().any(|edge| edge.may_hide_pointer(*k));
+            let all = self.pointers.entries().map(|(k, _)| k);
+            let open: Vec<Key> = all.filter(hidden).collect();
+            for k in open {
+                self.pointers.lose_floor(k);
             }
-        }
-        let open: Vec<Key> = self
-            .pointers
-            .entries()
-            .map(|(k, _)| k)
-            .filter(|&k| edges.into_iter().flatten().any(|e| e.may_hide_pointer(k)))
-            .collect();
-        for k in open {
-            self.pointers.lose_floor(k);
         }
         if let Some(last) = last {
-            for (k, at) in last.pointers.entries() {
-                self.pointers.join(k, Some(at));
-            }
+            self.pointers.unite(&last.pointers);
             self.escapes = self.escapes.join(last.escapes);
         }
         let own = |k: &Key| matches!(k, Key::Tmp(id) if *id >= BLOCK_TMP);

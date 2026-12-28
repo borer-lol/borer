@@ -510,17 +510,14 @@ impl Env {
         self.clobbered.insert(k);
     }
 
-    /// Forgets the class of the object a text variable points at, that it
-    /// holds the TLS array or block and that it points into the frame, once
-    /// its text value is another.
+    /// Forgets what a text variable points at, an object
+    /// ([`Env::forget_class`]) or the frame, once its text value is another.
     ///
     /// # Arguments
     ///
     /// * `k` - The variable.
     pub(super) fn forget_object(&mut self, k: Key) {
-        self.classes.remove(&k);
-        self.tls_arrays.remove(&k);
-        self.tls_blocks.remove(&k);
+        self.forget_class(k);
         self.pointers.forget(k);
     }
 

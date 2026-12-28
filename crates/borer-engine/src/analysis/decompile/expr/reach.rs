@@ -37,16 +37,29 @@ pub(in crate::analysis::decompile) struct FramePointer {
 /// A slot is read as a load of a word at its offset ([`Expr::holder`]).
 ///
 /// PERF: the state that holds this is copied for every block, so a copy
-/// shares the map until one of the two changes.
+/// shares each map until one of the two changes it. The slots, of which a
+/// large frame has thousands, are kept apart from the registers and
+/// temporaries, which change in every block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::analysis::decompile) struct FramePointers(Arc<BTreeMap<Key, FramePointer>>);
+pub(in crate::analysis::decompile) struct FramePointers {
+    /// The registers and temporaries.
+    values: Held,
+    /// The slots.
+    slots: Held,
+}
+
+/// Variables, each with where it points.
+type Held = Arc<BTreeMap<Key, FramePointer>>;
 
 impl FramePointers {
     /// Returns the variables that hold one, each with where it points.
     pub(in crate::analysis::decompile) fn entries(
         &self,
     ) -> impl Iterator<Item = (Key, FramePointer)> {
-        self.0.iter().map(|(&k, &at)| (k, at))
+        self.values
+            .iter()
+            .chain(self.slots.iter())
+            .map(|(&k, &at)| (k, at))
     }
 
     /// Returns the slots that hold one, lowest first.
@@ -55,7 +68,7 @@ impl FramePointers {
     ///
     /// * `from` - The offset to look from.
     pub(in crate::analysis::decompile) fn slots(&self, from: i64) -> impl Iterator<Item = i64> {
-        self.0
+        self.slots
             .range(Key::Slot(from)..)
             .map_while(|(&k, _)| match k {
                 Key::Slot(o) => Some(o),
@@ -83,8 +96,7 @@ impl FramePointers {
         let base = v.frame_base(self)?;
         let steps_below = |lo: i64| {
             v.any_var(&|k| {
-                self.0
-                    .get(&k)
+                self.get(k)
                     .and_then(|from| from.floor)
                     .is_some_and(|from| lo < from)
             })
@@ -100,7 +112,7 @@ impl FramePointers {
     ///
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn holds(&self, k: Key) -> bool {
-        self.0.contains_key(&k)
+        self.get(k).is_some()
     }
 
     /// Returns where the variable an expression reads whole points, `None`
@@ -110,7 +122,48 @@ impl FramePointers {
     ///
     /// * `v` - The expression.
     fn held_in(&self, v: &Expr) -> Option<FramePointer> {
-        self.0.get(&v.holder()?).copied()
+        self.get(v.holder()?)
+    }
+
+    /// Returns how many variables hold one.
+    pub(in crate::analysis::decompile) fn count(&self) -> usize {
+        self.values.len() + self.slots.len()
+    }
+
+    /// Returns where a variable points.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    fn get(&self, k: Key) -> Option<FramePointer> {
+        let part = if matches!(k, Key::Slot(_)) {
+            &self.slots
+        } else {
+            &self.values
+        };
+        part.get(&k).copied()
+    }
+
+    /// Returns the map a variable's address is kept in, to change it.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    fn part_mut(&mut self, k: Key) -> &mut BTreeMap<Key, FramePointer> {
+        Arc::make_mut(if matches!(k, Key::Slot(_)) {
+            &mut self.slots
+        } else {
+            &mut self.values
+        })
+    }
+
+    /// Returns both maps, each beside another state's.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other state.
+    fn beside<'p>(&'p self, other: &'p FramePointers) -> [(&'p Held, &'p Held); 2] {
+        [(&self.values, &other.values), (&self.slots, &other.slots)]
     }
 
     /// Adds what the variables hold on one more path to a join.
@@ -123,21 +176,42 @@ impl FramePointers {
     ///
     /// * `other` - What they hold there.
     pub(in crate::analysis::decompile) fn meet(&mut self, other: &FramePointers) {
-        if Arc::ptr_eq(&self.0, &other.0) || self == other {
-            return;
+        let mut open: Vec<Key> = Vec::new();
+        for (mine, theirs) in self.beside(other) {
+            if mine != theirs {
+                let gone = mine.keys().filter(|k| !theirs.contains_key(k));
+                let new = theirs.keys().filter(|k| !mine.contains_key(k));
+                open.extend(gone.chain(new));
+            }
         }
-        let open: Vec<Key> = self
-            .0
-            .keys()
-            .chain(other.0.keys())
-            .filter(|&&k| self.holds(k) != other.holds(k))
-            .copied()
-            .collect();
-        for (k, at) in other.entries() {
-            self.join(k, Some(at));
-        }
+        self.unite(other);
         for k in open {
             self.lose_floor(k);
+        }
+    }
+
+    /// Adds where the variables may point on another path
+    /// ([`FramePointers::join`]).
+    ///
+    /// PERF: maps the two share stay shared, and the first path's are taken as
+    /// they are.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What they hold there.
+    pub(in crate::analysis::decompile) fn unite(&mut self, other: &FramePointers) {
+        if self.count() == 0 {
+            self.clone_from(other);
+            return;
+        }
+        let new: Vec<(Key, FramePointer)> = self
+            .beside(other)
+            .into_iter()
+            .filter(|(mine, theirs)| !Arc::ptr_eq(mine, theirs))
+            .flat_map(|(_, theirs)| theirs.iter().map(|(&k, &at)| (k, at)))
+            .collect();
+        for (k, at) in new {
+            self.join(k, Some(at));
         }
     }
 
@@ -147,8 +221,8 @@ impl FramePointers {
     ///
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn lose_floor(&mut self, k: Key) {
-        if self.0.get(&k).is_some_and(|at| at.floor.is_some())
-            && let Some(at) = Arc::make_mut(&mut self.0).get_mut(&k)
+        if self.get(k).is_some_and(|at| at.floor.is_some())
+            && let Some(at) = self.part_mut(k).get_mut(&k)
         {
             at.floor = None;
         }
@@ -170,14 +244,28 @@ impl FramePointers {
             Key::Global(..) | Key::Param(_) => return,
             Key::Reg(_) | Key::Tmp(_) | Key::Slot(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {}
         }
-        let held = self.0.get(&k).copied();
+        let held = self.get(k);
         let joined = held.map_or(at, |held| FramePointer {
             base: held.base.min(at.base),
             floor: held.floor.zip(at.floor).map(|(a, b)| a.min(b)),
             top: held.top.max(at.top),
         });
         if held != Some(joined) {
-            Arc::make_mut(&mut self.0).insert(k, joined);
+            self.part_mut(k).insert(k, joined);
+        }
+    }
+
+    /// Sets where a variable points, once a statement assigned it. One that
+    /// points there already changes nothing, and copies no shared map.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `at` - Where its value points ([`FramePointers::of`]).
+    pub(in crate::analysis::decompile) fn set(&mut self, k: Key, at: Option<FramePointer>) {
+        if self.get(k) != at {
+            self.forget(k);
+            self.join(k, at);
         }
     }
 
@@ -188,7 +276,7 @@ impl FramePointers {
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn forget(&mut self, k: Key) {
         if self.holds(k) {
-            Arc::make_mut(&mut self.0).remove(&k);
+            self.part_mut(k).remove(&k);
         }
     }
 
