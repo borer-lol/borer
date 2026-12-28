@@ -8,6 +8,7 @@ use borer_engine::headers::ExceptionHandler;
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 use crate::decompiled::decompiled;
+use crate::x86_image::image_with_data;
 
 /// Image base of the PE-like fixtures.
 const BASE: u64 = 0x1_4000_0000;
@@ -1207,4 +1208,79 @@ fn a_32_bit_try_level_stored_as_a_byte_is_a_try_except() {
             "// runs sub_401030 @",
         ],
     );
+}
+
+/// A C++ frame an imported `_EH_prolog` builds has its `try` blocks.
+///
+/// The state is followed from the slot the helper keeps it in, so the one call
+/// made in state 0 is guarded and those before and after it are not.
+///
+/// # Panics
+///
+/// When the `try` or its `catch` is missing, or holds another call.
+#[test]
+fn a_frame_an_imported_helper_builds_has_its_try_blocks() {
+    let code: &[(usize, &[u8])] = &[
+        (0x000, &[0xb8, 0x30, 0x11, 0x40, 0x00]), // ASM: mov eax, 0x401130
+        (0x005, &[0xe8, 0x46, 0x01, 0x00, 0x00]), // ASM: call 0x401150
+        (0x00a, &[0xe8, 0xf1, 0x00, 0x00, 0x00]), // ASM: call 0x401100
+        (0x00f, &[0xeb, 0x00]),                   // ASM: jmp 0x401011
+        (0x011, &[0xc7, 0x45, 0xfc, 0x00, 0x00, 0x00, 0x00]), // ASM: mov dword [ebp-4], 0
+        (0x018, &[0xe8, 0xf3, 0x00, 0x00, 0x00]), // ASM: call 0x401110
+        (0x01d, &[0x83, 0x4d, 0xfc, 0xff]),       // ASM: or dword [ebp-4], -1
+        (0x021, &[0xeb, 0x00]),                   // ASM: jmp 0x401023
+        (0x023, &[0xe8, 0xf8, 0x00, 0x00, 0x00]), // ASM: call 0x401120
+        (0x028, &[0x8b, 0x4d, 0xf4]),             // ASM: mov ecx, [ebp-0xc]
+        (0x02b, &[0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00]), // ASM: mov fs:[0], ecx
+        (0x032, &[0xc9, 0xc3]),                   // ASM: leave; ret
+        (0x100, &[0x33, 0xc0, 0xc3]),             // ASM: xor eax, eax; ret
+        (0x110, &[0x33, 0xc0, 0xc3]),             // ASM: xor eax, eax; ret
+        (0x120, &[0x33, 0xc0, 0xc3]),             // ASM: xor eax, eax; ret
+        (0x130, &[0xb8, 0x00, 0x20, 0x40, 0x00]), // ASM: mov eax, 0x402000
+        (0x135, &[0xff, 0x25, 0x84, 0x20, 0x40, 0x00]), // ASM: jmp [0x402084]
+        (0x140, &[0xb8, 0x23, 0x10, 0x40, 0x00, 0xc3]), // ASM: mov eax, 0x401023; ret
+        (0x150, &[0xff, 0x25, 0x80, 0x20, 0x40, 0x00]), // ASM: jmp [0x402080]
+    ];
+    let mut text = vec![0xcc; 0x156];
+    for (at, bytes) in code {
+        text[*at..*at + bytes.len()].copy_from_slice(bytes);
+    }
+    let tables: &[(usize, &[u32])] = &[
+        (0x00, &[0x1993_0520, 2, 0x40_2020, 1, 0x40_2030]),
+        (0x20, &[u32::MAX, 0, u32::MAX, 0]),
+        (0x30, &[0, 0, 1, 1, 0x40_2048]),
+        (0x48, &[0x40, 0, 0, 0x40_1140]),
+    ];
+    let mut data = vec![0; 0x88];
+    for (at, words) in tables {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        data[*at..*at + bytes.len()].copy_from_slice(&bytes);
+    }
+    let mut p = image_with_data(&text, &data);
+    p.symbols = [
+        (0x40_2080, "MSVCRT40.dll!_EH_prolog"),
+        (0x40_2084, "MSVCRT40.dll!__CxxFrameHandler"),
+    ]
+    .map(|(addr, name)| Symbol {
+        name: name.to_owned(),
+        addr,
+        kind: SymbolKind::Import,
+    })
+    .to_vec();
+    let text = decompiled(&p, 0x40_1000);
+    in_order(
+        &text,
+        &[
+            "sub_401100(",
+            "try {\n",
+            "sub_401110(",
+            "} catch (...) {\n",
+            "@ 0x401140",
+            "}\n",
+            "sub_401120(",
+        ],
+    );
+    let guarded = text.split_once("try {\n").map_or("", |(_, rest)| rest);
+    let guarded = guarded.split_once("} catch").map_or("", |(body, _)| body);
+    assert_eq!(guarded.lines().count(), 1, "{text}");
 }
