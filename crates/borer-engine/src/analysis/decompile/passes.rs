@@ -313,6 +313,7 @@ impl Pass {
             Self::DecidedLoops | Self::GuardedLoops => &["do {"],
             Self::NormalizeTemps => &["tmp_"],
             Self::SpellIndex => &[")[", "int8_t*)"],
+            Self::StackArrays => &["&local_"],
             Self::InlineTables => &["; // @ 0x", "*)0x"],
             Self::FloatParamBits
             | Self::FoldJumps
@@ -363,7 +364,6 @@ impl Pass {
             | Self::SpellNullptr
             | Self::StoreStrings
             | Self::CopyRuns
-            | Self::StackArrays
             | Self::CallablePointers
             | Self::FloatBitCopies
             | Self::RefoldJumps

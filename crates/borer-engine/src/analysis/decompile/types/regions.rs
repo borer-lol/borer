@@ -55,12 +55,13 @@ struct Region<'s> {
 ///
 /// The text with those regions declared.
 pub(in crate::analysis::decompile) fn filled_regions(text: &str, word: &str) -> String {
-    if !text.contains("&local_") {
+    let filled = regions(text);
+    if filled.is_empty() {
         return text.to_owned();
     }
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let slots = slots(&lines, word);
-    let indexed = indexed_through(&lines);
+    let indexed = indexed_through(text);
     let named: BTreeSet<i64> = lines
         .iter()
         .filter(|l| !l.starts_with("//"))
@@ -71,7 +72,7 @@ pub(in crate::analysis::decompile) fn filled_regions(text: &str, word: &str) -> 
         })
         .collect();
     let mut arrays = Vec::new();
-    for (start, end) in regions(&lines) {
+    for (start, end) in filled {
         let Some(base) = slots.get(&start).filter(|_| end >= 0) else {
             continue;
         };
@@ -274,13 +275,21 @@ fn slots(lines: &[String], word: &str) -> BTreeMap<i64, Slot> {
 /// the depth it starts at and the depth past its end, overlapping ones
 /// merged.
 ///
+/// Only a line that passes a slot's address to one of them is read for its
+/// arguments.
+///
 /// # Arguments
 ///
-/// * `lines` - The function.
-fn regions(lines: &[String]) -> Vec<(i64, i64)> {
+/// * `text` - The function.
+fn regions(text: &str) -> Vec<(i64, i64)> {
     let mut spans = Vec::new();
-    for line in lines.iter().filter(|l| !l.starts_with("//")) {
-        for (callee, ends) in [("memset", 1), ("memcpy", 2), ("memmove", 2)] {
+    let calls: Vec<(&str, usize)> = [("memset", 1), ("memcpy", 2), ("memmove", 2)]
+        .into_iter()
+        .filter(|(callee, _)| text.contains(*callee))
+        .collect();
+    let fills = |l: &&str| !calls.is_empty() && l.contains("&local_") && !l.starts_with("//");
+    for line in text.lines().filter(fills) {
+        for &(callee, ends) in &calls {
             let Some(args) = call_args(line, callee) else {
                 continue;
             };

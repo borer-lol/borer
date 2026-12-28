@@ -1024,7 +1024,8 @@ pub(super) fn redeclare(lines: &mut Vec<String>, typed: &[(String, &'static str)
 ///
 /// The text with those slots declared as arrays.
 pub(super) fn stack_arrays(text: &str) -> String {
-    if !text.contains("&local_") {
+    let indexed = indexed_through(text);
+    if indexed.is_empty() {
         return text.to_owned();
     }
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -1052,7 +1053,6 @@ pub(super) fn stack_arrays(text: &str) -> String {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let indexed = indexed_through(&lines);
     let mut arrays: Vec<(String, &'static str, Vec<String>, u64)> = Vec::new();
     for (name, ty) in &declared {
         let Some(base) = slot_offset(name) else {
@@ -1163,37 +1163,35 @@ fn slot_offset(name: &str) -> Option<i64> {
     local_depth(name.split('[').next()?)
 }
 
-/// The names the text reads through `&name` at an offset it computes: an
-/// index or a sum that is not a constant.
+/// The frame slots the text reads through `&local_N` at an offset it
+/// computes: an index or a sum that is not a constant.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function.
+/// * `text` - The function.
 ///
 /// # Returns
 ///
-/// Every name some code line reads through that way.
-fn indexed_through(lines: &[String]) -> BTreeSet<&str> {
+/// Every slot some code line reads through that way.
+fn indexed_through(text: &str) -> BTreeSet<&str> {
     let computed = |rest: &str| {
         let rest = rest.trim_start();
         !rest.starts_with(|c: char| c.is_ascii_digit())
     };
     let mut out = BTreeSet::new();
-    for l in lines.iter().filter(|l| !l.starts_with("//")) {
+    let addressed = |l: &&str| l.contains("&local_") && !l.starts_with("//");
+    for l in text.lines().filter(addressed) {
         for after in l.split('&').skip(1) {
             let end = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(after.len());
             let (name, tail) = after.split_at(end);
-            if name.is_empty() {
-                continue;
-            }
             let tail = tail.trim_start_matches(')');
             let through = match tail.strip_prefix('[') {
                 Some(rest) => computed(rest),
                 None => tail.trim_start().strip_prefix("+ ").is_some_and(computed),
             };
-            if through {
+            if through && local_depth(name).is_some() {
                 out.insert(name);
             }
         }
