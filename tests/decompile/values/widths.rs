@@ -289,6 +289,31 @@ fn a_load_beside_a_status_code_in_an_address_is_widened() {
     assert!(text.contains("(uint64_t)*(uint32_t*)a2 + "), "{text}");
 }
 
+/// An address in the top 2 GB, as a kernel image has them, prints as a number
+/// subtracted, so the load before it is widened though the address has a name.
+#[test]
+fn a_load_beside_an_address_in_the_top_2_gb_is_widened() {
+    let base = 0xffff_ffff_8000_0000;
+    let mut bytes = vec![0xff; 0x2000];
+    let code = [
+        0x8b, 0x07, // ASM: mov eax,[rdi]
+        0x0f, 0xb6, 0x80, 0x00, 0x00, 0x00, 0x81, // ASM: movzx eax,byte [rax-0x7f000000]
+        0xc3, // ASM: ret
+    ];
+    bytes[..code.len()].copy_from_slice(&code);
+    let sections = vec![
+        Section::mapped(".text", base + 0x1000, 0, 0x1000, false, true),
+        Section::mapped(".data", base + 0x0100_0000, 0x1000, 0x1000, true, false),
+    ];
+    let mut p = Program::raw(bytes, Arch::X86_64, base, Some(base + 0x1000), sections);
+    p.format = BinaryFormat::Elf;
+    let text = decompiled(&p, base + 0x1000);
+    assert!(
+        text.contains("(uint64_t)*(uint32_t*)a1 - 2130706432"),
+        "{text}"
+    );
+}
+
 /// A sum in an address takes no cast after a 64-bit name, nor where its terms
 /// are too narrow to pass an `int`.
 #[test]
