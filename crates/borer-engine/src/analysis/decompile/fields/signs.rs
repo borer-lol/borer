@@ -14,7 +14,8 @@ use crate::analysis::decompile::helper::Helper;
 use crate::analysis::decompile::interp::header::{RESULT, global_name};
 use crate::analysis::decompile::kept::{Declared, LINE_MAX};
 use crate::analysis::decompile::lexer::{Lex, Line};
-use crate::analysis::decompile::line::{is_ident_char, is_param_name, parse_const};
+use crate::analysis::decompile::line::{is_ident_char, is_temp_name, parse_const};
+use crate::analysis::decompile::vars::is_var_name;
 
 /// The most bits a function returns whole: in 32-bit text two registers' worth.
 const RESULT_BITS_MAX: u8 = 64;
@@ -93,9 +94,9 @@ pub(in crate::analysis::decompile) fn field_reads(
 /// Returns the C type of each field a body names whose type its load has:
 /// `a1->hits` and `uint32_t`.
 ///
-/// Only the fields of a parameter or a global are typed: a later pass may give
-/// a variable's name to another. A name two fields of different types share is
-/// left out, as is a pointer.
+/// The fields of a numbered variable (`var1`, `tmp_1`) are not typed: a later
+/// pass may give its name to another. A name two fields of different types share
+/// is left out, as is a pointer.
 ///
 /// # Arguments
 ///
@@ -103,7 +104,7 @@ pub(in crate::analysis::decompile) fn field_reads(
 /// * `typed` - The typed pointers and their fields.
 fn own_types(body: &str, typed: &[(String, TypedFields)]) -> BTreeMap<String, &'static str> {
     let mut own: BTreeMap<String, Option<&'static str>> = BTreeMap::new();
-    let lasting = |var: &str| is_param_name(var) || global_name(var).is_some();
+    let lasting = |var: &str| !is_var_name(var) && !is_temp_name(var);
     for (var, fields) in typed.iter().filter(|(var, _)| lasting(var)) {
         let read = format!("{var}->");
         let named: BTreeSet<&str> = body
@@ -554,8 +555,8 @@ mod tests {
     /// Only the casts the body holds are kept, and only those of a field that may
     /// be signed at the width it is read.
     ///
-    /// A field is typed when the body names it through a parameter and its load
-    /// has its type.
+    /// A field is typed when the body names it through a lasting name and its
+    /// load has its type.
     ///
     /// # Panics
     ///
@@ -581,12 +582,13 @@ mod tests {
         ]);
         let body = "x = (uint32_t)a1->kind;\ny = (uint32_t)a1->size + (uint16_t)a1->tag;\n\
                     z = (uint32_t)a1->kinds + (uint32_t)a2->kind + a1->tag;\n\
-                    return a1->next == var1->size && a1->either;\n";
-        let typed = ["a1", "var1"].map(|var| (var.to_owned(), fields.clone()));
+                    return a1->next == var1->size && a1->either == item->size;\n";
+        let typed = ["a1", "item", "var1"].map(|var| (var.to_owned(), fields.clone()));
         let reads = field_reads(body, &typed);
         let casts = BTreeSet::from(["(uint32_t)a1->kind".to_owned()]);
         assert_eq!(reads.casts, casts);
-        let own = BTreeMap::from([("a1->size".to_owned(), "uint32_t")]);
+        let own = ["a1->size", "item->size"].map(|field| (field.to_owned(), "uint32_t"));
+        let own = BTreeMap::from(own);
         assert_eq!(reads.own, own);
     }
 
