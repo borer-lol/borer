@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::floats::agree;
-use crate::analysis::decompile::interp::{End, Script, TextRun, UndefinedShift};
+use crate::analysis::decompile::interp::{End, Script, TextRun};
 use crate::analysis::decompile::signature::{
     Kind, Passing, Signature, float_mask, passing, printed_in,
 };
@@ -12,9 +12,12 @@ use crate::emulate::a64::Machine as A64Machine;
 use crate::emulate::calls::ApiCall;
 use crate::isa::Isa;
 
+#[cfg(test)]
+mod argument_tests;
 mod blame;
 mod certify;
 mod diff;
+mod held;
 #[cfg(test)]
 pub(in crate::analysis) mod random;
 mod repair;
@@ -26,6 +29,7 @@ pub(in crate::analysis) mod vectors;
 pub use blame::blame_tsv;
 pub use certify::certify_tsv;
 pub use diff::run_diff_tsv;
+use held::{with_half, with_shift};
 pub use repair::{
     Budget, Evidence, Repair, Tried, answered, answered_flagged, repair_iso, repaired,
 };
@@ -715,29 +719,6 @@ impl Outcome {
     }
 }
 
-/// Holds a shift C does not define against a text, whatever else it does and
-/// however the binary's run ended.
-///
-/// Any other difference is told first, the shift after it.
-///
-/// # Arguments
-///
-/// * `verdict` - What [`judge`] says of the text's run.
-/// * `shift` - The shift the run noted, if any.
-fn with_shift(verdict: Verdict, shift: Option<UndefinedShift>) -> Verdict {
-    let Some(shift) = shift else {
-        return verdict;
-    };
-    match verdict {
-        Verdict::Agrees => Verdict::Differs(shift.line, format!("as ISO C, {shift}")),
-        Verdict::Unchecked(_, why) => Verdict::Differs(
-            shift.line,
-            format!("as ISO C, {shift}; the rest is unchecked: {why}"),
-        ),
-        Verdict::Differs(line, why) => Verdict::Differs(line, format!("{why}; as ISO C, {shift}")),
-    }
-}
-
 /// Compares the text's run with the binary's on one input.
 ///
 /// # Arguments
@@ -1114,7 +1095,7 @@ fn run_one(
         Ok(script) => match script.run(&layout.values, &layout.pokes, budget) {
             None => (Verdict::Unchecked(None, "nothing ran".to_owned()), false, 0),
             Some(t) => {
-                let verdict = judge(&m, &t, &layout.at, ret);
+                let verdict = with_half(judge(&m, &t, &layout.at, ret), t.half.as_ref());
                 let alone = t.undefined.is_some() && !matches!(verdict, Verdict::Differs(..));
                 (with_shift(verdict, t.undefined), alone, t.steps)
             }

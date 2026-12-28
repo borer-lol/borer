@@ -8,7 +8,7 @@ use super::super::blame::BLAME_STEPS;
 use super::super::vectors::{Drawn, cut};
 use super::super::{
     Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, lay_out,
-    run_machine, with_shift,
+    run_machine, with_half, with_shift,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
 use crate::analysis::decompile::interp::{Mode, Undefined};
@@ -292,7 +292,7 @@ fn judged(
     let (Some(machine), Some(run)) = (machine, run) else {
         return silent("nothing ran");
     };
-    let judge = |ret| judge(&machine, &run, &layout.at, ret);
+    let judge = |ret| with_half(judge(&machine, &run, &layout.at, ret), run.half.as_ref());
     let verdict = judge(ret);
     let differs = matches!(verdict, Verdict::Differs(..));
     let found = |family| -> BTreeSet<Family> { differs.then_some(family).into_iter().collect() };

@@ -289,7 +289,7 @@ impl Given {
 /// # Arguments
 ///
 /// * `ty` - The type.
-fn is_narrow(ty: CTy) -> bool {
+pub(super) fn is_narrow(ty: CTy) -> bool {
     !ty.is_ptr() && matches!(ty.base, Base::Int(..=32, _))
 }
 

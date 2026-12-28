@@ -19,7 +19,9 @@
 //! below the text's, with the arguments the text passes and every other
 //! register what the text's variable of its name holds, or zero: an
 //! import's stub answers it as it answers the binary, and an argument
-//! register the text does not pass is not passed. What this cannot
+//! register the text does not pass is not passed. The upper half of an
+//! argument C hands over in 32 bits, as it does to `...` or an undeclared
+//! callee, is filled with noise and noted ([`HalfArgument`]). What this cannot
 //! run (a vector value, an intrinsic it does not model, a virtual call, a
 //! field the layout does not size) stops the run and says which line it
 //! was, rather than guessing: the answer is then unchecked, never wrong.
@@ -41,7 +43,7 @@ use std::collections::BTreeMap;
 use crate::analysis::protos::{frame_base, local_offset};
 use crate::isa::x86::Register;
 
-use super::conversions::type_of;
+use super::callees::Callees;
 use super::ctext::{
     Ast, Base, Bin, CTy, Clause, Tok, Un, expression, float_bits, float_of, pieces, split_top,
     tokens,
@@ -58,6 +60,7 @@ use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
+mod argument;
 mod compile;
 mod end;
 pub(super) mod header;
@@ -65,6 +68,7 @@ mod names;
 mod place;
 mod shift;
 
+pub(crate) use argument::{HalfArgument, HalfUse};
 pub(crate) use end::{End, Undefined};
 pub(crate) use shift::{UNDEFINED_SHIFT, UndefinedShift};
 
@@ -369,6 +373,8 @@ pub(crate) struct TextRun<'p> {
     pub(crate) ret_lane: Option<u8>,
     /// The first shift C does not define.
     pub(crate) undefined: Option<UndefinedShift>,
+    /// An argument C hands over half of, the one the run says most of.
+    pub(crate) half: Option<HalfArgument>,
 }
 
 /// A function's text, read once and run on any number of inputs.
@@ -426,6 +432,9 @@ pub(crate) struct Script<'p> {
     /// The addresses ISO mode's local objects take, start included and end
     /// excluded; empty in [`Mode::Machine`].
     objects: (u64, u64),
+    /// The callees no declaration converts an argument for, read where the text
+    /// hands a narrow one to any ([`Script::opened`]).
+    open: Option<Callees>,
 }
 
 /// The one statement of a line, without its `;`, the `if (c)` the line starts
@@ -952,7 +961,9 @@ impl<'p> Script<'p> {
             mode,
             inputs,
             objects,
-        })
+            open: None,
+        }
+        .opened(overlay, entry, text))
     }
 
     /// Runs the text on one input.
@@ -1033,6 +1044,8 @@ impl<'p> Script<'p> {
             second_result: false,
             ret_lane: None,
             undefined: None,
+            half: None,
+            half_at: None,
             called: false,
             call_memo: None,
             steps: 0,
@@ -1058,6 +1071,7 @@ impl<'p> Script<'p> {
             literals: self.literals.values().flatten().copied().collect(),
             ret_lane: run.ret_lane,
             undefined: run.undefined,
+            half: run.half,
         })
     }
 
@@ -1575,6 +1589,11 @@ struct Running<'s, 'p> {
     ret_lane: Option<u8>,
     /// The first shift C does not define.
     undefined: Option<UndefinedShift>,
+    /// An argument C hands over half of, the one the run says most of.
+    half: Option<HalfArgument>,
+    /// The first argument of the call being made that C hands over half of, by
+    /// position from zero.
+    half_at: Option<usize>,
     /// Whether any callee has run on the machine, so the emulator's rax and
     /// rdx hold a call's leftovers rather than the entry's own state.
     called: bool,
@@ -1844,31 +1863,6 @@ impl Running<'_, '_> {
         Ok(Some(Val { bits, ty: *to }))
     }
 
-    /// The type C gives an expression, read off the text without running
-    /// it: what a conditional's arms convert to before one is picked.
-    ///
-    /// # Arguments
-    ///
-    /// * `e` - The expression.
-    ///
-    /// # Returns
-    ///
-    /// The type, or `None` when the text does not say (a field no layout
-    /// line sizes, a dereference of no pointer).
-    fn type_of(&self, e: &Ast) -> Option<CTy> {
-        type_of(e, self.word(), &|name, field| match field {
-            None => Some(match self.s.vars.get(name) {
-                Some(v) => v.ty,
-                None => global_name(name).map_or(CTy::int(self.word(), false), |(_, ty)| ty),
-            }),
-            Some(field) => {
-                let off = field.strip_prefix("field_0x")?;
-                let off = u64::from_str_radix(off, 16).ok()?;
-                self.s.layouts.get(name)?.get(&off).copied()
-            }
-        })
-    }
-
     /// Tells whether a value is true, as a condition reads it.
     ///
     /// # Arguments
@@ -1972,7 +1966,7 @@ impl Running<'_, '_> {
                     (true, Some(m)) => self.value(m)?,
                     (false, _) => self.value(other)?,
                 };
-                match self.type_of(e) {
+                match self.s.type_of(e) {
                     Some(ty) if !ty.is_ptr() && !picked.ty.is_ptr() => self.convert(picked, ty),
                     _ => Ok(picked),
                 }
@@ -2454,7 +2448,7 @@ impl Running<'_, '_> {
             if let Some(base) = n.strip_suffix("__rdx").filter(|b| !b.is_empty()) {
                 let callee = self.value(&Ast::Name(base.to_owned()))?;
                 let target = callee.bits & mask(self.word());
-                let (values, floats) = self.arg_values(args, target)?;
+                let (values, floats) = self.arg_values(args, target, base)?;
                 let rdx = if let Some((t, a, _, rdx)) = &self.call_memo
                     && *t == target
                     && *a == values
@@ -2484,11 +2478,11 @@ impl Running<'_, '_> {
             other => self.value(other)?,
         };
         let target = callee.bits & mask(self.word());
-        let (values, floats) = self.arg_values(args, target)?;
         let name = match f {
             Ast::Name(n) => n.clone(),
             _ => format!("{:#x}", callee.bits),
         };
+        let (values, floats) = self.arg_values(args, target, &name)?;
         let code = self
             .s
             .program
@@ -2502,25 +2496,6 @@ impl Running<'_, '_> {
         let rax = self.run_callee(target, &values, floats, &name)?;
         let [xmm0, ..] = self.emu.xmm();
         result::returned(self.s.analysis, target, self.word(), rax, xmm0)
-    }
-
-    /// Evaluates a call's arguments to the words its callee takes
-    /// ([`Running::passed`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `args` - The argument expressions.
-    /// * `target` - The callee's entry.
-    ///
-    /// # Errors
-    ///
-    /// When one does not evaluate, or a float cannot be passed.
-    fn arg_values(&mut self, args: &[Ast], target: u64) -> Eval<(Vec<u64>, u8)> {
-        let vals = args
-            .iter()
-            .map(|a| self.value(a))
-            .collect::<Eval<Vec<Val>>>()?;
-        self.passed(target, vals)
     }
 
     /// Sets the registers a callee the text calls is entered with.
@@ -2633,6 +2608,7 @@ impl Running<'_, '_> {
         {
             self.handed = Some(self.handed.map_or(low, |h| h.min(low)));
         }
+        self.note_half(name, self.emu.api_calls().len() > imports);
         if matches!(self.emu.defaulted_calls().last(), Some(&k) if k >= imports) {
             let (lo, hi) = s.objects;
             for v in args.iter().filter(|v| (lo..hi).contains(*v)) {

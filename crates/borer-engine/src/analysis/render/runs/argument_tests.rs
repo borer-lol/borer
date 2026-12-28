@@ -1,0 +1,126 @@
+//! Runs of a text that hands a callee an argument in 32 bits, where the binary
+//! sets 64.
+
+use super::stopped_tests::ran;
+use super::{Arg, Verdict};
+use crate::analysis::Overlay;
+use crate::analysis::protos::Proto;
+use crate::num::from_usize;
+use crate::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
+
+/// Where the function calls, in each text: past its signature and a blank line.
+const LINE: usize = 3;
+
+/// Builds a Windows image of code at `0x1000`, read-only data at `0x2000` and
+/// an import of `printf` through the data's first word.
+///
+/// # Arguments
+///
+/// * `code` - The code.
+/// * `format` - The format at `0x2010`, without its terminator.
+fn printing(code: &[u8], format: &str) -> Program {
+    const PAGE: usize = 0x1000;
+    let mut bytes = vec![0; 2 * PAGE];
+    bytes[..code.len()].copy_from_slice(code);
+    bytes[PAGE + 0x10..][..format.len()].copy_from_slice(format.as_bytes());
+    let size = from_usize(PAGE);
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, size, false, true),
+        Section::mapped(".rdata", 0x2000, size, size, false, false),
+    ];
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+    p.format = BinaryFormat::Pe;
+    p.symbols.push(Symbol {
+        name: "msvcrt.dll!printf".to_owned(),
+        addr: 0x2000,
+        kind: SymbolKind::Import,
+    });
+    p
+}
+
+/// A value C hands `printf` in 32 bits is a difference where the format reads
+/// 64, unchecked where the format is no literal, and nothing where it reads 32.
+///
+/// # Panics
+///
+/// When a verdict is another.
+#[test]
+fn a_format_that_reads_more_than_c_hands_over_is_a_difference() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,28h
+        0x89, 0xca, // ASM: mov edx,ecx
+        0x48, 0x8d, 0x0d, 0x03, 0x10, 0x00, 0x00, // ASM: lea rcx,[0x2010]
+        0xff, 0x15, 0xed, 0x0f, 0x00, 0x00, // ASM: call [0x2000]
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,28h; ret
+    ];
+    let told = "argument 2 of printf is handed over in 32 bits at line 3, and";
+    let differs = Verdict::Differs(LINE, format!("as ISO C, {told} the format reads 64"));
+    let unchecked = Verdict::Unchecked(
+        Some(LINE),
+        format!("{told} nothing says whether it reads 64"),
+    );
+    for (format, passed, argument, verdict) in [
+        ("%llu", "\"%llu\"", "a1", differs),
+        ("%llu", "\"%llu\"", "(uint64_t)a1", Verdict::Agrees),
+        ("%d", "\"%d\"", "a1", Verdict::Agrees),
+        ("%lu", "\"%lu\"", "a1", Verdict::Agrees),
+        ("%s", "\"%s\"", "nullptr", Verdict::Agrees),
+        ("%d", "(char*)0x2010", "a1", unchecked),
+        ("%d", "(char*)0x2010", "(uint64_t)a1", Verdict::Agrees),
+    ] {
+        let p = printing(&code, format);
+        let text = format!("// signature: void f(uint32_t a1)\n\nprintf({passed}, {argument});\n");
+        let run = ran(&p, &Overlay::default(), &text, &[Arg::Int(7)]);
+        assert_eq!(run.verdict, verdict, "{text}");
+    }
+}
+
+/// A sign extension the text drops is a difference where the callee takes the
+/// argument in `...` and reads 64 bits, and nothing where it reads 32 or its
+/// prototype converts.
+///
+/// # Panics
+///
+/// When a verdict is another.
+#[test]
+fn a_dropped_sign_extension_differs_only_where_the_callee_reads_it() {
+    const WHOLE: [u8; 4] = [0x48, 0x89, 0xd0, 0xc3]; // ASM: mov rax,rdx; ret
+    const LOW: [u8; 4] = [0x89, 0xd0, 0xc3, 0xcc]; // ASM: mov eax,edx; ret
+    let minus_five = u64::from(5_u32.wrapping_neg());
+    for (callee, proto, argument, agrees) in [
+        (WHOLE, "int64_t g(int a1, ...)", "a2", false),
+        (WHOLE, "int64_t g(int a1, ...)", "(int64_t)a2", true),
+        (WHOLE, "int64_t g(int a1, int64_t a2)", "a2", true),
+        (LOW, "int64_t g(int a1, ...)", "a2", true),
+    ] {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,28h
+            0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+            0xe8, 0x34, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,28h; ret
+        ];
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend(callee);
+        let mut o = Overlay::default();
+        for (entry, proto) in [(0x1000, "int64_t f(int a1, int a2)"), (0x1040, proto)] {
+            o.prototypes.insert(entry, Proto::parse(proto).unwrap());
+        }
+        let text = format!(
+            "// signature: int64_t f(int a1, int a2)\n\nreturn sub_1040(a1, {argument});\n"
+        );
+        let run = ran(
+            &Program::raw_x64(&code),
+            &o,
+            &text,
+            &[Arg::Int(1), Arg::Int(minus_five)],
+        );
+        match run.verdict {
+            Verdict::Agrees => assert!(agrees, "{proto}: {text}"),
+            Verdict::Differs(LINE, why) => {
+                let told = "argument 2 of sub_1040 is handed over in 32 bits at line 3, and what is above them nothing sets";
+                assert!(!agrees && why.ends_with(told), "{proto}: {why}");
+            }
+            verdict => panic!("{proto}: {verdict:?}"),
+        }
+    }
+}

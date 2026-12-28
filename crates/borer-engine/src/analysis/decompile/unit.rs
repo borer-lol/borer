@@ -343,13 +343,15 @@ fn callee_declarations(
 ///
 /// * `text` - The function, before its declarations.
 /// * `scope` - The image, the analysis, the names in force and the function.
-pub(super) fn unconverted(text: &str, scope: Subject<'_>) -> Callees {
+/// * `asked` - Whether a callee is asked for, by its name.
+pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -> bool) -> Callees {
     let (program, analysis, overlay, entry) = scope;
     let ix = index(program, analysis, overlay);
     let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
     let imports = lift::LiftImports::default();
     let mut counts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for call in text.lines().flat_map(callees::calls) {
+    let calls = text.lines().flat_map(callees::calls);
+    for call in calls.filter(|call| asked(call.name)) {
         counts.entry(call.name).or_default().push(call.args.len());
     }
     let mut open = BTreeMap::new();

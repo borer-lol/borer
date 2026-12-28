@@ -10,17 +10,18 @@ use crate::program::{Program, Symbol, SymbolKind};
 /// # Arguments
 ///
 /// * `p` - The program.
+/// * `o` - The names and prototypes in force.
 /// * `text` - The text, header first.
 /// * `input` - The arguments.
 ///
 /// # Panics
 ///
 /// When the text does not read.
-fn ran(p: &Program, text: &str, input: &[Arg]) -> Outcome {
-    let (a, o) = (Analysis::compute(p), Overlay::default());
-    let (_, mut shared) = shared_for(p, &a, &o, 0x1000);
+pub(super) fn ran(p: &Program, o: &Overlay, text: &str, input: &[Arg]) -> Outcome {
+    let a = Analysis::compute(p);
+    let (_, mut shared) = shared_for(p, &a, o, 0x1000);
     shared.sig = Ok(printed(text, 64).unwrap());
-    shared.script = Ok(Script::read(p, &a, &o, 0x1000, text).unwrap());
+    shared.script = Ok(Script::read(p, &a, o, 0x1000, text).unwrap());
     run_one(p, &a, &shared, 0x1000, input, 1000)
 }
 
@@ -56,7 +57,12 @@ fn two_stopped_runs_agree_only_on_equal_writes() {
         let text = format!(
             "// signature: uint32_t f(uint64_t a1, uint64_t a2)\n\n*(uint32_t*)a1 = {stored};\nreturn *(uint32_t*)a2;\n"
         );
-        let run = ran(&p, &text, &[Arg::Out(4), Arg::Int(from)]);
+        let run = ran(
+            &p,
+            &Overlay::default(),
+            &text,
+            &[Arg::Out(4), Arg::Int(from)],
+        );
         assert_eq!(run.stop, format!("fault at {stop}"));
         assert_eq!(run.verdict, verdict);
     }
@@ -93,7 +99,7 @@ fn two_stopped_runs_agree_only_on_equal_calls() {
     ] {
         let text =
             format!("// signature: uint32_t f(void)\n\n{called}();\nreturn *(uint32_t*)0x10;\n");
-        let run = ran(&p, &text, &[]);
+        let run = ran(&p, &Overlay::default(), &text, &[]);
         assert_eq!(run.stop, "fault at 0x10");
         assert_eq!(run.verdict, verdict);
     }

@@ -260,7 +260,7 @@ pub(super) fn polish_skipping(
 /// * `scope` - The image, the analysis, the names in force and the function.
 fn unconverted(text: &str, word: u8, scope: Option<Subject<'_>>) -> Option<callees::Callees> {
     let scope = scope.filter(|_| word == 64 && callees::may_matter(text))?;
-    Some(unit::unconverted(text, scope))
+    Some(unit::unconverted(text, scope, &|_| true))
 }
 
 /// The `min` and `max` helpers' names the image already gives a function or
