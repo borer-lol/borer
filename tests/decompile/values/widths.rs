@@ -53,6 +53,49 @@ fn a_shift_past_its_low_half_is_computed_in_64_bits() {
     assert!(text.contains("(uint64_t)1 << "), "{text}");
 }
 
+/// A shift in an address is computed in 64 bits where its count may pass the
+/// type C gives its left operand, which holds no such shift.
+#[test]
+fn a_shift_past_an_int_in_an_address_is_computed_in_64_bits() {
+    let cases: [(&[u8], &str); 2] = [
+        (
+            &[
+                0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+                0x49, 0x89, 0xc8, 0x89, 0xd1, // ASM: mov r8,rcx; mov ecx,edx
+                0x48, 0xd3, 0xe0, // ASM: shl rax,cl
+                0x41, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [r8+rax]; ret
+            ],
+            "(uint64_t)1 << ",
+        ),
+        (
+            &[
+                0x0f, 0xb7, 0x02, 0x49, 0x89, 0xc9, // ASM: movzx eax,word [rdx]; mov r9,rcx
+                0x44, 0x89, 0xc1, 0x48, 0xd3, 0xe0, // ASM: mov ecx,r8d; shl rax,cl
+                0x41, 0x8b, 0x04, 0x01, 0xc3, // ASM: mov eax,[r9+rax]; ret
+            ],
+            "(uint64_t)*(uint16_t*)a2 << ",
+        ),
+    ];
+    for (code, expected) in cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+}
+
+/// A shift in an address whose count stays below 32 takes no cast.
+#[test]
+fn a_short_shift_in_an_address_takes_no_cast() {
+    let code = [
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0x49, 0x89, 0xc8, 0x89, 0xd1, // ASM: mov r8,rcx; mov ecx,edx
+        0x83, 0xe1, 0x07, 0x48, 0xd3, 0xe0, // ASM: and ecx,7; shl rax,cl
+        0x41, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [r8+rax]; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("1 << ("), "{text}");
+    assert!(!text.contains("(uint64_t)1"), "{text}");
+}
+
 /// A divisor below zero is a large one in the unsigned type C divides in,
 /// so the remainder may be as long as the dividend, and its low half is cut
 /// out for a 32-bit compare.
