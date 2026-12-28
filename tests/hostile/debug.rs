@@ -1,0 +1,101 @@
+//! DWARF that states more work or more heap than its size pays for.
+//!
+//! An attribute can take no byte in its entry, an expression can state any
+//! length, and an entry can refer to a name or a type as long as it likes, so
+//! a walk over `.debug_info` is linear in the file only where it is held to a
+//! budget. Each file here once cost far more than its size.
+
+use std::path::PathBuf;
+
+use borer_engine::num::from_usize;
+use borer_engine::program::Program;
+
+use super::{counting::counted, elfgen, serial};
+
+/// Bytes a load may allocate in all, freed ones too, per byte of the file.
+const LOAD_ALLOCATED_PER_BYTE: usize = 64;
+
+/// Wraps `dies` in the header of a DWARF 4 unit with 8-byte addresses.
+///
+/// # Arguments
+///
+/// * `dies` - The unit's entries, the first at offset 11.
+///
+/// # Panics
+///
+/// When the unit is longer than 32 bits state.
+fn unit(dies: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(dies.len() + 7).expect("fits");
+    [&length.to_le_bytes()[..], &[4, 0, 0, 0, 0, 0, 8], dies].concat()
+}
+
+/// Builds an ELF of 16 bytes of code and the debug sections given.
+///
+/// # Arguments
+///
+/// * `abbrev` - `.debug_abbrev`.
+/// * `info` - `.debug_info`.
+/// * `strings` - `.debug_str`.
+fn debug_elf(abbrev: &[u8], info: Vec<u8>, strings: &[u8]) -> Vec<u8> {
+    let section =
+        |name, flags, va, bytes| elfgen::Sec::new(name, elfgen::PROGBITS, flags, va, bytes);
+    let strings_at = 0x2000 + from_usize(abbrev.len());
+    let info_at = strings_at + from_usize(strings.len());
+    elfgen::build(
+        elfgen::ET_EXEC,
+        elfgen::EM_X86_64,
+        0x1000,
+        &[
+            section(".text", elfgen::AX, 0x1000, vec![0xc3; 16]),
+            section(".debug_abbrev", 0, 0x2000, abbrev.to_vec()),
+            section(".debug_str", 0, strings_at, strings.to_vec()),
+            section(".debug_info", 0, info_at, info),
+        ],
+    )
+}
+
+/// Loads a file and checks what the load allocated in all against its size.
+///
+/// # Arguments
+///
+/// * `bytes` - The file.
+///
+/// # Panics
+///
+/// When it does not load, or allocates more than
+/// [`LOAD_ALLOCATED_PER_BYTE`].
+fn load_counted(bytes: Vec<u8>) -> Program {
+    let size = bytes.len();
+    let (loaded, counts) = counted(|| Program::from_bytes(PathBuf::from("dwarf.elf"), bytes));
+    assert!(
+        counts.bytes <= LOAD_ALLOCATED_PER_BYTE * size,
+        "a {size} byte file allocated {} bytes in all",
+        counts.bytes
+    );
+    loaded.expect("the ELF loads")
+}
+
+/// An expression whose length runs to the section's end is not read past its
+/// own unit.
+///
+/// Each 15-byte unit's root states a `DW_AT_frame_base` of all the bytes after
+/// it, which copied half a gigabyte out of these 120 KB.
+#[test]
+fn an_expression_past_its_unit_is_not_copied() {
+    let _one = serial();
+    /// Units in the file.
+    const UNITS: usize = 1 << 13;
+    /// Bytes of one unit.
+    const UNIT: usize = 15;
+    let abbrev = [0x01, 0x2e, 0x00, 0x40, 0x18, 0x00, 0x00, 0x00];
+    let mut info = Vec::new();
+    for k in 1..=UNITS {
+        let rest = u32::try_from((UNITS - k) * UNIT).expect("fits");
+        let [low, middle, high, _] =
+            (rest & 0x7f | (rest & 0x3f80) << 1 | (rest >> 14) << 16).to_le_bytes();
+        info.extend(unit(&[0x01, low | 0x80, middle | 0x80, high]));
+    }
+    assert_eq!(info.len(), UNITS * UNIT);
+    let p = load_counted(debug_elf(&abbrev, info, &[]));
+    assert!(p.debug_functions.is_empty());
+}
