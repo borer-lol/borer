@@ -1480,3 +1480,22 @@ fn a_slot_stated_signed_is_read_unsigned_where_its_sign_shows() {
         assert!(text.contains(want), "{want}: {text}");
     }
 }
+
+/// The result of a callee stated to return a signed word is read unsigned
+/// where the machine reads no sign, however the statement spells the type.
+#[test]
+fn a_result_stated_signed_is_read_unsigned_where_its_sign_shows() {
+    let mut code = vec![
+        0xe8, 0x0b, 0, 0, 0, // ASM: call +0x10
+        0xc1, 0xe8, 0x04, 0xc3, // ASM: shr eax,4; ret
+    ];
+    code.resize(0x10, 0xcc);
+    code.extend([0xb8, 0, 0, 0, 0x80, 0xc3]); // ASM: mov eax,0x80000000; ret
+    for proto in ["int32_t g(void)", "int g(void)"] {
+        let mut o = Overlay::default();
+        let stated = Proto::parse(proto).expect("a prototype");
+        o.prototypes.insert(0x40_1010, stated);
+        let text = runs_agree_under(&program32(&code), &o, 0x40_1000);
+        assert!(text.contains("(uint32_t)"), "{proto}: {text}");
+    }
+}

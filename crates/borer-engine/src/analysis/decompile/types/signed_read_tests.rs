@@ -68,8 +68,7 @@ fn a_32_bit_pointer_is_not_declared_signed() {
 /// width where the line shows the sign, and nowhere else.
 ///
 /// The text's own signed cast says the machine read the sign, so it goes and
-/// none replaces it. `var2` was declared `int32_t` by a pass, whose bare read
-/// is a signed one.
+/// none replaces it.
 #[test]
 fn a_local_stated_signed_is_cast_only_where_its_sign_shows() {
     let cases: [(u8, &str, &str); 33] = [
@@ -152,7 +151,7 @@ fn a_local_stated_signed_is_cast_only_where_its_sign_shows() {
         (64, "if (code) {", "if (code) {"),
         (64, "switch (code) {", "switch ((uint8_t)code) {"),
         (32, "return var1 >> 0x1f;", "return (uint32_t)var1 >> 0x1f;"),
-        (32, "return var2 >> 0x1f;", "return var2 >> 0x1f;"),
+        (32, "return var2 >> 0x1f;", "return (uint32_t)var2 >> 0x1f;"),
         (32, "return count >> 3;", "return (uint32_t)count >> 3;"),
         (32, "return total >> 3;", "return (uint64_t)total >> 3;"),
         (

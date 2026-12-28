@@ -194,8 +194,8 @@ fn places(
 /// Returns the locals and globals a statement gives a signed integer type,
 /// with that type: the lifter's own types are unsigned.
 ///
-/// A register's name or a variable's counts only as wide as the machine word,
-/// and not as the `int32_t` a pass before this one may have declared it.
+/// A register's name or a variable's counts only as wide as the machine word:
+/// a narrower one took its type from the reads of the text.
 ///
 /// # Arguments
 ///
@@ -204,18 +204,18 @@ fn places(
 pub(super) fn stated_signed(lines: &[String], model: DataModel<'_>) -> BTreeMap<String, CTy> {
     let header = lines.iter().take_while(|l| !l.trim().is_empty());
     let named = header.filter_map(|l| infer::declaration(l));
-    let named: Vec<(&str, &str)> = named
+    let named: Vec<&str> = named
         .filter(|(ty, _)| !ty.starts_with("uint") && !matches!(*ty, "float" | "double"))
-        .flat_map(|(ty, names)| names.map(move |name| (ty, name)))
+        .flat_map(|(_, names)| names)
         .collect();
     if named.is_empty() {
         return BTreeMap::new();
     }
     let declared = Declared::read(lines, model);
-    let stated = named.into_iter().filter_map(|(ty, name)| {
+    let stated = named.into_iter().filter_map(|name| {
         let signed = declared.signed(name)?;
         let lifted = is_register_name(name) || vars::is_var_name(name);
-        let whole = signed.bits(model.word) == Some(model.word) && scalar_width(ty) != Some(ty);
+        let whole = signed.bits(model.word) == Some(model.word);
         (!lifted || whole).then(|| (name.to_owned(), signed))
     });
     stated.collect()
