@@ -1,7 +1,7 @@
 //! What a walk over debug information may read again, copy and hold, by the
 //! size of the file.
 
-use super::{STRING_MAX, Stated, Strings, TEXT_MAX, Walked, string_at, take_local};
+use super::{STRING_MAX, Stated, Strings, TEXT_MAX, Walked, lays_out, string_at, take_local};
 use crate::analysis::utypes::{TypeExpr, UserType};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -239,6 +239,27 @@ impl Text {
         self.fits(heap, 0)
     }
 
+    /// Takes heap for an entry by what it is.
+    ///
+    /// A struct or an enum, or a part of one, takes only what is left: past the
+    /// heap's end each would drop one before it, and none would stay.
+    ///
+    /// # Arguments
+    ///
+    /// * `tag` - `DW_TAG_*` of the entry.
+    /// * `heap` - Bytes it costs.
+    ///
+    /// # Returns
+    ///
+    /// Whether it fits.
+    fn holds_for(&mut self, tag: u64, heap: usize) -> bool {
+        if lays_out(tag) {
+            self.fits(heap, 0)
+        } else {
+            self.holds(heap)
+        }
+    }
+
     /// Takes the heap of an entry no function needs, which leaves the part kept
     /// for the functions still to come.
     ///
@@ -409,17 +430,18 @@ impl Text {
     }
 
     /// Takes the heap of an entry of the current unit's maps
-    /// ([`Text::holds`]), to be given back when the unit ends.
+    /// ([`Text::holds_for`]), to be given back when the unit ends.
     ///
     /// # Arguments
     ///
+    /// * `tag` - `DW_TAG_*` of the entry.
     /// * `heap` - Bytes the entry costs.
     ///
     /// # Returns
     ///
     /// Whether it fits.
-    pub(super) fn maps(&mut self, heap: usize) -> bool {
-        let fits = self.holds(heap);
+    pub(super) fn maps(&mut self, tag: u64, heap: usize) -> bool {
+        let fits = self.holds_for(tag, heap);
         self.unit_heap += if fits { heap } else { 0 };
         fits
     }
@@ -453,12 +475,19 @@ impl Text {
     /// * `strings` - The string sections.
     /// * `lines` - Whether the offset is into `.debug_line_str`.
     /// * `at` - The offset.
+    /// * `tag` - `DW_TAG_*` of the entry it names.
     ///
     /// # Returns
     ///
     /// The string, or `None` when [`string_at`] reads none or a budget is
     /// spent. The search for its end is work each time it is not shared.
-    pub(super) fn at(&mut self, strings: &Strings<'_>, lines: bool, at: usize) -> Option<Arc<str>> {
+    pub(super) fn at(
+        &mut self,
+        strings: &Strings<'_>,
+        lines: bool,
+        at: usize,
+        tag: u64,
+    ) -> Option<Arc<str>> {
         if let Some(s) = self.interned.get(&(lines, at)) {
             return Some(Arc::clone(s));
         }
@@ -470,7 +499,7 @@ impl Text {
         }
         let found = found?;
         self.intern_left = self.intern_left.checked_sub(found.len())?;
-        if !self.holds(STRING_HEAP.saturating_add(found.len())) {
+        if !self.holds_for(tag, STRING_HEAP.saturating_add(found.len())) {
             return None;
         }
         let s: Arc<str> = Arc::from(found);
