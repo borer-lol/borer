@@ -1185,20 +1185,25 @@ impl Exec<'_, '_> {
     /// The lane, as wide as the callee's declaration takes or, where that leaves
     /// the parameter open, its code certainly does ([`Exec::taken_width`]).
     /// Where nothing says, it is as wide as the scalar moved into the register
-    /// the value names ([`Ctx::moved_ty`]) or the pending move writes
-    /// ([`float::moved_into`]). `None` for any other value.
+    /// the value names ([`Ctx::moved_ty`]) or, where the convention passes a
+    /// vector by address, the pending move writes ([`float::moved_into`]).
+    /// `None` for any other value: a callee that may take the whole vector is
+    /// handed it.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
         let moved = match e {
             _ if !r.is_vector_register() => return None,
             Expr::Var(held) if self.declared_whole(e) => {
-                self.ctx.moved_ty.get(held).map_or(64, |ty| ty.bits())
+                Some(self.ctx.moved_ty.get(held).map_or(64, |ty| ty.bits()))
             }
-            _ => float::moved_into(e)?.1,
+            _ => {
+                let (_, width) = float::moved_into(e)?;
+                self.ctx.conv.lone_params.then_some(width)
+            }
         };
         let bits = match self.declared_take(target, r) {
             Some(Take::Bits(bits @ ..=32)) => bits,
             Some(Take::Bits(_)) => 64,
-            Some(Take::Truth) | None => self.taken_width(target, r).unwrap_or(moved),
+            Some(Take::Truth) | None => self.taken_width(target, r).or(moved)?,
         };
         let lane = float::moved_lane(e, bits);
         Some(lane.unwrap_or_else(|| float::first_lane(e.clone(), bits)))

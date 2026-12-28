@@ -624,3 +624,41 @@ fn a_stack_word_at_the_position_of_a_vector_register_has_no_type() {
     assert!(caller.contains(", 5"), "{caller}");
     assert!(!caller.contains("e-323"), "{caller}");
 }
+
+/// A System V callee that may take a whole vector is handed the whole one a
+/// scalar move left, its upper lane included.
+///
+/// `movaps xmm1,[rsi]; movsd xmm1,xmm0` keeps the upper half of `[rsi]`, and
+/// `addpd` reads it, also after a `movsd` of the lowest lane. `movss` keeps bits
+/// 32 to 63, which the callee's `movsd` stores. The calls were handed `a3`.
+#[test]
+fn a_callee_that_may_take_a_vector_is_handed_the_upper_lane() {
+    // ASM: addpd xmm0,xmm0; movupd [rdi],xmm0; ret
+    let packed = [0x66, 0x0f, 0x58, 0xc0, 0x66, 0x0f, 0x11, 0x07, 0xc3];
+    // ASM: movsd [rdi],xmm0
+    let stored = [&[0xf2, 0x0f, 0x11, 0x07][..], &packed].concat();
+    // ASM: mulss xmm0,[rdx]; movsd [rdi],xmm0; ret
+    let paired = [0xf3, 0x0f, 0x59, 0x02, 0xf2, 0x0f, 0x11, 0x07, 0xc3];
+    let cases: [(u8, &[u8], &str); 3] = [
+        (0xf2, &packed, "movsd("),
+        (0xf2, &stored, "movsd("),
+        (0xf3, &paired, "movss("),
+    ];
+    for (scalar, callee, merge) in cases {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x08, // ASM: sub rsp,8
+            0x0f, 0x28, 0x0e, // ASM: movaps xmm1,[rsi]
+            scalar, 0x0f, 0x10, 0xc8, // ASM: movsd xmm1,xmm0 (or movss)
+            0x0f, 0x28, 0xc1, // ASM: movaps xmm0,xmm1
+            0xe8, 0x6d, 0x00, 0x00, 0x00, // ASM: call 0x401080
+            0x48, 0x83, 0xc4, 0x08, // ASM: add rsp,8
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x80, 0xcc);
+        code.extend(callee);
+        let p = sysv(&code);
+        let a = Analysis::compute(&p);
+        let text = decompile(&p, &a, &Overlay::default(), 0x40_1000).unwrap_or_default();
+        assert!(text.contains(merge), "missing `{merge}`\n{text}");
+    }
+}

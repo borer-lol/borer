@@ -66,6 +66,10 @@ struct Read {
 /// A single on one path and 64 bits on another leave it open as well: two
 /// branches on one condition may keep the two apart in registers of their own.
 ///
+/// A read of 64 bits is all of a parameter where the convention passes a vector
+/// by address ([`Conv::lone_params`]). Elsewhere a later use of the whole
+/// register leaves the width open, but for a return.
+///
 /// # Arguments
 ///
 /// * `blocks` - The function's blocks, by address.
@@ -114,7 +118,9 @@ impl Read {
     /// # Returns
     ///
     /// `None` where the code is not followed to its end, or does something
-    /// else with the parameter's bits 32 to 63 before anything reads all 64.
+    /// else with the parameter's bits 32 to 63. What it did after a read of 64
+    /// bits counts, and takes that read back, only where the register may hold
+    /// more than those.
     fn follow(
         &mut self,
         blocks: &[BasicBlock],
@@ -147,8 +153,13 @@ impl Read {
                     Shown::Nothing => {}
                     Shown::Single => self.single = true,
                     Shown::Double => self.double = true,
-                    Shown::Open if self.double => {}
-                    Shown::Open => return None,
+                    Shown::Open
+                        if self.double
+                            && (conv.lone_params || i.flow_control() == FlowControl::Return) => {}
+                    Shown::Open => {
+                        self.double = false;
+                        return None;
+                    }
                 }
                 va = i.next_ip();
             }
@@ -463,6 +474,9 @@ mod tests {
 
     /// A load replaces the whole parameter, and a return hands on only what is
     /// left of it in `xmm0`, under a convention that returns a pair there.
+    ///
+    /// Packed work after a read of 64 bits may read a vector the same
+    /// convention passes whole.
     #[test]
     fn a_return_hands_on_what_no_load_replaced() {
         let spilled = [
@@ -472,11 +486,17 @@ mod tests {
             0xc3, // ASM: ret
         ];
         let scaled = [0xf3, 0x0f, 0x59, 0x01, 0xc3]; // ASM: mulss xmm0,[rcx]; ret
-        let cases: [(&[u8], u64, &Conv, Option<u8>); 4] = [
+        let stored = [0xf2, 0x0f, 0x11, 0x01, 0xc3]; // ASM: movsd [rcx],xmm0; ret
+        // ASM: movsd [rcx],xmm0; addpd xmm0,xmm0; ret
+        let packed = [0xf2, 0x0f, 0x11, 0x01, 0x66, 0x0f, 0x58, 0xc0, 0xc3];
+        let cases: [(&[u8], u64, &Conv, Option<u8>); 7] = [
             (&spilled, 19, &MS_X64, Some(32)),
             (&spilled, 19, &SYSV_X64, Some(32)),
             (&scaled, 5, &MS_X64, Some(32)),
             (&scaled, 5, &SYSV_X64, None),
+            (&stored, 5, &SYSV_X64, Some(64)),
+            (&packed, 9, &MS_X64, Some(64)),
+            (&packed, 9, &SYSV_X64, None),
         ];
         for (code, end, conv, taken) in cases {
             let shown = width(code, &[(end, BlockTerm::Ret, &[])], Register::XMM0, conv);
