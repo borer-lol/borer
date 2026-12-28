@@ -1182,15 +1182,16 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The lane, a double unless the callee's declaration or its own header
-    /// ([`header::callee_float`]) takes a single, or `None` for any other
-    /// value and in the dataflow, which prints nothing.
+    /// The lane, a double unless the callee's declaration takes a single or,
+    /// where that leaves the parameter open, the callee itself shows one
+    /// ([`header::callee_width`]). `None` for any other value and in the
+    /// dataflow, which prints nothing.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
         (self.emit && r.is_vector_register() && self.declared_whole(e)).then(|| {
-            let own_header = || target.and_then(|t| header::callee_float(self.ctx, t, r));
+            let shown = || target.and_then(|t| header::callee_width(self.ctx, t, r));
             let bits = match self.declared_take(target, r) {
                 Some(Take::Bits(bits @ ..=32)) => bits,
-                None if own_header() == Some(Ty::F32) => 32,
+                Some(Take::Truth) | None if shown() == Some(32) => 32,
                 Some(Take::Bits(_) | Take::Truth) | None => 64,
             };
             self.whole_lane(e.clone(), bits)

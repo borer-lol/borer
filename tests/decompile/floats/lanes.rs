@@ -1,6 +1,8 @@
 //! Scalar and packed work in vector registers: lanes and widths kept bit for bit.
 
 use crate::*;
+use borer_engine::analysis::protos::{Proto, Var, VarKey};
+use borer_engine::analysis::utypes::{UserType, parse_type};
 
 /// A byte swap's lane widens unsigned, for the register the swap works on
 /// zeroes the bits above it where a signed operand's conversion would
@@ -1378,7 +1380,9 @@ fn a_scalar_move_into_what_a_call_left_is_the_lane() {
 ///
 /// Its bare name converted the 128-bit integer to the parameter's `double`,
 /// a product with an operand of no width of its own was converted to the
-/// integer, and a sign mask left `-` over the integer.
+/// integer, and a sign mask left `-` over the integer. The lane is a single
+/// only where the callee's declaration, the type stated for its parameter or
+/// its code shows one.
 #[test]
 fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     let merge = |scalar: u8| {
@@ -1420,18 +1424,28 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     ];
     // ASM: vmulss xmm1,xmm1,xmm1; vmovss [rcx],xmm1; ret
     let rewritten = [0xc5, 0xf2, 0x59, 0xc9, 0xc5, 0xfa, 0x11, 0x09, 0xc3];
+    let open = [
+        0x0f, 0x28, 0xd1, // ASM: movaps xmm2,xmm1
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x08, // ASM: je 0x140001090
+        0xf2, 0x0f, 0x59, 0xd2, // ASM: mulsd xmm2,xmm2
+        0xf2, 0x0f, 0x11, 0x11, // ASM: movsd [rcx],xmm2
+        0xc3, // ASM: ret
+    ];
+    let masked = [
+        0x0f, 0x54, 0x0d, 0x79, 0x0f, 0x00, 0x00, // ASM: andps xmm1,[0x140002000]
+        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+        0xc3, // ASM: ret
+    ];
     let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
-    let cases: [(u8, &[u8], &[u8], &str, &str); 6] = [
+    let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
+    let cases: [(u8, &[u8], &[u8], &str, &str); 8] = [
         (0xf3, &call, &single, handed, "f64x2"),
         (0xf3, &call, &copied, handed, "f64x2"),
         (0xf3, &call, &rewritten, handed, "f64x2"),
-        (
-            0xf2,
-            &call,
-            &double,
-            "sub_140001080(a1, ((f64x2)xmm1)[0]);",
-            "a1, xmm1)",
-        ),
+        (0xf2, &call, &double, whole, "a1, xmm1)"),
+        (0xf2, &call, &open, whole, "f32x4"),
+        (0xf2, &call, &masked, whole, "f32x4"),
         (
             0xf2,
             &product,
@@ -1441,18 +1455,47 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         ),
         (0xf2, &negated, &double, " ^ ", "-xmm1"),
     ];
-    let signs = [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2);
     for (scalar, tail, callee, right, wrong) in cases {
-        // ASM: add rsp,0x28; ret
-        let mut code = [&merge(scalar)[..], tail, &[0x48, 0x83, 0xc4, 0x28, 0xc3]].concat();
-        code.resize(0x80, 0xcc);
-        code.extend(callee);
-        let text = decompiled(&program64_with_data(&code, &signs), 0x1_4000_1000);
+        let code = [&merge(scalar)[..], tail].concat();
+        let text = calling(&code, callee, &Overlay::default());
         for part in ["uint128_t xmm1", right] {
             assert!(text.contains(part), "missing `{part}`\n{text}");
         }
         assert!(!text.contains(wrong), "{text}");
     }
+    let code = [&merge(0xf3)[..], &call].concat();
+    let mut typed = Overlay::default();
+    let single_alias = UserType::Alias(parse_type("f32").expect("a type"));
+    typed.types.insert("real".to_owned(), single_alias);
+    let var = Var::parse("real x").expect("a variable");
+    let vars = typed.vars.entry(0x1_4000_1080).or_default();
+    vars.insert(VarKey::Param(1), var);
+    let text = calling(&code, &open, &typed);
+    assert!(text.contains(handed), "{text}");
+    let mut method = Overlay::default();
+    method.names.insert(0x1_4000_1080, "ns::Draw".to_owned());
+    let proto = Proto::parse("bool f(bool on, float x)").expect("a prototype");
+    method.prototypes.insert(0x1_4000_1080, proto);
+    let text = calling(&code, &single, &method);
+    assert!(text.contains("((f32x4)xmm1)[0]"), "{text}");
+}
+
+/// Decompiles a function that frees 0x28 bytes of stack after `code` and
+/// returns, a callee at 0x140001080 and two sign masks at 0x140002000.
+///
+/// # Arguments
+///
+/// * `code` - The function up to there.
+/// * `callee` - The callee.
+/// * `overlay` - What is stated of the program.
+fn calling(code: &[u8], callee: &[u8], overlay: &Overlay) -> String {
+    // ASM: add rsp,0x28; ret
+    let mut bytes = [code, &[0x48, 0x83, 0xc4, 0x28, 0xc3]].concat();
+    bytes.resize(0x80, 0xcc);
+    bytes.extend(callee);
+    let signs = [0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2);
+    let p = program64_with_data(&bytes, &signs);
+    decompile(&p, &Analysis::compute(&p), overlay, 0x1_4000_1000).unwrap_or_default()
 }
 
 /// A scalar move that takes the lane and the bits above it from one register

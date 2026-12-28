@@ -111,11 +111,9 @@ pub(super) fn params<L: Lifter>(
     }
 }
 
-/// Returns the float type the header of an x86 callee declares the parameter
-/// passed in a vector register with, by the rule its own text goes by
-/// ([`param_list`]).
-///
-/// The callee is decoded again at each ask, so only a printed call asks.
+/// Returns the width in bits of the float an x86 callee takes in a vector
+/// register, where its own declaration or its code shows one
+/// ([`vector_widths`]), remembered per callee.
 ///
 /// # Arguments
 ///
@@ -125,23 +123,89 @@ pub(super) fn params<L: Lifter>(
 ///
 /// # Returns
 ///
-/// The type, or `None` for no function, a register it takes nothing in or a
-/// parameter declared no `float` or `double`.
-pub(super) fn callee_float(ctx: &Ctx<'_>, target: u64, r: Register) -> Option<Ty> {
+/// The width, or `None` where nothing shows one: the header's `float` is a
+/// guess there, which says nothing of what a call hands over.
+pub(super) fn callee_width(ctx: &Ctx<'_>, target: u64, r: Register) -> Option<u8> {
+    if let Some(known) = ctx.memo.vector_widths.borrow().get(&target) {
+        return known.get(&r).copied();
+    }
+    let widths = vector_widths(ctx, target).unwrap_or_default();
+    let width = widths.get(&r).copied();
+    ctx.memo.vector_widths.borrow_mut().insert(target, widths);
+    width
+}
+
+/// Reads the width of the float in each vector register an x86 callee takes:
+/// the type stated for the parameter, a typedef followed, else the precision
+/// its code reads it at ([`param_types`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The calling function's context.
+/// * `target` - The callee's entry.
+///
+/// # Returns
+///
+/// The widths shown, or `None` for no function to read.
+fn vector_widths(ctx: &Ctx<'_>, target: u64) -> Option<BTreeMap<Register, u8>> {
     let shape = callee_shape(ctx, target)?;
     let f = ctx.analysis.function(target)?;
     let (mut own, code, succs) =
         decoded_alone(ctx.program, ctx.analysis, ctx.overlay, f, ctx.bitness);
     own.take_shape(&shape);
     own.library = library(&own, f, &shape);
-    let at = match vector_params(&own).iter().find(|(held, _)| *held == r) {
-        Some(&(_, at)) => at,
-        None if own.params.contains(&r) => own.conv.param_pos(r, &own.params)?,
-        None => return None,
-    };
+    let mut held = vector_params(&own);
+    if held.is_empty() {
+        let vectors = own.params.iter().filter(|r| r.is_vector_register());
+        held.extend(vectors.filter_map(|&r| Some((r, own.conv.param_pos(r, &own.params)?))));
+    }
     let typed = param_types(&own, &code, &succs, own.entry_block);
-    let (_, floats) = param_list(&own, f, &shape, &typed);
-    floats.get(&u8::try_from(at).ok()?).copied()
+    let (declared, by_user) = (declared(&own, f, &shape), user_typed(&own, f));
+    let (lead, word) = (lead(&own), u8::try_from(ctx.bitness).ok()?);
+    let stated = |at: usize| {
+        let variable = own.vars.params.get(at).and_then(|p| p.type_name.as_ref());
+        let listed = at.checked_sub(lead).and_then(|j| declared.get(&j));
+        let spelled = if by_user.contains(&at) {
+            variable.or(listed)
+        } else {
+            listed.or(variable)
+        };
+        let ty = CType::parse(spelled?).ok()?;
+        match ty.pass(&ctx.overlay.types, word, ctx.program.format)? {
+            typelib::Pass::Float(bits) => Some(bits),
+            typelib::Pass::Void | typelib::Pass::Int { .. } | typelib::Pass::Pointer => None,
+        }
+    };
+    let shown = |at: usize| match typed.get(&at)?.as_str() {
+        "float" => Some(32),
+        "double" => Some(64),
+        _ => None,
+    };
+    let widths = held.into_iter();
+    Some(
+        widths
+            .filter_map(|(r, at)| Some((r, stated(at).or_else(|| shown(at))?)))
+            .collect(),
+    )
+}
+
+/// Returns the positions of the parameters a user stated the type of.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state.
+/// * `f` - The function.
+fn user_typed(ctx: &Ctx<'_>, f: &Function) -> BTreeSet<usize> {
+    ctx.overlay
+        .vars
+        .get(&f.entry)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| match (k, &v.ty) {
+            (VarKey::Param(i), Some(_)) => Some(usize::from(*i)),
+            (VarKey::Param(_), None) | (VarKey::Slot(_), _) => None,
+        })
+        .collect()
 }
 
 /// Returns each parameter's declaration in position order, as [`head`]
@@ -163,17 +227,7 @@ fn param_list(
     let names = ctx.names();
     let name = name_of(ctx.analysis, ctx.overlay, f.entry);
     let declared = declared(ctx, f, shape);
-    let var_typed: BTreeSet<usize> = ctx
-        .overlay
-        .vars
-        .get(&f.entry)
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| match (k, &v.ty) {
-            (VarKey::Param(i), Some(_)) => Some(usize::from(*i)),
-            (VarKey::Param(_), None) | (VarKey::Slot(_), _) => None,
-        })
-        .collect();
+    let var_typed = user_typed(ctx, f);
     let class = classes::class_of(crate::analysis::bare_name(&name)).unwrap_or("");
     let result_at = ctx.result_param.map(usize::from);
     let lead = lead(ctx);
