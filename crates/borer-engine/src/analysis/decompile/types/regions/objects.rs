@@ -413,14 +413,7 @@ fn joined(body: &str, spans: &[Span], ctx: &Ctx<'_>, f: &Function) -> Option<(St
     }
     let shares = sharers(&sharing);
     let mixed = mixed_slots(&text, &shares, &roots);
-    let mixes = |name: &str| mixed.as_ref().is_none_or(|mixed| mixed.contains(name));
-    let joined: Vec<Span> = slots()
-        .filter(|s| {
-            let others = shares.get(s.name.as_str());
-            mixes(&s.name) || others.is_some_and(|others| others.iter().any(|other| mixes(other)))
-        })
-        .cloned()
-        .collect();
+    let joined = mixing(&sharing, &shares, mixed.as_ref());
     let fills = regions(&lines);
     let mut objects = Objects::default();
     for group in groups(&joined) {
@@ -435,6 +428,32 @@ fn joined(body: &str, spans: &[Span], ctx: &Ctx<'_>, f: &Function) -> Option<(St
         out.push('\n');
     }
     Some((out, objects))
+}
+
+/// Returns the slots whose uses mix, with their own or with those of a slot
+/// they share bytes with.
+///
+/// # Arguments
+///
+/// * `sharing` - The slots that may be joined ([`groups`]).
+/// * `shares` - Each slot with those it shares bytes with ([`sharers`]).
+/// * `mixed` - The slots read after a store to another ([`mixed_slots`]), or
+///   `None` when that is not known, which any may then be.
+fn mixing(
+    sharing: &[&[Span]],
+    shares: &BTreeMap<&str, Vec<&str>>,
+    mixed: Option<&BTreeSet<&str>>,
+) -> Vec<Span> {
+    let mixes = |name: &str| mixed.is_none_or(|mixed| mixed.contains(name));
+    sharing
+        .iter()
+        .flat_map(|group| group.iter())
+        .filter(|s| {
+            let others = shares.get(s.name.as_str());
+            mixes(&s.name) || others.is_some_and(|others| others.iter().any(|other| mixes(other)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Returns the runs of slots of which each shares bytes with one before it.
@@ -559,9 +578,12 @@ fn whole_accesses(line: &str, types: &BTreeMap<String, Ty>) -> String {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{Objects, Span, Ty, addressed, is_scratch_slot, typed_accesses, whole_accesses};
+    use super::{
+        Objects, Span, Ty, addressed, groups, is_scratch_slot, mixing, sharers, typed_accesses,
+        whole_accesses,
+    };
 
     /// Returns what becomes of an 8-byte `local_8` and a part of it.
     ///
@@ -637,6 +659,36 @@ mod tests {
             objects.respell("return local_4;"),
             "return *(uint64_t*)&local_8[4];"
         );
+    }
+
+    /// Every slot that may be joined is once nobody knows which mix, and only
+    /// those that share bytes with one that mixes otherwise.
+    #[test]
+    fn slots_past_the_limit_are_all_joined() {
+        let span = |name: &str, off: i64, end: i64| Span {
+            off,
+            end,
+            ty: Ty::U64,
+            name: name.to_owned(),
+        };
+        let spans = [
+            span("local_28", -40, -32),
+            span("local_24", -36, -28),
+            span("local_10", -16, -8),
+            span("local_c", -12, -4),
+        ];
+        let sharing = groups(&spans);
+        let shares = sharers(&sharing);
+        let names = |mixed: Option<&BTreeSet<&str>>| -> Vec<String> {
+            let joined = mixing(&sharing, &shares, mixed).into_iter();
+            joined.map(|s| s.name).collect()
+        };
+        assert_eq!(names(None), ["local_28", "local_24", "local_10", "local_c"]);
+        assert_eq!(
+            names(Some(&BTreeSet::from(["local_c"]))),
+            ["local_10", "local_c"]
+        );
+        assert!(names(Some(&BTreeSet::new())).is_empty());
     }
 
     /// An array stays apart where a fill runs over a byte of it, and not where
