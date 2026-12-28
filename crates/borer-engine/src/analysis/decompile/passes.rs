@@ -326,6 +326,7 @@ impl Pass {
             Self::QuietZeroTests => {
                 holds(&["== 0", "!= 0"]) && holds(&["int32_t)", "int16_t)", "int8_t)"])
             }
+            Self::SelectStatements => holds(&["if (", "?", " && ", " || ", "max", "min"]),
             Self::SpellNullptr => finish::compares_zero(text),
             Self::StoreStrings => stores::may_spell(text),
             Self::CopyRuns => stores::may_copy(text),
@@ -371,7 +372,6 @@ impl Pass {
             | Self::NameVars
             | Self::GuardedCompares
             | Self::DropRepeatedAssignments
-            | Self::SelectStatements
             | Self::CompoundAssign
             | Self::Elvis
             | Self::SpellOwnEnum
