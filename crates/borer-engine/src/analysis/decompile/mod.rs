@@ -1685,7 +1685,7 @@ fn decompile_in<L: Lifter>(
         !user_typed.is_empty() && skip.runs(Pass::RenameTyped),
         |b| rename_typed(b, &user_typed),
     );
-    let casts = sign_casts(&user_typed);
+    let casts = sign_casts(&body, &user_typed);
     let user_enums = user_enum_globals(overlay, &ctx.globals, &names);
     let body = body.map_if(!user_enums.is_empty() && skip.runs(Pass::UserEnums), |b| {
         apply_user_enums(b, &user_enums, &own)

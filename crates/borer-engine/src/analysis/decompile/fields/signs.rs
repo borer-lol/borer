@@ -8,13 +8,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::{TypedFields, WIDTHS, c_width};
+use super::{TypedFields, Width, c_width};
 use crate::analysis::decompile::data_model::DataModel;
 use crate::analysis::decompile::helper::Helper;
 use crate::analysis::decompile::interp::header::{RESULT, global_name};
 use crate::analysis::decompile::kept::{Declared, LINE_MAX};
 use crate::analysis::decompile::lexer::{Lex, Line};
-use crate::analysis::decompile::line::parse_const;
+use crate::analysis::decompile::line::{is_ident_char, parse_const};
 
 /// The most bits a function returns whole: in 32-bit text two registers' worth.
 const RESULT_BITS_MAX: u8 = 64;
@@ -64,20 +64,32 @@ pub(super) fn naming(line: &str, load: &Range<usize>, bits: u8, word: u8) -> Nam
     }
 }
 
-/// Returns each cast [`Naming::Cast`] may give a field of some typed pointers,
-/// spelled with the field: `(uint32_t)a1->kind`.
+/// Returns the casts a body gives fields that may be signed, each spelled with
+/// its field: `(uint32_t)a1->kind`.
 ///
 /// # Arguments
 ///
-/// * `typed` - The pointers and their fields.
+/// * `body` - The body, its fields named.
+/// * `typed` - The typed pointers and their fields.
 pub(in crate::analysis::decompile) fn sign_casts(
+    body: &str,
     typed: &[(String, TypedFields)],
 ) -> BTreeSet<String> {
     let mut casts = BTreeSet::new();
     for (var, fields) in typed {
-        for (name, load) in fields.values().filter(|(_, l)| l.signed_in.is_some()) {
-            let read = WIDTHS.iter().filter(|w| w.letter == load.letter);
-            casts.extend(read.map(|w| format!("({}){var}->{name}", w.c)));
+        let read = format!("){var}->");
+        for (at, _) in body.match_indices(&read) {
+            let (head, tail) = (&body[..at], &body[at + read.len()..]);
+            let end = tail.find(|c| !is_ident_char(c)).unwrap_or(tail.len());
+            let name = &tail[..end];
+            let width = head.rsplit_once('(').and_then(|(_, ty)| c_width(ty));
+            let signed = |w: &Width| {
+                let mut named = fields.values().filter(|(n, _)| n == name);
+                named.any(|(_, load)| load.signed_in.is_some() && load.letter == w.letter)
+            };
+            if let Some(width) = width.filter(|w| signed(w)) {
+                casts.insert(format!("({}{read}{name}", width.c));
+            }
         }
     }
     casts
@@ -341,8 +353,9 @@ fn closes(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DataModel, LINE_MAX, Naming, drop_sign_casts, naming};
-    use std::collections::BTreeSet;
+    use super::super::FieldLoad;
+    use super::{DataModel, LINE_MAX, Naming, drop_sign_casts, naming, sign_casts};
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// Loads of 32 bits and how each is named in 64-bit text.
     const LOADS: [(&str, Naming); 47] = [
@@ -473,6 +486,29 @@ mod tests {
         ] {
             assert_eq!(after(result, line), want, "{result}");
         }
+    }
+
+    /// Only the casts the body holds are kept, and only those of a field that may
+    /// be signed at the width it is read.
+    ///
+    /// # Panics
+    ///
+    /// When another cast is kept.
+    #[test]
+    fn only_the_casts_of_the_body_are_kept() {
+        let signed = |letter| FieldLoad {
+            letter,
+            signed_in: Some(64),
+        };
+        let fields = BTreeMap::from([
+            (0, ("size".to_owned(), FieldLoad::plain("u32"))),
+            (4, ("kind".to_owned(), signed("u32"))),
+            (8, ("tag".to_owned(), signed("u8"))),
+        ]);
+        let body = "x = (uint32_t)a1->kind;\ny = (uint32_t)a1->size + (uint16_t)a1->tag;\n\
+                    z = (uint32_t)a1->kinds + (uint32_t)a2->kind + a1->tag;\n";
+        let casts = sign_casts(body, &[("a1".to_owned(), fields)]);
+        assert_eq!(casts, BTreeSet::from(["(uint32_t)a1->kind".to_owned()]));
     }
 
     /// The machine word and the load's width decide what widens it, and a line
