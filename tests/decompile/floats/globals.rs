@@ -8,18 +8,31 @@
     reason = "assertions are the point of a test"
 )]
 
-use crate::decompiled::{decompiled, program64_with_data};
+use borer_engine::program::Program;
 
-/// Decompiles the function at `0x140001000` of a program with 16 writable bytes
-/// at `0x140002000`.
+use crate::decompiled::{decompiled, program64_with_data, runs_agree};
+
+/// Builds a program of a function at `0x140001000` and 16 writable bytes at
+/// `0x140002000`, the first eight of them the `double` 1.5.
+///
+/// # Arguments
+///
+/// * `code` - The function's code.
+fn with_a_global(code: &[u8]) -> Program {
+    let mut data = [0; 16];
+    data[..8].copy_from_slice(&1.5f64.to_le_bytes());
+    let mut p = program64_with_data(code, &data);
+    p.sections[1].writable = true;
+    p
+}
+
+/// Decompiles the function of [`with_a_global`].
 ///
 /// # Arguments
 ///
 /// * `code` - The function's code.
 fn text_of(code: &[u8]) -> String {
-    let mut p = program64_with_data(code, &[0; 16]);
-    p.sections[1].writable = true;
-    decompiled(&p, 0x1_4000_1000)
+    decompiled(&with_a_global(code), 0x1_4000_1000)
 }
 
 /// The bits of a `double` global and of a `float` one are read through the
@@ -117,4 +130,34 @@ fn a_global_read_at_one_type_keeps_its_name_and_declaration() {
     ]);
     assert!(integer.contains("uint64_t g64_140002000;"), "{integer}");
     assert!(!integer.contains("&g64_140002000"), "{integer}");
+}
+
+/// `movq` and `movlps` store the `double` a sum is and `movd` the `float`, to a
+/// global and through a pointer: at an integer type C would convert the number.
+#[test]
+fn an_integer_store_of_a_float_is_the_float() {
+    let global = with_a_global(&[
+        0xf2, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x66, 0x0f, 0xd6, 0x05, 0xec, 0x0f, 0x00, 0x00, // ASM: movq [0x140002000],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&global, 0x1_4000_1000);
+    assert!(!text.contains("uint64_t*)&"), "{text}");
+    let pointer = with_a_global(&[
+        0xf2, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x0f, 0x13, 0x01, // ASM: movlps [rcx],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&pointer, 0x1_4000_1000);
+    assert!(text.contains("*(double*)a1 = "), "{text}");
+    let single = with_a_global(&[
+        0xf3, 0x0f, 0x10, 0x05, 0xfc, 0x0f, 0x00, 0x00, // ASM: movss xmm0,[0x140002004]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0x66, 0x0f, 0x7e, 0x01, // ASM: movd [rcx],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&single, 0x1_4000_1000);
+    assert!(text.contains("*(float*)a1 = "), "{text}");
 }
