@@ -584,16 +584,14 @@ fn a_throw_the_function_may_catch_leaves_its_caller_going_on() {
 }
 
 /// Functions walked again for the labels their catches return list a call in
-/// code they share from the highest entry down, whatever order the catches
-/// name them in.
+/// code they share by their entries, whatever order the catches name them in.
 ///
 /// Eight functions from 0x1300 on, 16 bytes apart, are `jmp 0x1601; ret`,
 /// the `ret` a label only a catch returns. 0x1601 is `call 0x1500; ret` in
 /// the function at 0x1600. The catches from 0x1400 on return the labels of
-/// functions 0, 3, 6, 1, 4, 7, 2 and 5. The function at 0x1600 is walked
-/// once, so its site stays first.
+/// functions 0, 3, 6, 1, 4, 7, 2 and 5.
 #[test]
-fn functions_that_share_code_after_a_catch_list_its_call_by_address() {
+fn functions_that_share_code_after_a_catch_list_its_call_by_entry() {
     let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let parents = [
         0x1300u64, 0x1310, 0x1320, 0x1330, 0x1340, 0x1350, 0x1360, 0x1370,
@@ -640,7 +638,7 @@ fn functions_that_share_code_after_a_catch_list_its_call_by_address() {
         .filter(|s| s.va == 0x1601)
         .map(|s| s.from_entry)
         .collect();
-    let listed = [0x1600].into_iter().chain(parents.into_iter().rev());
+    let listed = parents.into_iter().chain([0x1600]);
     assert_eq!(from, listed.map(Some).collect::<Vec<_>>());
 }
 

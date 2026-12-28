@@ -1534,8 +1534,7 @@ fn near_target(instr: &Instruction) -> Option<u64> {
 /// # Returns
 ///
 /// The labels by parent entry, empty without an x64 exception table. The
-/// queue takes the parents in this order and gives the last one first, which
-/// is how the sites of code two of them share are then listed.
+/// parents are walked again in this order.
 fn catch_continuations(program: &Program, functions: &[Function]) -> BTreeMap<u64, Vec<u64>> {
     let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let ranges = &program.function_ranges;
