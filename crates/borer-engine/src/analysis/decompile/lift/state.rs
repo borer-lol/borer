@@ -961,25 +961,6 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
-    /// Lowers the escape floor when a stack address flows somewhere a callee can see it.
-    ///
-    /// Everything from that offset up to the caller frame may then be read by
-    /// calls anywhere in the function, and the calls this point reaches may
-    /// write what the address does ([`Env::escapes`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `e` - The value that escaped (an argument or a stored value).
-    pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
-        if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
-            self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
-            let conv = self.ctx.conv;
-            let joined = self.ctx.frame.reaches_parameters_from(conv);
-            let reached = Escapes::of(e, k, &self.env.pointers, conv, joined);
-            self.env.escapes = self.env.escapes.join(reached);
-        }
-    }
-
     /// Copies an operand in flight into a temporary when it reads one of
     /// `keys`, variables whose pending values a write-out is about to put
     /// in the text.

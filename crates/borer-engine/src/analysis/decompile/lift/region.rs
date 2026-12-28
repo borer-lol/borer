@@ -498,6 +498,25 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Lowers the escape floor when a stack address flows somewhere a callee can see it.
+    ///
+    /// Everything from that offset up to the caller frame may then be read by
+    /// calls anywhere in the function, and the calls this point reaches may
+    /// write what the address does ([`Env::escapes`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value that escaped (an argument or a stored value).
+    pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
+        if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
+            self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
+            let conv = self.ctx.conv;
+            let joined = self.ctx.frame.reaches_parameters_from(conv);
+            let reached = Escapes::of(e, k, &self.env.pointers, conv, joined);
+            self.env.escapes = self.env.escapes.join(reached);
+        }
+    }
+
     /// Returns the lowest frame offset whose address escaped so far, and
     /// notes that the block's lift depends on it ([`Asked::floor`]).
     pub(super) fn escape_floor(&self) -> Option<i64> {
