@@ -648,13 +648,18 @@ fn beside_global(mut code: Vec<u8>, arch: Arch, name: &str) -> Program {
 /// what the text prints of it, however often it is stated.
 ///
 /// One image is [`filling`]'s, its one parameter named `x1` by a hand-built
-/// debug record. The others are arm64 code that takes the address of its
-/// result in `x8`, which is no parameter a prototype states, beside a
-/// parameter of its own called `count` or `result`.
+/// debug record, which then names a local so too. The others are arm64 code
+/// that takes the address of its result in `x8`, which is no parameter a
+/// prototype states, beside a parameter of its own called `count` or `result`.
 #[test]
 fn a_printed_signature_stated_again_prints_the_same() {
     let one = debugged(vec![parameter("x1")], BTreeMap::new());
     stated_again(&one, "(void *x1_)");
+    let twice = debugged(
+        vec![parameter("x1")],
+        BTreeMap::from([(-16, "x1".to_owned())]),
+    );
+    stated_again(&twice, "(void *x1_)");
     let count = through_x8(&STORES_ONE, vec![parameter("count")]);
     stated_again(&count, "(void *result, void *count)");
     let own = through_x8(&STORES_ONE, vec![parameter("result")]);

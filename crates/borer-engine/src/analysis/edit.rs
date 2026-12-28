@@ -1467,17 +1467,21 @@ impl<'a> VarNames<'a> {
     /// off the text prints as it did.
     ///
     /// A name the text prints for a local or for a parameter at another place
-    /// stays, and so does one whose given name no statement takes or another
-    /// parameter is stated by. Of those a first `a2` prints with a `_` more. A
-    /// name the parameter that prints it is not stated by is free: `count_`
-    /// and `count__` beside a global `count` are `count` and `count_` again.
+    /// alone stays, and so does one whose given name no statement takes or
+    /// another parameter is stated by. Of those a first `a2` prints with a `_`
+    /// more. A name the parameter that prints it is not stated by is free:
+    /// `count_` and `count__` beside a global `count` are `count` and `count_`
+    /// again.
     ///
     /// # Arguments
     ///
     /// * `params` - The parameters.
     pub(crate) fn restate(&self, params: &mut [protos::Param]) {
         let given = |(i, q): (u8, &protos::Param)| {
-            let own = self.named(&q.name) == Some(VarKey::Param(i));
+            let key = VarKey::Param(i);
+            let own = self
+                .printed(&q.name)
+                .is_some_and(|(named, given)| named == key || self.given(key) == Some(given));
             let name = if own {
                 self.restated(&q.name)
             } else {
