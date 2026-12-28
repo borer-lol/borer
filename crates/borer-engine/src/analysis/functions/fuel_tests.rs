@@ -102,7 +102,7 @@ fn functions_sharing_a_run_stop_at_the_room_there_is() {
 /// its one block.
 ///
 /// Two sections map 60,000 `ret`s, each declared a function. The code allows
-/// 1,048,576 records, and a function counts for 17.
+/// 1,048,576 records, and a function counts for nine.
 ///
 /// # Panics
 ///
@@ -120,7 +120,7 @@ fn tiny_functions_stop_at_the_room_there_is() {
         .collect();
     let a = Analysis::compute(&p);
     assert!(a.incomplete);
-    assert_eq!(a.functions.len(), 61_680);
+    assert_eq!(a.functions.len(), 116_508);
 }
 
 /// A lane hands back a guess that ran too long, holding nothing, and walks

@@ -14,17 +14,20 @@ use crate::program::Program;
 
 /// Records kept per byte of code in the file.
 ///
-/// No code keeps two a byte unless functions share it: a `ret` is a block in
-/// one byte, and the densest instruction, a short conditional jump, a block
-/// with two successors in two. A compiler's block of five instructions is
-/// twenty bytes and keeps about four. The densest compilers, for T32 and
-/// compressed RISC-V, keep one for each instruction of two or four bytes. A
-/// function of sixty bytes there counts forty of the 120 it brings.
+/// No instructions keep more than two a byte unless functions share them: a
+/// `ret` is a block in one byte, and a short conditional jump a block with
+/// two successors in two. A compiler's block of five instructions is twenty
+/// bytes and keeps about four. The densest compilers, for T32 and compressed
+/// RISC-V, keep one for each instruction of two or four bytes. A function of
+/// sixty bytes there counts about 32 of the 120 it brings.
+///
+/// A function of a few bytes counts more than it brings, nine for a lone
+/// `ret` that brings two. The code that calls it makes up for it: a call of
+/// five bytes brings ten and counts three.
 const KEPT_PER_CODE_BYTE: u64 = 2;
 /// Records a kept function counts for beside its walk's, for the function
-/// and the rows other tables hold of it: some seven hundred bytes, where a
-/// record is about fifty.
-const KEPT_PER_FUNCTION: usize = 16;
+/// and the rows other tables hold of it.
+const KEPT_PER_FUNCTION: usize = 8;
 /// Fewest records the walks may keep, some fifty megabytes, however little
 /// code the sections marked executable hold: the entry's own section may
 /// not be marked.
