@@ -2,11 +2,13 @@
 //! size of the file.
 
 use super::{
-    STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, Walked, is_type, string_at, take_local,
+    Entry, STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, TypeNode, Walked, is_type,
+    record_type_node, string_at, take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 /// Heap bytes the walk may hold per byte of the file, in the functions, types
 /// and variables it keeps and the current unit's maps together.
@@ -645,6 +647,92 @@ impl Text {
     /// `true` while [`Text::copy_left`] is non-zero.
     pub(super) fn has_copy(&self) -> bool {
         self.copy_left > 0
+    }
+}
+
+/// The types of a unit its walk passed over and did not take, by where they
+/// start.
+///
+/// Only at a start does an entry read: the bytes inside one may read as another
+/// that the file does not state. What stands past the place a walk stopped at has
+/// no known start, so it is not among them.
+pub(super) struct Missed {
+    /// Section offsets the unit's entries stand in.
+    span: Range<usize>,
+    /// One bit for each byte of them, set where such a type starts. Empty until
+    /// there is one. An eighth of the unit's bytes, held beside
+    /// [`HEAP_PER_FILE_BYTE`] until the unit ends.
+    starts: Vec<u8>,
+}
+
+impl Missed {
+    /// Starts a unit's walk, which has missed none.
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Section offsets the unit's entries stand in.
+    pub(super) fn new(span: Range<usize>) -> Self {
+        Self {
+            span,
+            starts: Vec::new(),
+        }
+    }
+
+    /// Returns the byte and the bit of [`Missed::starts`] an offset has.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The section offset.
+    ///
+    /// # Returns
+    ///
+    /// The two, or `None` outside the unit.
+    pub(super) fn place(&self, at: u64) -> Option<(usize, u8)> {
+        let at = usize::try_from(at).ok();
+        let k = at.filter(|at| self.span.contains(at))? - self.span.start;
+        Some((k / 8, 1 << (k % 8)))
+    }
+
+    /// Adds an entry the walk passes to the unit's map ([`record_type_node`]), or
+    /// notes its start when it is a type that is not taken.
+    ///
+    /// # Arguments
+    ///
+    /// * `nodes` - The unit's type entries, by section offset.
+    /// * `text` - The walk's budgets.
+    /// * `here` - The entry's section offset.
+    /// * `tag` - Its `DW_TAG_*`.
+    /// * `entry` - Its attributes.
+    pub(super) fn record(
+        &mut self,
+        nodes: &mut BTreeMap<u64, TypeNode>,
+        text: &mut Text,
+        here: u64,
+        tag: u64,
+        entry: &Entry<'_>,
+    ) {
+        record_type_node(nodes, text, here, tag, entry);
+        if !is_type(tag) || nodes.contains_key(&here) {
+            return;
+        }
+        if self.starts.is_empty() {
+            self.starts = vec![0; self.span.len().div_ceil(8)];
+        }
+        if let Some((byte, bit)) = self.place(here)
+            && let Some(byte) = self.starts.get_mut(byte)
+        {
+            *byte |= bit;
+        }
+    }
+
+    /// Tells whether one starts at an offset.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The section offset.
+    pub(super) fn starts_at(&self, at: u64) -> bool {
+        let place = self.place(at);
+        place.is_some_and(|(byte, bit)| self.starts.get(byte).is_some_and(|b| b & bit != 0))
     }
 }
 
