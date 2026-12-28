@@ -97,6 +97,22 @@ impl Expr {
             self
         }
     }
+
+    /// Reads an integer load as the float a reader of the whole lane takes: of
+    /// the lane's width the float load ([`Expr::float_load_at`]), and of fewer
+    /// bits the float its zero extension encodes.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type read; an integer one changes nothing.
+    pub(in crate::analysis::decompile) fn float_lane_at(self, ty: Ty) -> Expr {
+        let narrower = |from: Ty| !from.is_float() && from.bits() < ty.bits();
+        if ty.is_float() && self.load_ty().is_some_and(narrower) {
+            bitcast(self, ty)
+        } else {
+            self.float_load_at(ty)
+        }
+    }
 }
 
 impl Exec<'_, '_> {
@@ -627,14 +643,15 @@ impl Exec<'_, '_> {
         match ty {
             Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
             Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
-            Ty::F32 | Ty::F64 => v.clone().float_load_at(ty),
+            Ty::F32 | Ty::F64 => v.clone().float_lane_at(ty),
             Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => v.clone(),
         }
     }
 
     /// The value written to a variable declared a float, an integer load of its
     /// width read as that float: the write moves the bits, as `local_30 =
-    /// local_18;` does.
+    /// local_18;` does. A register also takes a narrower load, which fills it
+    /// with zeros above, where a slot may be stored in part.
     ///
     /// Any other value is itself, and so is one written to a stack parameter,
     /// whose declaration is the signature's.
@@ -647,8 +664,10 @@ impl Exec<'_, '_> {
         let parameter = matches!(key, Key::Slot(o) if self.names().stack_param(o).is_some());
         if parameter {
             val
-        } else {
+        } else if matches!(key, Key::Slot(_)) {
             val.float_load_at(self.declared_ty(key))
+        } else {
+            val.float_lane_at(self.declared_ty(key))
         }
     }
 
@@ -795,7 +814,7 @@ impl Exec<'_, '_> {
     /// * `v` - The value of the result register.
     pub(in crate::analysis::decompile) fn returned_load(&self, v: Expr) -> Expr {
         match self.ctx.ret_width {
-            Some(bits) => v.float_load_at(Ty::from_size(usize::from(bits / 8), true)),
+            Some(bits) => v.float_lane_at(Ty::from_size(usize::from(bits / 8), true)),
             None => v,
         }
     }

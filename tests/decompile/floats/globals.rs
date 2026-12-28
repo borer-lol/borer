@@ -110,6 +110,21 @@ fn a_float_read_of_an_integer_global_is_the_double_there() {
     assert!(text.contains("*(double*)&g64_140002000"), "{text}");
 }
 
+/// A 32-bit global whose zero extension is read as a `double` is not read eight
+/// bytes wide through its address.
+#[test]
+fn a_narrower_global_read_as_a_double_is_zero_extended() {
+    let text = text_of(&[
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax,[0x140002000]
+        0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0xc3, // ASM: ret
+    ]);
+    assert!(!text.contains("(double*)&g32_140002000"), "{text}");
+    assert!(text.contains(".from = g32_140002000 }).to;"), "{text}");
+}
+
 /// Two functions that each use a global at one type name it bare, each under its
 /// own declaration.
 #[test]
