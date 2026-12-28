@@ -281,6 +281,8 @@ fn a_declared_table_defines_its_element_once() {
 
 /// The first element of a declared table's place is added to the whole index,
 /// in the 64 bits the machine adds it in.
+///
+/// An address before the table's start is no element of it.
 #[test]
 fn an_index_past_the_start_of_a_declared_table_is_one_sum() {
     use borer_engine::analysis::utypes::TypeExpr;
@@ -327,7 +329,7 @@ fn an_index_past_the_start_of_a_declared_table_is_one_sum() {
             "items[*(uint32_t*)a1]",
         ),
     ];
-    for (code, element) in cases {
+    let text_of = |code: &[u8]| {
         let addr = 0x1_4000_3000;
         let mut p = program64_with_globals(code, true, &[("items", addr)]);
         p.format = borer_engine::program::BinaryFormat::Pe;
@@ -337,7 +339,16 @@ fn an_index_past_the_start_of_a_declared_table_is_one_sum() {
             type_name: None,
             ty: Some(TypeExpr::Array(Box::new(TypeExpr::U32), 16)),
         });
-        let text = decompiled(&p, TEXT);
+        decompiled(&p, TEXT)
+    };
+    for (code, element) in cases {
+        let text = text_of(code);
         assert!(text.contains(element), "{element}\n{text}");
     }
+    let before_the_table = text_of(&[
+        0x83, 0xe1, 0x07, // ASM: and ecx,7
+        0x48, 0x8d, 0x05, 0xf2, 0x1f, 0, 0, // ASM: lea rax,[rip+0x1ff2]
+        0x8b, 0x04, 0x88, 0xc3, // ASM: mov eax,[rax+rcx*4]; ret
+    ]);
+    assert!(!before_the_table.contains("items["), "{before_the_table}");
 }
