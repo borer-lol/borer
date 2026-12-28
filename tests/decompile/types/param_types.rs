@@ -549,7 +549,7 @@ fn a_dword_spilled_windows_parameter_is_32_bits() {
         0x59, // ASM: pop rcx
         0xc3, // ASM: ret
     ];
-    let text = decompiled::runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("(uint32_t a1)"), "{text}");
 }
 
@@ -568,7 +568,7 @@ fn a_parameter_copied_whole_is_typed_by_the_copy_reads() {
         0xc3, // ASM: ret
     ];
     let p = program64(&code);
-    let text = decompiled::runs_agree(&p, 0x1_4000_1000);
+    let text = runs_agree(&p, 0x1_4000_1000);
     assert!(text.contains("(double a1, double a2)"), "{text}");
 }
 
@@ -804,7 +804,8 @@ fn a_library_s_type_name_is_read_for_the_file_s_system() {
 /// a definition that changes, one a definition behind another.
 #[test]
 fn a_text_follows_the_user_s_own_type_name() {
-    let steps: [(&[(&str, &str)], [&str; 2]); 5] = [
+    type Step = (&'static [(&'static str, &'static str)], [&'static str; 2]);
+    let steps: [Step; 5] = [
         (&[], [CAST, MASKED]),
         (&[("ULONG", "u64")], [MASKED, MASKED]),
         (&[("ULONG", "u32")], [CAST, CAST]),
