@@ -1,7 +1,9 @@
-//! Choices a source wrote as `?:`: an `if`/`else` whose arms store two
-//! names in one variable ([`named_choice`]), or whose arms each only set
-//! one register temp ([`register_choice`]). Beside them, a test that takes a
-//! variable's value in its place ([`with_values`]).
+//! Choices a source wrote as `?:`.
+//!
+//! An `if`/`else` whose arms store two names in one variable
+//! ([`named_choice`]), or whose arms each only set one register temp
+//! ([`register_choice`]). Beside them, a test that takes a variable's value in
+//! its place ([`with_values`]).
 
 use super::super::super::conversions::{ALL_BITS, Typed, agreeing, computed_in, result, type_of};
 use super::super::super::ctext::{Ast, Base, Bin, CTy, Un, expression, named_type, tokens};

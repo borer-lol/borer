@@ -2118,7 +2118,7 @@ pub(super) fn bits_read(e: &Expr, value: &Expr, bits: u8) -> u8 {
     match e {
         Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => 0,
         Expr::Bin(Op::And, x, m) if let Expr::Const(m) = **m => {
-            let top = u8::try_from(u64::BITS - m.leading_zeros()).unwrap_or(WHOLE);
+            let top = u8::try_from(m.bit_width()).unwrap_or(WHOLE);
             of(x, bits.min(top))
         }
         Expr::Bin(Op::Shr(_), x, n) if let Expr::Const(n @ ..64) = **n => {

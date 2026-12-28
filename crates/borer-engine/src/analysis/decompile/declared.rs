@@ -93,7 +93,7 @@ pub(super) struct Variables {
 
 impl Variables {
     /// Reads the names stated and recorded for a function's variables, as the
-    /// text prints them ([`variable_name`](super::line::variable_name)) where
+    /// text prints them ([`variable_name`]) where
     /// it calls no parameter `result` ([`Self::beside_result`]).
     ///
     /// # Arguments
