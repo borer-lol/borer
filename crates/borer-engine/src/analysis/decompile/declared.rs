@@ -656,9 +656,11 @@ pub(super) fn go_source(program: &Program, entry: u64) -> Option<(String, u32)> 
     reason = "assertions are the point of a test"
 )]
 mod tests {
+    use super::Beside;
     use crate::analysis::utypes::{TypeExpr, UserField, UserStruct, UserType};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
+    use std::collections::BTreeSet;
 
     /// A parameter the debug information declares as a pointer to a
     /// structure it states reads its fields by name.
@@ -695,16 +697,6 @@ mod tests {
         let text = super::super::decompile(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default();
         assert!(text.contains("pt->y"), "{text}");
     }
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::missing_panics_doc,
-    reason = "assertions are the point of a test"
-)]
-mod tests {
-    use super::Beside;
-    use std::collections::BTreeSet;
 
     /// Every variable of a word a global shares moves past all the globals of
     /// that word, so two variables stay two. One no global is printed like
