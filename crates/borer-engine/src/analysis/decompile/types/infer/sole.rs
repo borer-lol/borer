@@ -27,8 +27,17 @@ impl<'a> Text<'a> {
     ///
     /// * `lines` - The function, header lines included.
     pub(super) fn new(lines: &'a [String]) -> Self {
+        Self::on(IndexedLines::new(lines))
+    }
+
+    /// Returns the text of some indexed lines, nothing else read yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `indexed` - The function's lines.
+    pub(super) fn on(indexed: IndexedLines<'a>) -> Self {
         Self {
-            indexed: IndexedLines::new(lines),
+            indexed,
             globals: OnceCell::new(),
             writes: RefCell::default(),
         }

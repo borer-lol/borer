@@ -55,6 +55,11 @@ const FOLLOW_MAX: u8 = 4;
 /// gets no narrower type from a narrow use: it keeps the word and its
 /// casts, and only a pointer type can replace it.
 ///
+/// The lines are indexed once for all the parameters. What is written for one
+/// adds and takes away types, casts, masks and `field_0x0`, never the name of
+/// a variable nor what is a declaration, so the index holds for the next
+/// ([`IndexedLines::kept`]).
+///
 /// # Arguments
 ///
 /// * `text` - A decompiled function, header lines first.
@@ -104,12 +109,18 @@ pub(in crate::analysis::decompile) fn type_parameters(
             (is_param_name(name) || named_signed).then(|| (ty, name.to_owned(), shown_wide(name)))
         })
         .collect();
+    let originals: Vec<&str> = if params.is_empty() {
+        Vec::new()
+    } else {
+        text.lines().collect()
+    };
+    let words = WordLines::of(&originals);
     let mut params = params.into_iter();
     #[cfg(test)]
     retyped::enter(super::super::Pass::TypeParameters, text);
     loop {
         let found = {
-            let casts = Casts::of(&lines);
+            let casts = Casts::on(IndexedLines::kept(&lines, &words));
             params.by_ref().find_map(|(declared, param, shown_wide)| {
                 let typing = parameter_typing(&casts, word, &declared, &param, shown_wide)?;
                 if let Some(ty) = typing.declares(&declared) {
@@ -129,6 +140,8 @@ pub(in crate::analysis::decompile) fn type_parameters(
             }
         }
     }
+    drop(words);
+    drop(originals);
     #[cfg(test)]
     retyped::note(&[], &lines);
     lines.retain(|l| !l.starts_with("// formats ") && !l.starts_with("// callee "));

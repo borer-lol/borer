@@ -85,8 +85,17 @@ impl<'a> Casts<'a> {
     ///
     /// * `lines` - The function, header lines included.
     pub(in crate::analysis::decompile) fn of(lines: &'a [String]) -> Self {
+        Self::on(IndexedLines::new(lines))
+    }
+
+    /// Returns the casts of some indexed lines, not yet read.
+    ///
+    /// # Arguments
+    ///
+    /// * `indexed` - The function's lines.
+    pub(super) fn on(indexed: IndexedLines<'a>) -> Self {
         Self {
-            text: Text::new(lines),
+            text: Text::on(indexed),
             words: OnceCell::new(),
         }
     }
