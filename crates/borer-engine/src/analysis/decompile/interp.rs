@@ -43,7 +43,7 @@ use crate::isa::x86::Register;
 
 use super::conversions::type_of;
 use super::ctext::{
-    Ast, Base, Bin, CTy, Clause, Tok, Un, clauses, expression, float_bits, float_of, split_top,
+    Ast, Base, Bin, CTy, Clause, Tok, Un, expression, float_bits, float_of, pieces, split_top,
     tokens,
 };
 use super::expr::{Expr, Op, Sign, TEB_FIELDS, Ty, UnOp, abs_bits, fold, unary};
@@ -412,20 +412,6 @@ pub(crate) struct Script<'p> {
     objects: (u64, u64),
 }
 
-/// The tokens of the parenthesized group after the keyword `word` in a
-/// line, without the parentheses.
-///
-/// # Arguments
-///
-/// * `toks` - The line's tokens.
-/// * `word` - `if`, `while`, `switch` or `for`.
-fn group_after<'t>(toks: &'t [Tok], word: &str) -> Option<&'t [Tok]> {
-    clauses(toks)?.into_iter().find_map(|clause| match clause {
-        Clause::Group(keyword, group) => (keyword == word).then_some(group),
-        Clause::Statement(_) => None,
-    })
-}
-
 /// The one statement of a line, without its `;`, the `if (c)` the line starts
 /// with and the labels of the switch arm it starts.
 ///
@@ -436,11 +422,14 @@ fn group_after<'t>(toks: &'t [Tok], word: &str) -> Option<&'t [Tok]> {
 ///
 /// * `toks` - The line's tokens.
 fn statement(toks: &[Tok]) -> Option<&[Tok]> {
-    match (toks, clauses(toks)?.as_slice()) {
-        ([Tok::Name(word), ..], _) if matches!(word.as_str(), "else" | "do") => None,
-        (_, [Clause::Statement(only)]) => Some(*only),
-        ([Tok::Name(word), ..], [Clause::Group(..), Clause::Statement(only)]) if word == "if" => {
-            Some(*only)
+    let starts =
+        |words: &[&str]| matches!(toks.first(), Some(Tok::Name(n)) if words.contains(&n.as_str()));
+    let mut pieces = pieces(toks);
+    match (pieces.next()??, pieces.next(), pieces.next()) {
+        _ if starts(&["else", "do"]) => None,
+        (Clause::Statement(only), None, None) => Some(only),
+        (Clause::Group(..), Some(Some(Clause::Statement(only))), None) if starts(&["if"]) => {
+            Some(only)
         }
         _ => None,
     }

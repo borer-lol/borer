@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// The tokens of the parenthesized group after the keyword `word` in a
+/// line, without the parentheses.
+///
+/// # Arguments
+///
+/// * `toks` - The line's tokens.
+/// * `word` - `if`, `while`, `switch` or `for`.
+fn group_after<'t>(toks: &'t [Tok], word: &str) -> Option<&'t [Tok]> {
+    pieces(toks).try_fold(None, |found, piece| match piece? {
+        Clause::Group(keyword, group) if keyword == word => Some(found.or(Some(group))),
+        Clause::Group(..) | Clause::Statement(_) => Some(found),
+    })?
+}
+
 #[cfg(test)]
 impl Script<'_> {
     /// Returns the script of a text whose first step returns a value, with
