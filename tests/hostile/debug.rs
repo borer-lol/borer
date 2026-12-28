@@ -355,38 +355,35 @@ fn a_type_read_again_for_a_signature_does_not_multiply_the_walk() {
 /// A type read again is charged for every byte searched, whether or not its name
 /// is one that is kept.
 ///
-/// The type both functions take has a name of a million bytes, which ends or
-/// runs to the end of the file. The second function's parameters are past the
-/// heap, so the first one's 35,000 each read the type again, 35 GB out of this
-/// 1.2 MB file. Abbreviations: 1 a base type, 2 a function with children, 3 a
-/// parameter without a name.
+/// The type has a name of a million bytes, which ends or runs to the end of the
+/// file. An entry without an abbreviation stands before it and ends the walk of
+/// the unit, so each of the function's 35,000 parameters reads the type again,
+/// 35 GB out of this 1.2 MB file. Abbreviations: 1 a base type, 2 a function
+/// with children, 3 a parameter without a name.
 #[test]
 fn a_name_past_the_longest_is_not_searched_for_each_parameter() {
     let _one = serial();
     /// Bytes of the type's name.
     const NAME: usize = 1_000_000;
-    /// Parameters of the two functions.
-    const PARAMETERS: [usize; 2] = [35_000, 10_000];
+    /// Parameters of the function.
+    const PARAMETERS: usize = 35_000;
     let abbrev = [
         0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00,
         0x00, 0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
     ];
-    let functions: usize = PARAMETERS.iter().map(|count| 12 + 5 * count).sum();
-    let ty = u32::try_from(11 + functions).expect("fits").to_le_bytes();
-    let mut dies = Vec::new();
-    for (count, page) in PARAMETERS.into_iter().zip([0x10, 0x20]) {
-        dies.extend([0x02, b'f', 0, 0, page, 0, 0, 0, 0, 0, 0]);
-        dies.extend([&[0x03][..], &ty].concat().repeat(count));
-        dies.push(0x00);
-    }
-    assert_eq!(dies.len(), functions);
-    dies.push(0x01);
+    let function = 12 + 5 * PARAMETERS;
+    let ty = u32::try_from(11 + function + 1).expect("fits");
+    let mut dies = b"\x02f\0\x00\x10\0\0\0\0\0\0".to_vec();
+    dies.extend([&[0x03][..], &ty.to_le_bytes()].concat().repeat(PARAMETERS));
+    dies.push(0x00);
+    assert_eq!(dies.len(), function);
+    dies.extend([0x07, 0x01]);
     dies.extend(vec![b'n'; NAME]);
     for end in [&[0][..], &[]] {
         let info = unit(&[&*dies, end].concat());
         let p = load_counted(debug_elf(&abbrev, info, &[]));
         let read = p.debug_functions.iter().map(|f| f.parameters.len());
-        assert_eq!(read.collect::<Vec<_>>(), [PARAMETERS[0], 0]);
+        assert_eq!(read.collect::<Vec<_>>(), [PARAMETERS]);
         let mut parameters = p.debug_functions.iter().flat_map(|f| &f.parameters);
         assert!(parameters.all(|parameter| parameter.type_name.is_none()));
         let said = p
