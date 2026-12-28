@@ -202,7 +202,7 @@ pub fn xref_rows(p: &Program, a: &Analysis, o: &Overlay, target: u64, view: Xref
 
 /// Returns the cross-references to one library's symbol as rows: those to
 /// every slot the loader lists for it and to every stub that jumps through
-/// one, each site once.
+/// one, each site once for every function that runs it.
 ///
 /// An import's references are per slot, and a call through a thunk is a
 /// call of the thunk, so asking who calls an import at one slot misses the
@@ -248,8 +248,9 @@ pub fn xref_rows_of_import(
         .iter()
         .flat_map(|&t| a.xrefs_to(t).iter().cloned())
         .collect();
-    sites.sort_by_key(|s| (s.va, s.kind));
-    sites.dedup_by_key(|s| (s.va, s.kind));
+    let place = |s: &RefSite| (s.va, s.kind, s.from_entry);
+    sites.sort_by_key(place);
+    sites.dedup_by_key(|s| place(s));
     let capped = targets
         .iter()
         .any(|&t| a.xrefs_to(t).len() >= crate::analysis::functions::XREF_SITES_PER_TARGET);
