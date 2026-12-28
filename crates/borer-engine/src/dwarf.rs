@@ -411,10 +411,11 @@ fn take_parameter(f: &mut Walked, name: &str, text: &mut Text, floor: usize) -> 
         cut_parameters(children, text);
         return None;
     }
-    children.parameters.push(Parameter {
+    let parameter = Parameter {
         name: name.to_owned(),
         type_name: None,
-    });
+    };
+    keep(&mut children.parameters, parameter, 1);
     Some(children.parameters.len() - 1)
 }
 
