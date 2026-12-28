@@ -837,7 +837,7 @@ fn apply_mem(
 ///
 /// * `i` - The instruction.
 fn mem_op(i: &Insn) -> Option<(bool, Reg, i64, i64)> {
-    let addr_rel = |addr: crate::isa::a32::Addr| -> Option<(Reg, i64)> {
+    let addr_rel = |addr: Addr| -> Option<(Reg, i64)> {
         match (addr.index, addr.offset) {
             (Index::Post, _) => Some((addr.base, 0)),
             (Index::Offset | Index::Pre, Offset::Imm(d)) => Some((addr.base, i64::from(d))),
