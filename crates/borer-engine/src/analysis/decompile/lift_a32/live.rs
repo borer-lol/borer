@@ -12,7 +12,7 @@ use super::super::Ctx;
 use super::super::abi::a32 as a32_abi;
 use super::super::expr::Key;
 use super::super::lift::{Effects, Lanes};
-use crate::isa::a32::{Flow, Insn, Reg, SKIP, SP};
+use crate::isa::a32::{DpKind, Flow, Insn, LR, Op as AOp, Reg, SKIP, SP};
 
 /// The lane a register covers, in bits.
 ///
@@ -24,6 +24,39 @@ fn lane(r: Reg) -> u8 {
         Reg::D(_) => 64,
         Reg::R(_) | Reg::S(_) => 32,
     }
+}
+
+/// Adds the register the function hands its result back in to the reads of
+/// what goes back to its caller.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state.
+/// * `reads` - The registers read.
+fn hand_back(ctx: &Ctx<'_>, reads: &mut Lanes) {
+    if !ctx.unused_result {
+        let back = super::call::result_key(ctx);
+        let width = if back == Key::A32(Reg::D(0)) { 64 } else { 32 };
+        reads.push((back, width));
+    }
+}
+
+/// Tells whether a jump goes back to a caller without being lifted as a
+/// return: `ldmdb fp, {..., pc}` and `subs pc, lr, #4`.
+///
+/// # Arguments
+///
+/// * `i` - The jump.
+fn goes_back(i: &Insn) -> bool {
+    matches!(
+        i.op,
+        AOp::Ldm { .. }
+            | AOp::Dp {
+                kind: DpKind::Sub,
+                rn: LR,
+                ..
+            }
+    )
 }
 
 /// Adds every argument register to the reads: what a call or a jump out
@@ -100,16 +133,13 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
         {
             arguments(&mut reads);
         }
+        Flow::Jump if goes_back(i) => hand_back(ctx, &mut reads),
         Flow::Jump if i.target().is_none() && !ctx.analysis.jump_tables.contains_key(&i.va) => {
             arguments(&mut reads);
         }
         Flow::Return => {
             reads.retain(|(k, _)| *k == Key::A32(SP));
-            if !ctx.unused_result {
-                let back = super::call::result_key(ctx);
-                let width = if back == Key::A32(Reg::D(0)) { 64 } else { 32 };
-                reads.push((back, width));
-            }
+            hand_back(ctx, &mut reads);
         }
         Flow::Next | Flow::CondJump | Flow::Jump | Flow::Invalid => {}
     }

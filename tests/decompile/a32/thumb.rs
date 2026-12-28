@@ -322,7 +322,41 @@ fn an_argument_set_before_a_loaded_jump_is_kept() {
         0xe593_f000, // ASM: ldr pc, [r3]
     ]));
     assert!(text.contains("goto *"), "{text}");
-    assert!(text.contains('7') && text.contains('9'), "{text}");
+    for set in [" = 7;", " = 9;"] {
+        assert!(text.contains(set), "{text}");
+    }
+}
+
+/// An instruction that goes back to a caller in a form not lifted as a return
+/// reads the result and no argument register.
+///
+/// # Panics
+///
+/// When the text loses the result, or keeps what only a callee would read.
+#[test]
+fn a_return_in_another_form_reads_the_result_alone() {
+    for back in [
+        0xe25e_f004, // ASM: subs pc, lr, #4
+        0xe91b_a810, // ASM: ldmdb r11, {r4, r11, sp, pc}
+    ] {
+        let p = image(
+            AT,
+            Code::Arm(&[
+                0xe350_0000, // ASM: cmp r0, #0
+                0x1a00_0002, // ASM: bne 0x20014
+                0xe3a0_0007, // ASM: mov r0, #7
+                0xe3a0_1005, // ASM: mov r1, #5
+                0xea00_0001, // ASM: b 0x2001c
+                0xe3a0_0009, // ASM: mov r0, #9
+                0xe3a0_1006, // ASM: mov r1, #6
+                back,
+            ]),
+        );
+        let a = Analysis::compute(&p);
+        let text = decompile(&p, &a, &Overlay::default(), AT).expect("decompiles");
+        assert!(text.contains(" = 7;") && text.contains(" = 9;"), "{text}");
+        assert!(!text.contains(" = 5;") && !text.contains(" = 6;"), "{text}");
+    }
 }
 
 /// A switch of more cases than a table may hold is shown as a jump whose
