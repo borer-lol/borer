@@ -1800,3 +1800,39 @@ fn a_refused_variable_takes_no_heap() {
     assert!(!text.takes_global());
     assert_eq!(text.heap_left, left);
 }
+
+/// A type is kept with all its members or not at all.
+///
+/// The first struct's 200 members do not fit the heap of a file of no bytes,
+/// where the second's one does once they are dropped. The unit ends inside the
+/// third. Abbreviations: 1 a base type, 2 a struct with children, 3 a member.
+#[test]
+fn a_struct_with_a_member_unread_is_left_out() {
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x13, 0x01, 0x03,
+        0x08, 0x0b, 0x0b, 0x00, 0x00, 0x03, 0x0d, 0x00, 0x03, 0x08, 0x49, 0x13, 0x38, 0x0b, 0x00,
+        0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut dies = b"\x01int\0\x04\x05".to_vec();
+    for (name, members) in [("wide", 200u8), ("small", 1), ("open", 2)] {
+        dies.push(0x02);
+        named(&mut dies, name);
+        dies.push(4);
+        for m in 0..members {
+            dies.push(0x03);
+            named(&mut dies, &format!("m{m}"));
+            dies.extend_from_slice(&[12, 0, 0, 0, m]);
+        }
+        dies.push(0x00);
+    }
+    dies.pop();
+    let mut text = super::Text::new(&strings, 0);
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+    let names: Vec<&str> = debug.types.keys().map(String::as_str).collect();
+    assert_eq!(names, ["small"]);
+    assert_eq!(debug.skipped, 1);
+}
