@@ -1438,13 +1438,13 @@ struct Built {
 
 impl Built {
     /// Abbreviations: 1 a base type, 2 a function with children, 3 a parameter,
-    /// 4 a local, 5 a struct with children, 6 a member.
-    const ABBREV: [u8; 65] = [
+    /// 4 a local, 5 a struct with children, 6 a member, 7 a pointer.
+    const ABBREV: [u8; 72] = [
         0x01, 0x24, 0x00, 0x03, 0x0e, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03,
         0x0e, 0x11, 0x01, 0x40, 0x18, 0x49, 0x13, 0x00, 0x00, 0x03, 0x05, 0x00, 0x03, 0x0e, 0x49,
         0x13, 0x00, 0x00, 0x04, 0x34, 0x00, 0x03, 0x0e, 0x49, 0x13, 0x02, 0x18, 0x00, 0x00, 0x05,
         0x13, 0x01, 0x03, 0x0e, 0x0b, 0x0b, 0x00, 0x00, 0x06, 0x0d, 0x00, 0x03, 0x0e, 0x49, 0x13,
-        0x38, 0x0b, 0x00, 0x00, 0x00,
+        0x38, 0x0b, 0x00, 0x00, 0x07, 0x0f, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
     ];
 
     /// Starts a unit with `int`, at offset 12, ending the one before.
@@ -1454,6 +1454,13 @@ impl Built {
         }
         self.entry(1, "int");
         self.dies.extend_from_slice(&[4, 0x05]);
+    }
+
+    /// Returns the offset in its unit of the next entry, as a reference states it.
+    fn here(&self) -> [u8; 4] {
+        u32::try_from(12 + self.dies.len())
+            .expect("fits")
+            .to_le_bytes()
     }
 
     /// Adds an entry's code and its name.
@@ -1517,10 +1524,10 @@ impl Built {
     /// uses stand before the others.
     fn read(mut self, file_len: usize) -> super::Debug {
         let mut last = unit(&self.dies);
-        last[8..12].copy_from_slice(&65u32.to_le_bytes());
+        last[8..12].copy_from_slice(&72u32.to_le_bytes());
         self.info.extend(last);
         let mut abbrev = Self::ABBREV.to_vec();
-        abbrev.extend((7..67u8).flat_map(|code| [code, 0x34, 0, 0, 0]));
+        abbrev.extend((8..68u8).flat_map(|code| [code, 0x34, 0, 0, 0]));
         abbrev.extend_from_slice(&Self::ABBREV);
         let strings = Strings {
             text: &self.section,
@@ -1775,20 +1782,39 @@ fn a_unit_left_before_its_end_says_so() {
 }
 
 /// A unit with more structs than the heap holds keeps those that fit, less what
-/// the functions after them take.
+/// the functions after them take, which still name a struct that does not.
 ///
 /// A struct takes 701 bytes of the 360,000 while its unit is read, 85 of them
-/// for its name, and 776 when it is kept. The ten functions take 4942.
+/// for its name, and 776 when it is kept. By that 510 are read, and 245 kept once
+/// the 101 functions have taken 49,083, where 365 would be without them. The last
+/// function returns and takes a pointer to the last struct, which has no room.
 #[test]
 fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     let mut built = Built::default();
     built.start();
     built.structs(0..2000);
-    built.functions(10, 1, 0);
+    let last = built.here();
+    built.structs(2000..2001);
+    let pointer = built.here();
+    built.dies.push(7);
+    built.dies.extend_from_slice(&last);
+    built.functions(100, 1, 0);
+    built.entry(2, "own");
+    built.dies.extend_from_slice(&0x8000u64.to_le_bytes());
+    built.dies.extend_from_slice(&[1, 0x9c]);
+    built.dies.extend_from_slice(&pointer);
+    built.entry(3, "device");
+    built.dies.extend_from_slice(&pointer);
+    built.dies.push(0);
     let debug = built.read(60_000);
-    assert_eq!(counts(&debug), (10, 10, 0));
+    assert_eq!(counts(&debug), (101, 101, 0));
+    let own = &debug.subprograms[100];
+    let spelled = Some("struct s2000 *");
+    assert_eq!(own.extent, super::Extent::Whole);
+    assert_eq!(own.return_type.as_deref(), spelled);
+    assert_eq!(own.parameters[0].type_name.as_deref(), spelled);
     let kept = debug.types.len();
-    assert!((340..=365).contains(&kept), "{kept} structs");
+    assert!((235..=255).contains(&kept), "{kept} structs");
     assert!(debug.skipped > 0);
 }
 

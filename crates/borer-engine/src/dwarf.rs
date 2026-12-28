@@ -451,12 +451,15 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// # Arguments
 ///
 /// * `unit` - The unit's entries, by offset.
-/// * `nodes` - Every type entry of the unit, by section offset.
+/// * `nodes` - The unit's type entries, by section offset, which receive those a
+///   function needs ([`fetch_type`]).
+/// * `read` - Reads an entry of the unit again.
 /// * `signed` - Some subprogram of the unit states a type or a prototype.
 /// * `text` - Budget charged for the names and the types' spelling.
 fn resolve_unit(
     unit: &mut [Walked],
-    nodes: &BTreeMap<u64, TypeNode>,
+    nodes: &mut BTreeMap<u64, TypeNode>,
+    read: &Reread<'_>,
     signed: bool,
     text: &mut Text,
 ) {
@@ -476,6 +479,9 @@ fn resolve_unit(
                 continue;
             }
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
+            if stated {
+                fetch_type(nodes, ty, read, text);
+            }
             let spelled = stated.then(|| spell(nodes, ty, text)).flatten();
             if let Some(spelled) = spelled.filter(|t| t == "void" || text.copy(t.len())) {
                 f.returns = Returning::Is(Some(spelled).filter(|t| t != "void"));
@@ -1227,7 +1233,7 @@ fn record_type_node(
     tag: u64,
     entry: &Entry<'_>,
 ) {
-    if is_type(tag) && !entry.name_unread && text.maps(tag, NODE_HEAP) {
+    if is_type(tag) && !entry.name_unread && text.maps(NODE_HEAP) {
         nodes.insert(
             here,
             TypeNode {
@@ -1270,15 +1276,6 @@ fn is_type(tag: u64) -> bool {
     )
 }
 
-/// Tells whether an entry is a struct or an enum.
-///
-/// # Arguments
-///
-/// * `tag` - `DW_TAG_*` of the entry.
-fn lays_out(tag: u64) -> bool {
-    matches!(tag, TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_ENUMERATION)
-}
-
 /// Tells whether [`type_name`] spells a type around the one it is built from,
 /// whatever its own name.
 ///
@@ -1296,6 +1293,46 @@ fn wraps(tag: u64) -> bool {
             | TAG_ARRAY
             | TAG_SUBROUTINE
     )
+}
+
+/// Reads the entry of a unit at a section offset again, with its tag: `None` when
+/// none reads there or the work budget is spent.
+type Reread<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
+
+/// Adds the types a signature is spelled from to the unit's map, when the heap
+/// was spent as the walk passed them.
+///
+/// A struct kept before gives its heap for one ([`Text::frees_type`]), so a
+/// program's own types, which stand after its headers', still name what its
+/// functions take.
+///
+/// # Arguments
+///
+/// * `nodes` - The unit's type entries, by section offset.
+/// * `at` - The type, or `None` for `void`.
+/// * `read` - Reads an entry of the unit again.
+/// * `text` - The walk's budgets.
+fn fetch_type(
+    nodes: &mut BTreeMap<u64, TypeNode>,
+    at: Option<u64>,
+    read: &Reread<'_>,
+    text: &mut Text,
+) {
+    let mut next = at;
+    for _ in 0..TYPE_DEPTH {
+        let Some(at) = next else {
+            return;
+        };
+        if !nodes.contains_key(&at) {
+            let read = text.frees_type().then(|| read(at, text)).flatten();
+            let Some((tag, entry)) = read else {
+                return;
+            };
+            record_type_node(nodes, text, at, tag, &entry);
+        }
+        let around = |n: &&TypeNode| n.name.is_none() || wraps(n.tag);
+        next = nodes.get(&at).filter(around).and_then(|n| n.inner);
+    }
 }
 
 /// Spells a type as C source ([`type_name`]) within the walk's work budget.
@@ -1716,6 +1753,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
         let mut type_scopes: Vec<Option<usize>> = Vec::new();
+        let (entries, unit_bytes) = (c.at, c.bytes);
         let mut nodes: BTreeMap<u64, TypeNode> = BTreeMap::new();
         let mut unresolved_params: Vec<(usize, usize, Option<u64>)> = Vec::new();
         let mut unit_globals: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
@@ -1762,7 +1800,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             }
             if abbreviation.tag == TAG_SUBRANGE
                 && let (Some(Some(array)), Some(n)) = (array_scopes.last(), entry.count)
-                && text.maps(abbreviation.tag, COUNT_HEAP)
+                && text.maps(COUNT_HEAP)
             {
                 counts.insert(*array, n);
             }
@@ -1833,31 +1871,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             {
                 take_member(owner, abbreviation.tag, &entry, text, reserve);
             }
-            let opened = if matches!(
-                abbreviation.tag,
-                TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_ENUMERATION
-            ) && abbreviation.children
-                && !text.spent()
-                && let (Some(name), Some(size)) = (&entry.name, entry.byte_size)
-                && check_type_name(name).is_ok()
-                && (text.types.contains_key(&**name)
-                    || text.lists_type(text.types.len() + text.stated.len()))
-                && text.copy_above(name.len(), reserve)
-                && text.gathers(STATED_HEAP)
-            {
-                let stated = Stated {
-                    name: name.to_string(),
-                    size,
-                    members: Vec::new(),
-                    values: Vec::new(),
-                    is_enum: abbreviation.tag == TAG_ENUMERATION,
-                    cut: false,
-                };
-                keep(&mut text.stated, stated, LIST_STEP);
-                Some(text.stated.len() - 1)
-            } else {
-                None
-            };
+            let opened = open_type(abbreviation, &entry, text, reserve);
             if abbreviation.children {
                 if depth.len() >= DIE_DEPTH_MAX {
                     text.unread = true;
@@ -1869,7 +1883,14 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             }
         }
         end_scopes(&mut out, &open, &type_scopes, text);
-        resolve_unit(&mut out[first..], &nodes, signed, text);
+        let read = |at: u64, text: &mut Text| {
+            let at = usize::try_from(at).ok().filter(|at| *at >= entries)?;
+            let mut c = Cursor::new(unit_bytes, at);
+            let shape = table.get(&c.uleb()?)?;
+            let entry = read_entry(&mut c, shape, sizes, unit_base, strings, text)?;
+            Some((shape.tag, entry))
+        };
+        resolve_unit(&mut out[first..], &mut nodes, &read, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         for (owner, slot, type_ref) in unresolved_params {
             if let Some(p) = out
@@ -1877,6 +1898,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
                 && text.has_copy()
             {
+                fetch_type(&mut nodes, type_ref, &read, text);
                 p.type_name = spell(&nodes, type_ref, text).filter(|t| text.copy(t.len()));
             }
         }
@@ -2027,6 +2049,52 @@ fn collect_typedefs(
     }
 }
 
+/// Adds a struct or an enum to the types the unit states, when it is one that has
+/// children and the budgets have room for it.
+///
+/// # Arguments
+///
+/// * `shape` - The entry's shape.
+/// * `entry` - The entry.
+/// * `text` - The walk's budgets.
+/// * `floor` - Bytes of the name budget left for the types.
+///
+/// # Returns
+///
+/// Its place in [`Text::stated`], or `None` when it is not added.
+fn open_type(
+    shape: &Abbreviation<'_>,
+    entry: &Entry<'_>,
+    text: &mut Text,
+    floor: usize,
+) -> Option<usize> {
+    let laid_out = matches!(
+        shape.tag,
+        TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_ENUMERATION
+    );
+    if !laid_out || !shape.children || text.spent() {
+        return None;
+    }
+    let (name, size) = (entry.name.as_deref()?, entry.byte_size?);
+    let fits = check_type_name(name).is_ok()
+        && (text.types.contains_key(name) || text.lists_type(text.types.len() + text.stated.len()))
+        && text.copy_above(name.len(), floor)
+        && text.maps(STATED_HEAP);
+    if !fits {
+        return None;
+    }
+    let stated = Stated {
+        name: name.to_owned(),
+        size,
+        members: Vec::new(),
+        values: Vec::new(),
+        is_enum: shape.tag == TAG_ENUMERATION,
+        cut: false,
+    };
+    keep(&mut text.stated, stated, LIST_STEP);
+    Some(text.stated.len() - 1)
+}
+
 /// Adds a member or an enumerator to the type it is in, which is left out whole
 /// when a budget has no room for one ([`Text::cut_type`]).
 ///
@@ -2054,7 +2122,7 @@ fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor
     if !member_name_ok(name, tag) || !text.stated.get(owner).is_some_and(open) {
         return;
     }
-    if !(text.copy_above(name.len(), floor) && text.gathers(MEMBER_HEAP)) {
+    if !(text.copy_above(name.len(), floor) && text.maps(MEMBER_HEAP)) {
         text.cut_type(owner);
         return;
     }
