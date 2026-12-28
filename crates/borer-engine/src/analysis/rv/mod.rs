@@ -726,17 +726,16 @@ fn walk_named(cx: &mut Ctx<'_>, walks: &mut Walks, seeds: Vec<u64>) {
     let pointed = pointed(cx.program, walks);
     walks.drain(cx, pointed.clone());
     let named: BTreeSet<u64> = pointed.iter().copied().collect();
-    let named = &named;
-    let inner: BTreeSet<u64> = pointed
-        .iter()
-        .filter_map(|e| walks.walked.get(e).map(|w| (e, w)))
-        .flat_map(|(e, w)| {
-            w.seen
-                .keys()
-                .filter(move |&a| a != e && named.contains(a) && local_label(w, *a))
-        })
-        .copied()
-        .collect();
+    let mut inner: BTreeSet<u64> = BTreeSet::new();
+    for e in &pointed {
+        if crate::cancel::Cancel::raised() {
+            walks.incomplete = true;
+            break;
+        }
+        if let Some(w) = walks.walked.get(e) {
+            inner.extend(local_labels(w).filter(|a| a != e && named.contains(a)));
+        }
+    }
     for e in pointed.iter().filter(|e| inner.contains(e)) {
         walks.walked.remove(e);
     }
@@ -744,28 +743,25 @@ fn walk_named(cx: &mut Ctx<'_>, walks: &mut Walks, seeds: Vec<u64>) {
         .extend(pointed.into_iter().filter(|e| walks.walked.contains_key(e)));
 }
 
-/// Tells whether a walk reaches an address as one of its own labels.
+/// Returns the addresses a walk reaches as its own labels, one more than once when
+/// it is reached so.
 ///
-/// It falls through into it, a conditional branch goes there, or a jump
-/// table of its own names it as a case. One reached only by unconditional
-/// jumps is a tail call's callee, as a callback that jumps on to another
-/// is.
+/// The walk falls through into one, a conditional branch goes there, or a jump
+/// table of its own names it as a case. One reached only by unconditional jumps is
+/// a tail call's callee, as a callback that jumps on to another is.
 ///
 /// # Arguments
 ///
 /// * `w` - The walk.
-/// * `at` - The address it reaches.
-fn local_label(w: &Walked, at: u64) -> bool {
-    let falls = w
-        .seen
-        .values()
-        .any(|i| i.next() == at && matches!(i.flow(), Flow::Next | Flow::CondJump | Flow::Call));
-    let branched = w.sources.get(&at).is_some_and(|s| {
-        s.iter()
-            .any(|src| w.seen.get(src).is_some_and(|i| i.flow() == Flow::CondJump))
+fn local_labels(w: &Walked) -> impl Iterator<Item = u64> + '_ {
+    let flows = w.seen.values().flat_map(|i| match i.flow() {
+        Flow::Next | Flow::Call => [Some(i.next()), None],
+        Flow::CondJump => [Some(i.next()), i.target()],
+        Flow::Jump | Flow::Return | Flow::Invalid => [None, None],
     });
-    let cased = w.tables.values().any(|t| t.targets.contains(&at));
-    falls || branched || cased
+    let cases = w.tables.values().flat_map(|t| &t.targets).copied();
+    let labels = flows.flatten().chain(cases);
+    labels.filter(|a| w.seen.contains_key(a))
 }
 
 /// The code addresses the relocated words of the data sections hold that
@@ -776,7 +772,7 @@ fn local_label(w: &Walked, at: u64) -> bool {
 /// label inside a function, a computed `goto`'s, is no function, and neither
 /// is any other inside an extent the file declares, whose start is walked
 /// before. The walk of one that is another target's own label
-/// ([`local_label`]) is dropped for the same reason.
+/// ([`local_labels`]) is dropped for the same reason.
 ///
 /// # Arguments
 ///
