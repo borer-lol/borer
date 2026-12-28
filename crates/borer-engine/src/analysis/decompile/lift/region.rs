@@ -134,6 +134,10 @@ pub(in crate::analysis::decompile) struct Asked {
     /// Which slots are read after the block ([`Exec::read_later`]), which
     /// only the second dataflow round knows.
     pub(in crate::analysis::decompile) past_calls: bool,
+    /// The type noted for some register ([`Exec::reg_type`]), or the lift
+    /// replaced one. A lift that only notes types asks nothing: noted again,
+    /// the first type of each register stays.
+    pub(in crate::analysis::decompile) types: bool,
 }
 
 /// The outgoing stack words a call shows as its arguments, counted up from
@@ -494,6 +498,26 @@ impl Exec<'_, '_> {
             ..self.asked.get()
         });
         self.ctx.escape_floor
+    }
+
+    /// Returns the type noted for a register so far, and notes that the
+    /// block's lift depends on it ([`Asked::types`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register, or a parameter that arrives in one.
+    pub(in crate::analysis::decompile) fn reg_type(&self, key: Key) -> Option<Ty> {
+        self.ask_reg_types();
+        self.ctx.reg_ty.get(key)
+    }
+
+    /// Notes that the block's lift depends on the types noted for registers
+    /// ([`Asked::types`]).
+    pub(super) fn ask_reg_types(&self) {
+        self.asked.set(Asked {
+            types: true,
+            ..self.asked.get()
+        });
     }
 
     /// Returns the slots read after each block and this block's row in them

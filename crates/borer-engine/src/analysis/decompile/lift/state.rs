@@ -1877,20 +1877,12 @@ impl<'a> Exec<'_, 'a> {
     /// (else last-stored, else word) type for slots.
     pub(super) fn ty_of(&self, key: Key) -> Ty {
         match key {
-            Key::Reg(r) if r.is_vector_register() => {
-                self.ctx.reg_ty.get(&key).copied().unwrap_or(Ty::U128)
-            }
+            Key::Reg(r) if r.is_vector_register() => self.reg_type(key).unwrap_or(Ty::U128),
             Key::Reg(r) if r >= Register::ST0 && r <= Register::ST7 => Ty::F64,
             Key::A64(crate::isa::a64::Reg::V(_)) => Ty::U128,
-            Key::A32(crate::isa::a32::Reg::D(_)) => {
-                self.ctx.reg_ty.get(&key).copied().unwrap_or(Ty::U64)
-            }
-            Key::A32(crate::isa::a32::Reg::S(_)) => {
-                self.ctx.reg_ty.get(&key).copied().unwrap_or(self.word_ty())
-            }
-            Key::Rv(crate::isa::rv::Reg::F(_)) => {
-                self.ctx.reg_ty.get(&key).copied().unwrap_or(Ty::U64)
-            }
+            Key::A32(crate::isa::a32::Reg::D(_)) => self.reg_type(key).unwrap_or(Ty::U64),
+            Key::A32(crate::isa::a32::Reg::S(_)) => self.reg_type(key).unwrap_or(self.word_ty()),
+            Key::Rv(crate::isa::rv::Reg::F(_)) => self.reg_type(key).unwrap_or(Ty::U64),
             Key::Reg(_)
             | Key::Tmp(_)
             | Key::Global(..)

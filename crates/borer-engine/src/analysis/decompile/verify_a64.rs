@@ -290,7 +290,7 @@ impl<'p> Sweep<'p> {
         let jcc = jcc.and_then(|j| j.target().map(|target| Jcc { ip: j.va, target }));
         let line = (block.start, end);
         let mut ran = run_block::<A64, _, _>(seeded, ctx, line, &all, jcc, (), out)?;
-        ran.st.reg_ty.clone_from(&ctx.reg_ty);
+        ran.st.reg_ty = ctx.reg_ty.all().map(|(k, ty)| (*k, *ty)).collect();
         Ok(ran)
     }
 }

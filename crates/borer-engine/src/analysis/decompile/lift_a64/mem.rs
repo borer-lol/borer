@@ -633,7 +633,7 @@ impl Lift<'_, '_> {
             self.ex
                 .early_value(k)
                 .and_then(float_width)
-                .or_else(|| self.ex.ctx.reg_ty.get(&k).copied().and_then(float_ty_bits))
+                .or_else(|| self.ex.reg_type(k).and_then(float_ty_bits))
         };
         let known = named_width(&held, &ty_of);
         put_at(held, ty, known)

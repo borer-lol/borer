@@ -97,9 +97,9 @@ impl Lift<'_, '_> {
             },
             v => {
                 if let Expr::Var(key @ Key::Param(_)) = v {
-                    self.ex.ctx.reg_ty.entry(key).or_insert(t);
+                    self.ex.ctx.reg_ty.note(key, t);
                 }
-                self.ex.ctx.reg_ty.entry(Key::Rv(r)).or_insert(t);
+                self.ex.ctx.reg_ty.note(Key::Rv(r), t);
                 Some(v)
             }
         }

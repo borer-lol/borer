@@ -67,7 +67,6 @@ impl Round {
     /// # Arguments
     ///
     /// * `lifts` - The rest of this round's lifts.
-    /// * `ctx` - Per-function state, for which [`Round::holds`].
     /// * `b` - The block.
     /// * `at_entry` - The state the next round enters it with, and the
     ///   equality fact it runs under there.
@@ -81,7 +80,6 @@ impl Round {
     pub(super) fn take(
         &mut self,
         lifts: &mut Lifts,
-        ctx: &Ctx<'_>,
         b: usize,
         (at_entry, assume): (&Env, Option<Fact>),
         now: &Ran,
@@ -90,7 +88,7 @@ impl Round {
         let out = std::mem::replace(&mut lifts.outs[b], Env::unknown());
         let record = std::mem::take(&mut self.recorded[b]);
         let last = lifts.ran[b].take()?;
-        let same = last.repeats(ctx, now)
+        let same = last.repeats(now)
             && !last.asked.past_calls
             && !(out.rounding.sp || out.rounding.fp)
             && self.assumes[b] == assume
@@ -144,7 +142,7 @@ impl<L: Lifter> Start<'_, L> {
     pub(super) fn run(&self, ctx: &mut Ctx<'_>, earlier: Option<&mut (Round, Lifts)>) -> Lifted {
         let under = (self.at_entry, self.assumes[self.b]);
         if let Some(kept) =
-            earlier.and_then(|(round, lifts)| round.take(lifts, ctx, self.b, under, &self.now))
+            earlier.and_then(|(round, lifts)| round.take(lifts, self.b, under, &self.now))
         {
             self.check(ctx, &kept.ran, &kept.record, &kept.out);
             return kept;
@@ -277,6 +275,9 @@ impl SlotRec {
 pub(super) struct Ran {
     /// The escape floor before the lift.
     pub(super) floor: Option<i64>,
+    /// How often a register's type had changed before the lift
+    /// ([`RegTypes::changes`](crate::analysis::decompile::reg_types::RegTypes::changes)).
+    types: usize,
     /// The rest of what other blocks' lifts change.
     beside: Beside,
     /// What the lift asked.
@@ -285,9 +286,6 @@ pub(super) struct Ran {
 
 /// What any lift may read that other blocks' lifts change and that no
 /// [`Asked`] tells apart.
-///
-/// The types noted for registers ([`Ctx::reg_ty`]) are the one more such
-/// fact: they are only ever added, so none now means none then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Beside {
     /// The stack and the frame pointer's rounding at the block's entry
@@ -313,6 +311,7 @@ impl Ran {
     pub(super) fn now<L: Lifter>(ctx: &Ctx<'_>, at_entry: &Env, instrs: &[L::Insn]) -> Self {
         Self {
             floor: ctx.escape_floor,
+            types: ctx.reg_ty.changes(),
             beside: Beside {
                 rounded: (at_entry.rounding.sp, at_entry.rounding.fp),
                 parameters_from: ctx.frame.reaches_parameters_from(ctx.conv),
@@ -334,18 +333,20 @@ impl Ran {
     /// Tells whether a lift under `now`, from the same entry state and facts,
     /// would give what this one gave and note nothing it did not.
     ///
+    /// A lift that read or replaced a register's type repeats only while no
+    /// type changed since before it, its own notes among them.
+    ///
     /// # Arguments
     ///
-    /// * `ctx` - Per-function state.
     /// * `now` - What the lift would run under.
-    pub(super) fn repeats(&self, ctx: &Ctx<'_>, now: &Self) -> bool {
+    pub(super) fn repeats(&self, now: &Self) -> bool {
         #[cfg(test)]
         if PLAIN.with(std::cell::Cell::get) {
             return false;
         }
         (!self.asked.floor || self.floor == now.floor)
+            && (!self.asked.types || self.types == now.types)
             && self.beside == now.beside
-            && ctx.reg_ty.is_empty()
     }
 }
 
@@ -582,11 +583,12 @@ mod tests {
                 [1, 1, 1],
             ),
             (
-                "a register's type",
-                |ctx, _, _| {
-                    ctx.reg_ty.insert(Key::Reg(Register::XMM0), Ty::F64);
+                "a register's type, asked",
+                |ctx, _, lifts| {
+                    ctx.reg_ty.note(Key::Reg(Register::XMM0), Ty::F64);
+                    second_ran(lifts).asked.types = true;
                 },
-                [1, 1, 1],
+                [0, 1, 0],
             ),
             (
                 "the entry state",
@@ -704,20 +706,39 @@ mod tests {
         assert_eq!([first[0], second[0]], [1, 1], "{first:?} {second:?}");
     }
 
-    /// A register the lift gave a float type stops its function's lifts from
-    /// being kept, with no float in the frame.
+    /// A lift that only notes a register's float type is kept: noted again,
+    /// the type stays.
     #[test]
-    fn a_float_register_is_lifted_again() {
+    fn a_lift_that_types_a_register_is_kept() {
         let code = [
             0xf2, 0x0f, 0x2a, 0xc1, // ASM: cvtsi2sd xmm0, ecx
             0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0, xmm0
             0xc3, // ASM: ret
         ];
         let rounds = both_rounds::<X86>(&placed(Arch::X86_64, &code), |ctx, _, _| {
-            assert!(!ctx.reg_ty.is_empty(), "no register has a type");
+            assert_ne!(ctx.reg_ty.changes(), 0, "no register has a type");
             assert_eq!(ctx.frame.floats().count(), 0, "{:?}", ctx.frame);
         });
-        assert_eq!(rounds, [[1], [1]]);
+        assert_eq!(rounds, [[1], [0]]);
+    }
+
+    /// A block that reads a register's type is lifted again once a later
+    /// block noted one: `xmm6` converts as a float only from then on.
+    #[test]
+    fn a_lift_that_read_a_registers_type_is_not_kept_past_a_note() {
+        let code = [
+            0xf2, 0x0f, 0x2c, 0xc6, // ASM: cvttsd2si eax, xmm6
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0x74, 0x04, // ASM: je 0x100c
+            0xf2, 0x0f, 0x2a, 0xf1, // ASM: cvtsi2sd xmm6, ecx
+            0xc3, // ASM: ret
+        ];
+        let [first, second] = both_rounds::<X86>(&placed(Arch::X86_64, &code), |ctx, _, lifts| {
+            let ran = lifts.ran[0].expect("the block ran");
+            assert!(ran.asked.types, "block 0 {ran:?}");
+            assert_eq!((ran.types, ctx.reg_ty.changes()), (0, 1), "block 0 {ran:?}");
+        });
+        assert_eq!([first[0], second[0]], [1, 1], "{first:?} {second:?}");
     }
 
     /// A loop's body is first reached in the second round as in the first,
@@ -844,10 +865,10 @@ mod tests {
     /// hold floats, and what a loop changes.
     ///
     /// Each body is given with whether some lift of it is kept: none is
-    /// where a register holds a float.
+    /// where a slot holds a float.
     #[test]
     fn a_kept_lift_gives_what_a_fresh_one_does() {
-        let bodies: [(bool, &[u8]); 5] = [
+        let bodies: [(bool, &[u8]); 6] = [
             (true, &HANDS_OUT_A_LOCAL),
             (
                 true,
@@ -871,6 +892,18 @@ mod tests {
                     0x8d, 0x41, 0x01, // ASM: lea eax, [rcx+1]
                     0xc3, // ASM: ret
                     0x89, 0xc8, // ASM: mov eax, ecx
+                    0xc3, // ASM: ret
+                ],
+            ),
+            (
+                true,
+                &[
+                    0x0f, 0x57, 0xc0, // ASM: xorps xmm0, xmm0
+                    0xf2, 0x0f, 0x2a, 0xc1, // ASM: cvtsi2sd xmm0, ecx
+                    0x85, 0xc9, // ASM: test ecx, ecx
+                    0x74, 0x04, // ASM: je 0x100f
+                    0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0, xmm0
+                    0xf2, 0x0f, 0x2c, 0xc0, // ASM: cvttsd2si eax, xmm0
                     0xc3, // ASM: ret
                 ],
             ),

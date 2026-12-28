@@ -929,7 +929,7 @@ pub(in crate::analysis::decompile) fn param_types(
         let Some(r @ Reg::V(_)) = arg_reg(p, ctx.arg_floats) else {
             continue;
         };
-        if matches!(ctx.reg_ty.get(&Key::A64(r)), Some(Ty::F64)) {
+        if matches!(ctx.reg_ty.get(Key::A64(r)), Some(Ty::F64)) {
             typed.insert(p, "double".to_owned());
         }
     }

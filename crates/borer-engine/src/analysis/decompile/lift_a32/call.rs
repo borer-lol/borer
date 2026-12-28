@@ -394,7 +394,7 @@ impl Lift<'_, '_> {
             let call = abi::call_text(&text, &rendered);
             let line = if let Some((k, ty)) = result {
                 if matches!(k, Key::A32(Reg::S(_) | Reg::D(_))) {
-                    self.ex.ctx.reg_ty.entry(k).or_insert(ty);
+                    self.ex.ctx.reg_ty.note(k, ty);
                 } else {
                     self.ex.note_result_type(target, reached, &text);
                 }

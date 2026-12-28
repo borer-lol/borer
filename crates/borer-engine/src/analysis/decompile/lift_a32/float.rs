@@ -93,7 +93,7 @@ impl Lift<'_, '_> {
     ///
     /// * `r` - The register.
     fn note(&mut self, r: Reg) {
-        self.ex.ctx.reg_ty.entry(Key::A32(r)).or_insert(ty(r));
+        self.ex.ctx.reg_ty.note(Key::A32(r), ty(r));
     }
 
     /// Lifts a VFP instruction.

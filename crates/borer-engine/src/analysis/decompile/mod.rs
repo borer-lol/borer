@@ -76,6 +76,7 @@ mod outline;
 mod panics;
 mod params;
 mod passes;
+mod reg_types;
 pub mod replay;
 mod replay_a32;
 mod replay_a64;
@@ -359,7 +360,7 @@ struct Ctx<'a> {
     effects: BTreeMap<u64, Vec<u8>>,
     /// Declaration type of each vector register that held a scalar float
     /// (`float`/`double`); registers absent here declare as `uint128_t`.
-    reg_ty: BTreeMap<Key, Ty>,
+    reg_ty: reg_types::RegTypes,
     /// The word-wide type each declared callee whose result the text binds
     /// returns, by the callee's text (emission pass): what a variable that
     /// holds only such results is declared as ([`typed_results`]).
@@ -785,7 +786,7 @@ fn new_ctx<'a>(
         rebase_flags: std::sync::Arc::default(),
         tmp_count: 0,
         effects: BTreeMap::new(),
-        reg_ty: BTreeMap::new(),
+        reg_ty: reg_types::RegTypes::default(),
         result_types: BTreeMap::new(),
         result_groups: BTreeMap::new(),
         memo: lift::Memo::default(),
@@ -2014,7 +2015,7 @@ fn decompile_in<L: Lifter>(
                 .collect(),
             reg_ty: ctx
                 .reg_ty
-                .iter()
+                .all()
                 .chain(&ctx.declared)
                 .filter(|(_, ty)| matches!(ty, Ty::F32 | Ty::F64))
                 .map(|(k, ty)| (*k, *ty))

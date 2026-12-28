@@ -68,7 +68,7 @@ impl Exec<'_, '_> {
     pub(super) fn note_reg_ty(&mut self, instr: &Instruction, ty: Ty) {
         if instr.op0_kind() == OpKind::Register && instr.op0_register().is_vector_register() {
             let key = self.canon(instr.op0_register());
-            self.ctx.reg_ty.entry(key).or_insert(ty);
+            self.ctx.reg_ty.note(key, ty);
         }
     }
 
@@ -88,9 +88,7 @@ impl Exec<'_, '_> {
             || v.is_float()
                 && (!matches!(v, Expr::Var(_))
                     || self
-                        .ctx
-                        .reg_ty
-                        .get(&self.canon(r))
+                        .reg_type(self.canon(r))
                         .is_some_and(|ty| matches!(ty, Ty::F32 | Ty::F64)))
     }
 
@@ -419,7 +417,8 @@ impl Exec<'_, '_> {
     pub(super) fn stamp_reg_ty(&mut self, instr: &Instruction, ty: Ty) {
         if instr.op0_kind() == OpKind::Register && instr.op0_register().is_vector_register() {
             let key = self.canon(instr.op0_register());
-            self.ctx.reg_ty.insert(key, ty);
+            self.ask_reg_types();
+            self.ctx.reg_ty.replace(key, ty);
         }
     }
 

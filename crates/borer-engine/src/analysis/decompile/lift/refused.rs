@@ -55,7 +55,7 @@ impl Noted {
     /// `None` once a register's type is noted: a later lift may replace one,
     /// which no count tells.
     pub(in crate::analysis::decompile) fn of(ctx: &Ctx<'_>) -> Option<Self> {
-        ctx.reg_ty.is_empty().then(|| Self {
+        (ctx.reg_ty.changes() == 0).then(|| Self {
             temporaries: ctx.tmp_count,
             declared: ctx.declared.len(),
             globals: ctx.global_types.len(),

@@ -223,7 +223,7 @@ impl Lift<'_, '_> {
     /// * `r` - The register.
     /// * `t` - The type its value has.
     fn note(&mut self, r: Reg, t: Ty) {
-        self.ex.ctx.reg_ty.entry(Key::A64(r)).or_insert(t);
+        self.ex.ctx.reg_ty.note(Key::A64(r), t);
     }
 
     /// Records `t` as the first type of `r`.
@@ -280,7 +280,7 @@ impl Lift<'_, '_> {
             return;
         };
         if super::shape::arg_reg(usize::from(i), self.ex.ctx.arg_floats) == Some(reg) {
-            self.ex.ctx.reg_ty.entry(key).or_insert(t);
+            self.ex.ctx.reg_ty.note(key, t);
         }
     }
 
@@ -356,14 +356,7 @@ impl Lift<'_, '_> {
         self.ex
             .early_value(*k)
             .and_then(super::mem::float_width)
-            .or_else(|| {
-                self.ex
-                    .ctx
-                    .reg_ty
-                    .get(k)
-                    .copied()
-                    .and_then(super::mem::float_ty_bits)
-            })
+            .or_else(|| self.ex.reg_type(*k).and_then(super::mem::float_ty_bits))
     }
 
     /// Whether `v` is already the float a conversion reads at `from`.

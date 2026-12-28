@@ -1267,7 +1267,7 @@ pub(super) fn dataflow<L: Lifter>(
                 at_entry: &ins[b],
                 now,
             };
-            if let Some(last) = last.filter(|last| last.repeats(ctx, &now)) {
+            if let Some(last) = last.filter(|last| last.repeats(&now)) {
                 start.check(ctx, &last, &recorded[b], &outs[b]);
                 ran[b] = Some(last.under(now.floor));
             } else {
