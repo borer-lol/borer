@@ -11,6 +11,7 @@
 //! find the first pass whose text the ISO check rejects.
 
 use super::origin::Traced;
+use super::stores;
 
 /// One text pass of the decompile pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -300,21 +301,30 @@ impl Pass {
         }
     }
 
-    /// The phrases one of which a text must hold for the pass to change it;
-    /// none for a pass that has to read the text to tell.
+    /// Tells whether a text holds what the pass needs to change it: one of a
+    /// few phrases, or a line of the shape it rewrites.
     ///
-    /// [`Passes::apply`] hands a text that holds none of them back unread,
-    /// and in a debug build runs the pass there to check that it agrees.
-    const fn needs(self) -> &'static [&'static str] {
+    /// Always true for a pass that has to read the text to tell.
+    /// [`Passes::apply`] hands a text that holds nothing the pass needs back
+    /// unread, and in a debug build runs the pass there to check that it
+    /// agrees.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text the pass is asked to rewrite.
+    fn may_change(self, text: &str) -> bool {
+        let holds = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(*phrase));
         match self {
-            Self::NameOwnFields => &["this->"],
-            Self::SourceFile => &["\"", "// at "],
-            Self::WireFormat => &[">::operator ->("],
-            Self::DecidedLoops | Self::GuardedLoops => &["do {"],
-            Self::NormalizeTemps => &["tmp_"],
-            Self::SpellIndex => &[")[", "int8_t*)"],
-            Self::StackArrays => &["&local_"],
-            Self::InlineTables => &["; // @ 0x", "*)0x"],
+            Self::NameOwnFields => holds(&["this->"]),
+            Self::SourceFile => holds(&["\"", "// at "]),
+            Self::WireFormat => holds(&[">::operator ->("]),
+            Self::DecidedLoops | Self::GuardedLoops => holds(&["do {"]),
+            Self::NormalizeTemps => holds(&["tmp_"]),
+            Self::SpellIndex => holds(&[")[", "int8_t*)"]),
+            Self::StoreStrings => stores::may_spell(text),
+            Self::CopyRuns => stores::may_copy(text),
+            Self::StackArrays => holds(&["&local_"]),
+            Self::InlineTables => holds(&["; // @ 0x", "*)0x"]),
             Self::FloatParamBits
             | Self::FoldJumps
             | Self::DropReturnedValues
@@ -362,8 +372,6 @@ impl Pass {
             | Self::Elvis
             | Self::SpellOwnEnum
             | Self::SpellNullptr
-            | Self::StoreStrings
-            | Self::CopyRuns
             | Self::CallablePointers
             | Self::FloatBitCopies
             | Self::RefoldJumps
@@ -371,7 +379,7 @@ impl Pass {
             | Self::UnitClosure
             | Self::VectorDeclare
             | Self::HelperDeclare
-            | Self::TypeDeclare => &[],
+            | Self::TypeDeclare => true,
         }
     }
 
@@ -448,7 +456,7 @@ impl Passes {
     }
 
     /// Runs a rewrite of a text when its pass is not left out and the text
-    /// holds a phrase the pass needs ([`Pass::needs`]), carrying the origins
+    /// holds what the pass needs ([`Pass::may_change`]), carrying the origins
     /// of its lines over the rewrite ([`Traced::map`]).
     ///
     /// # Arguments
@@ -464,8 +472,8 @@ impl Passes {
     ///
     /// # Panics
     ///
-    /// In a debug build, when the rewrite changes a text that holds none of
-    /// the phrases its pass needs.
+    /// In a debug build, when the rewrite changes a text that holds nothing
+    /// its pass needs.
     pub(super) fn apply(
         self,
         pass: Pass,
@@ -477,13 +485,12 @@ impl Passes {
         }
         #[cfg(test)]
         super::retyped::enter(pass, &text);
-        let needs = pass.needs();
-        if needs.is_empty() || needs.iter().any(|phrase| text.contains(phrase)) {
+        if pass.may_change(&text) {
             return text.map(rewrite);
         }
         debug_assert!(
             rewrite(&text) == *text,
-            "{} changed a text that holds none of {needs:?}",
+            "{} changed a text that holds nothing it needs",
             pass.name()
         );
         text
@@ -513,7 +520,7 @@ mod tests {
     }
 
     /// A debug build names the pass whose rewrite changes a text that holds
-    /// no phrase the pass needs.
+    /// nothing the pass needs.
     ///
     /// # Panics
     ///

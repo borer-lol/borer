@@ -47,7 +47,7 @@ const ROUNDS: u8 = 8;
 /// The name every new variable is numbered under: `var1`, `var2`, ...
 ///
 /// Not `v1`: `v0` to `v31` are arm64's vector registers.
-const PREFIX: &str = "var";
+pub(super) const PREFIX: &str = "var";
 
 /// The operators that write the variable before them.
 const COMPOUND: [&str; 10] = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];

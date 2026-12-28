@@ -60,6 +60,56 @@ type Array = (&'static str, String, Vec<String>, usize);
 /// line that replaces it, and the frame arrays it declares.
 type Rewritten = (usize, String, Vec<Array>);
 
+/// Returns the value a line stores in a frame slot or through a pointer,
+/// one or more places in a chain, or `None` for any other line.
+///
+/// # Arguments
+///
+/// * `line` - One line.
+fn stored(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if !(line.starts_with("local_") || line.starts_with("*(")) {
+        return None;
+    }
+    let (_, value) = line.strip_suffix(';')?.rsplit_once(" = ")?;
+    Some(value.trim_start())
+}
+
+/// Tells whether a text stores a constant that is not zero, as every string
+/// [`store_strings`] reads does.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, header lines included.
+pub(super) fn may_spell(text: &str) -> bool {
+    let constant = |c: char| c.is_ascii_digit() || matches!(c, '-' | '\'' | '/');
+    text.lines()
+        .filter_map(stored)
+        .any(|value| value != "0" && value.starts_with(constant))
+}
+
+/// Tells whether a text has what [`copy_runs`] reads as one copy: a wide
+/// access through a pointer, since one side is no frame slot, and two
+/// stores of what a place or a variable holds.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, header lines included.
+pub(super) fn may_copy(text: &str) -> bool {
+    let held = |value: &&str| {
+        value.starts_with("*(") || value.starts_with("local_") || value.starts_with(vars::PREFIX)
+    };
+    ["int64_t*)", "int128_t*)"]
+        .iter()
+        .any(|access| text.contains(*access))
+        && text
+            .lines()
+            .filter_map(stored)
+            .filter(held)
+            .nth(1)
+            .is_some()
+}
+
 /// Rewrites each run of constant stores that spells a string as one
 /// `strcpy` or `memcpy` of a literal.
 ///
@@ -773,7 +823,7 @@ fn type_bytes(ty: &str) -> Option<u8> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{copy_runs, rewrite_runs, store_strings};
+    use super::{copy_runs, may_copy, may_spell, rewrite_runs, store_strings};
 
     /// A string built on the stack a byte at a time, two slots sharing a
     /// byte, is a `strcpy` into one `char` array, and the call's address
@@ -790,6 +840,7 @@ mod tests {
             "local_14 = 0;\n",
             "return use(&local_18);\n",
         );
+        assert!(may_spell(text), "{text}");
         let out = store_strings(text);
         assert!(out.contains("char local_18[5];"), "{out}");
         assert!(out.contains("strcpy(local_18, \"hi!!\");"), "{out}");
@@ -869,6 +920,7 @@ mod tests {
             "local_18 = *(uint128_t*)(a1 + 0x10);\n",
             "return use(&local_28);\n",
         );
+        assert!(may_copy(text), "{text}");
         let out = copy_runs(text);
         assert!(out.contains("memcpy((void*)a1, (void*)a2, 0x20);"), "{out}");
         assert!(out.contains("memcpy(local_28, (void*)a1, 0x20);"), "{out}");
