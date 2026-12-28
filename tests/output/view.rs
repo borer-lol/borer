@@ -988,9 +988,11 @@ fn analyzed_view(p: &Program, o: &Overlay) -> (Analysis, Arc<View>, String) {
     (a, v, text)
 }
 
-/// Named data symbols read by value or passed by address and a PE image base
-/// link to their referenced addresses, while two referenced data symbols
-/// sharing a spelling stay unlinked and count as ambiguous.
+/// Named data symbols, read by value or passed by address, and a PE image
+/// base link to their referenced addresses.
+///
+/// Two data symbols of one name each link under a name of their own. Two
+/// addresses the user gave one name stay unlinked and count as ambiguous.
 #[test]
 fn named_data_links_unique_targets_and_counts_ambiguous_twins() {
     let base = 0x1_4000_0000u64;
@@ -998,6 +1000,7 @@ fn named_data_links_unique_targets_and_counts_ambiguous_twins() {
     let item_va = GLOBAL + 8;
     let dup1_va = GLOBAL + 0x10;
     let dup2_va = GLOBAL + 0x18;
+    let twins = [GLOBAL + 0x20, GLOBAL + 0x28];
 
     let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,0x28
     push_rip(&mut code, &[0x8b, 0x0d], count_va); // ASM: mov ecx,[rip+disp]
@@ -1006,6 +1009,9 @@ fn named_data_links_unique_targets_and_counts_ambiguous_twins() {
     push_rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+disp]
     push_rip(&mut code, &[0x48, 0x8d, 0x0d], dup1_va); // ASM: lea rcx,[rip+disp]
     push_rip(&mut code, &[0x48, 0x8d, 0x15], dup2_va); // ASM: lea rdx,[rip+disp]
+    push_rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+disp]
+    push_rip(&mut code, &[0x48, 0x8d, 0x0d], twins[0]); // ASM: lea rcx,[rip+disp]
+    push_rip(&mut code, &[0x48, 0x8d, 0x15], twins[1]); // ASM: lea rdx,[rip+disp]
     push_rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+disp]
     code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp,0x28; ret
 
@@ -1028,10 +1034,14 @@ fn named_data_links_unique_targets_and_counts_ambiguous_twins() {
     let mut p = Program::raw(bytes, Arch::X86_64, base, Some(TEXT), sections);
     p.format = BinaryFormat::Pe;
     p.symbols = symbols;
-    let (_, v, text) = analyzed_view(&p, &Overlay::default());
+    let mut o = Overlay::default();
+    o.names.extend(twins.map(|at| (at, "twin".to_owned())));
+    let (_, v, text) = analyzed_view(&p, &o);
     for (name, va) in [
         ("g_count", count_va),
         ("g_item", item_va),
+        ("dup_data", dup1_va),
+        ("dup_data_at_140003018", dup2_va),
         ("__ImageBase", base),
     ] {
         let hits = spelled(&v, name);
@@ -1042,13 +1052,13 @@ fn named_data_links_unique_targets_and_counts_ambiguous_twins() {
             "{name}: {hits:?}\n{text}"
         );
     }
-    let dups = spelled(&v, "dup_data");
-    assert!(!dups.is_empty(), "{text}");
+    let named = spelled(&v, "twin");
+    assert!(!named.is_empty(), "{text}");
     assert!(
-        dups.iter().all(|t| *t == (Kind::Global, None)),
-        "{dups:?}:\n{text}"
+        named.iter().all(|t| *t == (Kind::Global, None)),
+        "{named:?}:\n{text}"
     );
-    assert!(v.unlinked().ambiguous >= dups.len(), "{:?}", v.unlinked());
+    assert!(v.unlinked().ambiguous >= named.len(), "{:?}", v.unlinked());
 }
 
 /// Returns an [`Overlay`] declaring `Widget::title` at `0x18` and `Dialog::title` at `0x30`.
