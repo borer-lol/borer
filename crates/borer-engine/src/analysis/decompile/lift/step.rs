@@ -315,7 +315,7 @@ impl Exec<'_, '_> {
         if self.entry {
             self.empty_x87_at_entry();
         }
-        if self.x87(instr) || self.evex_masked(instr) {
+        if self.x87(instr) || self.evex_masked(instr) || self.system_write(instr) {
             return;
         }
         match mn {
@@ -1688,22 +1688,16 @@ impl Exec<'_, '_> {
     /// * `instr` - The instruction.
     pub(super) fn unmodeled(&mut self, instr: &Instruction) {
         let (rsp, bitness) = (self.rsp(), self.bitness());
-        let (read, written, sp_written) = {
-            let info = self.info.info(instr);
-            let (mut read, mut written) = (Vec::new(), Vec::new());
-            let mut sp_written = false;
-            for ur in info.used_registers() {
-                let r = ur.register();
-                if access_keeps(r, ur.access()) {
-                    read.push(Key::Reg(canon(r, bitness)));
-                }
-                if access_writes(ur.access()) {
-                    sp_written |= r == rsp;
-                    written.extend((r != rsp).then(|| Key::Reg(canon(r, bitness))));
-                }
+        let read = self.kept_registers(instr);
+        let mut written = Vec::new();
+        let mut sp_written = false;
+        for ur in self.info.info(instr).used_registers() {
+            let r = ur.register();
+            if access_writes(ur.access()) {
+                sp_written |= r == rsp;
+                written.extend((r != rsp).then(|| Key::Reg(canon(r, bitness))));
             }
-            (read, written, sp_written)
-        };
+        }
         let kept = self.keep_reads(read.iter().copied());
         self.settle_reads(instr);
         if sp_written {
@@ -1734,12 +1728,22 @@ impl Exec<'_, '_> {
         if instr.rflags_modified() & RflagsBits::DF != 0 {
             self.env.df = None;
         }
-        let text = || {
-            let mut text = String::new();
-            NasmFormatter::new().format(instr, &mut text);
-            text
-        };
-        self.asm_line(text, read);
+        self.asm_line(|| kernel::assembly(instr), read);
+    }
+
+    /// Returns the registers an instruction reads or keeps bits of
+    /// ([`access_keeps`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(super) fn kept_registers(&mut self, instr: &Instruction) -> Vec<Key> {
+        let bitness = self.bitness();
+        let used = self.info.info(instr).used_registers();
+        used.iter()
+            .filter(|ur| access_keeps(ur.register(), ur.access()))
+            .map(|ur| Key::Reg(canon(ur.register(), bitness)))
+            .collect()
     }
 
     /// Tells whether `instr` reads canonical register `key` (the result-of-call peephole).
