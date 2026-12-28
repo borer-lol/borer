@@ -496,6 +496,11 @@ fn special_imm(w: u32) -> Op {
     }
 }
 
+/// The field mask of an `msr` that writes the condition flags and nothing else.
+///
+/// Any other also writes the mode, the interrupt masks or the parallel flags.
+pub(super) const FLAGS_FIELD: u32 = 8;
+
 /// The miscellaneous register words: `bx`, `blx`, `clz`, `mrs`, `msr` and
 /// `bkpt`.
 ///
@@ -509,7 +514,7 @@ fn misc(w: u32) -> Op {
             rd: reg(w, 12),
             sys: None,
         },
-        (0, 1) if (w >> 18) & 3 == 2 && !bit(w, 22) => Op::Msr {
+        (0, 1) if (w >> 16) & 0xf == FLAGS_FIELD && !bit(w, 22) => Op::Msr {
             rn: reg(w, 0),
             sys: None,
         },
