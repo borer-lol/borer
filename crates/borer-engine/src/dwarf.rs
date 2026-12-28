@@ -2158,9 +2158,9 @@ fn open_type(
         return None;
     }
     let (name, size) = (entry.name.as_deref()?, entry.byte_size?);
+    let fresh = !text.types.contains_key(name);
     let fits = check_type_name(name).is_ok()
-        && (text.types.contains_key(name)
-            || text.lists(text.types.len() + text.stated.len(), TYPES_MAX))
+        && (!fresh || text.lists(text.types.len() + text.fresh, TYPES_MAX))
         && text.copy_above(name.len(), floor)
         && text.maps(STATED_HEAP);
     if !fits {
@@ -2175,6 +2175,7 @@ fn open_type(
         cut: false,
     };
     keep(&mut text.stated, stated, LIST_STEP);
+    text.fresh += usize::from(fresh);
     Some(text.stated.len() - 1)
 }
 
