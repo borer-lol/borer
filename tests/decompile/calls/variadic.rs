@@ -4,6 +4,7 @@
 use crate::*;
 use borer_engine::analysis::decompile::checked_header;
 use borer_engine::analysis::decompile::verify::{verify, verify_tsv};
+use borer_engine::analysis::protos::Proto;
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
 /// Where the variadic function starts.
@@ -537,6 +538,41 @@ fn a_dword_a_format_reads_whole_is_zero_extended() {
         let p = program64_with_imports(&code, &data, &[(0x1_4000_2000, "msvcrt.dll!printf")]);
         let text = decompiled(&p, ENTRY);
         let call = format!(r#"printf("{format}\n", {argument});"#);
+        assert!(text.contains(&call), "{call}: {text}");
+    }
+}
+
+/// A sign extension handed to `...` keeps its cast, and one handed to a
+/// parameter the callee declares goes: there C converts.
+///
+/// `movsxd rdx,edx` fills the 64 bits the callee returns whole.
+#[test]
+fn a_sign_extension_handed_to_a_variable_argument_stays() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+        0xe8, 0x34, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x89, 0xd0, // ASM: mov rax,rdx
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    let a = Analysis::compute(&p);
+    for (callee, argument) in [
+        ("int64_t g(int a1, ...)", "(int64_t)a2"),
+        ("int64_t g(int a1, int64_t a2)", "a2"),
+    ] {
+        let mut o = Overlay::default();
+        for (entry, proto) in [(ENTRY, "int64_t f(int a1, int a2)"), (ENTRY + 0x40, callee)] {
+            let proto = Proto::parse(proto).expect("a prototype");
+            o.prototypes.insert(entry, proto);
+        }
+        let text = decompile(&p, &a, &o, ENTRY).expect("decompiles");
+        let call = format!("sub_140001040(a1, {argument})");
         assert!(text.contains(&call), "{call}: {text}");
     }
 }

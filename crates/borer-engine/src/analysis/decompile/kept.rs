@@ -10,6 +10,7 @@
 use std::cell::OnceCell;
 use std::ops::Range;
 
+use super::callees::{Callees, Reads};
 use super::conversions::{
     ALL_BITS, COUNT_BITS, INT, INT_BITS, Typed, UINT, agreeing, computed_in, exact, moved,
     overflows, result, type_of,
@@ -427,7 +428,8 @@ pub(super) struct Fate {
 /// One answer for each.
 pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Vec<Fate> {
     let bounded = cuts.len() <= CUTS_MAX && line.len() <= LINE_MAX;
-    let handed = || cuts.iter().all(|cut| handed_on(line, cut));
+    let callees = declared.model.callees;
+    let handed = || cuts.iter().all(|cut| handed_on(line, cut, callees));
     if bounded && (handed() || plainly_read(line, cuts, declared)) {
         let bare = Fate {
             cast: None,
@@ -435,7 +437,7 @@ pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Ve
         };
         return vec![bare; cuts.len()];
     }
-    judged(line, cuts, declared).unwrap_or_else(|| unread(line, cuts))
+    judged(line, cuts, declared).unwrap_or_else(|| unread(line, cuts, callees))
 }
 
 /// Tells whether a line only hands a name on whole, which takes no cast
@@ -457,7 +459,8 @@ pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Ve
 ///
 /// * `line` - The line.
 /// * `cut` - The mask, the cast or the read.
-fn handed_on(line: &str, cut: &Cut<'_>) -> bool {
+/// * `callees` - The callees no declaration converts for ([`extended_for`]).
+fn handed_on(line: &str, cut: &Cut<'_>, callees: Option<&Callees>) -> bool {
     let Range { start, end } = cut.span;
     let head = line.get(..start).unwrap_or("");
     let tail = line.get(end..).unwrap_or("");
@@ -487,6 +490,9 @@ fn handed_on(line: &str, cut: &Cut<'_>) -> bool {
     if name == "return" || head.ends_with('(') && Helper::parse(name).is_some() {
         return false;
     }
+    if extended_for(cut, name, callees) {
+        return false;
+    }
     let computed = |group: &str| {
         group.starts_with('*') || group.starts_with('(') && !group.trim_end().ends_with(')')
     };
@@ -496,6 +502,22 @@ fn handed_on(line: &str, cut: &Cut<'_>) -> bool {
         group.is_some_and(computed) && needs_parens(callee)
     };
     !name.is_empty() || callee.ends_with(']') || callee.strip_suffix(')').is_some_and(called)
+}
+
+/// Tells whether a call hands a sign extension of a name to a callee that no
+/// declaration converts for: without the cast C passes the narrow name.
+///
+/// # Arguments
+///
+/// * `cut` - The mask, the cast or the read, an argument of the call.
+/// * `callee` - The callee's last name.
+/// * `callees` - The callees no declaration converts for.
+fn extended_for(cut: &Cut<'_>, callee: &str, callees: Option<&Callees>) -> bool {
+    let Operand::Name { ty, was, .. } = cut.operand else {
+        return false;
+    };
+    let extended = ty.signed() && was == Wide::Int64;
+    extended && callees.is_some_and(|callees| callees.lists(callee))
 }
 
 /// Tells whether a line that reads takes no cast because all it does with the
@@ -632,16 +654,18 @@ fn is_variable(word: &str) -> bool {
 /// A group is left as it is, and a name is cast unless it is handed on whole,
 /// to a call, a target or an index, or C promotes it to the type it was read
 /// at. A helper's first argument is always cast: its type may choose the helper.
+/// So is a sign extension no declaration converts for ([`extended_for`]).
 ///
 /// # Arguments
 ///
 /// * `line` - The line, of any length: it is scanned once.
 /// * `cuts` - The masks and casts, in the line's order.
+/// * `callees` - The callees no declaration converts for.
 ///
 /// # Returns
 ///
 /// One answer for each.
-fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
+fn unread(line: &str, cuts: &[Cut<'_>], callees: Option<&Callees>) -> Vec<Fate> {
     let mut levels: Vec<(usize, Option<bool>)> = Vec::new();
     let mut from = 0;
     let fate = |cut: &Cut<'_>| {
@@ -658,6 +682,8 @@ fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
         from = from.max(start);
         let head = line.get(..start).unwrap_or("");
         let tail = line.get(end..).unwrap_or("");
+        let open = levels.last().and_then(|(open, _)| line.get(..*open));
+        let extended = extended_for(cut, open.map_or("", last_name), callees);
         let mut whole = || {
             if head.ends_with('[') && tail.starts_with(']') {
                 return true;
@@ -672,7 +698,7 @@ fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
         let callee = head.strip_suffix('(').map(last_name);
         let chooses = callee.and_then(Helper::parse).is_some();
         let cast = match cut.operand {
-            Operand::Name { was, .. } => chooses || was != Wide::Int && !whole(),
+            Operand::Name { was, .. } => chooses || extended || was != Wide::Int && !whole(),
             Operand::Group | Operand::Settled => false,
         };
         Fate {
@@ -1128,8 +1154,8 @@ impl Line<'_> {
     /// A helper that takes its operand raw, or gives its argument's type, is
     /// chosen by that type, so the argument must keep it, beside its value. One
     /// that counts the same bits of a value at any width needs the value alone.
-    /// An argument handed on whole to any other callee takes no cast, though a
-    /// variadic one or one without a prototype may read 64 bits of it.
+    /// An argument handed on whole to any other callee takes no cast, but for a
+    /// sign extension to one that no declaration converts for ([`Callees`]).
     ///
     /// # Arguments
     ///
@@ -1144,8 +1170,15 @@ impl Line<'_> {
             ""
         };
         let mut first = None;
-        for x in args {
+        let open = self.declared.model.callees;
+        let taken = |place| {
+            let literal = |at| args.get(at);
+            open.is_none_or(|open| open.reads(name, place, literal) == Reads::Taken)
+        };
+        for (place, x) in args.iter().enumerate() {
             let x = self.read(x, word);
+            self.lost
+                .push(x.extended() && x.now.negative && !taken(place));
             first = first.or(Some(x));
         }
         let Some(helper) = Helper::parse(name) else {
@@ -1395,13 +1428,13 @@ mod tests {
                     };
                     let cuts: Vec<Cut<'_>> =
                         word_positions(&line, "a1").into_iter().map(cut).collect();
-                    if cuts.is_empty() || !cuts.iter().all(|cut| handed_on(&line, cut)) {
+                    if cuts.is_empty() || !cuts.iter().all(|cut| handed_on(&line, cut, None)) {
                         continue;
                     }
                     handed += 1;
                     dropped += usize::from(cuts.iter().any(|cut| cut.span.len() > 2));
                     let read = judged(&line, &cuts, &types).unwrap_or_default();
-                    let mut fates = read.into_iter().chain(unread(&line, &cuts));
+                    let mut fates = read.into_iter().chain(unread(&line, &cuts, None));
                     assert!(fates.all(|f| f.cast.is_none() && !f.stays), "{line}");
                 }
             }

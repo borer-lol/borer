@@ -65,6 +65,17 @@ impl Callees {
         self.open.values().any(|open| open.format.is_some())
     }
 
+    /// Tells whether one of the callees has this last name: `Log` for
+    /// `ns::Log`.
+    ///
+    /// # Arguments
+    ///
+    /// * `last` - The last name.
+    pub(super) fn lists(&self, last: &str) -> bool {
+        let mut names = self.open.keys();
+        names.any(|name| name.rsplit("::").next() == Some(last))
+    }
+
     /// Returns what a callee reads of one of its arguments.
     ///
     /// # Arguments
