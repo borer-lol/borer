@@ -1839,28 +1839,25 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
         }
         read
     };
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    let mut out: Vec<String> = Vec::new();
+    let mut copied = 0;
     let mut retyped: Vec<(String, &'static str)> = Vec::new();
-    for line in lines.iter() {
-        let (decl, note) = line.split_once("; //").unwrap_or((line.as_str(), ""));
-        let names: Vec<&str> = decl
-            .strip_prefix("uint32_t ")
-            .map(|r| r.strip_suffix(';').unwrap_or(r))
-            .filter(|_| note.is_empty() == decl.ends_with(';'))
-            .map_or_default(|r| r.split(", ").map(str::trim).collect());
+    for (k, line) in lines.iter().enumerate() {
+        let listed = (line.strip_prefix("uint32_t ")).and_then(|l| l.split_once(';'));
+        let noted = |n: &str| n.strip_prefix(" //").is_some_and(|t| !t.is_empty());
+        let Some((names, note)) = listed.filter(|(_, n)| n.is_empty() || noted(n)) else {
+            continue;
+        };
+        let names: Vec<&str> = names.split(", ").map(str::trim).collect();
         let (signed, kept): (Vec<&str>, Vec<&str>) = names
             .iter()
             .filter(|n| is_ident(n))
             .partition(|n| signed_only(n));
         if signed.is_empty() || signed.len() + kept.len() != names.len() {
-            out.push(line.clone());
             continue;
         }
-        let note = if note.is_empty() {
-            String::new()
-        } else {
-            format!(" //{note}")
-        };
+        out.extend_from_slice(&lines[copied..k]);
+        copied = k + 1;
         if !kept.is_empty() {
             out.push(format!("uint32_t {};{note}", kept.join(", ")));
         }
@@ -1870,6 +1867,7 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
     if retyped.is_empty() {
         return false;
     }
+    out.extend_from_slice(&lines[copied..]);
     *lines = out;
     strip_widths(lines, &retyped, |l| !l.starts_with("//") && !declares(l));
     true
