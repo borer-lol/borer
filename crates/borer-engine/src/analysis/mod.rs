@@ -2331,8 +2331,8 @@ pub fn plain_text_cached(
 }
 
 /// Returns [`plain_text_cached`]'s text for a reader of what goes through a
-/// buffer: each place inside an unnamed stack slot by the name of the slot
-/// there ([`decompile::places::slots_by_name`]).
+/// buffer: each stack slot another variable holds by its own name
+/// ([`decompile::places::slots_by_name`]).
 ///
 /// # Arguments
 ///
@@ -2355,7 +2355,7 @@ pub(crate) fn buffer_text_cached(
     decompiled_cached(program, analysis, overlay, overlay_key, entry)
         .as_ref()
         .as_ref()
-        .map(|d| decompile::places::slots_by_name(&d.text).into_owned())
+        .map(|d| decompile::places::slots_by_name(&d.text, &d.shown.parts).into_owned())
 }
 
 impl Overlay {

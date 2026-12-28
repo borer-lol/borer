@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::analysis::decompile::line::ends_in_assignment;
+use crate::analysis::decompile::places::covering_store;
 
 /// Tells whether `word` is something a value passes through on its way
 /// to the stream: a register, a temporary, a local or a home slot.
@@ -429,13 +430,28 @@ pub(super) fn assigned_to<'l>(line: &'l str, var: &str) -> Option<&'l str> {
 /// * `at` - Index of the write; the search runs back from there.
 /// * `var` - The variable the stream was handed.
 pub(super) fn source_of(lines: &[&str], at: usize, var: &str) -> Option<String> {
+    buffer_source(lines, at, var, u64::MAX)
+}
+
+/// [`source_of`] for the first bits of a variable, which a store through its
+/// address may have written too.
+///
+/// # Arguments
+///
+/// * `lines` - The function's lines, trimmed.
+/// * `at` - Index of the write; the search runs back from there.
+/// * `var` - The variable the stream was handed.
+/// * `bits` - How many bits of it; a store to fewer is not where they came
+///   from.
+pub(super) fn buffer_source(lines: &[&str], at: usize, var: &str, bits: u64) -> Option<String> {
     let mut want = var.to_owned();
     let mut end = at;
     for _ in 0..HOPS_MAX {
         let from = end.saturating_sub(SOURCE_BACK);
-        let found = (from..end)
-            .rev()
-            .find_map(|k| assigned_to(lines[k], &want).map(|e| (k, e)));
+        let found = (from..end).rev().find_map(|k| {
+            let value = assigned_to(lines[k], &want);
+            Some((k, value.or_else(|| covering_store(lines[k], &want, bits))?))
+        });
         let (k, expr) = found?;
         if let Some(element) = element_of(expr) {
             return Some(element);

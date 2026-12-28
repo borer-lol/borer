@@ -7,6 +7,7 @@
 //! of a local. A stated prototype is a claim the binary may contradict, and
 //! where it does the header says how ([`contradictions`]).
 
+use super::places::Parts;
 use super::*;
 use crate::analysis::protos::{CType, Proto, Var, VarKey, frame_base, slot_words, unnamed_param};
 use crate::dwarf::Parameter;
@@ -23,6 +24,8 @@ pub(crate) struct Shown {
     pub(crate) seen: Seen,
     /// How the body reads the fields it names.
     pub(crate) fields: FieldReads,
+    /// The stack slots other variables of the text hold, by where they are.
+    pub(crate) parts: Parts,
 }
 
 impl Shown {
@@ -31,6 +34,7 @@ impl Shown {
         self.wide.len() * size_of::<usize>()
             + name_bytes(self.seen.all.iter().chain(&self.seen.returned))
             + self.fields.bytes()
+            + self.parts.bytes()
     }
 }
 

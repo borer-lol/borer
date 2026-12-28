@@ -1954,6 +1954,7 @@ fn decompile_in<L: Lifter>(
             .push(name);
     }
     notes.extend(objects.stated(&names.vars.locals, &slot_stated));
+    let parts = objects.parts(|o| slot_stated.get(&o).or_else(|| ctx.frame.held(o)));
     let declared_names: BTreeSet<&str> = by_type
         .values()
         .flatten()
@@ -1983,10 +1984,7 @@ fn decompile_in<L: Lifter>(
         })
         .collect();
     cir::print_decls(&objects.declare(locals), &mut out);
-    for n in &notes {
-        out.push_str(n);
-        out.push('\n');
-    }
+    out.extend(notes.iter().flat_map(|n| [n.as_str(), "\n"]));
     let globals = globals::declared(&nameable, &names, &used);
     cir::print_decls(&globals, &mut out);
     out.push('\n');
@@ -2057,7 +2055,12 @@ fn decompile_in<L: Lifter>(
         settle,
         sites: ctx.sites.iter().copied().collect(),
         realigned: ctx.realigned.borrow().clone(),
-        shown: Shown { wide, seen, fields },
+        shown: Shown {
+            wide,
+            seen,
+            fields,
+            parts,
+        },
     })
 }
 

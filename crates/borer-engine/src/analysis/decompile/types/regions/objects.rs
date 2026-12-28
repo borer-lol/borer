@@ -4,7 +4,7 @@ use super::super::super::cir;
 use super::super::super::lexer::Line;
 use super::super::super::lift::region::bytes_of;
 use super::super::super::origin::Traced;
-use super::super::super::places::leading_name;
+use super::super::super::places::{Part, Parts, leading_name, named_type};
 use super::super::super::vars::webs::mixed_slots;
 use super::*;
 use crate::analysis::Function;
@@ -39,10 +39,16 @@ impl Span {
     ///
     /// # Arguments
     ///
+    /// * `first` - The slot that names the variable and starts it.
     /// * `at` - Its address there.
-    fn at(&self, at: String) -> Place {
-        let (off, ty) = (self.off, self.ty);
-        Place { off, ty, at }
+    fn at(&self, first: &Span, at: String) -> Place {
+        Place {
+            off: self.off,
+            owner: first.name.clone(),
+            into: self.off.abs_diff(first.off),
+            ty: self.ty,
+            at,
+        }
     }
 }
 
@@ -51,6 +57,10 @@ impl Span {
 struct Place {
     /// Where the slot starts, from the entry stack pointer.
     off: i64,
+    /// The variable that holds it.
+    owner: String,
+    /// The bytes of that variable before it.
+    into: u64,
     /// The slot's type.
     ty: Ty,
     /// Its address, `((uint8_t*)&local_8 + 4)` or `&local_8[4]`, which steps
@@ -94,7 +104,7 @@ impl Objects {
             self.owners.insert(owner.clone());
             self.places.extend(parts.iter().map(|s| {
                 let at = format!("((uint8_t*)&{owner} + {})", s.off - first.off);
-                (s.name.clone(), s.at(at))
+                (s.name.clone(), s.at(first, at))
             }));
             return;
         }
@@ -110,7 +120,7 @@ impl Objects {
         self.arrays.insert(owner.clone(), len);
         self.places.extend(group.iter().map(|s| {
             let at = format!("&{owner}[{}]", offset_text(s.off.abs_diff(first.off)));
-            (s.name.clone(), s.at(at))
+            (s.name.clone(), s.at(first, at))
         }));
     }
 
@@ -183,7 +193,7 @@ impl Objects {
     ) -> Vec<String> {
         self.places
             .iter()
-            .filter_map(|(name, Place { off, ty, at })| {
+            .filter_map(|(name, Place { off, ty, at, .. })| {
                 let stated = types.get(off);
                 let gone = !self.owners.contains(name) && names.contains_key(off);
                 (stated.is_some() || gone).then(|| {
@@ -192,6 +202,29 @@ impl Objects {
                 })
             })
             .collect()
+    }
+
+    /// Returns the slots by where they are, for the readers of the text.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - Returns the type a slot at an offset is known to hold,
+    ///   where that is not the one it is accessed as.
+    pub(in crate::analysis::decompile) fn parts<'t>(
+        &self,
+        held: impl Fn(i64) -> Option<&'t String>,
+    ) -> Parts {
+        let mut parts = Parts::default();
+        for (name, place) in &self.places {
+            let accessed = place.ty.name();
+            let part = Part {
+                name: name.clone(),
+                accessed,
+                declared: held(place.off).map_or(accessed, String::as_str).to_owned(),
+            };
+            parts.insert(&place.owner, place.into, part);
+        }
+        parts
     }
 
     /// Declares the variables that are arrays of bytes as that, after the
@@ -473,18 +506,8 @@ fn uses<'s, V>(line: &str, slots: &'s BTreeMap<String, V>) -> Vec<(usize, &'s st
 /// The text before the access and the type it reads or writes, `rax = ` and
 /// [`Ty::U32`] for `rax = *(uint32_t*)`.
 fn typed_access(head: &str) -> Option<(&str, Ty)> {
-    let head = head.strip_suffix("*)")?;
-    [
-        Ty::U8,
-        Ty::U16,
-        Ty::U32,
-        Ty::F32,
-        Ty::U64,
-        Ty::F64,
-        Ty::U128,
-    ]
-    .into_iter()
-    .find_map(|ty| Some((head.strip_suffix(ty.name())?.strip_suffix("*(")?, ty)))
+    let (before, ty) = head.strip_suffix("*)")?.rsplit_once("*(")?;
+    Some((before, named_type(ty)?))
 }
 
 /// Spells a line's plain uses of some slots as accesses of their type, since

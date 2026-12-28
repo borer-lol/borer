@@ -2,11 +2,11 @@
 //! share bytes are one variable ([`share`](super::types::share)), read back.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use super::line::{is_ident_char, is_scratch_slot, parse_const};
+use super::expr::Ty;
+use super::line::{is_ident_char, parse_const};
 use super::types::in_literal;
-use crate::analysis::protos::{local_depth, local_name};
 
 /// The cast and the parenthesis a sum of a variable's address and a count of
 /// bytes opens with.
@@ -122,29 +122,92 @@ pub(super) fn part_access(text: &str) -> Option<(&str, &str, &str)> {
     rest.is_empty().then_some((ty, address, place.name))
 }
 
-/// Returns the name an unnamed slot some bytes inside another has.
+/// Returns the type a C type name ([`Ty::name`]) names.
 ///
 /// # Arguments
 ///
-/// * `name` - The slot around it.
-/// * `off` - The bytes from its start.
+/// * `name` - The name.
+pub(super) fn named_type(name: &str) -> Option<Ty> {
+    [
+        Ty::U8,
+        Ty::U16,
+        Ty::U32,
+        Ty::F32,
+        Ty::U64,
+        Ty::F64,
+        Ty::U128,
+    ]
+    .into_iter()
+    .find(|ty| ty.name() == name)
+}
+
+/// Reads a store through the address of a variable that covers the bytes
+/// asked for: `*(uint32_t*)&local_28 = rax;` does for 32 bits of `local_28`
+/// and not for 64.
+///
+/// # Arguments
+///
+/// * `line` - One line of the text.
+/// * `name` - The variable.
+/// * `bits` - How many of its first bits must be stored.
 ///
 /// # Returns
 ///
-/// `local_24` for four bytes into `local_28`, or `None` when `name` is no
-/// such slot.
-fn slot_inside(name: &str, off: u64) -> Option<String> {
-    if off == 0 {
-        return is_scratch_slot(name).then(|| name.to_owned());
+/// The value stored, or `None` when the line is no such store.
+pub(crate) fn covering_store<'l>(line: &'l str, name: &str, bits: u64) -> Option<&'l str> {
+    let (target, value) = line.trim().split_once(" = ")?;
+    let (ty, address, _) = part_access(target)?;
+    let covers = u64::from(named_type(ty)?.bits()) >= bits;
+    (covers && address.strip_prefix('&') == Some(name)).then(|| value.trim_end_matches(';'))
+}
+
+/// A stack slot another variable of the text holds.
+#[derive(Debug, Clone)]
+pub(crate) struct Part {
+    /// The name it has as a variable of its own.
+    pub(super) name: String,
+    /// The type the text reads and writes the whole of it as.
+    pub(super) accessed: &'static str,
+    /// The type it is declared with as a variable of its own.
+    pub(super) declared: String,
+}
+
+/// The stack slots other variables of a text hold, by the variable and the
+/// bytes of it before the slot.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Parts(BTreeMap<String, BTreeMap<u64, Part>>);
+
+impl Parts {
+    /// Adds a slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `owner` - The variable that holds it.
+    /// * `into` - The bytes of that variable before it.
+    /// * `part` - The slot.
+    pub(super) fn insert(&mut self, owner: &str, into: u64, part: Part) {
+        let slots = self.0.entry(owner.to_owned()).or_default();
+        slots.insert(into, part);
     }
-    if let Some(depth) = local_depth(name) {
-        return depth.checked_sub_unsigned(off).map(local_name);
+
+    /// Returns the slot at a place.
+    ///
+    /// # Arguments
+    ///
+    /// * `place` - The place; an element is a byte, as every array that
+    ///   holds slots is one of bytes.
+    fn at(&self, place: Place<'_>) -> Option<&Part> {
+        let (Within::Bytes(into) | Within::Element(into)) = place.within;
+        self.0.get(place.name)?.get(&into)
     }
-    let (prefix, digits) = ["home_", "arg_"]
-        .iter()
-        .find_map(|prefix| Some((prefix, name.strip_prefix(prefix)?)))?;
-    let at = u64::from_str_radix(digits, 16).ok()?.checked_add(off)?;
-    Some(format!("{prefix}{at:x}"))
+
+    /// Returns the bytes the slots take, which the memo keeping them counts.
+    pub(crate) fn bytes(&self) -> usize {
+        let slots = self.0.values().flat_map(BTreeMap::values);
+        slots
+            .map(|part| size_of::<Part>() + part.name.capacity() + part.declared.capacity())
+            .sum()
+    }
 }
 
 /// Reads the declaration of an array of bytes, `uint8_t local_18[13];`.
@@ -175,38 +238,47 @@ pub(super) fn extent_bytes(extent: &str) -> Option<i64> {
     i64::try_from(parse_const(len)?).ok()
 }
 
-/// Names each place inside an unnamed stack slot as the slot it is: the
-/// readers of what goes through a buffer follow its fields by their names.
+/// Names each stack slot another variable holds as the variable it is on its
+/// own, and declares it: the readers of what goes through a buffer follow its
+/// fields by their names and types.
 ///
-/// With `local_28` around it `*(uint32_t*)((uint8_t*)&local_28 + 4)` becomes
-/// `local_24`, and the address of those bytes, whatever its type,
-/// `&local_24`. An element of an array of bytes is a slot too, one of any
-/// other array is not. The lines stay the text's own.
+/// With `local_24` four bytes into `local_28`,
+/// `*(uint32_t*)((uint8_t*)&local_28 + 4)` becomes `local_24` when that is a
+/// `uint32_t`, `*(uint16_t*)((uint8_t*)&local_28 + 4)` becomes
+/// `*(uint16_t*)&local_24`, and the address of those bytes, whatever its type,
+/// `&local_24`.
 ///
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
+/// * `parts` - The slots its variables hold.
 ///
 /// # Returns
 ///
-/// The text, borrowed where it spells no such place.
-pub(crate) fn slots_by_name(text: &str) -> Cow<'_, str> {
-    let arrays: BTreeSet<&str> = text
-        .lines()
-        .filter_map(byte_array)
-        .map(|(name, _)| name)
-        .collect();
-    if arrays.is_empty() && !text.contains("*)&") {
+/// The text, borrowed where no variable holds a slot. The slots it names are
+/// declared after its header comment, and its lines are its own.
+pub(crate) fn slots_by_name<'t>(text: &'t str, parts: &Parts) -> Cow<'t, str> {
+    if parts.0.is_empty() {
         return Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
+    let comment = text
+        .split_inclusive('\n')
+        .take_while(|l| l.starts_with("//"));
+    let (header, rest) = text.split_at(comment.map(str::len).sum());
+    let mut named: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut body = String::with_capacity(rest.len());
+    for line in rest.split_inclusive('\n') {
         if line.starts_with("//") || byte_array(line).is_some() {
-            out.push_str(line);
+            body.push_str(line);
         } else {
-            name_slots(line, &arrays, &mut out);
+            name_slots(line, parts, &mut named, &mut body);
         }
     }
+    let mut out = header.to_owned();
+    for (name, ty) in named {
+        out.extend([ty, " ", name, ";\n"]);
+    }
+    out.push_str(&body);
     Cow::Owned(out)
 }
 
@@ -215,51 +287,52 @@ pub(crate) fn slots_by_name(text: &str) -> Cow<'_, str> {
 /// # Arguments
 ///
 /// * `line` - The line.
-/// * `arrays` - The variables that are arrays of bytes.
+/// * `parts` - The slots the text's variables hold.
+/// * `named` - Takes each slot named, with the type it is declared with.
 /// * `out` - Where the line goes.
-fn name_slots(line: &str, arrays: &BTreeSet<&str>, out: &mut String) {
-    let slot = |place: Place<'_>| match place.within {
-        Within::Bytes(off) => slot_inside(place.name, off),
-        Within::Element(off) if arrays.contains(place.name) => slot_inside(place.name, off),
-        Within::Element(_) => None,
-    };
+fn name_slots<'p>(
+    line: &str,
+    parts: &'p Parts,
+    named: &mut BTreeMap<&'p str, &'p str>,
+    out: &mut String,
+) {
     let (mut done, mut at) = (0, 0);
     while let Some(next) = line[at..].find(|c: char| c == '&' || is_ident_char(c)) {
         at += next;
         let rest = &line[at..];
-        if !rest.starts_with('&') {
-            let word = rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len());
-            if arrays.contains(&rest[..word])
-                && let Some((place, tail)) = leading_element(rest)
-                && place.within != Within::Bytes(0)
-                && let Some(name) = slot(place)
-                && !in_literal(&line[..at])
-            {
-                out.push_str(&line[done..at]);
-                out.push_str(&name);
-                done = line.len() - tail.len();
-                at = done;
-            } else {
-                at += word;
-            }
-            continue;
-        }
-        let head = &line[done..at];
-        let from = done + head.strip_suffix(BYTE_SUM).unwrap_or(head).len();
-        let named = leading_address(&line[from..]).and_then(|(place, tail)| {
-            let (before, access) = pointer_cast(&line[done..from]);
-            let whole = place.within == Within::Bytes(0) && !access;
-            let name = slot(place).filter(|_| !whole && !in_literal(&line[..at]))?;
-            Some((before, access, name, tail))
+        let found = if rest.starts_with('&') {
+            let head = &line[done..at];
+            let from = done + head.strip_suffix(BYTE_SUM).unwrap_or(head).len();
+            leading_address(&line[from..]).map(|(place, tail)| {
+                let (before, access) = pointer_cast(&line[done..from]);
+                (before, access, place, tail)
+            })
+        } else {
+            leading_element(rest)
+                .filter(|(place, _)| matches!(place.within, Within::Element(_)))
+                .map(|(place, tail)| (&line[done..at], Some(Ty::U8.name()), place, tail))
+        };
+        let slot = found.and_then(|(before, access, place, tail)| {
+            let part = parts.at(place).filter(|_| !in_literal(&line[..at]))?;
+            Some((before, access, part, tail))
         });
-        at += 1;
-        if let Some((before, access, name, tail)) = named {
-            out.push_str(before);
-            out.push_str(if access { "" } else { "&" });
-            out.push_str(&name);
-            done = line.len() - tail.len();
-            at = done;
+        let Some((before, access, part, tail)) = slot else {
+            at += rest
+                .find(|c: char| !is_ident_char(c))
+                .unwrap_or(rest.len())
+                .max(1);
+            continue;
+        };
+        out.push_str(before);
+        match access {
+            Some(ty) if ty == part.accessed => {}
+            Some(ty) => out.extend(["*(", ty, "*)&"]),
+            None => out.push('&'),
         }
+        out.push_str(&part.name);
+        named.insert(&part.name, &part.declared);
+        done = line.len() - tail.len();
+        at = done;
     }
     out.push_str(&line[done..]);
 }
@@ -273,19 +346,19 @@ fn name_slots(line: &str, arrays: &BTreeSet<&str>, out: &mut String) {
 ///
 /// # Returns
 ///
-/// The text before the cast, and whether a `*` stood there: `rax = ` and
-/// true for `rax = *(uint32_t*)`.
-fn pointer_cast(head: &str) -> (&str, bool) {
-    let Some((before, _)) = head
+/// The text before the cast, and the type where a `*` stood there: `rax = `
+/// and `uint32_t` for `rax = *(uint32_t*)`.
+fn pointer_cast(head: &str) -> (&str, Option<&str>) {
+    let Some((before, ty)) = head
         .strip_suffix("*)")
         .and_then(|h| h.rsplit_once('('))
         .filter(|(_, ty)| ty.chars().all(|c| is_ident_char(c) || " *:".contains(c)))
     else {
-        return (head, false);
+        return (head, None);
     };
     before
         .strip_suffix('*')
-        .map_or((before, false), |before| (before, true))
+        .map_or((before, None), |before| (before, Some(ty)))
 }
 
 #[cfg(test)]
@@ -296,43 +369,99 @@ fn pointer_cast(head: &str) -> (&str, bool) {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{part_access, slots_by_name};
+    use super::{Part, Parts, covering_store, part_access, slots_by_name};
 
-    /// Bytes inside a slot are the slot there, read, stored and handed on,
-    /// and every other text stays as it is.
+    /// Returns the slots `local_28`, `local_18`, `home_0` and `packet` hold.
+    fn parts() -> Parts {
+        let mut parts = Parts::default();
+        for (owner, into, name, accessed) in [
+            ("local_28", 4, "local_24", "uint32_t"),
+            ("local_28", 0x10, "local_18", "uint32_t"),
+            ("local_18", 0, "local_18", "uint32_t"),
+            ("local_18", 2, "local_16", "uint8_t"),
+            ("local_18", 4, "local_14", "uint32_t"),
+            ("local_18", 0xa, "local_e", "uint8_t"),
+            ("home_0", 9, "home_9", "uint8_t"),
+            ("packet", 4, "local_44", "float"),
+        ] {
+            let part = Part {
+                name: name.to_owned(),
+                accessed,
+                declared: accessed.to_owned(),
+            };
+            parts.insert(owner, into, part);
+        }
+        parts
+    }
+
+    /// Bytes a slot is at are the slot, read, stored and handed on, a part of
+    /// it is one, and every other text stays as it is.
     #[test]
     fn a_place_inside_a_slot_is_the_slot_there() {
+        let parts = parts();
         for (line, want) in [
             (
                 "*(uint32_t*)((uint8_t*)&local_28 + 4) = *(uint32_t*)(a2 + 0x10);",
                 "local_24 = *(uint32_t*)(a2 + 0x10);",
             ),
             (
+                "*(uint16_t*)((uint8_t*)&local_28 + 4) = 1;",
+                "*(uint16_t*)&local_24 = 1;",
+            ),
+            (
                 "f(a1, (uint32_t*)((uint8_t*)&local_28 + 0x10), 32);",
                 "f(a1, &local_18, 32);",
             ),
-            ("*(uint32_t*)&local_28 = 1;", "local_28 = 1;"),
             ("rax = *(uint8_t*)((uint8_t*)&home_0 + 9);", "rax = home_9;"),
             ("f(&local_18[2], &local_18[0]);", "f(&local_16, &local_18);"),
             (
                 "local_18[0xa] = *(uint16_t*)&local_18[0];",
-                "local_e = local_18;",
+                "local_e = *(uint16_t*)&local_18;",
             ),
             ("(*(uint32_t*)&local_18[4])++;", "(local_14)++;"),
         ] {
-            let text = format!("uint8_t local_18[16];\n\n{line}\n");
-            let named = format!("uint8_t local_18[16];\n\n{want}\n");
-            assert_eq!(slots_by_name(&text), named);
+            let text = format!("// f\nuint8_t local_18[16];\n\n{line}\n");
+            let named = slots_by_name(&text, &parts);
+            let (_, body) = named.split_once("\n\n").unwrap_or_default();
+            assert_eq!(body, format!("{want}\n"));
         }
         for same in [
             "f((char*)&local_28, a1 & 3 && a2);\n",
+            "*(uint32_t*)&local_28 = 1;\n",
             "rax = *(uint16_t*)((uint8_t*)&a2 + 2) + *(uint32_t*)&total;\n",
-            "uint32_t local_18[4];\n\nrax = *(uint64_t*)&local_18[2];\n",
-            "f(\"*(uint32_t*)&local_28\");\n",
+            "uint32_t local_38[4];\n\nrax = *(uint64_t*)&local_38[2];\n",
+            "f(\"*(uint32_t*)&local_18[4]\");\n",
         ] {
-            assert_eq!(slots_by_name(same), same);
+            assert_eq!(slots_by_name(same, &parts), same);
         }
-        assert!(matches!(slots_by_name("f(&local_8);\n"), Cow::Borrowed(_)));
+        let apart = slots_by_name("f(&local_18[2]);\n", &Parts::default());
+        assert!(matches!(apart, Cow::Borrowed("f(&local_18[2]);\n")));
+    }
+
+    /// A slot is named by what it is known as, whatever its owner's name, and
+    /// declared with its type after the header.
+    #[test]
+    fn a_slot_in_a_named_variable_is_declared() {
+        assert_eq!(
+            slots_by_name(
+                "// f\nuint128_t packet;\n\n*(float*)((uint8_t*)&packet + 4) = a2;\n",
+                &parts()
+            ),
+            "// f\nfloat local_44;\nuint128_t packet;\n\nlocal_44 = a2;\n"
+        );
+    }
+
+    /// A store covers what it is at least as wide as, in its own variable.
+    #[test]
+    fn a_narrow_store_covers_no_wider_read() {
+        let line = "  *(uint32_t*)&local_28 = rax;";
+        assert_eq!(covering_store(line, "local_28", 32), Some("rax"));
+        assert_eq!(covering_store(line, "local_28", 64), None);
+        assert_eq!(covering_store(line, "local_2", 32), None);
+        assert_eq!(
+            covering_store("f(*(uint32_t*)&local_28);", "local_28", 32),
+            None
+        );
     }
 
     /// An access names its type, address and variable, and one at a computed

@@ -16,6 +16,7 @@
 use borer_engine::analysis::encode::{
     compact_writes, encoding_for_class, encoding_of, encodings_tsv,
 };
+use borer_engine::analysis::protos::{Var, VarKey};
 use borer_engine::analysis::schema::{compact_fields, schema_for_class, schemas_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
@@ -330,24 +331,52 @@ fn a_schemas_row_is_what_the_class_decodes_alone() {
 /// # Arguments
 ///
 /// * `code` - The function.
-fn writes(code: &[u8]) -> Vec<(String, String)> {
+/// * `overlay` - The names in force.
+fn writes(code: &[u8], overlay: &Overlay) -> Vec<(String, String)> {
     let p = raw::image(Arch::X86_64, code, &[]);
     let a = Analysis::compute(&p);
-    let encoding = encoding_of(&p, &a, &Overlay::default(), START).expect("an encoder");
+    let encoding = encoding_of(&p, &a, overlay, START).expect("an encoder");
     let fields = encoding.fields.into_iter();
     fields.map(|w| (w.kind, w.source)).collect()
 }
 
+/// Clears sixteen bytes of its frame at once, stores a dword of its second
+/// argument in the second dword and writes that one.
+const CLEARED_BUFFER: [u8; 41] = [
+    0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+    0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+    0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+    0x8b, 0x42, 0x10, // ASM: mov eax,[rdx+0x10]
+    0x89, 0x44, 0x24, 0x24, // ASM: mov [rsp+0x24],eax
+    0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+    0x48, 0x8d, 0x54, 0x24, 0x24, // ASM: lea rdx,[rsp+0x24]
+    0x41, 0xb8, 0x20, 0x00, 0x00, 0x00, // ASM: mov r8d,32
+    0xff, 0x50, 0x08, // ASM: call [rax+8]
+    0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+    0xc3, // ASM: ret
+];
+
 /// A field of a buffer cleared by one wide store is written from the member
-/// stored there.
+/// stored there, whatever the buffer is called.
 #[test]
 fn a_field_of_a_buffer_cleared_whole_keeps_its_source() {
+    let want = [("u32".to_owned(), "a2+0x10".to_owned())];
+    assert_eq!(writes(&CLEARED_BUFFER, &Overlay::default()), want);
+    let mut named = Overlay::default();
+    let vars = named.vars.entry(START).or_default();
+    vars.insert(VarKey::Slot(-0x28), Var::parse("packet").expect("a name"));
+    assert_eq!(writes(&CLEARED_BUFFER, &named), want);
+}
+
+/// A field of a buffer cleared by one wide store keeps its type too.
+#[test]
+fn a_float_of_a_buffer_cleared_whole_is_one() {
     let code = [
         0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
         0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
         0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
-        0x8b, 0x42, 0x10, // ASM: mov eax,[rdx+0x10]
-        0x89, 0x44, 0x24, 0x24, // ASM: mov [rsp+0x24],eax
+        0xf3, 0x0f, 0x10, 0x42, 0x10, // ASM: movss xmm0,[rdx+0x10]
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x24, // ASM: movss [rsp+0x24],xmm0
         0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
         0x48, 0x8d, 0x54, 0x24, 0x24, // ASM: lea rdx,[rsp+0x24]
         0x41, 0xb8, 0x20, 0x00, 0x00, 0x00, // ASM: mov r8d,32
@@ -355,7 +384,28 @@ fn a_field_of_a_buffer_cleared_whole_keeps_its_source() {
         0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
         0xc3, // ASM: ret
     ];
-    assert_eq!(writes(&code), [("u32".to_owned(), "a2+0x10".to_owned())]);
+    let want = [("f32".to_owned(), "a2+0x10".to_owned())];
+    assert_eq!(writes(&code, &Overlay::default()), want);
+}
+
+/// A store to fewer bytes than are written is not where they came from.
+#[test]
+fn a_narrower_store_is_no_source_of_a_field() {
+    let code = [
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8b, 0x42, 0x10, // ASM: mov rax,[rdx+0x10]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0x0f, 0xb7, 0x42, 0x40, // ASM: movzx eax,word [rdx+0x40]
+        0x66, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],ax
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
+        0x41, 0xb8, 0x40, 0x00, 0x00, 0x00, // ASM: mov r8d,64
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ];
+    let want = [("u64".to_owned(), "a2+0x10".to_owned())];
+    assert_eq!(writes(&code, &Overlay::default()), want);
 }
 
 /// A buffer cleared by one wide store, filled field by field and written
@@ -385,5 +435,5 @@ fn a_buffer_cleared_whole_and_written_whole_is_its_fields() {
         field("u32", "a2+0x18"),
         field("u64", "a2+0x20"),
     ];
-    assert_eq!(writes(&code), want);
+    assert_eq!(writes(&code, &Overlay::default()), want);
 }

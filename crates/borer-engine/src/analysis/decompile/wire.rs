@@ -1,6 +1,6 @@
 //! Wire formats: what a serializer writes onto its stream, read from its text.
 
-use super::places::slots_by_name;
+use super::places::{Parts, covering_store, slots_by_name};
 use super::*;
 
 /// Fewest serialized fields before a function earns a wire header.
@@ -25,16 +25,18 @@ pub(super) const WIRE_FIELDS_MAX: usize = 24;
 /// # Arguments
 ///
 /// * `text` - A decompiled function, before layouts.
+/// * `streams` - The `[types] stream` words.
+/// * `parts` - The stack slots its variables hold.
 ///
 /// # Returns
 ///
 /// The text with a `// wire:` line, or unchanged when it serializes
 /// nothing.
-pub(super) fn wire_format(text: &str, streams: &[&str]) -> String {
+pub(super) fn wire_format(text: &str, streams: &[&str], parts: &Parts) -> String {
     if !text.lines().any(|line| stream_accessor(line, streams)) {
         return text.to_owned();
     }
-    let named = slots_by_name(text);
+    let named = slots_by_name(text, parts);
     let lines: Vec<&str> = named.lines().collect();
     let mut fields: Vec<String> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -101,7 +103,7 @@ pub(super) fn stream_field(lines: &[&str], at: usize, call: &str) -> Option<Stri
         } else {
             bits.to_owned()
         };
-        return Some(match source_of(lines, at, &var) {
+        return Some(match source_of(lines, at, &var, width) {
             Some(src) => format!("{unit} {src}"),
             None => unit,
         });
@@ -169,19 +171,25 @@ pub(super) fn stream_write(call: &str) -> Option<(u64, String)> {
 /// * `lines` - The function's lines.
 /// * `at` - Index of the write; the search runs backwards from there.
 /// * `var` - The variable the call writes from.
+/// * `bits` - How many bits of it; a store to fewer is not where they came
+///   from.
 ///
 /// # Returns
 ///
 /// `this+0x24` when the value came from a field, else `None`.
-pub(super) fn source_of(lines: &[&str], at: usize, var: &str) -> Option<String> {
+pub(super) fn source_of(lines: &[&str], at: usize, var: &str, bits: u64) -> Option<String> {
     let mut want = var.to_owned();
     let mut end = at;
     for _ in 0..WIRE_HOPS_MAX {
         let head = format!("{want} = ");
         let mut found = None;
         for (k, line) in lines[..end].iter().enumerate().rev().take(WIRE_SOURCE_MAX) {
-            if let Some(rest) = line.trim().strip_prefix(&head) {
-                found = Some((k, rest.trim_end_matches(';')));
+            let whole = line.trim().strip_prefix(&head);
+            if let Some(rest) = whole
+                .map(|rest| rest.trim_end_matches(';'))
+                .or_else(|| covering_store(line, &want, bits))
+            {
+                found = Some((k, rest));
                 break;
             }
         }
@@ -264,6 +272,7 @@ pub(super) const WIRE_CALL_MAX: usize = 4;
 
 #[cfg(test)]
 mod tests {
+    use super::super::places::{Part, Parts};
     use super::{stream_write, wire_format};
 
     /// A field handed on by its place in a buffer cleared whole is the one
@@ -281,7 +290,14 @@ mod tests {
             String::new(),
             "local_28 = 0;".to_owned(),
         ];
-        for (off, field) in [(4, "0x24"), (8, "0x30")] {
+        let mut parts = Parts::default();
+        for (off, name, field) in [(4, "local_24", "0x24"), (8, "local_20", "0x30")] {
+            let part = Part {
+                name: name.to_owned(),
+                accessed: "uint32_t",
+                declared: "uint32_t".to_owned(),
+            };
+            parts.insert("local_28", off, part);
             let at = format!("((uint8_t*)&local_28 + {off})");
             lines.push(format!("*(uint32_t*){at} = *(uint32_t*)(this + {field});"));
             lines.push(take.to_owned());
@@ -290,7 +306,8 @@ mod tests {
         let text = lines.join("\n") + "\n";
         let header = "// wire: 32 bits this+0x24, 32 bits this+0x30".to_owned();
         lines.insert(1, header);
-        assert_eq!(wire_format(&text, &["Writer"]), lines.join("\n") + "\n");
+        let headed = wire_format(&text, &["Writer"], &parts);
+        assert_eq!(headed, lines.join("\n") + "\n");
     }
 
     /// A cast around a base or address keeps a direct field. A computed
@@ -308,7 +325,7 @@ mod tests {
         ] {
             let line = format!("v = {rhs};");
             assert_eq!(
-                super::source_of(&[&line], 1, "v").as_deref(),
+                super::source_of(&[&line], 1, "v", 32).as_deref(),
                 Some("this+0x24")
             );
         }
@@ -321,7 +338,7 @@ mod tests {
             None
         );
         let lines = ["rax = *(uint32_t*)(this + 0x24);", "v = a1 + 8 + rax;"];
-        assert_eq!(super::source_of(&lines, 2, "v"), None);
+        assert_eq!(super::source_of(&lines, 2, "v", 32), None);
         for rhs in [
             "(this + 0x24) + rax",
             "(this + 0x24) + 8",
@@ -329,7 +346,7 @@ mod tests {
             "rax * (this) + 0x24",
         ] {
             let line = format!("v = *(uint32_t*)({rhs});");
-            assert_eq!(super::source_of(&[&line], 1, "v"), None);
+            assert_eq!(super::source_of(&[&line], 1, "v", 32), None);
         }
     }
 

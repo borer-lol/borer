@@ -465,6 +465,35 @@ fn sites_in(
     (sites, streams, param)
 }
 
+/// Returns the write of one local a buffer written whole is made of.
+///
+/// # Arguments
+///
+/// * `lines` - The function's lines, trimmed.
+/// * `site` - The write of the buffer.
+/// * `local` - The local.
+/// * `bytes` - How many bytes of it are written.
+fn packed_write(lines: &[&str], site: &Site, local: &str, bytes: u64) -> Write {
+    let bits = bytes * 8;
+    let (source, via) = match buffer_source(lines, site.line, local, bits) {
+        Some(source) => (source, "packed".to_owned()),
+        None => out_arg_source(lines, site.line, local).map_or_else(
+            || ("?".to_owned(), "packed".to_owned()),
+            |(source, helper)| (source, format!("packed via {helper}")),
+        ),
+    };
+    Write {
+        order: String::new(),
+        kind: fixed_kind(bits, None),
+        bits,
+        source,
+        via,
+        repeat: site.repeat.clone(),
+        children: Vec::new(),
+        name: String::new(),
+    }
+}
+
 /// The kind of a fixed write: `bit`, `f32` for a float buffer, else `u<bits>`.
 ///
 /// # Arguments
@@ -662,7 +691,7 @@ impl<'a> Ctx<'a> {
                             order: String::new(),
                             kind: fixed_kind(*bits, types.get(buffer).map(String::as_str)),
                             bits: *bits,
-                            source: source_of(lines, site.line, buffer)
+                            source: buffer_source(lines, site.line, buffer, *bits)
                                 .or_else(|| {
                                     out_arg_source(lines, site.line, buffer).map(|(f, _)| f)
                                 })
@@ -679,25 +708,7 @@ impl<'a> Ctx<'a> {
                     } else {
                         parts
                             .into_iter()
-                            .map(|(local, bytes)| {
-                                let (source, via) = match source_of(lines, site.line, &local) {
-                                    Some(s) => (s, "packed".to_owned()),
-                                    None => out_arg_source(lines, site.line, &local).map_or_else(
-                                        || ("?".to_owned(), "packed".to_owned()),
-                                        |(f, helper)| (f, format!("packed via {helper}")),
-                                    ),
-                                };
-                                Write {
-                                    order: String::new(),
-                                    kind: fixed_kind(bytes * 8, None),
-                                    bits: bytes * 8,
-                                    source,
-                                    via,
-                                    repeat: site.repeat.clone(),
-                                    children: Vec::new(),
-                                    name: String::new(),
-                                }
-                            })
+                            .map(|(local, bytes)| packed_write(lines, site, &local, bytes))
                             .collect()
                     }
                 }
