@@ -1376,31 +1376,40 @@ fn a_scalar_move_into_what_a_call_left_is_the_lane() {
     assert!(!text.contains("movsd("), "{text}");
 }
 
+/// Calls the function at 0x140001080 from offset 0x19.
+const CALL: [u8; 5] = [
+    0xe8, 0x62, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+];
+
+/// Returns code that leaves `xmm1` a vector two paths load, its low lane replaced
+/// by a scalar move, and stores it.
+///
+/// # Arguments
+///
+/// * `scalar` - The prefix of the move: 0xf2 for `movsd`, 0xf3 for `movss`.
+fn merged(scalar: u8) -> [u8; 25] {
+    [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+        0x74, 0x06, // ASM: je 0x14000100f
+        0x0f, 0x28, 0x4a, 0x10, // ASM: movaps xmm1,[rdx+0x10]
+        0xeb, 0x07, // ASM: jmp 0x140001016
+        0x0f, 0x28, 0x0a, // ASM: movaps xmm1,[rdx]
+        scalar, 0x0f, 0x10, 0xca, // ASM: movsd xmm1,xmm2 (or movss)
+        0x0f, 0x29, 0x09, // ASM: movaps [rcx],xmm1
+    ]
+}
+
 /// A register declared whole hands a callee that takes a scalar its lowest
 /// lane, holds a float's bits, and is masked whole.
 ///
 /// Its bare name converted the 128-bit integer to the parameter's `double`,
 /// a product with an operand of no width of its own was converted to the
-/// integer, and a sign mask left `-` over the integer. The lane is a single
-/// only where the callee's declaration, the type stated for its parameter or
-/// its code certainly takes one.
+/// integer, and a sign mask left `-` over the integer. The lane is as
+/// wide as the callee's declaration, the type stated for its parameter or its
+/// code certainly takes, else as the scalar the caller moved into the register.
 #[test]
 fn a_register_declared_whole_is_read_and_written_by_its_bits() {
-    let merge = |scalar: u8| {
-        [
-            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
-            0x4d, 0x85, 0xc9, // ASM: test r9,r9
-            0x74, 0x06, // ASM: je 0x14000100f
-            0x0f, 0x28, 0x4a, 0x10, // ASM: movaps xmm1,[rdx+0x10]
-            0xeb, 0x07, // ASM: jmp 0x140001016
-            0x0f, 0x28, 0x0a, // ASM: movaps xmm1,[rdx]
-            scalar, 0x0f, 0x10, 0xca, // ASM: movsd xmm1,xmm2 (or movss)
-            0x0f, 0x29, 0x09, // ASM: movaps [rcx],xmm1
-        ]
-    };
-    let call = [
-        0xe8, 0x62, 0x00, 0x00, 0x00, // ASM: call 0x140001080
-    ];
     let product = [
         0x48, 0x85, 0xd2, // ASM: test rdx,rdx
         0x74, 0x04, // ASM: je 0x140001022
@@ -1438,15 +1447,39 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
         0xc3, // ASM: ret
     ];
+    let branched = [
+        0x0f, 0x2f, 0x09, // ASM: comiss xmm1,[rcx]
+        0x76, 0x04, // ASM: jbe 0x140001089
+        0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
+        0xc3, // ASM: ret
+    ];
+    let spilled = [
+        0xf3, 0x0f, 0x11, 0x4c, 0x24, 0x10, // ASM: movss [rsp+0x10],xmm1
+        0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x10, // ASM: movss xmm1,[rsp+0x10]
+        0xf3, 0x0f, 0x59, 0x4c, 0x24, 0x10, // ASM: mulss xmm1,[rsp+0x10]
+        0x0f, 0x2f, 0x09, // ASM: comiss xmm1,[rcx]
+        0x76, 0x04, // ASM: jbe 0x14000109b
+        0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
+        0xc3, // ASM: ret
+    ];
+    let bits = [
+        0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
+        0x89, 0x01, // ASM: mov [rcx],eax
+        0xc3, // ASM: ret
+    ];
     let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
     let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
-    let cases: [(u8, &[u8], &[u8], &str, &str); 8] = [
-        (0xf3, &call, &single, handed, "f64x2"),
-        (0xf3, &call, &copied, handed, "f64x2"),
-        (0xf3, &call, &rewritten, handed, "f64x2"),
-        (0xf2, &call, &double, whole, "a1, xmm1)"),
-        (0xf2, &call, &open, whole, "f32x4"),
-        (0xf2, &call, &masked, whole, "f32x4"),
+    let cases: [(u8, &[u8], &[u8], &str, &str); 12] = [
+        (0xf3, &CALL, &single, handed, "f64x2"),
+        (0xf2, &CALL, &branched, handed, "f64x2"),
+        (0xf2, &CALL, &spilled, handed, "f64x2"),
+        (0xf3, &CALL, &bits, handed, "f64x2"),
+        (0xf3, &CALL, &double, whole, "f32x4"),
+        (0xf3, &CALL, &copied, handed, "f64x2"),
+        (0xf3, &CALL, &rewritten, handed, "f64x2"),
+        (0xf2, &CALL, &double, whole, "a1, xmm1)"),
+        (0xf2, &CALL, &open, whole, "f32x4"),
+        (0xf2, &CALL, &masked, whole, "f32x4"),
         (
             0xf2,
             &product,
@@ -1457,21 +1490,42 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         (0xf2, &negated, &double, " ^ ", "-xmm1"),
     ];
     for (scalar, tail, callee, right, wrong) in cases {
-        let code = [&merge(scalar)[..], tail].concat();
+        let code = [&merged(scalar)[..], tail].concat();
         let text = calling(&code, callee, &Overlay::default());
         for part in ["uint128_t xmm1", right] {
             assert!(text.contains(part), "missing `{part}`\n{text}");
         }
         assert!(!text.contains(wrong), "{text}");
     }
-    let code = [&merge(0xf3)[..], &call].concat();
+}
+
+/// A type stated for a callee's parameter says which lane a call hands it,
+/// before its code does.
+///
+/// A type nothing defines says nothing, so the code is read.
+///
+/// # Panics
+///
+/// When a callee is handed the other lane.
+#[test]
+fn a_stated_type_says_which_lane_a_callee_takes() {
+    // ASM: mulsd xmm1,xmm1; movsd [rcx],xmm1; ret
+    let double = [0xf2, 0x0f, 0x59, 0xc9, 0xf2, 0x0f, 0x11, 0x09, 0xc3];
+    // ASM: mulss xmm1,xmm1; movss [rcx],xmm1; ret
+    let single = [0xf3, 0x0f, 0x59, 0xc9, 0xf3, 0x0f, 0x11, 0x09, 0xc3];
+    let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
+    let code = [&merged(0xf3)[..], &CALL].concat();
     let mut typed = Overlay::default();
     let single_alias = UserType::Alias(parse_type("f32").expect("a type"));
     typed.types.insert("real".to_owned(), single_alias);
     let var = Var::parse("real x").expect("a variable");
     let vars = typed.vars.entry(0x1_4000_1080).or_default();
     vars.insert(VarKey::Param(1), var);
-    let text = calling(&code, &open, &typed);
+    let text = calling(&code, &double, &typed);
+    assert!(text.contains(handed), "{text}");
+    typed.types.clear();
+    let moved = [&merged(0xf2)[..], &CALL].concat();
+    let text = calling(&moved, &single, &typed);
     assert!(text.contains(handed), "{text}");
     let mut method = Overlay::default();
     method.names.insert(0x1_4000_1080, "ns::Draw".to_owned());
@@ -1483,7 +1537,7 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
     placed.names.insert(0x1_4000_1080, "ns::Scale".to_owned());
     let proto = Proto::parse("void f(double k, float s)").expect("a prototype");
     placed.prototypes.insert(0x1_4000_1080, proto);
-    let code = [&merge(0xf2)[..], &call].concat();
+    let code = [&merged(0xf2)[..], &CALL].concat();
     let text = calling(&code, &double, &placed);
     assert!(text.contains("((f64x2)xmm1)[0]"), "{text}");
 }

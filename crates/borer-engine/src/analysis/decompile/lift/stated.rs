@@ -1182,51 +1182,52 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The lane, a double unless the callee's declaration takes a single or,
-    /// where that leaves the parameter open, the callee certainly does
-    /// ([`Exec::takes_single`]). `None` for any other value.
+    /// The lane, as wide as the callee's declaration takes or, where that leaves
+    /// the parameter open, its code certainly does ([`Exec::taken_width`]).
+    /// Where nothing says, it is as wide as the first scalar the function wrote
+    /// to the register ([`Lanes::first_width`](lanes::Lanes::first_width)), the
+    /// type a scalar register is declared with. `None` for any other value.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
         (r.is_vector_register() && self.declared_whole(e)).then(|| {
             let bits = match self.declared_take(target, r) {
                 Some(Take::Bits(bits @ ..=32)) => bits,
-                Some(Take::Truth) | None if self.takes_single(target, r) => 32,
-                Some(Take::Bits(_) | Take::Truth) | None => 64,
+                Some(Take::Bits(_)) => 64,
+                Some(Take::Truth) | None => self
+                    .taken_width(target, r)
+                    .unwrap_or_else(|| self.ctx.lanes.first_width(r)),
             };
             self.whole_lane(e.clone(), bits)
         })
     }
 
-    /// Tells whether a callee certainly takes a single in a vector register:
-    /// the type a user gave the parameter says so, or without one the code
-    /// does ([`lanes::reads_single`]).
+    /// Returns the width of the scalar a callee certainly takes in a vector
+    /// register: the type a user gave the parameter says so, or without one that
+    /// is known the code does ([`lanes::taken_width`]).
     ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct.
     /// * `r` - The register.
-    fn takes_single(&self, target: Option<u64>, r: Register) -> bool {
+    ///
+    /// # Returns
+    ///
+    /// 32 or 64, or `None` where neither says.
+    fn taken_width(&self, target: Option<u64>, r: Register) -> Option<u8> {
         let ctx = &*self.ctx;
-        let Some(f) = target.and_then(|t| ctx.analysis.function(t).filter(|f| f.entry == t)) else {
-            return false;
-        };
+        let f = target.and_then(|t| ctx.analysis.function(t).filter(|f| f.entry == t))?;
         let typed = ctx.overlay.vars.get(&f.entry).filter(|_| ctx.bitness == 64);
         let given = typed.and_then(|vars| {
             let shape = callee_shape(ctx, f.entry)?;
             let at = shape.conv.param_pos(r, &shape.params)?;
-            vars.get(&VarKey::Param(u8::try_from(at).ok()?))?
-                .ty
-                .as_ref()
+            let var = vars.get(&VarKey::Param(u8::try_from(at).ok()?))?;
+            let ty = var.ty.as_ref()?;
+            ty.pass(&ctx.overlay.types, 64, ctx.program.format)
         });
-        if let Some(ty) = given {
-            let pass = ty.pass(&ctx.overlay.types, 8, ctx.program.format);
-            return pass == Some(Pass::Float(32));
+        match given {
+            Some(Pass::Float(bits)) => Some(bits),
+            Some(Pass::Int { .. } | Pass::Pointer | Pass::Void) => Some(64),
+            None => lanes::taken_width(&f.blocks, f.entry, |va| ctx.decode(va), r, ctx.conv),
         }
-        let Some(entry) = f.blocks.iter().find(|b| b.start == f.entry) else {
-            return false;
-        };
-        let at = |va: u64| (va < entry.end).then(|| ctx.decode(va)).flatten();
-        let code = std::iter::successors(at(entry.start), |i| at(i.next_ip()));
-        lanes::reads_single(code, r, ctx.conv)
     }
 
     /// Returns what a call hands over of the value a register holds: a
