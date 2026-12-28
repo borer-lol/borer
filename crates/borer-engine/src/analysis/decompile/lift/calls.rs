@@ -492,7 +492,7 @@ impl Exec<'_, '_> {
 
     /// Returns the prototype a call to a `printf` or `scanf` import passes
     /// when its format is a literal: the fixed parameters and one per
-    /// argument the format asks for ([`super::super::format::arguments`]), no longer
+    /// argument the format asks for ([`super::super::format::Format`]), no longer
     /// variadic, with each `double` in a float slot.
     ///
     /// # Arguments
@@ -511,12 +511,8 @@ impl Exec<'_, '_> {
             return None;
         }
         let decl = library_decl(self.ctx, target)?;
-        let family = super::super::format::Family::of(decl.name)?;
-        let at = decl.params.len().checked_sub(1)?;
-        let wide = format_wide(decl.params.get(at)?.ty)?;
-        let chars = self.format_text(at, wide)?;
-        let secure = family == super::super::format::Family::Scan && decl.name.contains("_s");
-        let args = super::super::format::arguments(&chars, family, secure)?;
+        let format = super::super::format::Format::of(decl)?;
+        let args = format.arguments(&self.format_text(format.at, format.wide)?)?;
         let fixed = usize::from(p.params);
         let params = if self.bitness() == 32 {
             args.iter()
@@ -575,18 +571,10 @@ impl Exec<'_, '_> {
                 let [super::super::ctext::Tok::Str(bytes)] = toks.as_slice() else {
                     return None;
                 };
-                Some(if lit.starts_with('L') {
-                    char::decode_utf16(bytes.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)))
-                        .map(|c| c.unwrap_or('?'))
-                        .take_while(|c| u32::from(*c) != 0)
-                        .collect()
-                } else {
-                    bytes
-                        .iter()
-                        .take_while(|b| **b != 0)
-                        .map(|b| char::from(*b))
-                        .collect()
-                })
+                Some(super::super::format::characters(
+                    bytes,
+                    lit.starts_with('L'),
+                ))
             }
             Expr::Const(addr) => {
                 let unit = if wide { 2 } else { 1 };
@@ -2751,23 +2739,4 @@ fn pure_stubs(analysis: &crate::analysis::Analysis) -> BTreeSet<u64> {
             })
         })
         .collect()
-}
-
-/// Tells whether a format parameter's type is a wide string.
-///
-/// # Arguments
-///
-/// * `ty` - The parameter's type as declared.
-///
-/// # Returns
-///
-/// `false` for a `char` string, `true` for a `wchar_t` one, `None` for
-/// anything else: no format.
-fn format_wide(ty: &str) -> Option<bool> {
-    let (base, stars) = crate::analysis::typelib::base_of(ty);
-    match (base.as_str(), stars) {
-        ("char" | "CHAR", 1) | ("LPCSTR" | "LPSTR" | "PCSTR" | "PSTR", 0) => Some(false),
-        ("wchar_t" | "WCHAR", 1) | ("LPCWSTR" | "LPWSTR" | "PCWSTR" | "PWSTR", 0) => Some(true),
-        _ => None,
-    }
 }
