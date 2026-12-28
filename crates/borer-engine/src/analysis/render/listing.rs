@@ -1731,7 +1731,7 @@ caller: 0x1030 call
         assert_eq!(
             function_rows(&a, &o, None, FunctionOrder::Size, 1, 2).spell(),
             "# showing 2 of 3 functions, largest first; 1 import thunks left out, filter=thunk lists them; 1 exception funclets left out, filter=funclet lists them
-# warning: analysis incomplete, instruction budget exhausted: functions past it were not discovered, so lists, callers and xrefs may be short
+# warning: analysis incomplete, discovery budget exhausted: functions past it were not discovered, so lists, callers and xrefs may be short
 # entry size blocks instrs callers callees src name
 0x1000 32 2 9 0 2 - sub_1000
 0x1040 32 1 7 1 0 usr parse_header
