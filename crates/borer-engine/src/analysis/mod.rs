@@ -1523,9 +1523,10 @@ pub struct Analysis {
     /// `.eh_frame` FDEs carrying an `L`-augmented LSDA pointer, as on MSVC
     /// binaries and plain C.
     pub throw_sites: BTreeMap<u64, Vec<ThrowSite>>,
-    /// Entries of the functions whose exception table discovery left unread:
-    /// more functions share tables than the file has room for. Each may catch
-    /// what it throws and go on, and [`Analysis::incomplete`] is set.
+    /// Entries of the functions whose exception table was not read whole: more
+    /// functions share tables than the file has room for, or the table is over
+    /// a cap. Each may catch what it throws and go on, and
+    /// [`Analysis::incomplete`] is set.
     pub unread_tables: BTreeSet<u64>,
     /// Function to parameter index to the constants its callers put in that
     /// argument register: the values a parameter is actually called with.
