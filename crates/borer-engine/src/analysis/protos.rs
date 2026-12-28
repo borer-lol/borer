@@ -1090,7 +1090,7 @@ fn param_of(piece: &str, i: usize, text: &str) -> anyhow::Result<Param> {
 ///
 /// When the name is refused; the message names it.
 fn check_name(name: &str, text: &str) -> anyhow::Result<()> {
-    if crate::dwarf::local_name_ok(name) && name.len() <= crate::text::OUTSIDE_MAX {
+    if crate::dwarf::local_name_ok(name) {
         return Ok(());
     }
     Err(anyhow::anyhow!(

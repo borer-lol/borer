@@ -1278,6 +1278,46 @@ fn dropped_parameters_leave_their_heap_to_later_units() {
     }
 }
 
+/// A local's name is held to the length every other name of the text is.
+#[test]
+fn a_local_s_name_is_as_long_as_an_identifier_may_be() {
+    let longest = "n".repeat(crate::text::OUTSIDE_MAX);
+    assert!(super::local_name_ok(&longest));
+    assert!(!super::local_name_ok(&format!("{longest}n")));
+}
+
+/// A chain of types is charged for the name it ends in, whatever names its
+/// links state, and one that costs more than is left is not spelled.
+///
+/// Entry 1 is a `volatile` named `v` around entry 2, a `const` around entry 3,
+/// whose name is 84 bytes: three links of 100 bytes.
+#[test]
+fn a_type_past_the_work_budget_is_not_spelled() {
+    let node = |tag, name: Option<&str>, inner| super::TypeNode {
+        tag,
+        name: name.map(std::sync::Arc::from),
+        inner,
+        scalar: None,
+    };
+    let base = "b".repeat(84);
+    let nodes = std::collections::BTreeMap::from([
+        (1, node(super::TAG_VOLATILE, Some("v"), Some(2))),
+        (2, node(super::TAG_CONST, None, Some(3))),
+        (3, node(super::TAG_TYPEDEF, Some(&base), None)),
+    ]);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.work_left = 599;
+    let spelled = super::spell(&nodes, Some(1), &mut text);
+    assert_eq!(spelled, Some(format!("volatile const {base}")));
+    assert_eq!(text.work_left, 299);
+    assert_eq!(super::spell(&nodes, Some(1), &mut text), None);
+    assert!(text.spent());
+}
+
 /// A function the walk stops inside for its work lists no parameters, and the
 /// one read before it stays whole.
 ///
