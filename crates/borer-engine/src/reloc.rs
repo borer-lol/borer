@@ -18,9 +18,9 @@
 //! them.
 //!
 //! Applied are `RELATIVE` (`B + A`), the absolute word (`R_X86_64_64`,
-//! `R_386_32`, `R_AARCH64_ABS64`, `R_RISCV_64`: `S + A`) and the GOT binds
-//! (`GLOB_DAT`, `JUMP_SLOT`: `S`, or `S + A` on arm64) of x86-64, i386, arm64
-//! and RISC-V, which binds a GOT slot with the absolute word. A word
+//! `R_386_32`, `R_ARM_ABS32`, `R_AARCH64_ABS64`, `R_RISCV_64`: `S + A`) and
+//! the GOT binds (`GLOB_DAT`, `JUMP_SLOT`: `S`, or `S + A` on arm64) of
+//! x86-64, i386, ARM32, arm64 and RISC-V, whose GOT holds absolute words. A word
 //! bound to a symbol the image imports keeps what the file holds, and its
 //! slot is handed back to be named after the import. Every other type
 //! (`COPY`, the TLS and `IRELATIVE` types) is left alone. Entries whose slot
@@ -77,6 +77,8 @@ enum Kind {
 fn kind(machine: u16, word: u64, r_type: u32) -> Option<Kind> {
     /// `EM_386`.
     const EM_386: u16 = 3;
+    /// `EM_ARM`.
+    const EM_ARM: u16 = 40;
     /// `EM_X86_64`.
     const EM_X86_64: u16 = 62;
     /// `EM_AARCH64`.
@@ -89,9 +91,14 @@ fn kind(machine: u16, word: u64, r_type: u32) -> Option<Kind> {
     const R_RISCV_64: u32 = 2;
     let riscv_word = if word == 8 { R_RISCV_64 } else { R_RISCV_32 };
     match (machine, r_type) {
-        (EM_X86_64 | EM_386, 8) | (EM_AARCH64, 1027) | (EM_RISCV, 3) => Some(Kind::Relative),
-        (EM_X86_64 | EM_386, 1) | (EM_AARCH64, 257) => Some(Kind::Absolute),
-        (EM_X86_64 | EM_386, 6 | 7) | (EM_AARCH64, 1025 | 1026) | (EM_RISCV, 5) => Some(Kind::Bind),
+        (EM_X86_64 | EM_386, 8) | (EM_AARCH64, 1027) | (EM_RISCV, 3) | (EM_ARM, 23) => {
+            Some(Kind::Relative)
+        }
+        (EM_X86_64 | EM_386, 1) | (EM_AARCH64, 257) | (EM_ARM, 2) => Some(Kind::Absolute),
+        (EM_X86_64 | EM_386, 6 | 7)
+        | (EM_AARCH64, 1025 | 1026)
+        | (EM_RISCV, 5)
+        | (EM_ARM, 21 | 22) => Some(Kind::Bind),
         (EM_RISCV, t) if t == riscv_word => Some(Kind::Absolute),
         _ => None,
     }

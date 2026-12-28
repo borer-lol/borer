@@ -622,3 +622,21 @@ fn riscv_relocations_read_alike_plain_and_packed() {
         assert_eq!(p.relocated_words(), [SLOT], "{word} byte words");
     }
 }
+
+/// An ARM32 PIE's relocations are applied, plain and packed, with the addend of a
+/// relative word read from its slot.
+#[test]
+fn arm32_relocations_read_alike_plain_and_packed() {
+    let functions = read_alike(&Machine {
+        machine: 40,
+        word: 4,
+        types: [23, 2, 22],
+        addends: false,
+        code: [
+            [0xe12f_ff1e, 0],           // ASM: bx lr
+            [0xe3a0_002a, 0xe12f_ff1e], // ASM: mov r0, #42; bx lr
+            [0xe3a0_0007, 0xe12f_ff1e], // ASM: mov r0, #7; bx lr
+        ],
+    });
+    assert!(functions.contains(&HELPER), "{functions:#x?}");
+}
