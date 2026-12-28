@@ -4,9 +4,9 @@
 //! Every warning is a fact of the text itself that a compiler would refuse
 //! or a reader cannot fill in: a computed `goto`, a name read that nothing
 //! declares, a call to a function of the binary with no prototype, a
-//! helper called without its definition, an operator C does not apply to
-//! a float or a pointer, a `goto` to a missing label, an instruction left
-//! as `/* asm */`. None is a guess about the text, so a function with no
+//! helper called without its definition, a value only the callee knows, an
+//! operator C does not apply to a float or a pointer, a `goto` to a missing
+//! label, an instruction left as `/* asm */`. None is a guess about the text, so a function with no
 //! `// warn:` line is not thereby right, but one with it is wrong where it
 //! says. The names come from the typed tree ([`cir::check`]) of the body,
 //! the declarations from the lines above it. A line the tree cannot read
@@ -15,6 +15,7 @@
 
 use super::cir::{self, Holds, Violation};
 use super::helper::Helper;
+use super::line::ARG_AFTER_CALL;
 use super::traces::INTRINSICS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -96,6 +97,7 @@ fn found(violations: &[Violation], in_binary: &BTreeSet<String>, word: u8) -> Ve
         Vec::new(),
         Vec::new(),
     );
+    let mut changed = false;
     for v in violations {
         match v {
             Violation::ComputedGoto(_) => gotos += 1,
@@ -107,6 +109,7 @@ fn found(violations: &[Violation], in_binary: &BTreeSet<String>, word: u8) -> Ve
                 None if n.starts_with("sub_") || in_binary.contains(n) => {
                     callees.push(n.clone());
                 }
+                None if n == ARG_AFTER_CALL => changed = true,
                 None => {}
             },
             Violation::BadOperand(op, holds) => {
@@ -144,6 +147,11 @@ fn found(violations: &[Violation], in_binary: &BTreeSet<String>, word: u8) -> Ve
         out.push(format!(
             "undeclared {}: read but declared nowhere",
             listed(&reads)
+        ));
+    }
+    if changed {
+        out.push(format!(
+            "value {ARG_AFTER_CALL}: what the call left in that stack word, which is not known"
         ));
     }
     if !ops.is_empty() {
@@ -449,6 +457,20 @@ mod tests {
              operand & on a float: not C, so a type in the text is wrong; \
              label L_1010: a goto to a label the text lacks; \
              asm 1 instruction: not modeled, so its effect is missing"
+        );
+    }
+
+    /// A stack word read after the callee changed it is named once, however
+    /// many calls left one.
+    #[test]
+    fn a_word_a_callee_changed_is_said_to_be_unknown() {
+        let text = "// f @ 0x1000: 3 instructions, 1 blocks\n\
+                    // signature: uint32_t f(uint32_t a1)\n\
+                    \n\
+                    return arg_after_call(0x401009, 0) + arg_after_call(0x401011, 1);\n";
+        assert_eq!(
+            line(text, &in_binary(), 32).unwrap_or_default(),
+            "// warn: value arg_after_call: what the call left in that stack word, which is not known"
         );
     }
 
