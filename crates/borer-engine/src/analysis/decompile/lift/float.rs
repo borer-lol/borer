@@ -1271,7 +1271,7 @@ impl Exec<'_, '_> {
         let upper = self.val(instr, from);
         let src = self.val(instr, from + 1);
         let legacy = from == 0 && keeps_vector(&upper);
-        let read = self.ctx.lanes.reads_upper(instr.op0_register());
+        let read = self.ctx.lanes.reads_upper(instr.op0_register()) && !self.callers_own(&upper);
         if !(legacy || read && self.holds_upper(instr.op_register(from), &upper)) {
             let lane = scalar_lane(self.whole_lane(src, ty.bits()), ty);
             self.write_scalar_lane(instr, lane, ty, &upper);
@@ -1303,6 +1303,18 @@ impl Exec<'_, '_> {
             _ => keeps_vector(v),
         };
         whole && !self.holds_float(r, v)
+    }
+
+    /// Tells whether a value is a register the function preserves for its
+    /// caller, still as the caller left it ([`Env::touched`]): no bits of it
+    /// are the function's own.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn callers_own(&self, v: &Expr) -> bool {
+        matches!(v, Expr::Var(key)
+            if abi::saved(self.ctx.conv, *key, Ty::U128.bits()) && !self.env.touched.contains(key))
     }
 
     /// Lifts an x87 instruction against a modelled register stack.

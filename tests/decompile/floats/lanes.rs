@@ -1241,6 +1241,38 @@ fn a_merged_register_stored_by_a_later_block_is_declared_whole() {
     }
 }
 
+/// A scalar move into a register the prologue saved is the double alone: the
+/// bits above it are the caller's.
+///
+/// The save once counted as a read of them, so `xmm6` was a `uint128_t` and
+/// C multiplied the integer.
+#[test]
+fn a_scalar_move_into_a_saved_register_stays_a_double() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xc5, 0xf8, 0x29, 0x74, 0x24, 0x20, // ASM: vmovaps [rsp+0x20],xmm6
+        0xe8, 0x31, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0xc5, 0xcb, 0x10, 0xf0, // ASM: vmovsd xmm6,xmm6,xmm0
+        0xe8, 0x28, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0xc5, 0xcb, 0x59, 0xc0, // ASM: vmulsd xmm0,xmm6,xmm0
+        0xc5, 0xf8, 0x28, 0x74, 0x24, 0x20, // ASM: vmovaps xmm6,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend([
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    let text = decompiled(&p, 0x1_4000_1000);
+    for part in ["xmm6 = xmm0;", "xmm6 * xmm0"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    assert!(!text.contains("uint128_t"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
 /// A masked register the text never sets is an operand, so the text still
 /// reads as C and a strict run names what is unset.
 ///
