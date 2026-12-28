@@ -1,18 +1,22 @@
 //! Types read back from the text: the classes calls return, parameter and local
 //! declarations, and value widths.
 
+use super::ctext::{CTy, named_type};
 use super::*;
 use crate::analysis::protos::{local_depth, local_name};
 
 mod infer;
 mod regions;
 mod steps;
+mod strips;
 
 pub(super) use super::signature::{signature_params, signature_places};
 pub(super) use infer::{Casts, inferred_type_on, scalar_width, signature_result, type_parameters};
 pub(super) use regions::filled_regions;
 use steps::{BYTE_POINTEES, byte_variables, ends_in_cast, whole};
 pub(super) use steps::{Dialect, iso_arithmetic, steps_bytes};
+use strips::{MASKED_GROUP, drop_unsigned_masks, strip_casts};
+pub(super) use strips::{Narrow, strip_width, written_at};
 
 /// Most singletons whose fields [`decompile_named`] names in one function.
 pub(super) const SINGLETONS_MAX: usize = 8;
@@ -1678,9 +1682,6 @@ fn gap_for(lines: &mut Vec<String>, k: usize) -> bool {
     true
 }
 
-/// Mask a 32-bit write leaves on a value the text holds in 64 bits.
-const MASK32: &str = " & 0xffffffff";
-
 /// Declares a register variable at the width its uses show, and drops the
 /// casts that width makes redundant.
 ///
@@ -1692,8 +1693,8 @@ const MASK32: &str = " & 0xffffffff";
 /// masks go, since C promotes the declared type the same way. A local the
 /// text already declares at a narrow width drops that same cast, including
 /// one written `(uint32_t)(name)`, and keeps a cast of a different width.
-/// A mask over arithmetic C already does in `unsigned int` goes too
-/// ([`drop_unsigned_masks`]). Only register
+/// A mask over arithmetic C already does in `unsigned int` goes too, or
+/// becomes a cast to 64 bits ([`drop_unsigned_masks`]). Only register
 /// names and the variables a register's webs became
 /// ([`super::vars::split_webs`]) move; a stack slot keeps the width its
 /// accesses gave it, which the overlap notes depend on.
@@ -1701,32 +1702,33 @@ const MASK32: &str = " & 0xffffffff";
 /// # Arguments
 ///
 /// * `text` - A decompiled function, headers and declarations included.
+/// * `word` - The machine word in bits.
 ///
 /// # Returns
 ///
 /// The text with the locals typed.
-pub(super) fn type_locals(text: &str) -> String {
+pub(super) fn type_locals(text: &str, word: u8) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let narrowed = infer::narrowed_words(&mut lines);
-    let signed = sign_signed_reads(&mut lines);
+    let mut typed = infer::narrowed_words(&mut lines);
+    let signed = sign_signed_reads(&mut lines, word);
     let declared_narrow = narrow_declarations(&lines);
-    if narrowed.is_empty() && declared_narrow.is_empty() && !signed {
+    let grouped = |l: &String| l.contains(MASKED_GROUP) && !l.starts_with("//");
+    if typed.is_empty() && declared_narrow.is_empty() && !signed && !lines.iter().any(grouped) {
         return if infer::refine_locals(&mut lines) {
             lines.join("\n") + "\n"
         } else {
             text.to_owned()
         };
     }
-    strip_widths(&mut lines, &narrowed, |l| {
-        !l.starts_with("//") && !l.starts_with("uint64_t ")
-    });
-    redeclare(&mut lines, &narrowed);
-    strip_widths(&mut lines, &declared_narrow, |l| {
+    redeclare(&mut lines, &typed);
+    let words = typed.len();
+    typed.extend(declared_narrow);
+    let types = Declared::read(&lines, word);
+    strip_widths(&mut lines, &typed, words, &types, |l| {
         !l.starts_with("//") && !is_declaration(l)
     });
-    let widths: BTreeMap<&str, u8> = declared_narrow
+    let widths: BTreeMap<&str, u8> = typed
         .iter()
-        .chain(&narrowed)
         .filter_map(|(n, ty)| Some((n.as_str(), integer_bits(ty)?)))
         .collect();
     let floats = float_names(&lines);
@@ -1735,19 +1737,8 @@ pub(super) fn type_locals(text: &str) -> String {
             *line = next;
         }
     }
-    let unsigned32: BTreeSet<String> = lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("uint32_t ")?.strip_suffix(';'))
-        .flat_map(|names| names.split(", ").map(str::trim))
-        .filter(|n| is_ident(n))
-        .map(str::to_owned)
-        .collect();
-    if !unsigned32.is_empty() {
-        for line in &mut lines {
-            if line.contains(MASK32) && !line.starts_with("//") && !is_declaration(line) {
-                *line = drop_unsigned_masks(line, &unsigned32);
-            }
-        }
+    for line in lines.iter_mut().filter(|l| grouped(l)) {
+        *line = drop_unsigned_masks(line, &types);
     }
     infer::refine_locals(&mut lines);
     lines.join("\n") + "\n"
@@ -1774,11 +1765,12 @@ pub(super) fn type_locals(text: &str) -> String {
 /// # Arguments
 ///
 /// * `lines` - The function, header and declaration lines included.
+/// * `word` - The machine word in bits.
 ///
 /// # Returns
 ///
 /// Whether any declaration changed.
-fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
+fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
     const CASTS: [&str; 2] = ["(int64_t)(int32_t)", "(int32_t)"];
     const WRITES: [&str; 5] = [" = ", " += ", " -= ", "++", "--"];
     let returns32 = signature_result(lines)
@@ -1838,7 +1830,10 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
     }
     out.extend_from_slice(&lines[copied..]);
     *lines = out;
-    strip_widths(lines, &retyped, |l| !l.starts_with("//") && !declares(l));
+    let types = Declared::read(lines, word);
+    strip_widths(lines, &retyped, 0, &types, |l| {
+        !l.starts_with("//") && !declares(l)
+    });
     true
 }
 
@@ -1853,55 +1848,6 @@ fn declares(line: &str) -> bool {
         Some((decl, _)) => is_declaration(&format!("{decl};")),
         None => is_declaration(line),
     }
-}
-
-/// Tells whether C evaluates an expression as an `unsigned int`, so its
-/// value already fits 32 bits.
-///
-/// Every leaf is a `uint32_t` variable or a constant below 2^31, at least
-/// one is a variable, and the operators keep the type: arithmetic, bitwise
-/// and shift operators. The usual conversions turn the `int` constants
-/// beside an `unsigned int` into it, so the whole is computed modulo 2^32
-/// and a 32-bit mask on it changes nothing. A call, a dereference, an index,
-/// a field or a cast names something else, so it says no.
-///
-/// # Arguments
-///
-/// * `expr` - The expression inside the mask's parentheses.
-/// * `unsigned32` - The variables declared `uint32_t`.
-fn is_unsigned32(expr: &str, unsigned32: &BTreeSet<String>) -> bool {
-    let mut vars = 0usize;
-    let mut rest = expr.trim();
-    while let Some(c) = rest.chars().next() {
-        if is_ident_char(c) && !c.is_ascii_digit() {
-            let n = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
-            if !unsigned32.contains(rest.get(..n).unwrap_or("")) {
-                return false;
-            }
-            rest = rest.get(n..).unwrap_or("").trim_start();
-            if rest.starts_with(['(', '[', '.']) || rest.starts_with("->") {
-                return false;
-            }
-            vars += 1;
-        } else if c.is_ascii_digit() {
-            let n = rest
-                .find(|c: char| !c.is_ascii_alphanumeric())
-                .unwrap_or(rest.len());
-            if parse_const(rest.get(..n).unwrap_or("")).is_none_or(|k| k > 0x7fff_ffff) {
-                return false;
-            }
-            rest = rest.get(n..).unwrap_or("").trim_start();
-        } else {
-            let Some(op) = ["<<", ">>", "+", "-", "*", "&", "|", "^", "~", "(", ")"]
-                .iter()
-                .find(|op| rest.starts_with(**op))
-            else {
-                return false;
-            };
-            rest = rest.get(op.len()..).unwrap_or("").trim_start();
-        }
-    }
-    vars > 0
 }
 
 /// The width in bits of a narrow integer type a declaration gives, when
@@ -1924,71 +1870,6 @@ pub(super) fn integer_bits(ty: &str) -> Option<u8> {
         "int8_t" | "char" | "signed char" | "uint8_t" | "unsigned char" | "BYTE" => Some(8),
         _ => None,
     }
-}
-
-/// Drops each `(E) & 0xffffffff` whose `E` is already an `unsigned int`
-/// ([`is_unsigned32`]), and the parentheses that only held it together:
-/// a pair around it, an index's, or an assigned value's.
-///
-/// Parentheses that are a call's, or whose value a cast or a load takes first
-/// (`*(int16_t*)(v + 4) & 0xffffffff`), are not what the mask cuts
-/// ([`starts_operand`]).
-///
-/// # Arguments
-///
-/// * `line` - One line of the text.
-/// * `unsigned32` - The variables declared `uint32_t`.
-fn drop_unsigned_masks(line: &str, unsigned32: &BTreeSet<String>) -> String {
-    let needle = format!("){MASK32}");
-    let mut out = line.to_owned();
-    let mut from = 0;
-    while let Some(at) = out
-        .get(from..)
-        .and_then(|t| t.find(&needle))
-        .map(|k| k + from)
-    {
-        from = at + 1;
-        let after = at + needle.len();
-        if out
-            .get(after..)
-            .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_hexdigit()))
-        {
-            continue;
-        }
-        let Some(open) =
-            opening_paren(&out, at).filter(|&open| starts_operand(out.get(..open).unwrap_or("")))
-        else {
-            continue;
-        };
-        if !is_unsigned32(out.get(open + 1..at).unwrap_or(""), unsigned32) {
-            continue;
-        }
-        out.replace_range(at + 1..after, "");
-        let (mut o, mut c) = (open, at);
-        while o > 0 {
-            match (out.get(o - 1..o), out.get(c + 1..c + 2)) {
-                (Some("("), Some(")")) => {
-                    out.replace_range(c + 1..c + 2, "");
-                    out.replace_range(o - 1..o, "");
-                    o -= 1;
-                    c -= 1;
-                }
-                (Some("["), Some("]")) => {
-                    out.replace_range(c..=c, "");
-                    out.replace_range(o..=o, "");
-                    break;
-                }
-                (Some(" "), Some(";" | ")" | ",")) if o >= 2 && out.get(o - 2..o) == Some("= ") => {
-                    out.replace_range(c..=c, "");
-                    out.replace_range(o..=o, "");
-                    break;
-                }
-                _ => break,
-            }
-        }
-        from = o;
-    }
-    out
 }
 
 /// Tells whether a line declares variables rather than doing anything.
@@ -2079,122 +1960,6 @@ pub(super) fn narrow_declarations(lines: &[String]) -> Vec<(String, &'static str
     out
 }
 
-/// Removes one variable's redundant casts and masks from a line of a 64-bit
-/// function's text.
-///
-/// # Arguments
-///
-/// * `line` - The line.
-/// * `name` - The variable.
-/// * `casts` - Cast prefixes the declared type makes redundant.
-/// * `mask` - Mask width the declared type makes redundant.
-pub(super) fn strip_width(line: &str, name: &str, casts: &[&str], mask: Option<u8>) -> String {
-    unwrap_parens(&strip_casts(line, name, casts, mask, true), name)
-}
-
-/// Removes one variable's redundant casts and masks from a line.
-///
-/// A mask's own grouping parentheses go with it unless the text before
-/// needs them ([`needs_parens`]). `(float)(a1 & 0xffffffff)` becomes
-/// `(float)a1`. `foo(a1 & 0xffffffff)`, `(*var1)(a1 & 0xffffffff)` and
-/// `switch (a1 & 0xffff)` keep their parentheses.
-/// Any other parentheses stay for [`unwrap_parens`]. A mask of something
-/// the line makes of the name stays ([`masks_the_name`]), and a `uint32_t`
-/// complemented or negated under one is cast to the word where the line
-/// computes on the masked value ([`needs_the_word`]).
-///
-/// A narrow type computes in `int` or `unsigned int` where the masked or
-/// extended value computed in the machine's 64 bits: `(a2 & 0xffffffff) <<
-/// 0xa` keeps the bits shifted past 32, `a2 << 0xa` of a `uint32_t` loses
-/// them. Where a shift or a product by a constant would lose bits
-/// ([`loses_bits`]), or a `-` negates the smallest `int32_t`, the variable
-/// is cast to the machine's word instead, unless the text casts it already.
-/// Equality with a constant other than zero keeps its width cast: that
-/// cast is the partial register the compare read, and a zero test is the
-/// comparison the declared width already is.
-///
-/// # Arguments
-///
-/// * `line` - The line.
-/// * `name` - The variable.
-/// * `casts` - Cast prefixes the declared type makes redundant.
-/// * `mask` - Mask width the declared type makes redundant.
-/// * `wide` - The machine's word is 64 bits.
-fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: bool) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut from = 0;
-    for at in word_positions(line, name) {
-        if at < from {
-            continue;
-        }
-        let head = line.get(..at).unwrap_or("");
-        let tail = line.get(at + name.len()..).unwrap_or("");
-        let wrapped = casts.iter().find(|cast| {
-            tail.starts_with(')')
-                && head.len() > cast.len()
-                && head.as_bytes().get(head.len() - 1) == Some(&b'(')
-                && head
-                    .get(..head.len() - 1)
-                    .is_some_and(|h| h.ends_with(*cast))
-        });
-        let found = wrapped.or_else(|| casts.iter().find(|cast| head.ends_with(*cast)));
-        let start = found.map_or(at, |cast| at - cast.len() - usize::from(wrapped.is_some()));
-        let named = at + name.len() + usize::from(wrapped.is_some());
-        let lead = line.get(..start).unwrap_or("");
-        let own = mask_width(line.get(named..).unwrap_or("")).filter(|&bits| mask == Some(bits));
-        let dropped = own.filter(|&bits| masks_the_name(line, &(start..named), bits));
-        let masked = dropped.is_some();
-        let end = named + dropped.map_or(0, |bits| mask_text(bits).len());
-        let after = line.get(end..).unwrap_or("");
-        let wrapped_mask = masked && lead.ends_with('(') && after.starts_with(')');
-        let before = line.get(..start - usize::from(wrapped_mask)).unwrap_or("");
-        let (lo, hi) = if wrapped_mask && !needs_parens(before) {
-            (start - 1, end + 1)
-        } else {
-            (start, end)
-        };
-        let compared = (after.strip_prefix(" == ")).or_else(|| after.strip_prefix(" != "));
-        let keep_eq = !masked
-            && found.is_some()
-            && compared.is_some_and(|rest| {
-                let token: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .collect();
-                !token.is_empty() && token != "0" && token != "0x0"
-            });
-        if keep_eq {
-            out.push_str(line.get(from..end).unwrap_or(""));
-            from = end;
-            continue;
-        }
-        let (bits, limit, cast) = match mask {
-            Some(32) => (32, 32, "(uint64_t)"),
-            Some(b) => (u32::from(b), 31, "(uint64_t)"),
-            None => (32, 31, "(int64_t)"),
-        };
-        let stripped = masked || found.is_some_and(|c| c.starts_with("(int64_t)"));
-        let (left, right) = (line.get(..lo).unwrap_or(""), line.get(hi..).unwrap_or(""));
-        let cut_after = own == Some(32) && !masked && needs_the_word(lead, after);
-        let negated = found == Some(&"(int64_t)(int32_t)") && left.ends_with('-');
-        if wide
-            && !left.ends_with(cast)
-            && (cut_after || negated || stripped && loses_bits(left, right, bits, limit))
-        {
-            out.push_str(line.get(from..lo).unwrap_or(""));
-            out.push_str(cast);
-            out.push_str(name);
-            from = hi;
-            continue;
-        }
-        out.push_str(line.get(from..lo).unwrap_or(""));
-        out.push_str(name);
-        from = hi;
-    }
-    out.push_str(line.get(from..).unwrap_or(""));
-    out
-}
-
 /// Tells whether C needs the parentheses that open right after `head`: a
 /// call's, or those of an `if`, a `while` or a `switch`.
 ///
@@ -2205,7 +1970,7 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
 /// # Arguments
 ///
 /// * `head` - The text before the `(`.
-fn needs_parens(head: &str) -> bool {
+pub(super) fn needs_parens(head: &str) -> bool {
     let control = ["if ", "while ", "switch "].iter().any(|kw| {
         head.strip_suffix(kw)
             .is_some_and(|h| !h.ends_with(is_ident_char))
@@ -2214,169 +1979,6 @@ fn needs_parens(head: &str) -> bool {
         || head.ends_with(|c: char| is_ident_char(c) || matches!(c, ']' | '>'))
         || ends_in_operator(head)
         || head.ends_with(')') && !ends_in_cast(head)
-}
-
-/// Tells whether a narrow operand computes in C other than in the machine.
-///
-/// An operand of `bits` bits that C computes in a type whose values stop
-/// at `limit` bits loses bits where the text shifts it left (after any
-/// constant shifts right) or multiplies it by a constant, turns negative
-/// where the text compares a difference of it, and wraps, when it is 32
-/// bits wide, where the text adds to it or subtracts from it.
-///
-/// The count of a shift is read when it is a constant (`<< 0x20` of a word
-/// does, `<< 8` of a byte does not); any other count may. To the right only
-/// a count that may reach the type's 32 bits does: a constant from 32 on, or
-/// a computed one no mask keeps below ([`counts_below_32`]). A product by a
-/// constant loses bits when the two lengths add up past the limit. One by
-/// anything else may: it computes in the wider of the two types, and the
-/// other factor may be narrowed too (`(a2 & 0xffffffff) *
-/// (int64_t)(int32_t)a1` would be `a2 * a1`, a 32-bit product).
-///
-/// # Arguments
-///
-/// * `before` - The text before the operand.
-/// * `after` - The text after it.
-/// * `bits` - The operand's width.
-/// * `limit` - The bits its C type holds: 31 for `int`, 32 for `unsigned
-///   int`.
-fn loses_bits(before: &str, after: &str, bits: u32, limit: u32) -> bool {
-    let constant = |t: &str| -> Option<u64> {
-        let token: String = t
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect();
-        match token.strip_prefix("0x") {
-            Some(hex) => u64::from_str_radix(hex, 16).ok(),
-            None => token.parse().ok(),
-        }
-    };
-    let length = |k: u64| 64 - k.leading_zeros();
-    if let Some(rest) = after.strip_prefix(" - ") {
-        let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        if [" < ", " <= ", " > ", " >= "]
-            .iter()
-            .any(|rel| rest.starts_with(rel))
-        {
-            return true;
-        }
-    }
-    if bits >= 32
-        && [" + ", " - "].iter().any(|op| {
-            after
-                .strip_prefix(op)
-                .is_some_and(|t| narrow_operand(t, true))
-                || before
-                    .strip_suffix(op)
-                    .is_some_and(|t| narrow_operand(t, false))
-        })
-    {
-        return true;
-    }
-    let mut shifted = u64::from(bits);
-    let mut rest = after;
-    loop {
-        let (count, left) = match (rest.strip_prefix(" >> "), rest.strip_prefix(" << ")) {
-            (Some(c), _) => (c, false),
-            (None, Some(c)) => (c, true),
-            (None, None) => break,
-        };
-        let Some(k) = constant(count) else {
-            return left || !counts_below_32(count);
-        };
-        shifted = if left {
-            shifted.saturating_add(k)
-        } else {
-            shifted.saturating_sub(k)
-        };
-        if k >= 32 || left && shifted > u64::from(limit) {
-            return true;
-        }
-        rest = count.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
-    }
-    let after_factor = after.strip_prefix(" * ");
-    let before_factor = before
-        .strip_suffix(" * ")
-        .and_then(|head| head.rsplit(|c: char| !c.is_ascii_alphanumeric()).next());
-    if after_factor
-        .into_iter()
-        .chain(before_factor)
-        .any(|t| constant(t).is_none())
-    {
-        return true;
-    }
-    let factor = after_factor
-        .and_then(constant)
-        .or_else(|| before_factor.and_then(constant));
-    factor.is_some_and(|k| bits + length(k) > limit)
-}
-
-/// Tells whether the operand next to a `+` or `-` computes in C no wider
-/// than 32 bits.
-///
-/// A constant that fits 32 bits is, and so is a parenthesized operand a
-/// narrow mask or cast makes narrow (`(a2 & 0xffffffff)`, `(uint32_t)x`).
-/// A name is taken as wide: its declaration is not on the line.
-///
-/// # Arguments
-///
-/// * `text` - The line's text after the operator, or before it.
-/// * `forward` - The operand starts `text` (it follows the operator);
-///   otherwise it ends `text`.
-fn narrow_operand(text: &str, forward: bool) -> bool {
-    let operand = if forward {
-        match text.strip_prefix('(') {
-            Some(_) => text
-                .char_indices()
-                .scan(0i32, |depth, (k, c)| {
-                    *depth += match c {
-                        '(' => 1,
-                        ')' => -1,
-                        _ => 0,
-                    };
-                    Some((k, *depth))
-                })
-                .find(|&(_, depth)| depth == 0)
-                .and_then(|(k, _)| text.get(..=k)),
-            None => text.split([' ', ')', ';', ',']).next(),
-        }
-    } else if text.ends_with(')') {
-        let mut depth = 0i32;
-        text.char_indices().rev().find_map(|(k, c)| {
-            depth += match c {
-                ')' => 1,
-                '(' => -1,
-                _ => 0,
-            };
-            (depth == 0).then(|| text.get(k..)).flatten()
-        })
-    } else {
-        text.rsplit([' ', '(', ',']).next()
-    };
-    let Some(operand) = operand.filter(|o| !o.is_empty()) else {
-        return false;
-    };
-    let constant = match operand.strip_prefix("0x") {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => operand.parse::<u64>().ok(),
-    };
-    if let Some(c) = constant {
-        return c <= 0xffff_ffff;
-    }
-    operand.starts_with('(')
-        && ([" & 0xffffffff)", " & 0xffff)", " & 0xff)"]
-            .iter()
-            .any(|m| operand.ends_with(m))
-            || [
-                "(uint32_t)",
-                "(int32_t)",
-                "(uint16_t)",
-                "(int16_t)",
-                "(uint8_t)",
-                "(int8_t)",
-            ]
-            .iter()
-            .any(|c| operand.starts_with(c)))
 }
 
 /// Drops the parentheses left around a bare `name` once its cast or mask
@@ -2637,6 +2239,10 @@ pub(super) fn mask_width(tail: &str) -> Option<u8> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
 mod paren_tests;
 
 #[cfg(test)]
@@ -2729,6 +2335,10 @@ mod accessor_tests {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
 mod declared_cast_tests;
 
 #[cfg(test)]

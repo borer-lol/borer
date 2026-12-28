@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::classes::{code_or_hex, four_chars};
+use super::decompile::line::ends_in_assignment;
 use super::naming::in_data;
 use super::render::Legend;
 use super::schema::{args_at, ident_char};
@@ -158,7 +159,7 @@ pub(crate) fn assigned_before<'l>(lines: &[&'l str], at: usize, var: &str) -> Op
     lines[..at].iter().rev().find_map(|line| {
         let pos = line.find(&head)?;
         let before = line[..pos].trim();
-        if !(before.is_empty() || before.ends_with('=')) {
+        if !(before.is_empty() || ends_in_assignment(before)) {
             return None;
         }
         if pos > 0 && line[..pos].chars().next_back().is_some_and(ident_char) {

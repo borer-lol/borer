@@ -9,7 +9,7 @@
 use crate::isa::x86::Register;
 
 use super::abi;
-use super::ctext::{Base, CTy, Tok, closing, leading_type, split_top, tokens};
+use super::ctext::{Base, CTy, Tok, leading_type, split_top, tokens};
 use super::line::{is_ident, is_ident_char, is_param_name, word_positions};
 use crate::analysis::{Analysis, Overlay};
 use crate::emulate::Emulator;
@@ -238,7 +238,7 @@ impl Kind {
 ///
 /// * `toks` - The parameter's tokens.
 /// * `word` - The machine word in bits.
-fn parameter(toks: &[Tok], word: u8) -> Option<(String, CTy)> {
+pub(super) fn parameter(toks: &[Tok], word: u8) -> Option<(String, CTy)> {
     if let Some(k) = toks.iter().position(|t| *t == Tok::Punct("("))
         && let (Some(Tok::Punct("*")), Some(Tok::Name(n)), Some(Tok::Punct(")"))) =
             (toks.get(k + 1), toks.get(k + 2), toks.get(k + 3))
@@ -335,9 +335,16 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
         .iter()
         .rposition(|t| *t == Tok::Punct(")"))
         .ok_or("a signature without parameters")?;
-    let open = (0..close)
-        .rev()
-        .find(|&k| closing(&toks, k) == Some(close))
+    let mut depth = 0usize;
+    let open = (toks.iter().take(close + 1))
+        .rposition(|t| {
+            match t {
+                Tok::Punct(")") => depth += 1,
+                Tok::Punct("(") => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
         .ok_or("a signature without parameters")?;
     let lead = toks.get(..open).unwrap_or(&[]);
     let ret_toks = lead.get(..lead.len().saturating_sub(1)).unwrap_or(&[]);

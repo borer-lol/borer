@@ -2,6 +2,8 @@
 //! text reads in 64 bits is computed in 64, and one read in 32 takes no cast.
 
 use super::*;
+use crate::a32::thumb::agreed_in;
+use crate::a32_image::Code;
 use borer_engine::analysis::render::run_tsv;
 use borer_engine::program::Arch;
 
@@ -253,8 +255,8 @@ fn an_operand_computed_in_32_bits_takes_no_cast_where_none_is_needed() {
     }
 }
 
-/// A complemented dword parameter keeps its mask in a longer sum: the pass
-/// that declares it `uint32_t` does not read how wide the rest of the sum is.
+/// A complemented dword parameter keeps its mask in a longer sum, and takes no
+/// cast, since the other operand has 64 bits.
 #[test]
 fn a_complemented_dword_keeps_its_mask_in_a_64_bit_sum() {
     let code = [
@@ -262,10 +264,7 @@ fn a_complemented_dword_keeps_its_mask_in_a_64_bit_sum() {
         0x48, 0x01, 0xd0, 0xc3, // ASM: add rax,rdx; ret
     ];
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
-    assert!(
-        text.contains("return (~(uint64_t)a1 & 0xffffffff) + a2;"),
-        "{text}"
-    );
+    assert!(text.contains("return (~a1 & 0xffffffff) + a2;"), "{text}");
 }
 
 /// An arm64 `w` operation on a rotation takes no cast either.
@@ -423,6 +422,207 @@ fn a_32_bit_sum_of_a_signed_byte_is_tested_for_zero_at_32_bits() {
     assert!(text.contains("(uint32_t)("), "{text}");
 }
 
+/// A quotient of a dword argument beside another one is summed in 64 bits.
+#[test]
+fn a_dword_quotient_beside_a_dword_is_summed_in_64_bits() {
+    let code = [
+        0x44, 0x8b, 0xc2, // ASM: mov r8d,edx
+        0x8b, 0xc1, 0x33, 0xd2, // ASM: mov eax,ecx; xor edx,edx
+        0x41, 0xb9, 0x0a, 0x00, 0x00, 0x00, // ASM: mov r9d,10
+        0x41, 0xf7, 0xf1, // ASM: div r9d
+        0x49, 0x8d, 0x04, 0x00, 0xc3, // ASM: lea rax,[r8+rax]; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)a2 + a1 / 10"), "{text}");
+}
+
+/// A dword sum beside `-1` in a `?:` is 64 bits wide, so the `-1` is all ones
+/// there and not in 32 bits alone.
+#[test]
+fn a_dword_sum_beside_a_negative_arm_is_widened() {
+    let code = [
+        0x8b, 0x01, 0x89, 0x02, // ASM: mov eax,[rcx]; mov [rdx],eax
+        0xff, 0xc0, // ASM: inc eax
+        0x48, 0x83, 0xc9, 0xff, // ASM: or rcx,-1
+        0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+        0x48, 0x0f, 0x44, 0xc1, 0xc3, // ASM: cmove rax,rcx; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)(var1 + 1)"), "{text}");
+}
+
+/// A dword sum is no equal of a sign-extended `-1`, which an `unsigned int`
+/// compare of the two would call one.
+#[test]
+fn a_dword_sum_equals_a_signed_dword_in_64_bits() {
+    let code = [
+        0x8b, 0x01, 0x89, 0x02, // ASM: mov eax,[rcx]; mov [rdx],eax
+        0xff, 0xc0, // ASM: inc eax
+        0x49, 0x63, 0xc8, // ASM: movsxd rcx,r8d
+        0x48, 0x39, 0xc8, // ASM: cmp rax,rcx
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(var1 + 1) == (int64_t)a3"), "{text}");
+}
+
+/// A byte argument is below a negative constant to an unsigned compare, where
+/// two `int`s would compare signed.
+#[test]
+fn a_byte_argument_against_a_negative_constant_compares_unsigned() {
+    let code = [
+        0x0f, 0xb6, 0xc1, // ASM: movzx eax,cl
+        0x48, 0x83, 0xf8, 0xfb, // ASM: cmp rax,-5
+        0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: setb al; movzx eax,al; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)a1 < -5"), "{text}");
+}
+
+/// The digit test `c - '0' <= 9` of a byte argument wraps at 32 bits, where C
+/// takes a difference below zero for a small one.
+#[test]
+fn a_digit_test_of_a_byte_argument_wraps_at_32_bits() {
+    let code = [
+        0x0f, 0xb6, 0x44, 0x24, 0x04, // ASM: movzx eax,byte [esp+4]
+        0x83, 0xe8, 0x30, // ASM: sub eax,48
+        0x83, 0xf8, 0x09, // ASM: cmp eax,9
+        0x0f, 0x96, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: setbe al; movzx eax,al; ret
+    ];
+    runs_agree(&program32(&code), 0x40_1000);
+    let text = agreed_in(Code::Arm(&[
+        0xe6ef_0070, // ASM: uxtb r0,r0
+        0xe240_0030, // ASM: sub r0,r0,#48
+        0xe350_0009, // ASM: cmp r0,#9
+        0x83a0_0000, // ASM: movhi r0,#0
+        0x93a0_0001, // ASM: movls r0,#1
+        0xe12f_ff1e, // ASM: bx lr
+    ]));
+    assert!(text.contains("(uint32_t)a1 - 48 <= 9"), "{text}");
+}
+
+/// A dword parameter's sum doubles in 64 bits, as a local's does.
+#[test]
+fn a_dword_parameter_sum_doubles_in_64_bits() {
+    let code = [
+        0x8d, 0x41, 0x01, // ASM: lea eax,[rcx+1]
+        0x48, 0x01, 0xc0, 0xc3, // ASM: add rax,rax; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)(a1 + 1) * 2"), "{text}");
+}
+
+/// A dword read both zero-extended and sign-extended is an `int32_t`, whose
+/// mask C computes in `unsigned int`, so the doubled one is cast to 64 bits.
+#[test]
+fn a_signed_dword_under_its_mask_doubles_in_64_bits() {
+    let code = [
+        0x8b, 0xc1, 0x48, 0x01, 0xc0, // ASM: mov eax,ecx; add rax,rax
+        0x48, 0x63, 0xc9, // ASM: movsxd rcx,ecx
+        0x48, 0x01, 0xc8, 0xc3, // ASM: add rax,rcx; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(int64_t)a1 & 0xffffffff"), "{text}");
+}
+
+/// A helper picked by its argument's type counts in 64 bits where the machine
+/// did: a zero-extended dword of zero has 64 trailing zeros, and its bytes
+/// swap to the top of the word.
+#[test]
+fn a_helper_chosen_by_type_keeps_its_dword_argument_wide() {
+    let cases: [(&[u8], &str); 2] = [
+        (
+            &[
+                0x8b, 0xc1, // ASM: mov eax,ecx
+                0xf3, 0x48, 0x0f, 0xbc, 0xc0, 0xc3, // ASM: tzcnt rax,rax; ret
+            ],
+            "tzcnt((uint64_t)a1)",
+        ),
+        (
+            &[
+                0x8b, 0xc1, 0x48, 0x83, 0xc8, 0x0f, // ASM: mov eax,ecx; or rax,15
+                0x48, 0x0f, 0xc8, 0xc3, // ASM: bswap rax; ret
+            ],
+            "bswap((uint64_t)a1",
+        ),
+    ];
+    for (code, expected) in cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+}
+
+/// The complement of a dword counts its zeros in 64 bits as the machine does,
+/// where the helper C picks for an `unsigned int` counts 32.
+#[test]
+fn a_complemented_dword_counts_its_zeros_in_64_bits() {
+    for (code, expected) in [
+        (
+            [0xf7, 0xd1, 0xf3, 0x48, 0x0f, 0xbc, 0xc1, 0xc3], // ASM: not ecx; tzcnt rax,rcx; ret
+            "tzcnt((uint64_t)~a1)",
+        ),
+        (
+            [0xf7, 0xd1, 0xf3, 0x48, 0x0f, 0xbd, 0xc1, 0xc3], // ASM: not ecx; lzcnt rax,rcx; ret
+            "lzcnt((uint64_t)~a1)",
+        ),
+    ] {
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// A parameter that a signed compare makes an `int32_t` is shifted in 64 bits
+/// where the machine shifts seven bits of it there.
+#[test]
+fn a_masked_read_of_a_signed_dword_is_shifted_in_64_bits() {
+    let code = [
+        0x89, 0xc8, 0x83, 0xe0, 0x7f, // ASM: mov eax,ecx; and eax,7fh
+        0x48, 0xc1, 0xe0, 0x28, // ASM: shl rax,28h
+        0x83, 0xf9, 0x05, 0x7c, 0x03, // ASM: cmp ecx,5; jl +3
+        0x48, 0xff, 0xc0, 0xc3, // ASM: inc rax; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)a1 & 0x7f"), "{text}");
+}
+
+/// So is a dword that masks a loaded one: the `&` before it is an operator and
+/// takes no address. Its stack home gives `a1` its declared type.
+#[test]
+fn a_dword_that_masks_a_load_is_shifted_in_64_bits() {
+    let code = [
+        0x89, 0x4c, 0x24, 0x08, 0x8b, 0x02, // ASM: mov [rsp+8],ecx; mov eax,[rdx]
+        0x23, 0x44, 0x24, 0x08, // ASM: and eax,[rsp+8]
+        0x48, 0xc1, 0xe0, 0x28, // ASM: shl rax,28h
+        0x83, 0x7c, 0x24, 0x08, 0x05, 0x72, 0x03, // ASM: cmp dword [rsp+8],5; jb +3
+        0x48, 0xff, 0xc0, 0xc3, // ASM: inc rax; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("uint32_t a1"), "{text}");
+    assert!(text.contains("& (uint64_t)a1) << 40"), "{text}");
+}
+
+/// So is one of a dword its stack home gives a declared type, signed or not.
+#[test]
+fn a_masked_read_of_a_homed_dword_is_shifted_in_64_bits() {
+    for (jump, ty) in [
+        (0x7c, "int32_t a1"),  // ASM: jl +3
+        (0x72, "uint32_t a1"), // ASM: jb +3
+    ] {
+        let code = [
+            0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],ecx
+            0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+            0x83, 0xe0, 0x7f, // ASM: and eax,7fh
+            0x48, 0xc1, 0xe0, 0x28, // ASM: shl rax,28h
+            0x83, 0x7c, 0x24, 0x08, 0x05, // ASM: cmp dword [rsp+8],5
+            jump, 0x03, // ASM: jl or jb +3
+            0x48, 0xff, 0xc0, 0xc3, // ASM: inc rax; ret
+        ];
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        assert!(text.contains(ty), "{text}");
+        assert!(text.contains("(uint64_t)a1 & 0x7f"), "{text}");
+    }
+}
+
 /// The zeros of a zero-extended byte are counted in 32 bits on a 32-bit
 /// machine, where the helper C picks for a `uint8_t` counts 8.
 #[test]
@@ -492,5 +692,24 @@ fn a_loaded_value_counts_its_zeros_at_the_width_of_the_register() {
         let out = run_tsv(&p, &a, &o, &format!("{entry:#x}/hex:01000000")).expect("runs");
         assert!(out.contains(&format!("\t{of_one}\treturned\t")), "{out}");
         assert!(out.contains("\tagrees\n"), "{out}");
+    }
+}
+
+/// The difference of two pointers is signed in C, so a dword an unsigned
+/// compare takes beside it is cast to 64 bits.
+#[test]
+fn a_pointer_difference_is_compared_unsigned_with_a_dword() {
+    for difference in [
+        [0x48, 0x29, 0xca, 0x4c, 0x39, 0xc2], // ASM: sub rdx,rcx; cmp rdx,r8
+        [0x48, 0x29, 0xd1, 0x4c, 0x39, 0xc1], // ASM: sub rcx,rdx; cmp rcx,r8
+    ] {
+        let mut code = vec![
+            0x8a, 0x01, 0x88, 0x02, // ASM: mov al,[rcx]; mov [rdx],al
+            0x45, 0x8b, 0xc0, // ASM: mov r8d,r8d
+        ];
+        code.extend(difference);
+        code.extend([0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]); // ASM: setb al; movzx eax,al; ret
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        assert!(text.contains("(uint64_t)a3"), "{text}");
     }
 }

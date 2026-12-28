@@ -1197,6 +1197,17 @@ pub(super) fn ends_in_operator(head: &str) -> bool {
     })
 }
 
+/// Tells whether `head` ends in an assignment, plain or compound (`<<=`), and
+/// not in a comparison that ends in `=` too.
+///
+/// # Arguments
+///
+/// * `head` - The text up to and including the operator.
+pub(crate) fn ends_in_assignment(head: &str) -> bool {
+    let ends = |ops: &[&str]| ops.iter().any(|op| head.ends_with(op));
+    head.ends_with('=') && (ends(&["<<=", ">>="]) || !ends(&["==", "!=", "<=", ">="]))
+}
+
 /// The index of the `)` closing the `(` at `open`.
 ///
 /// # Arguments
@@ -1278,8 +1289,8 @@ pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::{
-        IndexedLines, callee_before, drawn_lines, impure, is_scratch_slot, tokens, word_positions,
-        words_among,
+        IndexedLines, callee_before, drawn_lines, ends_in_assignment, impure, is_scratch_slot,
+        tokens, word_positions, words_among,
     };
     use std::collections::BTreeSet;
 
@@ -1435,6 +1446,23 @@ mod tests {
         ));
         assert!(!impure("(rax == operand) + 1"));
         assert!(!impure("rax + (rcx)"));
+    }
+
+    /// `<<=` and `>>=` assign, though they end in the text of a comparison.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_comparison_is_no_assignment() {
+        for op in [
+            "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+        ] {
+            assert!(ends_in_assignment(&format!("a1 {op}")), "{op}");
+        }
+        for op in ["==", "!=", "<=", ">=", "<", ">", "+", ""] {
+            assert!(!ends_in_assignment(&format!("a1 {op}")), "{op}");
+        }
     }
 
     /// A call through a pointer is impure: `(*rax)(rcx)` and

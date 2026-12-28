@@ -5,6 +5,7 @@
 use std::cell::LazyCell;
 
 use super::super::evidence::{argument_of, whole_read};
+use super::super::kept::Wide;
 use super::super::lexer::{Lex, Line};
 use super::*;
 use crate::analysis::typelib::{self, Pass};
@@ -88,6 +89,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
                 .is_some_and(|(n, _)| n == name)
         })
     };
+    let mut types = Declared::read(&lines, integer_bits(word).unwrap_or(64));
     let params: Vec<(String, String, bool)> = lines[sig]
         .split(['(', ',', ')'])
         .skip(1)
@@ -110,7 +112,11 @@ pub(in crate::analysis::decompile) fn type_parameters(
             let casts = Casts::of(&lines);
             params.by_ref().find_map(|(declared, param, shown_wide)| {
                 let typing = parameter_typing(&casts, word, &declared, &param, shown_wide)?;
-                let changed = rewrites(&casts.text.indexed, sig, word, &declared, &param, &typing);
+                if let Some(ty) = typing.declares(&declared) {
+                    types.retype(&param, ty);
+                }
+                let text = &casts.text.indexed;
+                let changed = rewrites(text, sig, word, &declared, &param, &typing, &types);
                 (!changed.is_empty()).then_some(changed)
             })
         };
@@ -131,37 +137,6 @@ pub(in crate::analysis::decompile) fn type_parameters(
     out
 }
 
-/// Returns a line without the casts and masks of a parameter its
-/// declared type makes redundant, and the parentheses they leave, a stack
-/// of them too.
-///
-/// A line that does not name the parameter has none of them.
-///
-/// # Arguments
-///
-/// * `line` - The line.
-/// * `param` - The parameter name.
-/// * `casts` - Cast prefixes the declared type makes redundant.
-/// * `mask` - Mask width the declared type makes redundant.
-/// * `wide` - The machine's word is 64 bits.
-fn strip_redundant(
-    line: &str,
-    param: &str,
-    casts: &[&str],
-    mask: Option<u8>,
-    wide: bool,
-) -> String {
-    let mut line = line.to_owned();
-    for _ in 0..casts.len() {
-        let stripped = unwrap_parens(&strip_casts(&line, param, casts, mask, wide), param);
-        if stripped == line {
-            break;
-        }
-        line = stripped;
-    }
-    line
-}
-
 /// What the reads of one parameter decide to write.
 #[derive(Debug)]
 enum Typing {
@@ -173,16 +148,9 @@ enum Typing {
     /// The parameter's casts to the 64-bit word go, since that is the type
     /// it has. A 32-bit word's parameter keeps them.
     WordCastsDropped,
-    /// The casts and masks a narrow type makes redundant go
-    /// ([`strip_redundant`]), as [`narrow_type`] gives them.
-    Narrowed {
-        /// The cast prefixes that go.
-        casts: &'static [&'static str],
-        /// The mask width that goes.
-        mask: Option<u8>,
-        /// The narrow type the signature declares, when it changes.
-        declare: Option<String>,
-    },
+    /// The signature declares the parameter this narrow type, and the casts
+    /// and masks it makes redundant go ([`strip_width`]).
+    Narrowed(String),
 }
 
 impl Typing {
@@ -193,33 +161,43 @@ impl Typing {
     /// * `line` - A line of the body, not a comment.
     /// * `param` - The parameter name.
     /// * `word` - The machine word's type.
+    /// * `types` - The function's types.
     ///
     /// # Returns
     ///
     /// The line written, or `None` when this typing writes no line of the
     /// body. A line it leaves as it was may come back unchanged.
-    fn body_line(&self, line: &str, param: &str, word: &str) -> Option<String> {
-        let wide = word == "uint64_t";
+    fn body_line(&self, line: &str, param: &str, word: &str, types: &Declared) -> Option<String> {
+        let strip = |ty, was| Narrow {
+            name: param,
+            ty,
+            was,
+        };
         match self {
             Self::Retyped(_) => None,
             Self::Dereferenced(_) => Some(dereferenced(line, param)),
-            Self::WordCastsDropped => (wide && line.contains("(uint64_t)"))
-                .then(|| strip_casts(line, param, &["(uint64_t)"], None, true)),
-            Self::Narrowed { casts, mask, .. } => {
-                Some(strip_redundant(line, param, casts, *mask, wide))
+            Self::WordCastsDropped => (word == "uint64_t" && line.contains("(uint64_t)"))
+                .then(|| strip_casts(line, &[strip(word, None)], types)),
+            Self::Narrowed(ty) => {
+                let was = Some(Wide::word(types.word));
+                Some(strip_width(line, &[strip(ty, was)], types))
             }
         }
     }
 
     /// Returns the type the signature declares the parameter after this
     /// typing, or `None` when it keeps the one it has.
-    fn declares(&self) -> Option<&str> {
-        match self {
-            Self::Retyped(to) => Some(to),
-            Self::Dereferenced(ty) => Some(ty),
-            Self::WordCastsDropped => None,
-            Self::Narrowed { declare, .. } => declare.as_deref(),
-        }
+    ///
+    /// # Arguments
+    ///
+    /// * `declared` - The type it has.
+    fn declares(&self, declared: &str) -> Option<&str> {
+        let ty: &str = match self {
+            Self::Retyped(to) | Self::Narrowed(to) => to,
+            Self::Dereferenced(ty) => ty,
+            Self::WordCastsDropped => return None,
+        };
+        (ty != declared).then_some(ty)
     }
 }
 
@@ -286,14 +264,8 @@ fn parameter_typing(
     } else {
         return Some(Typing::WordCastsDropped);
     };
-    let (casts, mask) = narrow_type(ty)?;
-    let retype =
-        declared == word || narrow_copy.is_some() || signed_word.is_some() || ty != declared;
-    Some(Typing::Narrowed {
-        casts,
-        mask,
-        declare: retype.then(|| ty.to_owned()),
-    })
+    narrow_type(ty)?;
+    Some(Typing::Narrowed(ty.to_owned()))
 }
 
 /// Returns the lines that what [`parameter_typing`] decided for one
@@ -311,6 +283,7 @@ fn parameter_typing(
 /// * `declared` - The type the signature declares the parameter.
 /// * `param` - The parameter name.
 /// * `typing` - What to write.
+/// * `types` - The function's types.
 fn rewrites(
     text: &IndexedLines<'_>,
     sig: usize,
@@ -318,16 +291,17 @@ fn rewrites(
     declared: &str,
     param: &str,
     typing: &Typing,
+    types: &Declared,
 ) -> Vec<(usize, String)> {
     let mut changed: Vec<(usize, String)> = text
         .naming_at(param)
         .filter(|(_, l)| !l.starts_with("//"))
         .filter_map(|(k, l)| {
-            let written = typing.body_line(l, param, word)?;
+            let written = typing.body_line(l, param, word, types)?;
             (written != *l).then_some((k, written))
         })
         .collect();
-    if let Some(ty) = typing.declares()
+    if let Some(ty) = typing.declares(declared)
         && let Some(line) = text.lines().get(sig)
     {
         let mut retyped = line.clone();

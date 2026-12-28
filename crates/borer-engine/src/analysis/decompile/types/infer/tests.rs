@@ -1,9 +1,10 @@
 //! The types parameters and locals take from hand-written text.
 
 use super::{
-    Casts, Slot, Text, Typing, api_pointer, declared_scalar, global_words, inferred_type_on,
-    is_declaration, known_slot, parameter_typing, pointed_at, refine_locals, retype, rewrites,
-    signature_result, slot_at, var_reads_are_byte, without_field_zero,
+    Casts, Declared, Slot, Text, Typing, api_pointer, declared_scalar, global_words,
+    inferred_type_on, integer_bits, is_declaration, known_slot, parameter_typing, pointed_at,
+    refine_locals, retype, rewrites, signature_result, slot_at, var_reads_are_byte,
+    without_field_zero,
 };
 use crate::analysis::decompile::asserts::assigned_values;
 use crate::analysis::decompile::lexer::Line;
@@ -42,21 +43,23 @@ fn declared_params(text: &[String]) -> Vec<(String, String)> {
 /// * `word` - The machine word's type.
 fn typed_per_parameter(text: &str, word: &str) -> String {
     let mut lines = lines(text);
+    let mut types = Declared::read(&lines, integer_bits(word).unwrap_or(64));
     for (declared, param) in declared_params(&lines) {
         let Some(typing) = parameter_typing(&Casts::of(&lines), word, &declared, &param, false)
         else {
             continue;
         };
+        if let Some(ty) = typing.declares(&declared) {
+            types.retype(&param, ty);
+            retype(&mut lines[0], &declared, &param, ty);
+        }
         for line in lines
             .iter_mut()
             .filter(|l| !l.starts_with("//") && l.contains(param.as_str()))
         {
-            if let Some(written) = typing.body_line(line, &param, word) {
+            if let Some(written) = typing.body_line(line, &param, word, &types) {
                 *line = written;
             }
-        }
-        if let Some(ty) = typing.declares() {
-            retype(&mut lines[0], &declared, &param, ty);
         }
     }
     let mut out = lines.join("\n");
@@ -148,6 +151,8 @@ sub_1000(a1, a2);
         (
             "uint64_t",
             "// signature: uint64_t f(uint64_t a1, uint64_t a2, int32_t a3)
+uint64_t x;
+
 x = a1 + a2;
 sub_1000(a1, a3);
 return x + a3;
@@ -157,18 +162,27 @@ return x + a3;
     for (word, text) in cases {
         let all = lines(text);
         let casts = Casts::of(&all);
+        let types = Declared::read(&all, integer_bits(word).unwrap_or(64));
         for (declared, param) in declared_params(&all) {
             let typing = parameter_typing(&casts, word, &declared, &param, false);
             assert!(
-                matches!(
-                    typing,
-                    Some(Typing::WordCastsDropped | Typing::Narrowed { declare: None, .. })
-                ),
+                match &typing {
+                    Some(Typing::Narrowed(ty)) => *ty == declared,
+                    other => matches!(other, Some(Typing::WordCastsDropped)),
+                },
                 "{word}: {param} gives {typing:?}"
             );
             if let Some(typing) = typing {
                 assert_eq!(
-                    rewrites(&casts.text.indexed, 0, word, &declared, &param, &typing),
+                    rewrites(
+                        &casts.text.indexed,
+                        0,
+                        word,
+                        &declared,
+                        &param,
+                        &typing,
+                        &types
+                    ),
                     Vec::new(),
                     "{word}: {param}"
                 );

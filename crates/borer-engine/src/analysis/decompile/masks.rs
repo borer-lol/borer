@@ -1,6 +1,7 @@
 //! Locals a 32-bit write zero-extends: the masks the lifter prints for
 //! them, read back as `uint32_t` declarations and compound assignments.
 
+use super::kept::Wide;
 use super::*;
 
 /// Declares a local a 32-bit write zero-extended, and spells the sum back
@@ -102,7 +103,8 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
         }
     }
     redeclare(&mut lines, &typed);
-    strip_widths(&mut lines, &typed, |l| {
+    let types = Declared::read(&lines, word);
+    strip_widths(&mut lines, &typed, typed.len(), &types, |l| {
         !l.starts_with("//") && !is_declaration(l)
     });
     loops::recover_loops(&mut lines, Some(word), seen);
@@ -112,72 +114,43 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     out
 }
 
-/// Strips each typed variable's redundant casts and masks
-/// ([`strip_width`]) from every line `keep` accepts, the variables taken
-/// in order.
+/// Strips the typed variables' redundant casts and masks ([`strip_width`])
+/// from every line `keep` accepts.
 ///
 /// A line changes only where an identifier is a whole word of it, so each
-/// line is read for the variables it names, in their order, rather than
-/// every variable being looked for in every line: a function of thousands
-/// of lines declares hundreds of narrow locals. A name that is no
-/// identifier is looked for as text, as before. A line's variables are
-/// listed once, and again only after a strip changed the line: a
-/// declaration naming thousands of them is read once, not once per name.
-/// `keep` is asked once per version of the line, for the same reason.
+/// line is read for the variables it names rather than every variable being
+/// looked for in every line: a function of thousands of lines declares
+/// hundreds of narrow locals.
 ///
 /// # Arguments
 ///
 /// * `lines` - The lines, rewritten in place.
-/// * `typed` - The variables with their declared types.
-/// * `keep` - Whether a line, as it stands, may change.
+/// * `typed` - The variables with their types, which the header declares.
+/// * `words` - How many of them, the first, the text took for a `uint64_t`.
+/// * `declared` - The function's types.
+/// * `keep` - Whether a line may change.
 pub(super) fn strip_widths(
     lines: &mut [String],
     typed: &[(String, &'static str)],
+    words: usize,
+    declared: &Declared,
     keep: impl Fn(&str) -> bool,
 ) {
-    let mut at: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut loose: Vec<usize> = Vec::new();
-    for (k, (name, _)) in typed.iter().enumerate() {
-        if is_ident(name) {
-            at.entry(name.as_str()).or_default().push(k);
-        } else {
-            loose.push(k);
-        }
-    }
-    let named = |line: &str, from: usize| {
-        let mut ks: Vec<usize> = tokens(line)
-            .filter_map(|w| at.get(w))
-            .flatten()
-            .copied()
-            .chain(
-                loose
-                    .iter()
-                    .copied()
-                    .filter(|&k| typed.get(k).is_some_and(|(n, _)| line.contains(n.as_str()))),
-            )
-            .filter(|&k| k >= from)
-            .collect();
-        ks.sort_unstable();
-        ks.dedup();
-        ks.into_iter()
-    };
-    for line in &mut *lines {
-        let mut ahead = named(line.as_str(), 0);
-        let mut kept = None;
-        while let Some(k) = ahead.next() {
-            let Some((name, ty)) = typed.get(k) else {
-                break;
-            };
-            if let Some((casts, mask)) = narrow_type(ty)
-                && *kept.get_or_insert_with(|| keep(line))
-            {
-                let stripped = strip_width(line, name, casts, mask);
-                if stripped != *line {
-                    *line = stripped;
-                    kept = None;
-                    ahead = named(line.as_str(), k + 1);
-                }
-            }
+    let narrow: BTreeMap<&str, Narrow<'_>> = typed
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, ty))| narrow_type(ty).is_some())
+        .map(|(k, (name, ty))| {
+            let was = (k < words).then_some(Wide::Uint64);
+            (name.as_str(), Narrow { name, ty, was })
+        })
+        .collect();
+    for line in lines.iter_mut().filter(|l| keep(l)) {
+        let named = tokens(line).filter_map(|w| narrow.get_key_value(w));
+        let named: BTreeMap<&str, Narrow<'_>> = named.map(|(k, v)| (*k, *v)).collect();
+        let named: Vec<Narrow<'_>> = named.into_values().collect();
+        if !named.is_empty() {
+            *line = strip_width(line, &named, declared);
         }
     }
     #[cfg(test)]
@@ -345,7 +318,7 @@ fn address_index(line: &str, at: usize, name: &str) -> bool {
 /// * `line` - The line.
 /// * `at` - Byte index of the name.
 /// * `name` - The variable.
-fn whole_value(line: &str, at: usize, name: &str) -> bool {
+pub(super) fn whole_value(line: &str, at: usize, name: &str) -> bool {
     let head = line.get(..at).unwrap_or("");
     let tail = line.get(at + name.len()..).unwrap_or("");
     if tail == ";" {
@@ -796,24 +769,6 @@ fn level_close(line: &str, at: usize) -> Option<usize> {
     None
 }
 
-/// Tells whether a shift's computed count stays below 32, the width C may
-/// shift an `int` or an `unsigned int` by: a mask in parentheses that keeps
-/// it there (`(a2 & 0x1f)`).
-///
-/// # Arguments
-///
-/// * `count` - The line's text from the count on.
-pub(super) fn counts_below_32(count: &str) -> bool {
-    count
-        .strip_prefix('(')
-        .and_then(|t| t.get(..level_close(t, 0)?))
-        .and_then(|group| group.rsplit_once(" & "))
-        .is_some_and(|(value, bits)| {
-            parse_const(bits).is_some_and(|k| k < 32)
-                && ![" | ", " ^ ", " ? "].iter().any(|op| value.contains(op))
-        })
-}
-
 /// The part of a level between the commas around an operand: in
 /// `f(v + 1, w & 0xffffffff)` the mask is on `w` alone, and all of `v + 1`
 /// reaches the callee.
@@ -945,29 +900,6 @@ pub(super) fn masks_the_name(line: &str, named: &std::ops::Range<usize>, bits: u
         .unwrap_or_default();
     let returned = head.trim() == "return" && rest == ";";
     bits == 32 && (returned || whole_value(line, head.len(), value))
-}
-
-/// Tells whether the 32-bit mask that stays on a complement or a negation of
-/// a `uint32_t` needs the 64-bit word under it.
-///
-/// C keeps `~v & 0xffffffff` at `unsigned int`, so a sum, a difference, a
-/// product or a left shift the line goes on to would wrap at 32 bits. A cast
-/// in front of the operand has set its width already.
-///
-/// # Arguments
-///
-/// * `lead` - The text before the name, its `~` or `-` last.
-/// * `after` - The text after the name.
-pub(super) fn needs_the_word(lead: &str, after: &str) -> bool {
-    let Some(head) = lead.strip_suffix(['~', '-']) else {
-        return false;
-    };
-    let value = head.rsplit(" = ").next().unwrap_or(head);
-    let unary = (head.strip_suffix('(')).is_some_and(|h| h.ends_with(['~', '-']));
-    let widens = [" + ", " - ", " * ", " << "]
-        .iter()
-        .any(|op| value.contains(op) || after.contains(op));
-    starts_operand(head) && (unary || widens)
 }
 
 /// Tells whether an operand after `before` is the whole left side of an `&`
@@ -1491,103 +1423,6 @@ fn top_op(expr: &str) -> Option<(&str, &str, &str)> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::missing_panics_doc,
-    reason = "assertions are the point of a test"
-)]
-mod width_tests {
-    //! [`strip_widths`] against the scan it replaced, on drawn lines.
-
-    use super::{is_declaration, is_ident, narrow_type, strip_width, strip_widths, tokens};
-    use crate::analysis::decompile::verify::Rng;
-
-    /// Strips widths variable by variable, each looked for in every line
-    /// as it stands: what [`strip_widths`] must agree with.
-    ///
-    /// # Arguments
-    ///
-    /// * `lines` - The lines, rewritten in place.
-    /// * `typed` - The variables with their declared types.
-    /// * `keep` - Whether a line, as it stands, may change.
-    fn strip_widths_plain(
-        lines: &mut [String],
-        typed: &[(String, &'static str)],
-        keep: impl Fn(&str) -> bool,
-    ) {
-        for line in lines {
-            for (name, ty) in typed {
-                let named = if is_ident(name) {
-                    tokens(line).any(|w| w == name.as_str())
-                } else {
-                    line.contains(name.as_str())
-                };
-                if named
-                    && let Some((casts, mask)) = narrow_type(ty)
-                    && keep(line)
-                {
-                    *line = strip_width(line, name, casts, mask);
-                }
-            }
-        }
-    }
-
-    /// Listing a line's variables once strips what a read per variable did.
-    ///
-    /// The lines are drawn: casts, masks, declarations and a name that is no
-    /// identifier, with one variable typed twice.
-    #[test]
-    fn strip_widths_agrees_with_reading_each_line_per_variable() {
-        const FRAGMENTS: [&str; 18] = [
-            "var1",
-            "(uint32_t)var1",
-            "(var1 & 0xffffffff)",
-            "var2 & 0xffff",
-            "(uint16_t)var2",
-            "(int32_t)var3",
-            "(int64_t)(int32_t)var3",
-            "rax & 0xff",
-            "(uint8_t)rax",
-            "(a->b & 0xffffffff)",
-            "var4",
-            "sub_1(",
-            ")",
-            " + ",
-            " = ",
-            " << 0xa",
-            " == 5",
-            ";",
-        ];
-        let typed: Vec<(String, &'static str)> = [
-            ("var1", "uint32_t"),
-            ("var2", "uint16_t"),
-            ("rax", "uint8_t"),
-            ("var3", "int32_t"),
-            ("var4", "uint64_t"),
-            ("a->b", "uint32_t"),
-            ("var1", "uint16_t"),
-        ]
-        .map(|(n, ty)| (n.to_owned(), ty))
-        .into();
-        let keep = |l: &str| !l.starts_with("//") && !is_declaration(l);
-        let mut draw = Rng(0xda94_2042_e4dd_58b5);
-        for _ in 0..2000 {
-            let lines: Vec<String> = (0..draw.below(6))
-                .map(|_| match draw.below(8) {
-                    0 => "uint32_t var1, var2, var3;".to_owned(),
-                    _ => (0..1 + draw.below(8))
-                        .map(|_| draw.pick(&FRAGMENTS))
-                        .collect(),
-                })
-                .collect();
-            let (mut new, mut plain) = (lines.clone(), lines);
-            strip_widths(&mut new, &typed, keep);
-            strip_widths_plain(&mut plain, &typed, keep);
-            assert_eq!(new, plain);
-        }
-    }
-}
-
-#[cfg(test)]
 mod lane_tests {
     use std::collections::BTreeSet;
 
@@ -1832,7 +1667,7 @@ mod lane_tests {
         );
         let lanes = lane_locals(text, 64, &BTreeSet::new());
         assert!(lanes.contains("uint64_t var2;"), "{lanes}");
-        let out = super::type_locals(&lanes);
+        let out = super::type_locals(&lanes, 64);
         assert!(out.contains("uint8_t var2;"), "{out}");
     }
 }

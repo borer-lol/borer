@@ -3,6 +3,7 @@
 //! arguments followed back from a write to the field it was read from.
 
 use super::*;
+use crate::analysis::decompile::line::ends_in_assignment;
 
 /// Tells whether `word` is something a value passes through on its way
 /// to the stream: a register, a temporary, a local or a home slot.
@@ -406,7 +407,7 @@ pub(super) fn assigned_to<'l>(line: &'l str, var: &str) -> Option<&'l str> {
         return None;
     }
     let before = line[..at].trim();
-    if !(before.is_empty() || before.ends_with('=')) {
+    if !(before.is_empty() || ends_in_assignment(before)) {
         return None;
     }
     let mut value = line[at + head.len()..].trim().trim_end_matches(';');

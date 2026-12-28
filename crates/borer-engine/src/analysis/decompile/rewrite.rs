@@ -1185,9 +1185,8 @@ fn loose(t: &str) -> bool {
 fn looser_around(before: &str, after: &str) -> bool {
     let b = before.trim_end();
     let a = after.trim_start();
-    let assigns = b.ends_with('=') && !["==", "!=", "<=", ">="].iter().any(|op| b.ends_with(op));
     let left = b.is_empty()
-        || assigns
+        || ends_in_assignment(b)
         || ["(", ",", "&&", "||", "?", ":", "{", ";", "return"]
             .iter()
             .any(|t| b.ends_with(t));

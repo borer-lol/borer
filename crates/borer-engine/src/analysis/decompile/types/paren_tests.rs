@@ -1,4 +1,22 @@
-use super::type_parameters;
+use super::super::kept::Wide;
+use super::{Declared, Narrow, type_parameters};
+
+/// Strips the casts and masks of `a1` ([`super::strip_width`]) from a line of
+/// a 64-bit function.
+///
+/// # Arguments
+///
+/// * `head` - The function's header, a blank line last, or nothing.
+/// * `line` - The line.
+/// * `ty` - The narrow type `a1` takes.
+fn stripped_width(head: &[String], line: &str, ty: &str) -> String {
+    let variable = Narrow {
+        name: "a1",
+        ty,
+        was: Some(Wide::Uint64),
+    };
+    super::strip_width(line, &[variable], &Declared::read(head, 64))
+}
 
 /// A `double` on a 32-bit stack owns the word after it: the signature
 /// drops that word unless the body reads it by itself.
@@ -108,7 +126,8 @@ if (a1 & 0xffff) {
 ///
 /// `(a2 & 0xffffffff) * (int64_t)(int32_t)a1` multiplies in 64 bits;
 /// `a2 * a1` of a `uint32_t` and an `int32_t` would multiply in 32 and
-/// lose the high half, so each factor keeps a cast to the word.
+/// lose the high half, so one factor keeps a cast to the word. The other is
+/// converted to it as C converts, its sign included.
 #[test]
 #[expect(
     clippy::missing_panics_doc,
@@ -122,7 +141,7 @@ fn a_product_of_narrowed_parameters_stays_wide() {
         "{typed}"
     );
     assert!(
-        typed.contains("return (uint64_t)a2 * (int64_t)a1 + a3 * 3;"),
+        typed.contains("return (uint64_t)a2 * a1 + a3 * 3;"),
         "{typed}"
     );
 }
@@ -150,47 +169,229 @@ fn a_narrowed_parameter_keeps_its_call_parentheses() {
     reason = "assertions are the point of a test"
 )]
 fn a_name_shifted_right_by_a_computed_count_is_cast_to_the_word() {
-    let unsigned: &[&str] = &["(uint32_t)"];
-    let signed: &[&str] = &["(int64_t)(int32_t)", "(int32_t)"];
-    for (line, casts, mask, stripped) in [
+    for (line, ty, stripped) in [
         (
             "return (a1 & 0xffffffff) >> (a2 & 0x3f);",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return (uint64_t)a1 >> (a2 & 0x3f);",
         ),
         (
             "return (a1 & 0xffffffff) >> (a2 & 0x1f);",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return a1 >> (a2 & 0x1f);",
         ),
         (
             "return (a1 & 0xffffffff) >> (a2 | a3 & 7);",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return (uint64_t)a1 >> (a2 | a3 & 7);",
         ),
         (
             "return (a1 & 0xffffffff) >> 3;",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return a1 >> 3;",
         ),
         (
             "return (a1 & 0xffffffff) >> 0x20;",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return (uint64_t)a1 >> 0x20;",
         ),
         (
             "return (int64_t)(int32_t)a1 >> (a2 & 0x3f);",
-            signed,
-            None,
+            "int32_t",
             "return (int64_t)a1 >> (a2 & 0x3f);",
         ),
     ] {
-        assert_eq!(super::strip_width(line, "a1", casts, mask), stripped);
+        assert_eq!(stripped_width(&[], line, ty), stripped);
+    }
+}
+
+/// A quotient or a remainder of a `uint32_t` that scales past 32 bits is
+/// computed in the word, and one a constant or a 64-bit divisor keeps right
+/// is not.
+#[test]
+fn a_divided_name_that_scales_past_32_bits_is_cast_to_the_word() {
+    let head = [
+        "// signature: uint64_t f(uint64_t a1, uint64_t a2, uint32_t a3)".to_owned(),
+        String::new(),
+    ];
+    for (line, stripped) in [
+        (
+            "return a2 + (a1 & 0xffffffff) % a3 * 8;",
+            "return a2 + (uint64_t)a1 % a3 * 8;",
+        ),
+        (
+            "return (a1 & 0xffffffff) / *(uint32_t*)a2 << 3;",
+            "return (uint64_t)a1 / *(uint32_t*)a2 << 3;",
+        ),
+        (
+            "return (a1 & 0xffffffff) % f(a2) + 5;",
+            "return (uint64_t)a1 % f(a2) + 5;",
+        ),
+        (
+            "return 3 * (a1 & 0xffffffff) % 10;",
+            "return 3 * (uint64_t)a1 % 10;",
+        ),
+        (
+            "return a2 - (a1 & 0xffffffff) / 60 * 60;",
+            "return a2 - (uint64_t)a1 / 60 * 60;",
+        ),
+        (
+            "return (a1 & 0xffffffff) % 10 + 0x30;",
+            "return a1 % 10 + 0x30;",
+        ),
+        (
+            "return 5 - (a1 & 0xffffffff) / 10;",
+            "return 5 - (uint64_t)a1 / 10;",
+        ),
+    ] {
+        assert_eq!(stripped_width(&head, line, "uint32_t"), stripped);
+    }
+}
+
+/// Each reader of a line is asked on its own.
+///
+/// They are an arm of `&&`, the target of a compound assignment, an address and
+/// a helper chosen by its argument's type. A call takes a name handed on whole
+/// without a cast, in a line that does not read too.
+#[test]
+fn a_narrowed_name_is_cast_for_the_reader_that_needs_it() {
+    let head = [
+        "// signature: uint64_t f(uint64_t a1, uint64_t a2, uint8_t *a3, uint8_t *a4)".to_owned(),
+        String::new(),
+    ];
+    for (line, stripped) in [
+        (
+            "return a2 != 0 && (a1 & 0xffffffff) * 2 > a2;",
+            "return a2 != 0 && (uint64_t)a1 * 2 > a2;",
+        ),
+        (
+            "return a2 != 0 && (a1 & 0xffffffff) > a2;",
+            "return a2 != 0 && a1 > a2;",
+        ),
+        ("a2 += (a1 & 0xffffffff) * 2;", "a2 += (uint64_t)a1 * 2;"),
+        ("a2 += a1 & 0xffffffff;", "a2 += a1;"),
+        (
+            "return *(a3 + (a1 & 0xffffffff) * 2);",
+            "return *(a3 + (uint64_t)a1 * 2);",
+        ),
+        ("return *(a3 + (a1 & 0xffffffff));", "return *(a3 + a1);"),
+        (
+            "return tzcnt(a1 & 0xffffffff);",
+            "return tzcnt((uint64_t)a1);",
+        ),
+        ("return popcnt(a1 & 0xffffffff);", "return popcnt(a1);"),
+        ("return bsf(~a1 & 0xffffffff);", "return bsf(~a1);"),
+        (
+            "return bsf(a1 & 0xffffffff) - 1;",
+            "return bsf((uint64_t)a1) - 1;",
+        ),
+        ("return (a1 & 0x7f) << 3;", "return (a1 & 0x7f) << 3;"),
+        (
+            "return (*(uint32_t*)a2 & a1) << 0x28;",
+            "return (*(uint32_t*)a2 & (uint64_t)a1) << 0x28;",
+        ),
+        (
+            "return (*a3++ & a1) << 0x28;",
+            "return (*a3++ & (uint64_t)a1) << 0x28;",
+        ),
+        (
+            "a2 = f(&a1) + *(uint32_t*)&a1;",
+            "a2 = f(&a1) + *(uint32_t*)&a1;",
+        ),
+        (
+            "return f(a2) | a1 & 0xffffffff;",
+            "return f(a2) | (uint64_t)a1;",
+        ),
+        (
+            "a2 = MulDiv(@, a1 & 0xffffffff, 4);",
+            "a2 = MulDiv(@, a1, 4);",
+        ),
+        (
+            "a2 = @ + (a1 & 0xffffffff) * 2;",
+            "a2 = @ + (uint64_t)a1 * 2;",
+        ),
+        (
+            "a2 = @ + tzcnt(a1 & 0xffffffff);",
+            "a2 = @ + tzcnt((uint64_t)a1);",
+        ),
+        ("a2 = @ + a1 * 2;", "a2 = @ + (uint64_t)a1 * 2;"),
+        ("a2 = MulDiv(@, a1, 4);", "a2 = MulDiv(@, a1, 4);"),
+        ("a2 = @ + a3[a1 & 0xffffffff];", "a2 = @ + a3[a1];"),
+        (
+            "a2 = @ + a3[(a1 & 0xffffffff) * 2];",
+            "a2 = @ + a3[(uint64_t)a1 * 2];",
+        ),
+        (
+            "a2 = @ + (*g64_1800e8020)(3, a1 & 0xffffffff);",
+            "a2 = @ + (*g64_1800e8020)(3, a1);",
+        ),
+        (
+            "*(uint32_t*)a2 = f(a2) * (a1 & 0xffffffff);",
+            "*(uint32_t*)a2 = f(a2) * (uint64_t)a1;",
+        ),
+        (
+            "return rotl32(a1 & 0xffffffff, 5);",
+            "return rotl32(a1, 5);",
+        ),
+        (
+            "return (a1 & 0xffffffff) * ((int64_t)a2 >> 2);",
+            "return (uint64_t)a1 * ((int64_t)a2 >> 2);",
+        ),
+        (
+            "a2 = f(a1 & 0xffffffff) + ((a1 & 0xffffffff) << 4);",
+            "a2 = f(a1) + ((uint64_t)a1 << 4);",
+        ),
+    ] {
+        assert_eq!(stripped_width(&head, line, "uint32_t"), stripped);
+    }
+}
+
+/// The cast of a masked sum goes before the sum, not into it, and a name
+/// outside the sum keeps a cast of its own.
+#[test]
+fn a_masked_sum_is_cast_before_a_name_in_it() {
+    let head = [
+        "// signature: uint64_t f(uint32_t a1, uint64_t a2)".to_owned(),
+        String::new(),
+    ];
+    for (line, stripped) in [
+        (
+            "return ((a1 + 1) & 0xffffffff) * 2;",
+            "return (uint64_t)(a1 + 1) * 2;",
+        ),
+        (
+            "return (a2 == 0 ? -1 : (a1 + 1) & 0xffffffff);",
+            "return (a2 == 0 ? -1 : (uint64_t)(a1 + 1));",
+        ),
+        (
+            "return ((a1 + 1) & 0xffffffff) * 2 + ((a1 & 0xffffffff) << 8);",
+            "return (uint64_t)(a1 + 1) * 2 + ((uint64_t)a1 << 8);",
+        ),
+        (
+            "return ((a1 + a2) & 0xffffffff) * 2;",
+            "return ((a1 + a2) & 0xffffffff) * 2;",
+        ),
+    ] {
+        assert_eq!(stripped_width(&head, line, "uint32_t"), stripped);
+    }
+}
+
+/// A `long` result of 64-bit text may have 64 bits, so a shift it takes is one
+/// of 64. A result of 32 bits takes none of them.
+#[test]
+fn a_long_result_may_take_64_bits() {
+    for (result, stripped) in [
+        ("long unsigned int", "return (uint64_t)a1 << 8;"),
+        ("unsigned long", "return (uint64_t)a1 << 8;"),
+        ("long", "return (uint64_t)a1 << 8;"),
+        ("unsigned int", "return a1 << 8;"),
+    ] {
+        let head = [
+            format!("// signature: {result} f(unsigned int a1)"),
+            String::new(),
+        ];
+        let line = "return (a1 & 0xffffffff) << 8;";
+        assert_eq!(stripped_width(&head, line, "uint32_t"), stripped);
     }
 }
 
@@ -216,25 +417,28 @@ fn a_mask_keeps_the_parentheses_of_a_call_through_an_expression() {
     ] {
         let line = format!("var2 = {callee}(a1 & 0xffffffff);");
         let kept = format!("var2 = {callee}(a1);");
-        assert_eq!(super::strip_width(&line, "a1", &[], Some(32)), kept);
+        assert_eq!(stripped_width(&[], &line, "uint32_t"), kept);
     }
     for cast in [
         "(float)",
         "(uint64_t (*)(uint64_t))",
         "*(uint8_t*)",
         "(Node *)",
-        "(float)(uint32_t)",
     ] {
         let line = format!("var2 = {cast}(a1 & 0xffffffff);");
         let bare = format!("var2 = {cast}a1;");
-        assert_eq!(super::strip_width(&line, "a1", &[], Some(32)), bare);
+        assert_eq!(stripped_width(&[], &line, "uint32_t"), bare);
     }
     for (line, stripped) in [
         ("var2 = f(a1 & 0xffffffff) * 3;", "var2 = f(a1) * 3;"),
         ("return (float)(a1 & 0xffffffff);", "return (float)a1;"),
+        (
+            "return (float)(uint32_t)(a1 & 0xffffffff);",
+            "return (float)a1;",
+        ),
         ("return(float)(a1 & 0xffffffff);", "return(float)a1;"),
     ] {
-        assert_eq!(super::strip_width(line, "a1", &[], Some(32)), stripped);
+        assert_eq!(stripped_width(&[], line, "uint32_t"), stripped);
     }
 }
 
@@ -247,30 +451,45 @@ fn a_mask_keeps_the_parentheses_of_a_call_through_an_expression() {
     reason = "assertions are the point of a test"
 )]
 fn a_negated_name_is_cast_to_the_word_once() {
-    let unsigned: &[&str] = &["(uint32_t)"];
-    let signed: &[&str] = &["(int64_t)(int32_t)", "(int32_t)"];
-    for (line, casts, mask, stripped) in [
+    for (line, ty, stripped) in [
         (
             "return ~(uint64_t)(a1 & 0xffffffff) + 1;",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return ~(uint64_t)a1 + 1;",
         ),
         (
             "return ~(f(a1 & 0xffffffff) + 1);",
-            unsigned,
-            Some(32),
+            "uint32_t",
             "return ~(f(a1) + 1);",
         ),
         (
             "return -(int64_t)(int32_t)a1;",
-            signed,
-            None,
+            "int32_t",
             "return -(int64_t)a1;",
         ),
-        ("return ~(int64_t)(int32_t)a1;", signed, None, "return ~a1;"),
+        ("return ~(int64_t)(int32_t)a1;", "int32_t", "return ~a1;"),
     ] {
-        assert_eq!(super::strip_width(line, "a1", casts, mask), stripped);
+        assert_eq!(stripped_width(&[], line, ty), stripped);
+    }
+}
+
+/// A byte promoted to `int` keeps that cast where its type chooses the helper,
+/// and a stack of casts goes at once elsewhere.
+#[test]
+fn a_promoted_byte_keeps_the_cast_that_chooses_a_helper() {
+    for (line, stripped) in [
+        (
+            "return tzcnt((int32_t)(int8_t)a1);",
+            "return tzcnt((int32_t)a1);",
+        ),
+        (
+            "a2 = @ + tzcnt((int32_t)(int8_t)a1);",
+            "a2 = @ + tzcnt((int32_t)a1);",
+        ),
+        ("return (int32_t)(int8_t)a1 + 1;", "return a1 + 1;"),
+        ("return (int32_t)(int64_t)(int8_t)a1;", "return a1;"),
+    ] {
+        assert_eq!(stripped_width(&[], line, "int8_t"), stripped);
     }
 }
 
@@ -283,7 +502,6 @@ fn a_negated_name_is_cast_to_the_word_once() {
     reason = "assertions are the point of a test"
 )]
 fn a_mask_over_what_is_made_of_a_name_stays() {
-    let byte: &[&str] = &["(uint8_t)", "(int32_t)"];
     for (line, stripped) in [
         ("return (~a1 & 0xff) + a2;", "return (~a1 & 0xff) + a2;"),
         ("return (-a1 & 0xff) + a2;", "return (-a1 & 0xff) + a2;"),
@@ -301,7 +519,7 @@ fn a_mask_over_what_is_made_of_a_name_stays() {
         ("var1 = a2 | a1 & 0xff;", "var1 = a2 | a1;"),
         ("return ~(a1 & 0xff);", "return ~a1;"),
     ] {
-        assert_eq!(super::strip_width(line, "a1", byte, Some(8)), stripped);
+        assert_eq!(stripped_width(&[], line, "uint8_t"), stripped);
     }
     for (line, stripped) in [
         ("return ~a1 & 0xffffffff;", "return ~a1;"),
@@ -324,11 +542,14 @@ fn a_mask_over_what_is_made_of_a_name_stays() {
             "*(uint64_t*)(a2 + 8) = (~a1 & 0xffffffff) >> 8;",
         ),
     ] {
-        let out = super::strip_width(line, "a1", &["(uint32_t)"], Some(32));
+        let out = stripped_width(&[], line, "uint32_t");
         assert_eq!(out, stripped);
-        assert_eq!(
-            super::strip_width(&out, "a1", &["(uint32_t)"], Some(32)),
-            out
-        );
+        let variable = Narrow {
+            name: "a1",
+            ty: "uint32_t",
+            was: None,
+        };
+        let again = super::strip_width(&out, &[variable], &Declared::read(&[], 64));
+        assert_eq!(again, out);
     }
 }

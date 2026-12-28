@@ -17,23 +17,13 @@ mod table;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::Pass;
-use super::ctext::{CTy, named_type};
-use super::fields::read_layouts;
-use super::interp::header;
+use super::ctext::named_type;
+use super::interp::header::{self, RESULT, Types};
 use super::line::tokens;
-use super::signature::printed;
 use crate::program::{BinaryFormat, Program};
-
-/// The key [`Types`] holds the result type under, which names no variable.
-const RESULT: &str = "return";
-
-/// The type of each name a header declares, each `base->field` its layout
-/// lines size, and the function's result.
-type Types = BTreeMap<String, CTy>;
 
 /// One line a pass retyped.
 #[derive(Debug, Clone)]
@@ -190,7 +180,7 @@ pub(super) fn split(left: usize, lines: &[String]) {
     });
 }
 
-/// Reads the types a text's header gives.
+/// Reads the types a text's header gives ([`header::types`]).
 ///
 /// # Arguments
 ///
@@ -201,24 +191,5 @@ pub(super) fn split(left: usize, lines: &[String]) {
 ///
 /// When a declaration does not read.
 fn types(text: &str, word: u8) -> Types {
-    let (all, body) = header::lines(text);
-    let head = all.get(..body).unwrap_or_default();
-    let mut out = Types::new();
-    let read = header::header(head, word).expect("the header reads");
-    for (name, ty, _) in &read.declared {
-        let array = read.arrays.contains(name);
-        out.insert(name.clone(), if array { ty.to() } else { *ty });
-    }
-    for (base, fields) in read_layouts(head) {
-        for (off, width) in fields {
-            let below = if off < 0 { "neg" } else { "" };
-            let field = format!("{base}->field_{below}{:#x}", off.unsigned_abs());
-            out.insert(field, width.ty);
-        }
-    }
-    if let Ok(signature) = printed(text, word) {
-        out.extend(signature.params);
-        out.extend(signature.ret.map(|ty| (RESULT.to_owned(), ty)));
-    }
-    out
+    header::types(text, word).expect("the header reads")
 }

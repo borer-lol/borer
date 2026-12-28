@@ -441,7 +441,7 @@ fn narrow_operands_keep_the_machines_width() {
         &packs,
     );
     assert!(sum.contains("uint32_t a1, uint32_t a2)"), "{sum}");
-    assert!(sum.contains("rax = (uint64_t)a1 + a2;"), "{sum}");
+    assert!(sum.contains("rax = a1 + (uint64_t)a2;"), "{sum}");
     let shifted = polish(
         concat!(
             "// signature: uint64_t f(uint64_t a1)\n",
@@ -505,7 +505,8 @@ fn a_32_bit_sum_is_passed_with_its_upper_half_clear() {
     code.extend([0x48, 0x89, 0xc8, 0xc3]); // ASM: mov rax,rcx; ret
     let p = program(&code, &[]);
     let (text, _) = text_of(&p, TEXT);
-    assert!(text.contains("sub_1040((a1 - 1) & 0xffffffff)"), "{text}");
+    assert!(text.contains("sub_1000(uint32_t a1)"), "{text}");
+    assert!(text.contains("sub_1040(a1 - 1)"), "{text}");
     runs_alike(&p, TEXT);
 }
 

@@ -173,23 +173,11 @@ fn signed_names(text: &str) -> Vec<String> {
 /// * `text` - The function.
 /// * `name` - The variable.
 fn written(text: &str, name: &str) -> bool {
-    const STEPS: [&str; 12] = [
-        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
-    ];
     text.lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .any(|line| {
-            word_positions(line, name).into_iter().any(|at| {
-                let head = line.get(..at).unwrap_or("").trim_end();
-                let tail = line.get(at + name.len()..).unwrap_or("").trim_start();
-                let assigns = tail.starts_with('=') && !tail.starts_with("==");
-                let address = head.ends_with('&') && !head.ends_with("&&");
-                assigns
-                    || address
-                    || STEPS.iter().any(|s| tail.starts_with(s))
-                    || head.ends_with("++")
-                    || head.ends_with("--")
-            })
+            (word_positions(line, name).into_iter())
+                .any(|at| written_at(line, &(at..at + name.len())))
         })
 }
 
@@ -211,10 +199,7 @@ fn unsign(line: &str, name: &str) -> String {
         let alone = ["(", "&& ", "|| ", "? ", ": ", "return "]
             .iter()
             .any(|e| out.ends_with(e))
-            || (out.ends_with("= ")
-                && !["== ", "!= ", "<= ", ">= "]
-                    .iter()
-                    .any(|e| out.ends_with(e)));
+            || out.strip_suffix(' ').is_some_and(ends_in_assignment);
         let small = ["< ", "<= ", "> ", ">= "].iter().find_map(|op| {
             let k = after.strip_prefix(op)?;
             let end = k
@@ -260,6 +245,25 @@ mod tests {
         assert!(out.contains("if (a1 < 4) {"), "{out}");
         let out = run("if (a1 > 0) {\n  if ((uint32_t)a1 < 4) {\n    return 1;\n  }\n}\n");
         assert!(out.contains("  if (a1 < 4) {"), "{out}");
+    }
+
+    /// An `&` behind an operand takes no address, so the name stays proved. One
+    /// that takes it does not.
+    ///
+    /// # Panics
+    ///
+    /// When the masked name keeps its cast or the one pointed to loses it.
+    #[test]
+    fn a_name_an_and_reads_stays_proved() {
+        for (value, test) in [
+            ("a2 & a1", "if (a1 < 4) {"),
+            ("&a1", "if ((uint32_t)a1 < 4) {"),
+        ] {
+            let out = run(&format!(
+                "if (a1 > 0) {{\n  x = {value};\n  if ((uint32_t)a1 < 4) {{\n    return 1;\n  }}\n}}\n"
+            ));
+            assert!(out.contains(test), "{out}");
+        }
     }
 
     /// No proof, an `else` arm, a label, an assignment, a constant past
