@@ -98,6 +98,40 @@ fn functions_sharing_a_run_stop_at_the_room_there_is() {
     }
 }
 
+/// A walk made again past its first cap is whole, wherever it stands among
+/// the ones made again with it.
+///
+/// Seven arm64 functions of one block, six of them past the 4,096
+/// instructions a walk decodes at first.
+///
+/// # Panics
+///
+/// When a function is missing or cut.
+#[test]
+fn walks_past_the_first_cap_are_whole() {
+    let lengths = [5_000, 4_096, 9, 4_097, 6_000, 7_000, 8_000];
+    let (mut code, mut symbols) = (Vec::new(), Vec::new());
+    for len in lengths {
+        let at = 0x1000 + 4 * u64::try_from(code.len()).expect("a small image");
+        symbols.push(Symbol {
+            name: format!("run_{len}"),
+            addr: at,
+            kind: SymbolKind::Export,
+        });
+        code.extend(std::iter::repeat_n(0x9100_0400_u32, len)); // ASM: add x0, x0, #1
+        code.push(0xd65f_03c0); // ASM: ret
+    }
+    let bytes: Vec<u8> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let size = u64::try_from(bytes.len()).expect("a small image");
+    let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+    let mut p = Program::raw(bytes, Arch::Arm64, 0, Some(0x1000), vec![text]);
+    p.symbols = symbols;
+    let a = Analysis::compute(&p);
+    assert!(!a.incomplete);
+    let counts = a.functions.iter().map(|f| f.instr_count - 1);
+    assert!(counts.eq(lengths), "{:?}", a.functions.len());
+}
+
 /// Functions of one instruction stop being kept too: each holds more than
 /// its one block.
 ///
