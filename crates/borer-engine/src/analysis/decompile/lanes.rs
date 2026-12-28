@@ -29,7 +29,7 @@
 
 use std::collections::BTreeSet;
 
-pub(super) use taken::taken_width;
+pub(super) use taken::{Taken, taken_width};
 
 use super::abi::Conv;
 use crate::isa::x86::{

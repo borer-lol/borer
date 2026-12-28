@@ -10,7 +10,8 @@ use crate::isa::x86::{
 };
 
 /// Most instructions read for one parameter, a block read again counted again.
-/// Past it there is no answer.
+/// Past it there is no answer, or where only bits above a result are followed,
+/// none on those.
 const CODE_MAX: usize = 1024;
 
 /// The bits of `xmm0`, the register a float or a pair of singles returns in.
@@ -18,6 +19,16 @@ const RESULT: u32 = 1;
 
 /// The bits of `xmm1`, the register the second pair of four singles returns in.
 const SECOND_RESULT: u32 = 1 << 1;
+
+/// The scalar a function takes in a vector register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Taken {
+    /// Its width, 32 or 64.
+    pub bits: u8,
+    /// Whether the code may read bits of the register above it, so that a
+    /// caller holding a whole vector there may pass all of it.
+    pub more: bool,
+}
 
 /// The registers a parameter is in, a bit each.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -29,6 +40,9 @@ struct Held {
     /// Those of [`Held::high`] whose low single a scalar operation wrote and
     /// nothing read since.
     results: u32,
+    /// Those with its bits 64 to 127, which a scalar operation on the register
+    /// leaves in place.
+    above: u32,
 }
 
 /// What an instruction shows of a parameter's width.
@@ -41,6 +55,8 @@ enum Shown {
     Double,
     /// It may read bits 32 to 63.
     Open,
+    /// It may read bits 64 to 127, of a register whose lower ones are replaced.
+    Above,
 }
 
 /// What the scalar operations found so far read of a parameter.
@@ -50,6 +66,8 @@ struct Read {
     single: bool,
     /// One reads 64 bits.
     double: bool,
+    /// Something may read more than they do ([`Taken::more`]).
+    more: bool,
 }
 
 /// Returns the width of the scalar a function certainly takes in a vector
@@ -66,9 +84,11 @@ struct Read {
 /// A single on one path and 64 bits on another leave it open as well: two
 /// branches on one condition may keep the two apart in registers of their own.
 ///
-/// A read of 64 bits is all of a parameter where the convention passes a vector
-/// by address ([`Conv::lone_params`]). Elsewhere a later use of the whole
-/// register leaves the width open, but for a return.
+/// A vector register may carry a whole vector under every convention
+/// (`__vectorcall` passes them on Microsoft x64), so other work on it after a
+/// read of 64 bits, or packed work on the bits a scalar result leaves above it,
+/// is marked ([`Taken::more`]). A return is not, nor is a call or a jump out of
+/// the function that hands on only what is above a result.
 ///
 /// # Arguments
 ///
@@ -80,28 +100,26 @@ struct Read {
 ///
 /// # Returns
 ///
-/// 32, 64 where a scalar operation or a `movq` reads 64 bits and nothing found
-/// reads a single, or `None` where the code does not say.
+/// A single, 64 bits where a scalar operation or a `movq` reads them and nothing
+/// found reads a single, or `None` where the code does not say.
 pub(in crate::analysis::decompile) fn taken_width(
     blocks: &[BasicBlock],
     entry: u64,
     decode: impl Fn(u64) -> Option<Instruction>,
     r: Register,
     conv: &Conv,
-) -> Option<u8> {
+) -> Option<Taken> {
     let mut read = Read::default();
     let followed = read.follow(blocks, entry, decode, 1u32 << index(r)?, conv);
-    match read {
-        Read {
-            single: false,
-            double: true,
-        } => Some(64),
-        Read {
-            single: true,
-            double: false,
-        } => followed.map(|()| 32),
-        Read { .. } => None,
-    }
+    let bits = match (read.single, read.double) {
+        (false, true) => 64,
+        (true, false) => followed.map(|()| 32)?,
+        (true, true) | (false, false) => return None,
+    };
+    Some(Taken {
+        bits,
+        more: read.more,
+    })
 }
 
 impl Read {
@@ -118,9 +136,7 @@ impl Read {
     /// # Returns
     ///
     /// `None` where the code is not followed to its end, or does something
-    /// else with the parameter's bits 32 to 63. What it did after a read of 64
-    /// bits counts, and takes that read back, only where the register may hold
-    /// more than those.
+    /// else with the parameter's bits 32 to 63 before anything reads all 64.
     fn follow(
         &mut self,
         blocks: &[BasicBlock],
@@ -137,33 +153,45 @@ impl Read {
             low: param,
             high: param,
             results: 0,
+            above: param,
         };
         let mut entries = BTreeMap::from([(entry, whole)]);
         let mut pending = BTreeSet::from([entry]);
         let mut info = InstructionInfoFactory::new();
-        let mut left = CODE_MAX;
+        let (mut left, mut left_above) = (CODE_MAX, CODE_MAX);
         while let Some(start) = pending.pop_first() {
             let block = find(start)?;
             let mut held = *entries.get(&start)?;
             let mut va = start;
-            while va < block.end && held.high != 0 {
-                left = left.checked_sub(1)?;
-                let i = decode(va)?;
+            while va < block.end && held.any() {
+                let budget = if held.high == 0 {
+                    &mut left_above
+                } else {
+                    &mut left
+                };
+                let within = budget.checked_sub(1);
+                *budget = within.unwrap_or(0);
+                let Some(i) = within.and_then(|_| decode(va)) else {
+                    self.more = true;
+                    if held.high != 0 {
+                        return None;
+                    }
+                    held = Held::default();
+                    break;
+                };
                 match held.step(&i, &mut info, conv) {
                     Shown::Nothing => {}
                     Shown::Single => self.single = true,
                     Shown::Double => self.double = true,
-                    Shown::Open
-                        if self.double
-                            && (conv.lone_params || i.flow_control() == FlowControl::Return) => {}
-                    Shown::Open => {
-                        self.double = false;
-                        return None;
+                    Shown::Open if self.double => {
+                        self.more |= i.flow_control() != FlowControl::Return;
                     }
+                    Shown::Open => return None,
+                    Shown::Above => self.more = true,
                 }
                 va = i.next_ip();
             }
-            if held.high == 0 {
+            if !held.any() {
                 continue;
             }
             let ways = match block.term {
@@ -171,16 +199,19 @@ impl Read {
                 BlockTerm::Cond => 2,
                 BlockTerm::Ret | BlockTerm::Call | BlockTerm::Invalid => 0,
             };
-            if block.successors.len() < ways {
+            let leaves = block.successors.len() < ways
+                || block.successors.iter().any(|&next| find(next).is_none());
+            if leaves && held.high != 0 {
+                self.more = true;
                 return None;
             }
-            for &next in &block.successors {
-                find(next)?;
+            for &next in block.successors.iter().filter(|&&n| find(n).is_some()) {
                 let known = entries.entry(next).or_default();
                 let joined = Held {
                     low: known.low | held.low,
                     high: known.high | held.high,
                     results: known.results | held.results,
+                    above: known.above | held.above,
                 };
                 if *known != joined {
                     *known = joined;
@@ -193,6 +224,12 @@ impl Read {
 }
 
 impl Held {
+    /// Tells whether any register still holds a part of the parameter that
+    /// counts.
+    fn any(self) -> bool {
+        self.high | self.above != 0
+    }
+
     /// Follows the parameter over one instruction.
     ///
     /// # Arguments
@@ -245,6 +282,7 @@ impl Held {
         self.low &= !registers;
         self.high &= !registers;
         self.results &= !registers;
+        self.above &= !registers;
     }
 
     /// Follows the parameter over a scalar operation.
@@ -297,8 +335,11 @@ impl Held {
         self.results &= !read;
         if let (Some(bits), Some(to)) = (result, reg(i, 0)) {
             let loads = moves && i.op1_kind() == OpKind::Memory;
-            let keeps = bits == 32 && !loads && self.high & named(u32::from(n == 3)) != 0;
+            let kept = if loads { 0 } else { named(u32::from(n == 3)) };
+            let keeps = bits == 32 && self.high & kept != 0;
+            let above = self.above & kept != 0;
             self.forget(1 << to);
+            self.above |= u32::from(above) << to;
             if keeps {
                 self.high |= 1 << to;
                 self.results |= 1 << to;
@@ -321,7 +362,12 @@ impl Held {
             && i.op_count() == 2
             && replaced
         {
-            for held in [&mut self.low, &mut self.high, &mut self.results] {
+            for held in [
+                &mut self.low,
+                &mut self.high,
+                &mut self.results,
+                &mut self.above,
+            ] {
                 *held = (*held & !(1 << to)) | (((*held >> from) & 1) << to);
             }
             if to != from {
@@ -329,28 +375,28 @@ impl Held {
             }
             return Shown::Nothing;
         }
-        let (mut read, mut written, mut changed) = (0, 0, 0);
+        let (mut read, mut changed) = (0, 0);
         for u in info.used_registers() {
             let bit = index(u.register()).map_or(0, |x| 1u32 << x);
-            if u.access() == OpAccess::Write {
-                written |= bit;
-            } else {
+            if u.access() != OpAccess::Write {
                 read |= bit;
             }
             if !matches!(u.access(), OpAccess::Read | OpAccess::CondRead) {
                 changed |= bit;
             }
         }
-        if self.high & read == 0 {
-            self.forget(written);
-            return Shown::Nothing;
-        }
-        self.forget(changed);
-        if matches!(i.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq) {
-            Shown::Double
+        let mn = i.mnemonic();
+        let quad = matches!(mn, Mnemonic::Movq | Mnemonic::Vmovq);
+        let shown = if self.high & read != 0 {
+            if quad { Shown::Double } else { Shown::Open }
+        } else if self.above & read != 0 && !quad && !matches!(mn, Mnemonic::Movd | Mnemonic::Vmovd)
+        {
+            Shown::Above
         } else {
-            Shown::Open
-        }
+            Shown::Nothing
+        };
+        self.forget(changed);
+        shown
     }
 }
 
@@ -364,7 +410,8 @@ mod tests {
     use super::{BasicBlock, BlockTerm, Conv, Register, taken_width};
     use crate::isa::x86::{Decoder, DecoderOptions};
 
-    /// Returns the width taken in a register by blocks at 0x1000.
+    /// Returns the width taken in a register by blocks at 0x1000, where they
+    /// read no more of it.
     ///
     /// # Arguments
     ///
@@ -397,7 +444,8 @@ mod tests {
             let bytes = code.get(at..).filter(|b| !b.is_empty())?;
             Some(Decoder::with_ip(64, bytes, va, DecoderOptions::NONE).decode())
         };
-        taken_width(&blocks, 0x1000, decode, r, conv)
+        let taken = taken_width(&blocks, 0x1000, decode, r, conv)?;
+        (!taken.more).then_some(taken.bits)
     }
 
     /// A parameter is a single where every use of it reads one, up to where
@@ -475,8 +523,8 @@ mod tests {
     /// A load replaces the whole parameter, and a return hands on only what is
     /// left of it in `xmm0`, under a convention that returns a pair there.
     ///
-    /// Packed work after a read of 64 bits may read a vector the same
-    /// convention passes whole.
+    /// Packed work after a read of 64 bits may read a vector passed whole, also
+    /// where a scalar result replaced its low half.
     #[test]
     fn a_return_hands_on_what_no_load_replaced() {
         let spilled = [
@@ -489,14 +537,18 @@ mod tests {
         let stored = [0xf2, 0x0f, 0x11, 0x01, 0xc3]; // ASM: movsd [rcx],xmm0; ret
         // ASM: movsd [rcx],xmm0; addpd xmm0,xmm0; ret
         let packed = [0xf2, 0x0f, 0x11, 0x01, 0x66, 0x0f, 0x58, 0xc0, 0xc3];
-        let cases: [(&[u8], u64, &Conv, Option<u8>); 7] = [
+        // ASM: mulsd xmm0,xmm0; addpd xmm0,xmm0; ret
+        let squared = [0xf2, 0x0f, 0x59, 0xc0, 0x66, 0x0f, 0x58, 0xc0, 0xc3];
+        let cases: [(&[u8], u64, &Conv, Option<u8>); 9] = [
             (&spilled, 19, &MS_X64, Some(32)),
             (&spilled, 19, &SYSV_X64, Some(32)),
             (&scaled, 5, &MS_X64, Some(32)),
             (&scaled, 5, &SYSV_X64, None),
             (&stored, 5, &SYSV_X64, Some(64)),
-            (&packed, 9, &MS_X64, Some(64)),
+            (&packed, 9, &MS_X64, None),
             (&packed, 9, &SYSV_X64, None),
+            (&squared, 9, &MS_X64, None),
+            (&squared, 9, &SYSV_X64, None),
         ];
         for (code, end, conv, taken) in cases {
             let shown = width(code, &[(end, BlockTerm::Ret, &[])], Register::XMM0, conv);
@@ -556,7 +608,8 @@ mod tests {
     }
 
     /// A call takes the registers its convention passes floats in, and leaves
-    /// a copy in one it preserves.
+    /// a copy in one it preserves. What is above a result it is handed says
+    /// nothing.
     #[test]
     fn a_call_may_take_the_parameter() {
         let copied = [
@@ -575,5 +628,18 @@ mod tests {
         let mut live = copied;
         live[5] = 0xd2; // ASM: xorps xmm2,xmm2
         assert_eq!(shown(&live), None);
+        let converted = [
+            0xf3, 0x0f, 0x5a, 0xc9, // ASM: cvtss2sd xmm1,xmm1
+            0xe8, 0x00, 0x00, 0x00, 0x00, // ASM: call 0x1009
+            0xc3, // ASM: ret
+        ];
+        let blocks = [
+            (9, BlockTerm::Call, &[9][..]),
+            (10, BlockTerm::Ret, &[][..]),
+        ];
+        assert_eq!(
+            width(&converted, &blocks, Register::XMM1, &MS_X64),
+            Some(32)
+        );
     }
 }

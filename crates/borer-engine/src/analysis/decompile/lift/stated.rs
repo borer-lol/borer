@@ -35,7 +35,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::analysis::decompile::lanes;
+use crate::analysis::decompile::lanes::{self, Taken};
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::decompile::unit::implementation_named;
 use crate::analysis::protos::{CallConv, Proto, VarKey};
@@ -1184,26 +1184,26 @@ impl Exec<'_, '_> {
     ///
     /// The lane, as wide as the callee's declaration takes or, where that leaves
     /// the parameter open, its code certainly does ([`Exec::taken_width`]).
-    /// Where nothing says, it is as wide as the scalar moved into the register
-    /// the value names ([`Ctx::moved_ty`]) or, where the convention passes a
-    /// vector by address, the pending move writes ([`float::moved_into`]).
-    /// `None` for any other value: a callee that may take the whole vector is
-    /// handed it.
+    /// Where nothing says, a register's is as wide as the scalar moved into it
+    /// ([`Ctx::moved_ty`]). `None` for any other value, and for a pending move
+    /// whose callee may read more: it is handed the whole vector.
     fn handed_lane(&self, target: Option<u64>, e: &Expr, r: Register) -> Option<Expr> {
-        let moved = match e {
+        let named = match e {
             _ if !r.is_vector_register() => return None,
             Expr::Var(held) if self.declared_whole(e) => {
                 Some(self.ctx.moved_ty.get(held).map_or(64, |ty| ty.bits()))
             }
-            _ => {
-                let (_, width) = float::moved_into(e)?;
-                self.ctx.conv.lone_params.then_some(width)
-            }
+            _ if float::moved_into(e).is_some() => None,
+            _ => return None,
         };
         let bits = match self.declared_take(target, r) {
             Some(Take::Bits(bits @ ..=32)) => bits,
             Some(Take::Bits(_)) => 64,
-            Some(Take::Truth) | None => self.taken_width(target, r).or(moved)?,
+            Some(Take::Truth) | None => {
+                let taken = self.taken_width(target, r);
+                let taken = taken.filter(|t| named.is_some() || !t.more);
+                taken.map(|t| t.bits).or(named)?
+            }
         };
         let held = match float::moved_into(e) {
             Some((lane, width)) if bits <= width && self.declared_whole(lane) => lane,
@@ -1224,8 +1224,8 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// 32 or 64, or `None` where neither says.
-    fn taken_width(&self, target: Option<u64>, r: Register) -> Option<u8> {
+    /// The scalar, or `None` where neither says.
+    fn taken_width(&self, target: Option<u64>, r: Register) -> Option<Taken> {
         let ctx = &*self.ctx;
         let f = target.and_then(|t| ctx.analysis.function(t).filter(|f| f.entry == t))?;
         let typed = ctx.overlay.vars.get(&f.entry).filter(|_| ctx.bitness == 64);
@@ -1236,11 +1236,14 @@ impl Exec<'_, '_> {
             let ty = var.ty.as_ref()?;
             ty.pass(&ctx.overlay.types, 64, ctx.program.format)
         });
-        match given {
-            Some(Pass::Float(bits)) => Some(bits),
-            Some(Pass::Int { .. } | Pass::Pointer | Pass::Void) => Some(64),
-            None => lanes::taken_width(&f.blocks, f.entry, |va| ctx.decode(va), r, ctx.conv),
-        }
+        let bits = match given {
+            Some(Pass::Float(bits)) => bits,
+            Some(Pass::Int { .. } | Pass::Pointer | Pass::Void) => 64,
+            None => {
+                return lanes::taken_width(&f.blocks, f.entry, |va| ctx.decode(va), r, ctx.conv);
+            }
+        };
+        Some(Taken { bits, more: false })
     }
 
     /// Returns what a call hands over of the value a register holds: a
