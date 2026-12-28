@@ -218,7 +218,8 @@ impl Exec<'_, '_> {
     /// The value a plain move of `v` leaves in operand 0: `v`, but only
     /// its low qword for a `movq` between vector registers of an integer
     /// value that may be wider ([`keeps_vector`], or a packed result), as
-    /// the move clears the bits above it.
+    /// the move clears the bits above it. A `movq` of a 128-bit load to a
+    /// general register is the load of its low qword.
     ///
     /// # Arguments
     ///
@@ -228,12 +229,15 @@ impl Exec<'_, '_> {
         let vector = |op: u32| {
             instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_vector_register()
         };
-        if matches!(instr.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq)
-            && vector(0)
-            && vector(1)
-            && keeps_vector(&v)
-            && !self.holds_float(instr.op1_register(), &v)
+        if !matches!(instr.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq) || !vector(1) {
+            return v;
+        }
+        if !vector(0)
+            && let Expr::Deref(at, Ty::U128) = v
         {
+            return Expr::Deref(at, Ty::U64);
+        }
+        if vector(0) && keeps_vector(&v) && !self.holds_float(instr.op1_register(), &v) {
             IntCast::Trunc.cast(v, Ty::U64)
         } else {
             v
