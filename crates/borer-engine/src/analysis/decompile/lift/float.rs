@@ -444,9 +444,10 @@ impl Exec<'_, '_> {
 
     /// The value a plain move of `v` leaves in operand 0: `v`, but only
     /// its low qword for a `movq` between vector registers of an integer
-    /// value that may be wider ([`keeps_vector`], or a packed result), as
-    /// the move clears the bits above it. A `movq` of a 128-bit load to a
-    /// general register is the load of its low qword.
+    /// value that may be wider ([`keeps_vector`]), as the move clears the bits
+    /// above it. A result only [`Exec::packed`] knows is cut where something
+    /// may read those bits. A `movq` of a 128-bit load to a general register is
+    /// the load of its low qword.
     ///
     /// # Arguments
     ///
@@ -464,7 +465,9 @@ impl Exec<'_, '_> {
         {
             return Expr::Deref(at, Ty::U64);
         }
-        if vector(0) && keeps_vector(&v) && !self.holds_float(instr.op1_register(), &v) {
+        let wider =
+            keeps_vector(&v) || self.packed(&v) && self.ctx.lanes.reads_upper(instr.op0_register());
+        if vector(0) && wider && !self.holds_float(instr.op1_register(), &v) {
             IntCast::Trunc.cast(v, Ty::U64)
         } else {
             v

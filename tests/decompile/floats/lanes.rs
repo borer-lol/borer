@@ -1276,6 +1276,26 @@ fn scalar_arithmetic_keeps_the_high_lane_of_a_packed_result() {
     }
 }
 
+/// A `movq` of a vector the text only names is its low quadword, spelled where
+/// the register is stored whole and left out where a quadword is stored.
+#[test]
+fn a_movq_of_a_named_vector_is_its_low_quadword() {
+    let ending = |store: &[u8]| {
+        let code = [
+            &[0x0f, 0x51, 0x0a][..],   // ASM: sqrtps xmm1,[rdx]
+            &[0xf3, 0x0f, 0x7e, 0xc9], // ASM: movq xmm1,xmm1
+            store,
+            &[0xc3], // ASM: ret
+        ];
+        decompiled(&program64(&code.concat()), 0x1_4000_1000)
+    };
+    let whole = ending(&[0x0f, 0x29, 0x09]); // ASM: movaps [rcx],xmm1
+    let cut = "*(uint128_t*)a1 = (uint64_t)sqrtps(*(uint128_t*)a2);";
+    assert!(whole.contains(cut), "{whole}");
+    let low = ending(&[0x66, 0x0f, 0xd6, 0x09]); // ASM: movq [rcx],xmm1
+    assert!(!low.contains("(uint64_t)sqrtps("), "{low}");
+}
+
 /// The last `addsd` of a vector's sum is its lane alone, though the loop's
 /// `addpd` reads the register whole.
 #[test]
