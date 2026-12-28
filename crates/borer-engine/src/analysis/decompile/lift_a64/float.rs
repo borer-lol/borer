@@ -355,7 +355,7 @@ impl Lift<'_, '_> {
         };
         self.ex
             .early_value(*k)
-            .and_then(super::mem::float_width)
+            .and_then(super::super::floats::float_lane)
             .or_else(|| {
                 self.ex
                     .ctx
@@ -382,7 +382,7 @@ impl Lift<'_, '_> {
         let Ok(from) = u8::try_from(from) else {
             return false;
         };
-        super::mem::float_width(v) == Some(from)
+        super::super::floats::float_lane(v) == Some(from)
             || matches!(v, Expr::Var(_)) && self.declared_width(v) == Some(from)
     }
 
@@ -648,7 +648,7 @@ impl Lift<'_, '_> {
         };
         if named_float
             || v.is_float()
-            || super::mem::float_width(&v).is_some()
+            || super::super::floats::float_lane(&v).is_some()
             || self.declared_width(&v).is_some()
         {
             v
@@ -758,8 +758,11 @@ impl Lift<'_, '_> {
                 reg: reg @ Reg::V(_),
                 ..
             } => match self.reg_at(reg, 128) {
-                Expr::Deref(at, ty @ (Ty::F32 | Ty::F64)) if u16::from(ty.bits()) >= from => {
-                    Expr::Deref(at, if from == 32 { Ty::U32 } else { Ty::U64 })
+                v if v
+                    .load_ty()
+                    .is_some_and(|ty| ty.is_float() && u16::from(ty.bits()) >= from) =>
+                {
+                    v.load_as(if from == 32 { Ty::U32 } else { Ty::U64 })
                 }
                 v if v.is_float() => return None,
                 v => low(low64(v), from),

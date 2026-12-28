@@ -468,7 +468,7 @@ impl<'a> Exec<'_, 'a> {
                 .const_float(a, ty)
                 .map_or(Expr::Const(0), |bits| Expr::FConst(bits, ty)),
             Expr::Const(a) if self.is_data(a) => {
-                let key = Key::Global(a, ty.bits());
+                let key = Key::Global(a, ty);
                 self.note_global(a, ty);
                 self.assumed(Expr::Var(key), ty.bits())
             }
@@ -1313,7 +1313,7 @@ impl<'a> Exec<'_, 'a> {
         let at = |e: &Expr| e.render_at(&n, ty.bits());
         let line = match addr {
             Expr::Const(a) if self.is_data(a) => {
-                format!("{} = {};", n.global_place(a, ty.bits()).0, at(v))
+                format!("{} = {};", n.global_place(a, ty).0, at(v))
             }
             other => {
                 let lhs = Expr::deref(other, ty);
@@ -1427,7 +1427,7 @@ impl<'a> Exec<'_, 'a> {
             return;
         }
         let bits = match key {
-            Key::Global(_, bits) => bits,
+            Key::Global(_, ty) => ty.bits(),
             Key::Slot(o) => self
                 .env
                 .slot_bits
@@ -1511,7 +1511,7 @@ impl<'a> Exec<'_, 'a> {
             }
             Expr::Const(a) if self.is_data(a) => {
                 self.note_global(a, ty);
-                Expr::Var(Key::Global(a, ty.bits()))
+                Expr::Var(Key::Global(a, ty))
             }
             other => Expr::deref(other, ty),
         }

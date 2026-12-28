@@ -51,7 +51,7 @@ pub(super) fn outside<'s>(
     let seen = ctx
         .globals
         .iter()
-        .map(|(a, ty)| names.key(Key::Global(*a, ty.bits())))
+        .map(|(a, ty)| names.key(Key::Global(*a, *ty)))
         .chain(f.hands_back_rdx.then(|| second.to_owned()))
         .chain(ctx.memo.asm_reads.iter().map(|k| names.key(*k)))
         .collect();

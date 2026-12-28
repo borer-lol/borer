@@ -389,10 +389,10 @@ impl Writer<'_> {
                 self.byte(1);
                 self.signed(o);
             }
-            Key::Global(a, bits) => {
+            Key::Global(a, ty) => {
                 self.byte(2);
                 self.num(a);
-                self.byte(bits);
+                self.byte(ty_code(ty));
             }
             Key::Tmp(id) => {
                 self.byte(3);
@@ -777,7 +777,7 @@ impl Reader<'_> {
             1 => Key::Slot(self.signed()?),
             2 => {
                 let a = self.num()?;
-                Key::Global(a, self.byte()?)
+                Key::Global(a, self.ty()?)
             }
             3 => Key::Tmp(u32::try_from(self.num()?).ok()?),
             4 => Key::Param(self.byte()?),
@@ -1147,7 +1147,7 @@ mod tests {
             Effect {
                 at: 0x1004,
                 kind: EffectKind::Store(Box::new((
-                    Expr::Var(Key::Global(0x4000, 32)),
+                    Expr::Var(Key::Global(0x4000, Ty::F32)),
                     Ty::F32,
                     Expr::FConst(0x3f80_0000, Ty::F32),
                 ))),
