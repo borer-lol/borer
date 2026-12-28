@@ -189,9 +189,16 @@ impl Machine<'_> {
     ///
     /// # Errors
     ///
-    /// [`Stop::Returned`] at the return sentinel.
+    /// [`Stop::Returned`] at the return sentinel, and [`Stop::Unmodeled`] when
+    /// the write interworks and the address ends in binary 10: the
+    /// architecture leaves open what such a branch does.
     pub(super) fn write_pc(&mut self, v: u32, interwork: bool) -> Result<Option<u64>, Stop> {
         if interwork {
+            if v & 3 == 2 {
+                return Err(Stop::Unmodeled(format!(
+                    "a jump to neither instruction set at {v:#x}"
+                )));
+            }
             self.thumb = v & 1 == 1;
         }
         let to = if self.thumb {

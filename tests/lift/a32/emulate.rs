@@ -1217,6 +1217,32 @@ fn machine(p: &Program) -> Machine<'_> {
     m
 }
 
+/// A loaded `pc` names its instruction set by its low bits, and one that ends in
+/// binary 10 names none: the run stops at the jump, where it would go on for the
+/// others.
+#[test]
+fn a_jump_to_neither_instruction_set_stops_the_run() {
+    for (slot, stop) in [
+        (0x2c3c, Stop::Fault(0x2c3c)),
+        (0x2c3d, Stop::Fault(0x2c3c)),
+        (0x2c3f, Stop::Fault(0x2c3e)),
+        (
+            0x2c3e,
+            Stop::Unmodeled("a jump to neither instruction set at 0x2c3e".to_owned()),
+        ),
+    ] {
+        let p = image(
+            0x1_0000,
+            Code::Arm(&[
+                0xe51f_f004, // ASM: ldr pc, [pc, #-4]
+                slot,
+            ]),
+        );
+        let mut m = Machine::new(&p, BUDGET).expect("an ARM32 machine");
+        assert_eq!(m.run(0x1_0000).stop, stop, "{slot:#x}");
+    }
+}
+
 /// Every routine returns, leaving the registers and memory it should.
 #[test]
 fn every_routine_leaves_what_the_architecture_says() {
