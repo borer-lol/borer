@@ -56,7 +56,7 @@ pub(in crate::analysis::decompile) fn operand(
 ) -> String {
     let (es, ep) = match e {
         Expr::Sext(inner, bits) => (sext_operand(inner, *bits, n, false), UNARY),
-        other => other.render_in(n, false, false, wide),
+        other => other.render_in(n, false, Place::Value, wide),
     };
     let es = if ep < UNARY { format!("({es})") } else { es };
     match signed_cast(e).filter(|from| from.bits() < ty.bits()) {
@@ -142,7 +142,7 @@ pub(super) fn cast_name(ty: Ty, kind: CastKind) -> &'static str {
 /// # Arguments
 ///
 /// * `l` - The left operand.
-/// * `to` - The type C computes the operation in ([`typed::left_cast`]).
+/// * `to` - The type C computes the operation in ([`typed::terms`]).
 /// * `cast` - Casts the left operand's text to a type.
 pub(super) fn unsigned_left(l: &Expr, to: Ty, cast: impl FnOnce(&str) -> String) -> String {
     let from = signed_cast(l).unwrap_or(to);

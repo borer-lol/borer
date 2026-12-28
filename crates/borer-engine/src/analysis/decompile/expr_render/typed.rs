@@ -322,7 +322,7 @@ pub(super) fn signed_load(e: &Expr) -> Option<(&Expr, Ty)> {
 /// * `op` - The operator.
 /// * `e` - The operand.
 /// * `wide` - The bits above the low 32 of the result are read.
-pub(super) fn extends(op: Op, e: &Expr, wide: bool) -> bool {
+fn extends(op: Op, e: &Expr, wide: bool) -> bool {
     wide && matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Shl)
         && matches!(e, Expr::Sext(_, bits) if *bits < 64)
 }
@@ -519,8 +519,82 @@ fn meets_in_word(op: Op, l: &Expr, r: &Expr) -> bool {
 /// Returns the type the text of `l op r` casts its left operand to: the one
 /// [`widen_to`] or else the one [`unsigned_type`] gives.
 ///
-/// A sum that is an address or a term of one prints without the cast: its text
-/// joins the terms beside it.
+/// # Arguments
+///
+/// * `op` - The operator.
+/// * `l` - The left operand.
+/// * `r` - The right operand.
+/// * `wide` - The bits above the low 32 of the result are read.
+/// * `hex` - The text spells constants in hex, as inside a bitwise operation.
+/// * `n` - Name resolution.
+fn left_cast(op: Op, l: &Expr, r: &Expr, wide: bool, hex: bool, n: &Names<'_>) -> Option<Ty> {
+    spelled(op)?;
+    if meets_in_word(op, l, r) {
+        return None;
+    }
+    let (left, right) = sides(op, l, r, wide, hex, Some(n));
+    let word = n.word_bits();
+    let unsigned = unsigned_type(op, l, left, right, word);
+    let left = unsigned.map_or(left, |ty| left.convert(stored(ty).ty));
+    widen_to(op, left, right, wide, word).or(unsigned)
+}
+
+/// Where the text of an expression stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Anywhere but in the sum of an address.
+    Value,
+    /// It is the address a load or store goes through, or a term of its sum
+    /// with no 64-bit term on its left.
+    Address,
+    /// It is a term of such a sum after a 64-bit one, which C adds it to first:
+    /// `p + q` in `a1 + p + q`.
+    Joined,
+}
+
+/// How the text of `l op r` spells its operands.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Terms {
+    /// The type the left one is cast to ([`left_cast`]).
+    pub(super) cast: Option<Ty>,
+    /// Whether a sign extension is cast to 64 bits ([`extends`]).
+    extended: bool,
+    /// Where the left one stands.
+    pub(super) left: Place,
+    /// Where the right one stands.
+    pub(super) right: Place,
+}
+
+impl Terms {
+    /// Returns the type the left operand is cast to before the text joins it to
+    /// the right one, `None` for an operation that spells its own cast.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The operator.
+    pub(super) fn widened(self, op: Op) -> Option<Ty> {
+        (self.cast).filter(|_| !matches!(op, Op::Shr(_) | Op::Div | Op::Rem))
+    }
+
+    /// Tells whether the text casts an operand to 64 bits as a sign extension
+    /// ([`extends`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The operator.
+    /// * `e` - The operand.
+    /// * `wide` - The bits above the low 32 of the result are read.
+    pub(super) fn extends(self, op: Op, e: &Expr, wide: bool) -> bool {
+        self.extended && extends(op, e, wide)
+    }
+}
+
+/// Returns how the text of `l op r` spells its operands.
+///
+/// C adds the terms of a sum from the left, so in an address one 64-bit term
+/// has it add every later one in 64 bits, with no cast. The terms before it are
+/// added in their own type, and cast as those of a value are. On a 32-bit
+/// machine a sum in an address takes no cast.
 ///
 /// # Arguments
 ///
@@ -529,26 +603,89 @@ fn meets_in_word(op: Op, l: &Expr, r: &Expr) -> bool {
 /// * `r` - The right operand.
 /// * `wide` - The bits above the low 32 of the result are read.
 /// * `hex` - The text spells constants in hex, as inside a bitwise operation.
-/// * `address` - The operation is an address or a term of its sum.
+/// * `place` - Where the text of the operation stands.
 /// * `n` - Name resolution.
-pub(super) fn left_cast(
+pub(super) fn terms(
     op: Op,
     l: &Expr,
     r: &Expr,
     wide: bool,
     hex: bool,
-    address: bool,
+    place: Place,
     n: &Names<'_>,
-) -> Option<Ty> {
-    spelled(op)?;
-    if meets_in_word(op, l, r) || address && matches!(op, Op::Add | Op::Sub) {
-        return None;
+) -> Terms {
+    if place == Place::Value || !matches!(op, Op::Add | Op::Sub) {
+        return Terms {
+            cast: left_cast(op, l, r, wide, hex, n),
+            extended: true,
+            left: Place::Value,
+            right: Place::Value,
+        };
     }
-    let (left, right) = sides(op, l, r, wide, hex, Some(n));
-    let word = n.word_bits();
-    let unsigned = unsigned_type(op, l, left, right, word);
-    let left = unsigned.map_or(left, |ty| left.convert(stored(ty).ty));
-    widen_to(op, left, right, wide, word).or(unsigned)
+    let after = |word: bool| {
+        if word && op == Op::Add {
+            Place::Joined
+        } else {
+            Place::Address
+        }
+    };
+    let uncast = |word: bool| Terms {
+        cast: None,
+        extended: false,
+        left: place,
+        right: after(word),
+    };
+    if place == Place::Joined || n.word_bits() == 32 {
+        return uncast(true);
+    }
+    let first = if op == Op::Add { first_term(r) } else { r };
+    let word = is_word(l, n);
+    if word || is_word(first, n) {
+        return uncast(word);
+    }
+    let extended = extends(op, l, wide);
+    let regrouped = !std::ptr::eq(first, r) && is_word(r, n);
+    let cast = if regrouped {
+        (!extended).then_some(Ty::U64)
+    } else {
+        left_cast(op, l, r, wide, hex, n)
+    };
+    Terms {
+        cast,
+        extended: true,
+        left: place,
+        right: after(extended || cast.is_some()),
+    }
+}
+
+/// Returns the term a sum's text starts with, the expression itself where it is
+/// no sum: one on the right of a `+` prints without parentheses.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+fn first_term(mut e: &Expr) -> &Expr {
+    while let Expr::Bin(Op::Add | Op::Sub, l, _) = e {
+        e = l;
+    }
+    e
+}
+
+/// Tells whether the text of a term of an address has a 64-bit type: an integer
+/// of that width, or a pointer, as a string literal is.
+///
+/// # Arguments
+///
+/// * `e` - The term.
+/// * `n` - Name resolution.
+fn is_word(e: &Expr, n: &Names<'_>) -> bool {
+    if let Expr::Const(v) = e
+        && n.starts_string(*v)
+    {
+        return true;
+    }
+    let ty = typed(e, true, Some(n)).ty;
+    ty.is_ptr() || matches!(ty.base, Base::Int(64, _))
 }
 
 /// Returns the type one arm of a `?:` is cast to where C would give the

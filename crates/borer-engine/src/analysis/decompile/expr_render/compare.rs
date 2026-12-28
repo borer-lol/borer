@@ -47,7 +47,7 @@ pub(super) fn compare(
     let shown = |e: &Expr, prec: u8| match e {
         Expr::Const(_) => paren_compared(e, n, prec),
         _ => {
-            let (s, p) = e.render_in(n, false, false, wide);
+            let (s, p) = e.render_in(n, false, Place::Value, wide);
             if p < prec { format!("({s})") } else { s }
         }
     };
