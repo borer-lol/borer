@@ -615,20 +615,30 @@ fn lead(ctx: &Ctx<'_>) -> usize {
 ///
 /// No static member has a parameter of that name, and a class layout writes
 /// it with the prototype it applies, as it does the hidden `result` after it.
+/// Where the address of the result takes no argument place, a `result` there
+/// is a declared parameter of that name.
 ///
 /// # Arguments
 ///
+/// * `program` - The loaded image.
 /// * `overlay` - The stated prototypes.
 /// * `f` - The function.
+/// * `in_x8` - Its code reads that address in arm64's `x8`.
 ///
 /// # Returns
 ///
 /// The count, or `None` without a signature or such a prototype.
-pub(super) fn stated_lead(overlay: &Overlay, f: &Function) -> Option<usize> {
+pub(super) fn stated_lead(
+    program: &Program,
+    overlay: &Overlay,
+    f: &Function,
+    in_x8: bool,
+) -> Option<usize> {
     let sig = f.signature.as_ref()?;
     let proto = overlay.prototypes.get(&f.entry)?;
     let result = proto.params.get(1).is_some_and(|q| q.name == "result");
-    lists_this(overlay, f.entry, false).then(|| 1 + usize::from(sig.by_pointer && result))
+    let placed = sig.by_pointer && !in_x8 && abi::result_at(program).may_take_place();
+    lists_this(overlay, f.entry, false).then(|| 1 + usize::from(placed && result))
 }
 
 /// Tells whether a function lists its object before anything else, the
@@ -683,7 +693,8 @@ pub(super) fn declared_objects(
     };
     let shape = abi::own_shape(program, analysis, overlay, f);
     let listed = shape.placement.lists_result();
-    let lead = stated_lead(overlay, f).unwrap_or(usize::from(this) + usize::from(listed));
+    let lead = stated_lead(program, overlay, f, shape.result_param.is_some())
+        .unwrap_or(usize::from(this) + usize::from(listed));
     let params = shape.placement.types(sig).filter_map(|(j, ty)| {
         let class = pointee_class(ty)?;
         Some((format!("a{}", lead + j + 1), class.to_owned()))

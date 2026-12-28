@@ -529,6 +529,7 @@ pub(in crate::analysis::decompile) fn shape(
     let elsewhere = abi::Elsewhere {
         vectors: floats_read,
         stack: 0,
+        x8: read.contains(&Reg::X(RESULT_REG)),
     };
     let placement = abi::placement(ctx, f, reads, elsewhere, this_param);
     let lead = usize::from(this_param);
@@ -557,8 +558,7 @@ pub(in crate::analysis::decompile) fn shape(
             }
         },
     };
-    let result = read.contains(&Reg::X(RESULT_REG));
-    let result_param = result.then(|| u8::try_from(count).ok()).flatten();
+    let result_param = elsewhere.x8.then(|| u8::try_from(count).ok()).flatten();
     Shape {
         conv: &abi::AAPCS64,
         params: Vec::new(),

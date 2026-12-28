@@ -47,6 +47,8 @@ pub(in crate::analysis) struct Elsewhere {
     /// One past the last word of the caller's stack it loads, not counting one
     /// whose address alone it takes.
     pub(in crate::analysis) stack: u32,
+    /// Whether it reads arm64's `x8`, which holds the address of a result.
+    pub(in crate::analysis) x8: bool,
 }
 
 /// What the reads show of a class passed by value outside the integer
@@ -787,7 +789,7 @@ pub(in crate::analysis::decompile) fn placement(
     elsewhere: Elsewhere,
     this: bool,
 ) -> Placement {
-    let stated = header::stated_lead(ctx.overlay, f);
+    let stated = header::stated_lead(ctx.program, ctx.overlay, f, elsewhere.x8);
     f.signature.as_ref().map_or_else(
         || Placement::in_order(usize::from(this), false),
         |sig| {
@@ -906,7 +908,7 @@ impl<'a> Passed<'a> {
         let object = if program.arch.bitness() == Some(32) {
             sig.takes_object(count)
         } else {
-            header::stated_lead(overlay, f).is_some()
+            header::lists_this(overlay, f.entry, false)
                 || sig.object_when(|| match told {
                     Some(shape) => shape.this_param,
                     None => placement.is_none_or(Placement::is_in_order) && sig.takes_object(count),
@@ -986,11 +988,33 @@ mod tests {
 
     use super::{ArgReads, Elsewhere, Placement};
     use crate::analysis::classes::class_layout;
+    use crate::analysis::decompile::header::declared_objects;
     use crate::analysis::naming::parse_signature;
     use crate::analysis::protos::Proto;
     use crate::analysis::{Analysis, HandedBack, Overlay, Signature};
     use crate::num::from_usize;
     use crate::program::{Arch, BinaryFormat, Program, Section};
+
+    /// Returns an image of the code at 0x1000 and its analysis, with names and
+    /// signatures given to its functions.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - The instruction set.
+    /// * `code` - The code.
+    /// * `functions` - Each function's address, name and signature.
+    fn analyzed(arch: Arch, code: Vec<u8>, functions: &[(u64, &str, &str)]) -> (Program, Analysis) {
+        let text = Section::mapped(".text", 0x1000, 0, from_usize(code.len()), false, true);
+        let p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
+        let mut a = Analysis::compute(&p);
+        for &(entry, name, signature) in functions {
+            if let Some(f) = a.function_mut(entry) {
+                f.name = Some(name.to_owned());
+                f.signature = parse_signature(signature);
+            }
+        }
+        (p, a)
+    }
 
     /// Returns the types a class layout gives the fields at 0x10 and 0x20.
     ///
@@ -1006,16 +1030,8 @@ mod tests {
         callee: (u64, &str, &str),
         o: &Overlay,
     ) -> [Vec<String>; 2] {
-        let text = Section::mapped(".text", 0x1000, 0, from_usize(code.len()), false, true);
-        let p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
-        let mut a = Analysis::compute(&p);
         let page = (0x1000, "ns::Page::Paint", "void ns::Page::Paint()");
-        for (entry, name, signature) in [page, callee] {
-            if let Some(f) = a.function_mut(entry) {
-                f.name = Some(name.to_owned());
-                f.signature = parse_signature(signature);
-            }
-        }
+        let (p, a) = analyzed(arch, code, &[page, callee]);
         let layout = class_layout(&p, &a, o, "ns::Page");
         let fields = layout.map_or_default(|l| l.fields);
         [0x10, 0x20].map(|off| {
@@ -1026,6 +1042,9 @@ mod tests {
 
     /// A call on arm64 types the object first and the result after it, once
     /// a prototype states the callee's `this` too.
+    ///
+    /// Beside an address in `x8`, a `result` stated after `this` is a declared
+    /// parameter like the one after it.
     ///
     /// # Panics
     ///
@@ -1054,6 +1073,26 @@ mod tests {
             }
             let types = field_types(Arch::Arm64, code.clone(), callee, &o);
             assert_eq!(types, [["ns::Grid"], ["ns::Rect"]], "{stated:?}");
+        }
+        let code = [
+            0xb940_0029_u32, // ASM: ldr w9, [x1]
+            0xb940_004a,     // ASM: ldr w10, [x2]
+            0x0b0a_0129,     // ASM: add w9, w9, w10
+            0xb900_0109,     // ASM: str w9, [x8]
+            0xd65f_03c0,     // ASM: ret
+        ];
+        let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let place = "class ns::Big ns::Grid::Place(class ns::Foo *, class ns::Bar *)";
+        let (p, a) = analyzed(Arch::Arm64, code, &[(0x1000, "ns::Grid::Place", place)]);
+        let stated = "ns::Big (ns::Grid *this, ns::Foo *result, ns::Bar *next)";
+        let proto = Proto::parse(stated).expect("a prototype");
+        let mut o = Overlay::default();
+        o.prototypes.insert(0x1000, proto);
+        let f = a.function(0x1000).expect("the method");
+        let objects = declared_objects(&p, &a, &o, f, true);
+        for (name, class) in [("a2", "ns::Foo"), ("a3", "ns::Bar")] {
+            let object = (name.to_owned(), class.to_owned());
+            assert!(objects.contains(&object), "{objects:?}");
         }
     }
 
@@ -1239,7 +1278,10 @@ mod tests {
                 (false, vec![0, 1]),
             ),
         ] {
-            let elsewhere = Elsewhere { vectors, stack: 0 };
+            let elsewhere = Elsewhere {
+                vectors,
+                ..Elsewhere::default()
+            };
             let got = placed(arch, reads, elsewhere, HandedBack::Unknown, signature);
             assert_eq!(got, expected, "{signature}");
         }
@@ -1258,7 +1300,7 @@ mod tests {
     fn a_class_in_both_kinds_of_register_keeps_its_place() {
         let elsewhere = Elsewhere {
             vectors: 1,
-            stack: 0,
+            ..Elsewhere::default()
         };
         for (ints, signature, slots) in [
             (
@@ -1294,8 +1336,8 @@ mod tests {
     #[test]
     fn a_class_on_the_stack_takes_no_integer_register() {
         let elsewhere = Elsewhere {
-            vectors: 0,
             stack: 3,
+            ..Elsewhere::default()
         };
         for (ints, signature, slots) in [
             (1, "static ns::Big ns::Make(ns::Big)", vec![]),

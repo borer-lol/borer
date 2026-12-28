@@ -631,17 +631,20 @@ fn an_offered_prototype_keeps_a_parameter_called_result() {
 /// A stated `result` is the hidden address only where the text would print
 /// that one: at its place, of its type, and no name of a parameter there.
 ///
-/// The reply says so when it is left out. Neither the function nor its record
-/// names a parameter.
+/// A `void *result` and a `void` return leave the type open. The reply says
+/// what became of it. Neither the function nor its record names a parameter.
 #[test]
 fn a_stated_result_is_the_hidden_one_only_by_its_place_and_type() {
     let (p, a) = through_x8(Vec::new());
+    let (out, own) = ("`result` is left out", "`result` is kept");
     for (line, kept, told) in [
-        ("Big (Big *result, int n)", vec!["n"], true),
-        ("Big (Grid *this, Big *result)", vec!["this"], true),
-        ("Big (Foo *result)", vec!["result"], false),
-        ("Big (int n, Big *result)", vec!["n", "result"], false),
-        ("Big (Foo *result, Big *result_)", vec!["result_"], true),
+        ("Big (Big *result, int n)", vec!["n"], out),
+        ("Big (void *result, void *count)", vec!["count"], out),
+        ("void (Big *result, void *count)", vec!["count"], out),
+        ("Big (Grid *this, Big *result)", vec!["this"], out),
+        ("Big (Foo *result)", vec!["result"], own),
+        ("Big (int n, Big *result)", vec!["n", "result"], own),
+        ("Big (Foo *result, Big *result_)", vec!["result_"], out),
     ] {
         let edits = [Edit::Proto {
             entry: TEXT,
@@ -653,7 +656,7 @@ fn a_stated_result_is_the_hidden_one_only_by_its_place_and_type() {
             panic!("{line}: {:?}", made.lines());
         };
         for said in [would, done] {
-            assert_eq!(said.contains("the address in x8"), told, "{line}: {said}");
+            assert!(said.contains(told), "{line}: {said}");
         }
         commit(&p, &a, &mut o, &made).expect("committed");
         let stated = o.prototypes.get(&TEXT).expect("stated");

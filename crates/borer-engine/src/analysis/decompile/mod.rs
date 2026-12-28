@@ -1477,7 +1477,7 @@ fn decompile_in<L: Lifter>(
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
         let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());
-        let stated = header::stated_lead(overlay, f);
+        let stated = header::stated_lead(program, overlay, f, shape.result_param.is_some());
         if (ctx.this_param || stated.is_some())
             && let Some(c) = classes::class_of(&sig.name)
         {

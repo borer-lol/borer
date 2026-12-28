@@ -587,25 +587,34 @@ fn typed(
 ///
 /// # Returns
 ///
-/// Whether a hidden `result` was taken out.
+/// What to add to the reply when the function takes the address of its result
+/// in `x8`: whether a `result` was taken out, and whether one is stated.
 pub(super) fn state_own(
     p: &Program,
     a: &Analysis,
     o: &Overlay,
     entry: u64,
     proto: &mut Proto,
-) -> bool {
+) -> &'static str {
     let names = VarNames::of(p, a, o, entry);
     let listed = (!abi::result_at(p).takes_place())
         .then(|| abi::of(p, a, o, entry))
         .flatten()
         .filter(|f| f.indirect_result.is_some());
-    let hidden = listed.and_then(|f| hidden_result(proto, f.this, &names));
+    let hidden = listed
+        .as_ref()
+        .and_then(|f| hidden_result(proto, f.this, &names));
     if let Some(at) = hidden {
         proto.params.remove(at);
     }
     names.restate(&mut proto.params);
-    hidden.is_some()
+    let kept = listed.is_some() && proto.params.iter().any(|q| q.name == "result");
+    match (hidden.is_some(), kept) {
+        (true, true) => "; the address in x8 is left out, `result` is a parameter of its own",
+        (true, false) => "; `result` is left out, the address in x8 is no parameter",
+        (false, true) => "; `result` is kept as a parameter, the address in x8 is none",
+        (false, false) => "",
+    }
 }
 
 /// Finds the parameter of a prototype that is the hidden address of the
@@ -613,8 +622,9 @@ pub(super) fn state_own(
 ///
 /// A header that prints both calls the own one `result_`. Where there is one
 /// alone, it is the function's own when the function has a parameter of that
-/// name there, or when it points to anything but what the function returns,
-/// which is how a header types the hidden one.
+/// name there, or when its type says so. A header types the hidden one as a
+/// pointer to what the function returns, and `void *` or a `void` return says
+/// nothing against that.
 ///
 /// # Arguments
 ///
@@ -635,7 +645,9 @@ fn hidden_result(proto: &Proto, this: bool, names: &VarNames<'_>) -> Option<usiz
         .ret
         .as_ref()
         .map_or(("void", 0), |ret| (ret.base.as_str(), ret.stars));
-    let returned = listed.ty.base == base && listed.ty.stars == stars.saturating_add(1);
+    let ty = (listed.ty.base.as_str(), listed.ty.stars);
+    let untold = (base, stars) == ("void", 0) || ty == ("void", 1);
+    let returned = untold || ty == (base, stars.saturating_add(1));
     (both || (returned && !own())).then_some(at)
 }
 

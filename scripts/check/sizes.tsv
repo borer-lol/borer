@@ -26,7 +26,7 @@ crates/borer-engine/src/analysis/decompile/expr_render.rs::render_in#1	234
 crates/borer-engine/src/analysis/decompile/expr_render.rs::render_plain#1	171
 crates/borer-engine/src/analysis/decompile/guarded.rs::plan#1	128
 crates/borer-engine/src/analysis/decompile/helper.rs::define#1	141
-crates/borer-engine/src/analysis/decompile/interp.rs	2047
+crates/borer-engine/src/analysis/decompile/interp.rs	2035
 crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	164
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	173
 crates/borer-engine/src/analysis/decompile/interp.rs::unset_reads#1	140

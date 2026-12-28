@@ -959,8 +959,8 @@ impl Draft {
 
     /// States a function's prototype, noting the types it names that pass
     /// as a word. One read off the function's text is stated so that the text
-    /// prints it again, and a hidden `result` it lists is left out, which the
-    /// line says ([`apply::state_own`]).
+    /// prints it again, and the line says what became of a `result` it lists
+    /// ([`apply::state_own`]).
     ///
     /// # Arguments
     ///
@@ -985,18 +985,14 @@ impl Draft {
             ));
         }
         let mut proto = proto.clone();
-        let left_out = if apply::state_own(p, a, o, entry, &mut proto) {
-            "; `result` is left out, the address in x8 is no parameter"
-        } else {
-            ""
-        };
+        let result = apply::state_own(p, a, o, entry, &mut proto);
         let fname = name_of(a, o, entry);
         let spelled = proto.spell();
         self.said(
             format!(
-                "state {fname} ({entry:#x}) as {spelled}; decompile then renders its signature, its body and every call to it by it{left_out}"
+                "state {fname} ({entry:#x}) as {spelled}; decompile then renders its signature, its body and every call to it by it{result}"
             ),
-            format!("stated {fname} ({entry:#x}) as {spelled}{left_out}"),
+            format!("stated {fname} ({entry:#x}) as {spelled}{result}"),
         );
         self.note_unknown(
             p,

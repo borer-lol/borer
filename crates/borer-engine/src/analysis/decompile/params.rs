@@ -812,7 +812,12 @@ fn arg_reads(
         .iter()
         .rposition(|r| params.contains(r))
         .map_or(0, |last| last + 1);
-    (reads, Elsewhere { vectors, stack })
+    let elsewhere = Elsewhere {
+        vectors,
+        stack,
+        x8: false,
+    };
+    (reads, elsewhere)
 }
 
 /// Reads what a function takes from its code, its declared signature and
