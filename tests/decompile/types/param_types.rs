@@ -772,16 +772,18 @@ fn a_library_s_type_name_is_read_for_the_file_s_system() {
 /// library's, through another name too, and a text follows an edit of it.
 ///
 /// Each edit starts from a kept text: one read a name nothing defined yet, one
-/// a definition that changes, one a definition behind another.
+/// a definition that changes, one a definition behind another, one a definition
+/// that goes.
 #[test]
 fn a_text_follows_the_user_s_own_type_name() {
     type Step = (&'static [(&'static str, &'static str)], [&'static str; 2]);
-    let steps: [Step; 5] = [
+    let steps: [Step; 6] = [
         (&[], [CAST, MASKED]),
         (&[("ULONG", "u64")], [MASKED, MASKED]),
         (&[("ULONG", "u32")], [CAST, CAST]),
         (&[("ULONG", "Wide"), ("Wide", "u32")], [CAST, CAST]),
         (&[("ULONG", "Wide"), ("Wide", "u64")], [MASKED, MASKED]),
+        (&[], [CAST, MASKED]),
     ];
     for (k, format) in [BinaryFormat::Pe, BinaryFormat::Elf]
         .into_iter()
