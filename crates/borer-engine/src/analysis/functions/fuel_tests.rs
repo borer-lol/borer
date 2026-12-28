@@ -7,8 +7,12 @@
 //! reads overlapping sections as every other lane does.
 
 use super::sets::AddrSet;
-use super::walk::{Known, VISITED_KEPT, Worker, walk_capped};
-use super::{Analysis, BlockTerm, Cursors, OPEN_CURSORS_MAX, decode_at, decode_block, discover};
+use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Worker, walk_capped};
+use super::{
+    Analysis, BlockTerm, Cursors, Lanes, OPEN_CURSORS_MAX, decode_at, decode_block, discover,
+};
+use crate::analysis::reads::Handle;
+use crate::cancel::Cancel;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::Mnemonic;
 use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
@@ -97,7 +101,7 @@ fn a_raised_flag_stops_discovery_before_its_first_walk() {
     let p = sled(300, 4);
     let whole = discover(&p, 64, 1);
     assert_eq!((whole.functions.len(), whole.incomplete), (301, false));
-    let flag = crate::cancel::Cancel::new();
+    let flag = Cancel::new();
     flag.raise();
     for lanes in [1, 8] {
         let cut = flag.within(|| discover(&p, 64, lanes));
@@ -121,7 +125,7 @@ fn a_raised_flag_stops_discovery_before_its_first_walk() {
 #[test]
 fn a_cut_analysis_is_none_and_an_uncut_one_is_unchanged() {
     let p = sled(300, 4);
-    let flag = crate::cancel::Cancel::new();
+    let flag = Cancel::new();
     let shown = |a: &Analysis| format!("{:?}", (&a.functions, &a.xrefs));
     let whole = shown(&Analysis::compute(&p));
     let uncut = flag.within(|| Analysis::try_compute_with(&p, std::sync::Arc::default()));
@@ -134,6 +138,65 @@ fn a_cut_analysis_is_none_and_an_uncut_one_is_unchanged() {
     assert_eq!(shown(&flag.within(|| Analysis::compute(&p))), whole);
 }
 
+/// Runs `test` with what a walk reads when no start, exit or guess is known.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `test` - The test.
+fn with_known(p: &Program, test: impl FnOnce(&Known<'_>)) {
+    let (starts, noreturn) = (AddrSet::new(p), AddrSet::new(p));
+    let (none, roots) = (FxHashSet::default(), FxHashMap::default());
+    test(&Known {
+        starts: &starts,
+        noreturn: &noreturn,
+        noreturn_slots: &none,
+        status_exits: &none,
+        extra_roots: &roots,
+        reloc_sites: None,
+        guessed: &none,
+    });
+}
+
+/// A walk under a raised flag ends within [`CANCEL_STEPS`] instructions and
+/// spends its budget, and a lane hands in none of the walks it cuts.
+///
+/// The lanes' budget covers both leaves, which they walk whole under no flag.
+///
+/// # Panics
+///
+/// When a walk runs on, or a lane hands in one cut short.
+#[test]
+fn a_raised_flag_ends_a_walk_under_way() {
+    let p = sled(2, 100_000);
+    let budget = 10 * CANCEL_STEPS + 100;
+    let flag = Cancel::new();
+    with_known(&p, |known| {
+        let on_lanes = || {
+            Handle::scope(|here| {
+                std::thread::scope(|scope| {
+                    let lanes = Lanes::start(scope, 2, here, &p, 64, known);
+                    let sent = lanes.send(&[0x100b, 0x1010], 2, 100 * budget);
+                    let walks = lanes.recv(2, 2, &sent);
+                    lanes.stop();
+                    walks
+                        .iter()
+                        .map(|w| w.as_ref().map(|(_, spent)| *spent))
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        assert_eq!(flag.within(on_lanes), [Some(100_002), Some(100_002)]);
+        flag.raise();
+        assert_eq!(flag.within(on_lanes), [None, None]);
+        flag.within(|| {
+            let mut worker = Worker::new(&p, 64, budget);
+            let walked = walk_capped(&mut worker, 0x100b, known);
+            assert_eq!((walked.func.instr_count, worker.fuel), (100, 0));
+        });
+    });
+}
+
 /// A walker that walked a function of 100,002 instructions keeps its
 /// scratch set empty and shrunk to [`VISITED_KEPT`] entries, not the
 /// capacity the walk grew it to.
@@ -144,26 +207,14 @@ fn a_cut_analysis_is_none_and_an_uncut_one_is_unchanged() {
 #[test]
 fn a_walker_shrinks_its_scratch_set_after_a_long_walk() {
     let p = sled(1, 100_000);
-    let (starts, noreturn) = (AddrSet::new(&p), AddrSet::new(&p));
-    let (none, roots) = (FxHashSet::default(), FxHashMap::default());
-    let known = Known {
-        starts: &starts,
-        noreturn: &noreturn,
-        noreturn_slots: &none,
-        status_exits: &none,
-        extra_roots: &roots,
-        reloc_sites: None,
-        guessed: &none,
-    };
-    let mut worker = Worker::new(&p, 64, u64::MAX);
-    walk_capped(&mut worker, 0x1006, &known);
-    assert_eq!(u64::MAX - worker.fuel, 100_002);
-    assert!(worker.visited.is_empty());
-    assert!(
-        worker.visited.capacity() < 2 * VISITED_KEPT,
-        "kept {} entries of capacity",
-        worker.visited.capacity()
-    );
+    with_known(&p, |known| {
+        let mut worker = Worker::new(&p, 64, u64::MAX);
+        walk_capped(&mut worker, 0x1006, known);
+        assert_eq!(u64::MAX - worker.fuel, 100_002);
+        assert!(worker.visited.is_empty());
+        let kept = worker.visited.capacity();
+        assert!(kept < 2 * VISITED_KEPT, "kept {kept} entries of capacity");
+    });
 }
 
 /// A walker keeps at most [`OPEN_CURSORS_MAX`] decoders open however many
