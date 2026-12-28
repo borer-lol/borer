@@ -94,6 +94,29 @@ fn a_single_copied_into_a_double_is_read_back_as_one() {
     );
 }
 
+/// A single loaded from the stack is its 32 bits under zeros where all 64 are
+/// read, not the number as a `double`.
+#[test]
+fn a_reloaded_single_is_moved_whole_as_its_bits() {
+    let reads: [&[u8]; 2] = [
+        &[0xf2, 0x0f, 0x11, 0x0a],       // ASM: movsd [rdx],xmm1
+        &[0x66, 0x48, 0x0f, 0x7e, 0xc8], // ASM: movq rax,xmm1
+    ];
+    for read in reads {
+        let mut code = vec![
+            0xf3, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movss [rsp+8],xmm0
+            0xf3, 0x0f, 0x10, 0x4c, 0x24, 0x08, // ASM: movss xmm1,[rsp+8]
+        ];
+        code.extend(read);
+        code.push(0xc3); // ASM: ret
+        let text = checked(&code);
+        assert!(text.contains("*(uint32_t*)&a1;"), "{text}");
+        for part in ["*(double*)", "*(uint64_t*)&a1"] {
+            assert!(!text.contains(part), "still has `{part}`\n{text}");
+        }
+    }
+}
+
 /// The low half of a real `double` stays the low half: nothing converts it.
 #[test]
 fn the_low_half_of_a_double_is_not_converted() {

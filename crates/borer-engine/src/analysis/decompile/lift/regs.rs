@@ -152,6 +152,8 @@ impl BitOrAssign for RegSet {
 pub(in crate::analysis::decompile) struct Singles {
     /// The registers whose low lane is a single.
     held: RegSet,
+    /// The registers whose bits 63:32 a load of a single cleared.
+    cleared: RegSet,
 }
 
 impl Singles {
@@ -164,6 +166,16 @@ impl Singles {
         self.held.contains(k)
     }
 
+    /// Tells whether a register's bits 63:32 are the zeros a load of a single
+    /// left there.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn cleared_above(&self, k: &Key) -> bool {
+        self.cleared.contains(k)
+    }
+
     /// Notes a single written to a register's low lane.
     ///
     /// # Arguments
@@ -173,6 +185,24 @@ impl Singles {
         self.held.insert(k);
     }
 
+    /// Notes that bits 63:32 of a register are zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn clear_above(&mut self, k: Key) {
+        self.cleared.insert(k);
+    }
+
+    /// Forgets that bits 63:32 of a register are zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn forget_above(&mut self, k: &Key) {
+        self.cleared.remove(k);
+    }
+
     /// Forgets a register something else is written to.
     ///
     /// # Arguments
@@ -180,6 +210,7 @@ impl Singles {
     /// * `k` - The register.
     pub(super) fn forget(&mut self, k: &Key) {
         self.held.remove(k);
+        self.cleared.remove(k);
     }
 
     /// Notes that a register is a copy of another.
@@ -189,10 +220,12 @@ impl Singles {
     /// * `from` - The register copied.
     /// * `to` - The copy.
     pub(super) fn copy(&mut self, from: Key, to: Key) {
-        if self.held.contains(&from) {
-            self.held.insert(to);
-        } else {
-            self.held.remove(&to);
+        for set in [&mut self.held, &mut self.cleared] {
+            if set.contains(&from) {
+                set.insert(to);
+            } else {
+                set.remove(&to);
+            }
         }
     }
 
@@ -203,6 +236,7 @@ impl Singles {
     /// * `other` - The registers of the other path.
     pub(super) fn meet(&mut self, other: Self) {
         self.held &= other.held;
+        self.cleared &= other.cleared;
     }
 }
 

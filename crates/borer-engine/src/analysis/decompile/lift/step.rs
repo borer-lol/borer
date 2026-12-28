@@ -377,7 +377,7 @@ impl Exec<'_, '_> {
                     let ty = if bits <= 32 { Ty::U32 } else { Ty::U64 };
                     (ty, src)
                 } else {
-                    scalar_moved(self.stored_lane(src, bits), bits)
+                    self.stored_lane(instr, src, bits)
                 };
                 let addr = self.tls_to_global(self.addr(instr, 0));
                 self.store_at(addr, ty, v);
@@ -447,7 +447,7 @@ impl Exec<'_, '_> {
                             && self.holds_float(instr.op1_register(), &v) =>
                     {
                         let wide = matches!(mn, Mnemonic::Movq | Mnemonic::Vmovq);
-                        self.float_as_bits(v, if wide { Ty::U64 } else { Ty::U32 })
+                        self.moved_bits(instr, v, if wide { Ty::U64 } else { Ty::U32 })
                     }
                     Mnemonic::Movd | Mnemonic::Vmovd
                         if instr.op0_kind() == OpKind::Register
