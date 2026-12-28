@@ -209,13 +209,25 @@ impl<'p> Declared<'p> {
     }
 
     /// Tells whether the text declares a name an integer of at most 32 bits on
-    /// every system: a `long` of 64-bit text is none.
+    /// every system ([`Declared::fits`]).
     ///
     /// # Arguments
     ///
     /// * `name` - The name.
     pub(super) fn narrow(&self, name: &str) -> bool {
-        self.stated(name, ALL_BITS).is_some_and(is_narrow)
+        self.fits(name, 32)
+    }
+
+    /// Tells whether the text declares a name, or [`RESULT`], an integer of at
+    /// most some bits on every system: a `long` of 64-bit text has 64.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    /// * `most` - The bits.
+    pub(super) fn fits(&self, name: &str, most: u8) -> bool {
+        let ty = self.stated(name, ALL_BITS);
+        ty.is_some_and(|ty| !ty.is_ptr() && matches!(ty.base, Base::Int(bits, _) if bits <= most))
     }
 
     /// Tells whether the text declares a name a `uint32_t`, a pointer to one or

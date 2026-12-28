@@ -5,15 +5,19 @@
 //! a `LONG` is an `int`, which C shifts, divides, compares and widens by its
 //! sign.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::c_width;
+use super::{TypedFields, WIDTHS, c_width};
+use crate::analysis::decompile::data_model::DataModel;
 use crate::analysis::decompile::helper::Helper;
-use crate::analysis::decompile::interp::header::global_name;
-use crate::analysis::decompile::kept::LINE_MAX;
+use crate::analysis::decompile::interp::header::{RESULT, global_name};
+use crate::analysis::decompile::kept::{Declared, LINE_MAX};
 use crate::analysis::decompile::lexer::{Lex, Line};
-use crate::analysis::decompile::line::{is_param_name, is_register_name, parse_const};
-use crate::analysis::decompile::vars::is_var_name;
+use crate::analysis::decompile::line::parse_const;
+
+/// The most bits a function returns whole: in 32-bit text two registers' worth.
+const RESULT_BITS_MAX: u8 = 64;
 
 /// How a load is named by a field that may be signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,12 +34,14 @@ pub(super) enum Naming {
 /// Decides how a load is named by a field that may be signed.
 ///
 /// Arithmetic takes the cast too: it is done in the field's type, where it may
-/// overflow, and what reads the result reads its sign. An argument handed on
-/// whole takes none, as a variable does not.
+/// overflow, and what reads the result reads its sign. An argument of 32 bits
+/// handed on whole takes none, as a variable does not. A narrower one does,
+/// since a parameter is rarely as narrow.
 ///
 /// # Arguments
 ///
-/// * `line` - The line.
+/// * `line` - The line, no field on it named yet: a load spells its width and a
+///   field does not.
 /// * `load` - The load's bytes, from its `*` past its last parenthesis.
 /// * `bits` - The load's width.
 /// * `word` - The machine word in bits.
@@ -56,6 +62,88 @@ pub(super) fn naming(line: &str, load: &Range<usize>, bits: u8, word: u8) -> Nam
     } else {
         Naming::Bare
     }
+}
+
+/// Returns each cast [`Naming::Cast`] may give a field of some typed pointers,
+/// spelled with the field: `(uint32_t)a1->kind`.
+///
+/// # Arguments
+///
+/// * `typed` - The pointers and their fields.
+pub(in crate::analysis::decompile) fn sign_casts(
+    typed: &[(String, TypedFields)],
+) -> BTreeSet<String> {
+    let mut casts = BTreeSet::new();
+    for (var, fields) in typed {
+        for (name, load) in fields.values().filter(|(_, l)| l.signed_in.is_some()) {
+            let read = WIDTHS.iter().filter(|w| w.letter == load.letter);
+            casts.extend(read.map(|w| format!("({}){var}->{name}", w.c)));
+        }
+    }
+    casts
+}
+
+/// Drops the cast of a field where a variable or the result takes the value
+/// whole and is an integer no wider than it.
+///
+/// Cut to that width, the field and its cast are the same bits.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, its locals typed.
+/// * `casts` - The casts to drop ([`sign_casts`]), all of integer fields.
+/// * `model` - What the names of the types mean.
+pub(in crate::analysis::decompile) fn drop_sign_casts(
+    text: String,
+    casts: &BTreeSet<String>,
+    model: DataModel<'_>,
+) -> String {
+    if casts.is_empty() {
+        return text;
+    }
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let declared = Declared::read(&lines, model);
+    let mut dropped = false;
+    for line in &mut lines {
+        if let Some(cast) = idle_cast(line, casts, &declared) {
+            line.replace_range(cast, "");
+            dropped = true;
+        }
+    }
+    if dropped {
+        lines.join("\n") + "\n"
+    } else {
+        text
+    }
+}
+
+/// Finds the cast on a line that what takes the value makes idle.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `casts` - The casts of fields.
+/// * `declared` - The types the text gives its names.
+///
+/// # Returns
+///
+/// The cast's bytes, its parentheses included.
+fn idle_cast(
+    line: &str,
+    casts: &BTreeSet<String>,
+    declared: &Declared<'_>,
+) -> Option<Range<usize>> {
+    let statement = line.strip_suffix(';')?;
+    let (target, value) = match statement.trim_start().strip_prefix("return ") {
+        Some(value) => (RESULT, value),
+        None => statement.trim_start().split_once(" = ")?,
+    };
+    let (ty, _) = casts.get(value)?.strip_prefix('(')?.split_once(')')?;
+    let bits = c_width(ty)?.ty.bits(declared.word)?;
+    let start = statement.len() - value.len();
+    declared
+        .fits(target, bits)
+        .then_some(start..start + ty.len() + 2)
 }
 
 /// A value of a line, the parentheses that hold it alone included.
@@ -117,7 +205,6 @@ impl<'l> Value<'l> {
     /// * `bits` - The value's width.
     /// * `word` - The machine word in bits.
     fn shows_sign(&self, bits: u8, word: u8) -> bool {
-        let widened = |to: Option<u8>| to.is_some_and(|to| to > bits);
         match (self.before(1), self.after(0)) {
             (_, "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | "++" | "--")
             | ("!" | "++" | "--", _)
@@ -125,13 +212,16 @@ impl<'l> Value<'l> {
             | ("&&" | "||", ")") => false,
             (")", _) => {
                 let cast = c_width(self.before(2)).filter(|_| self.before(3) == "(");
-                cast.is_none_or(|to| to.letter.starts_with('f') || widened(to.ty.bits(word)))
+                cast.is_none_or(|to| {
+                    to.letter.starts_with('f') || to.ty.bits(word).is_some_and(|to| to > bits)
+                })
             }
-            ("return", ";") | ("[", "]") => widened(Some(word)),
-            ("=", ";") => widened(self.target_bits(word)),
+            ("return", ";") => bits < RESULT_BITS_MAX,
+            ("[", "]") => word > bits,
+            ("=", ";") => self.target_bits(word) > bits,
             ("(", ")") if matches!(self.before(2), "if" | "while") => false,
             ("(", ")") if self.before(2) == "switch" => bits < 32,
-            ("(" | ",", ")" | ",") => self.is_helper_argument(),
+            ("(" | ",", ")" | ",") => bits < 32 || self.is_helper_argument(),
             (before, "==" | "!=") if opens(before) => {
                 !(closes(self.after(2)) && self.constant().is_some_and(|c| c >> (bits - 1) == 0))
             }
@@ -151,9 +241,16 @@ impl<'l> Value<'l> {
 
     /// Tells whether something computes with the value, which is not below
     /// zero, rather than tests it, shifts it right or takes it whole.
+    ///
+    /// A `|`, a `^` and the arms of a `?` give their result the value's type.
     fn computes(&self) -> bool {
-        let read = closes(self.after(0)) || matches!(self.after(0), "==" | "!=" | ">>");
-        !opens(self.before(1)) || !read || self.is_helper_argument()
+        let read = match self.after(0) {
+            "|" | "^" | ":" => false,
+            "==" | "!=" | ">>" => true,
+            after => closes(after),
+        };
+        let whole = opens(self.before(1)) && !matches!(self.before(1), "?" | ":");
+        !whole || !read || self.is_helper_argument()
     }
 
     /// Tells whether the value is an argument of a helper, which C may choose
@@ -166,44 +263,32 @@ impl<'l> Value<'l> {
 
     /// Returns the bits of what the value is assigned to.
     ///
-    /// A register's variable, a parameter and a stack slot are machine words
-    /// before they are typed, and so is a target of another shape.
+    /// A target the line does not size, a field already named or a name the
+    /// program gives, may be as wide as the machine word, as a register's
+    /// variable is before it is typed.
     ///
     /// # Arguments
     ///
     /// * `word` - The machine word in bits.
-    ///
-    /// # Returns
-    ///
-    /// The bits, or `None` for a field or a name whose width the line does not
-    /// say.
-    fn target_bits(&self, word: u8) -> Option<u8> {
+    fn target_bits(&self, word: u8) -> u8 {
         let name = self.before(2);
         let of_type = |ty: &str| c_width(ty).and_then(|to| to.ty.bits(word));
-        if matches!(self.before(3), "->" | ".") {
-            return None;
-        }
-        if self.before(3) == ")" && self.before(4) == "*" {
-            return of_type(self.before(5)).or(Some(word));
-        }
-        if name == ")" {
+        let stated = if name == ")" {
             let close = self.toks.start.saturating_sub(2);
             let address = Self {
                 line: self.line,
                 toks: enclosing(self.line, close).unwrap_or(0)..close,
             };
             let stores = address.before(1) == ")" && address.before(2) == "*";
-            return of_type(address.before(3)).filter(|_| stores).or(Some(word));
-        }
-        if let Some((_, ty)) = global_name(name) {
-            return ty.bits(word);
-        }
-        let held = is_var_name(name)
-            || is_param_name(name)
-            || is_register_name(name)
-            || name.starts_with("local_")
-            || name == "]";
-        held.then_some(word)
+            of_type(address.before(3)).filter(|_| stores)
+        } else if self.before(3) == ")" && self.before(4) == "*" {
+            of_type(self.before(5))
+        } else if matches!(self.before(3), "->" | ".") {
+            None
+        } else {
+            global_name(name).and_then(|(_, ty)| ty.bits(word))
+        };
+        stated.unwrap_or(word)
     }
 }
 
@@ -256,10 +341,11 @@ fn closes(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINE_MAX, Naming, naming};
+    use super::{DataModel, LINE_MAX, Naming, drop_sign_casts, naming};
+    use std::collections::BTreeSet;
 
     /// Loads of 32 bits and how each is named in 64-bit text.
-    const LOADS: [(&str, Naming); 41] = [
+    const LOADS: [(&str, Naming); 47] = [
         ("return @ >> 1;", Naming::Cast),
         ("return @ / 3;", Naming::Cast),
         ("return @ % 3;", Naming::Cast),
@@ -282,6 +368,13 @@ mod tests {
         ("return ((@ & 0xff) - 1) >> 1;", Naming::Cast),
         ("return a2 + @ & 3;", Naming::Cast),
         ("return a2 & @;", Naming::Cast),
+        ("return ((@ & 0xff) | a2) >> 1;", Naming::Cast),
+        ("return (@ & 0xff ^ a2) >> 1;", Naming::Cast),
+        ("return (a3 ? @ & 0xff : a2) >> 1;", Naming::Cast),
+        ("return (a3 ? a2 : (@ & 0xff)) >> 1;", Naming::Cast),
+        ("a2->kind = @;", Naming::Cast),
+        ("count = @;", Naming::Cast),
+        ("arg_8 = @;", Naming::Cast),
         ("@ >>= 1;", Naming::Kept),
         ("@ /= 3;", Naming::Kept),
         ("@ %= 3;", Naming::Kept),
@@ -291,7 +384,6 @@ mod tests {
         ("return &@;", Naming::Bare),
         ("*(uint32_t*)(a2 + 8) = @;", Naming::Bare),
         ("*(uint8_t*)a2 = @;", Naming::Bare),
-        ("a2->kind = @;", Naming::Bare),
         ("g32_140003000 = @;", Naming::Bare),
         ("return (int32_t)@ < 0;", Naming::Bare),
         ("if (@ == 1) {", Naming::Bare),
@@ -330,6 +422,59 @@ mod tests {
         }
     }
 
+    /// A field loses its cast where an integer no wider takes the value whole:
+    /// a local, a global the text declares or the result.
+    ///
+    /// # Panics
+    ///
+    /// When a line reads another way.
+    #[test]
+    fn a_cast_goes_where_a_type_as_narrow_takes_the_value() {
+        let casts = ["(uint32_t)a1->kind", "(uint8_t)a1->tag"].map(str::to_owned);
+        let casts = BTreeSet::from(casts);
+        let after = |result: &str, line: &str| {
+            let head = format!(
+                "// signature: {result} f(Item *a1)\nint32_t x;\nuint8_t b;\nuint64_t w;\nfloat r;\nlong l;"
+            );
+            let out = drop_sign_casts(
+                format!("{head}\n\n{line}\n"),
+                &casts,
+                DataModel::unknown(64),
+            );
+            let body = out.strip_prefix(&head).expect("the header stays");
+            body.trim_matches('\n').to_owned()
+        };
+        for (result, line, want) in [
+            ("void", "x = (uint32_t)a1->kind;", "x = a1->kind;"),
+            ("void", "  b = (uint32_t)a1->kind;", "  b = a1->kind;"),
+            ("void", "b = (uint8_t)a1->tag;", "b = a1->tag;"),
+            ("void", "x = (uint8_t)a1->tag;", "x = (uint8_t)a1->tag;"),
+            ("void", "w = (uint32_t)a1->kind;", "w = (uint32_t)a1->kind;"),
+            ("void", "r = (uint32_t)a1->kind;", "r = (uint32_t)a1->kind;"),
+            ("void", "l = (uint32_t)a1->kind;", "l = (uint32_t)a1->kind;"),
+            ("void", "q = (uint32_t)a1->kind;", "q = (uint32_t)a1->kind;"),
+            ("void", "x = (uint32_t)a1->rate;", "x = (uint32_t)a1->rate;"),
+            (
+                "void",
+                "x = (uint32_t)a1->kind >> 1;",
+                "x = (uint32_t)a1->kind >> 1;",
+            ),
+            ("uint32_t", "return (uint32_t)a1->kind;", "return a1->kind;"),
+            (
+                "uint64_t",
+                "return (uint32_t)a1->kind;",
+                "return (uint32_t)a1->kind;",
+            ),
+            (
+                "uint32_t",
+                "return (uint8_t)a1->tag;",
+                "return (uint8_t)a1->tag;",
+            ),
+        ] {
+            assert_eq!(after(result, line), want, "{result}");
+        }
+    }
+
     /// The machine word and the load's width decide what widens it, and a line
     /// too long to read keeps its load.
     ///
@@ -339,7 +484,7 @@ mod tests {
     #[test]
     fn a_widening_depends_on_the_word_and_the_width() {
         for (line, bits, word, expected) in [
-            ("return @;", 32, 32, Naming::Bare),
+            ("return @;", 32, 32, Naming::Cast),
             ("var1 = @;", 32, 32, Naming::Bare),
             ("return @;", 8, 32, Naming::Cast),
             ("return @;", 64, 64, Naming::Bare),
@@ -348,6 +493,10 @@ mod tests {
             ("if (@ == 0x7f) {", 8, 64, Naming::Bare),
             ("if (@ == 0x80) {", 8, 64, Naming::Cast),
             ("switch (@) {", 8, 64, Naming::Cast),
+            ("*(uint32_t*)(a1 + 0x10) = @;", 8, 64, Naming::Cast),
+            ("return f(@);", 8, 64, Naming::Cast),
+            ("return f(a2, @);", 16, 32, Naming::Cast),
+            ("a2->kind = @;", 32, 32, Naming::Bare),
             ("return (@ & 0xf0) == 0x80;", 8, 64, Naming::Bare),
         ] {
             assert_eq!(

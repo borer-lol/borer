@@ -150,8 +150,7 @@ pub(super) fn polish_skipping(
     let streams = packs.list("types", "stream");
     let word = word_type(bitness);
     let word_bits = u8::try_from(bitness).unwrap_or(64);
-    let unknown = DataModel::unknown(word_bits);
-    let model = callers.map_or(unknown, |(program, _, overlay, _)| {
+    let model = callers.map_or(DataModel::unknown(word_bits), |(program, _, overlay, _)| {
         DataModel::of(program, overlay)
     });
     let open = unconverted(&text, word_bits, callers);
@@ -182,7 +181,9 @@ pub(super) fn polish_skipping(
     } else {
         text
     };
-    let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, model));
+    let text = skip.apply(Pass::TypeLocals, text, |t| {
+        drop_sign_casts(type_locals(t, model), &shown.casts, model)
+    });
     let text = skip.apply(Pass::SignedWords, text, |t| {
         words::signed_words(t, stated_types(callers), word)
     });

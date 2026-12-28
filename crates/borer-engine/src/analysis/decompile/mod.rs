@@ -1666,17 +1666,16 @@ fn decompile_in<L: Lifter>(
     user_typed.extend(declared::typed_pointers(
         overlay, f.entry, &names, word_bytes,
     ));
-    let debug_typed =
-        declared::debug_pointers(&program.debug_types, &ctx.vars.params, &names, word_bytes);
-    for (var, fields) in debug_typed
-        .into_iter()
-        .chain(api_typed(&body, program.format, word_bytes))
-        .chain(globals::debug_typed(
-            program,
-            &ctx.globals,
-            &names,
-            word_bytes,
-        ))
+    for (var, fields) in
+        declared::debug_pointers(&program.debug_types, &ctx.vars.params, &names, word_bytes)
+            .into_iter()
+            .chain(api_typed(&body, program.format, word_bytes))
+            .chain(globals::debug_typed(
+                program,
+                &ctx.globals,
+                &names,
+                word_bytes,
+            ))
     {
         if !user_typed.iter().any(|(v, _)| *v == var) {
             user_typed.push((var, fields));
@@ -1686,6 +1685,7 @@ fn decompile_in<L: Lifter>(
         !user_typed.is_empty() && skip.runs(Pass::RenameTyped),
         |b| rename_typed(b, &user_typed),
     );
+    let casts = sign_casts(&user_typed);
     let user_enums = user_enum_globals(overlay, &ctx.globals, &names);
     let body = body.map_if(!user_enums.is_empty() && skip.runs(Pass::UserEnums), |b| {
         apply_user_enums(b, &user_enums, &own)
@@ -2057,7 +2057,7 @@ fn decompile_in<L: Lifter>(
         settle,
         sites: ctx.sites.iter().copied().collect(),
         realigned: ctx.realigned.borrow().clone(),
-        shown: Shown { wide, seen },
+        shown: Shown { wide, seen, casts },
     })
 }
 

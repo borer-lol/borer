@@ -1145,18 +1145,43 @@ fn a_pointer_difference_is_compared_unsigned_with_a_dword() {
     }
 }
 
-/// A field an unsigned load reads may be signed by its declaration, so the text
-/// keeps the load's type where the line shows the sign, and only there.
-#[test]
-fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
+/// Returns the text of a function that takes an `Item` or a `Slot`: `kind`, an
+/// enum, and `tag`, a `char`, may be signed, `hits` and `wide` are not.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `entry` - The function's entry.
+/// * `proto` - Its stated prototype.
+fn with_signed_fields(p: &Program, entry: u64, proto: &str) -> String {
     let mut o = Overlay::default();
     let kinds = [(0, "None".to_owned()), (7, "Last".to_owned())];
     let kinds = build_enum("Kind", 4, &kinds).unwrap();
     o.types.insert("Kind".to_owned(), kinds);
-    let fields = [(4, "kind", "Kind"), (8, "tag", "char")]
-        .map(|(off, name, ty)| (off, name.to_owned(), parse_type(ty).unwrap()));
-    let item = build_struct("Item", None, &fields, &o.types, 8).unwrap();
-    o.types.insert("Item".to_owned(), item);
+    let item = [
+        (4, "kind", "Kind"),
+        (8, "tag", "char"),
+        (0x10, "hits", "uint32_t"),
+    ];
+    let slot = [(8, "wide", "uint64_t")];
+    for (name, fields) in [("Item", &item[..]), ("Slot", &slot[..])] {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|&(off, name, ty)| (off, name.to_owned(), parse_type(ty).unwrap()))
+            .collect();
+        let built = build_struct(name, None, &fields, &o.types, 8).unwrap();
+        o.types.insert(name.to_owned(), built);
+    }
+    let proto = Proto::parse(proto).expect("a prototype");
+    o.prototypes.insert(entry, proto);
+    decompile(p, &Analysis::compute(p), &o, entry).unwrap_or_default()
+}
+
+/// A field an unsigned load reads may be signed by its declaration, so the text
+/// keeps the load's type where the line shows the sign, and only there.
+#[test]
+fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
+    let proto = "uint64_t f(Item *a1)";
     let cases: [(&[u8], &str); 4] = [
         (
             &[0x8b, 0x41, 0x04, 0xd1, 0xe8, 0xc3], // ASM: mov eax,[rcx+4]; shr eax,1; ret
@@ -1178,14 +1203,8 @@ fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
             "a1->kind == 1",
         ),
     ];
-    let named = |p: &Program, entry: u64| {
-        let mut o = o.clone();
-        let proto = Proto::parse("uint64_t f(Item *a1)").expect("a prototype");
-        o.prototypes.insert(entry, proto);
-        decompile(p, &Analysis::compute(p), &o, entry).unwrap_or_default()
-    };
     for (code, want) in cases {
-        let text = named(&program64(code), 0x1_4000_1000);
+        let text = with_signed_fields(&program64(code), 0x1_4000_1000, proto);
         assert!(text.contains(want), "{want}: {text}");
     }
     let word = [
@@ -1197,6 +1216,83 @@ fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
     let run = run_tsv(&p, &a, &Overlay::default(), "0x401000/hex:0000000000000080");
     let run = run.expect("runs");
     assert!(run.contains("\t0x40000000\treturned\t"), "{run}");
-    let text = named(&p, 0x40_1000);
+    let text = with_signed_fields(&p, 0x40_1000, proto);
     assert!(text.contains("(uint32_t)a1->kind >> 1"), "{text}");
+}
+
+/// What takes a field decides whether its sign shows: a wider field, whichever
+/// pointer comes first, a call and a wider result keep the load's type, and a
+/// result as narrow does not.
+#[test]
+fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
+    let mut handed_on = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x0f, 0xb6, 0x49, 0x08, // ASM: movzx ecx,byte [rcx+8]
+        0xe8, 0x33, 0, 0, 0, // ASM: call +0x40
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+    ];
+    handed_on.resize(0x40, 0xcc);
+    handed_on.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
+    let cases: [(&str, &[u8], &str); 5] = [
+        (
+            "void f(Item *a1)",
+            &[
+                0x0f, 0xb6, 0x41, 0x08, // ASM: movzx eax,byte [rcx+8]
+                0x89, 0x41, 0x10, 0xc3, // ASM: mov [rcx+0x10],eax; ret
+            ],
+            "a1->hits = (uint8_t)a1->tag;",
+        ),
+        (
+            "void f(Item *a1, Slot *a2)",
+            &[
+                0x8b, 0x41, 0x04, // ASM: mov eax,[rcx+4]
+                0x48, 0x89, 0x42, 0x08, 0xc3, // ASM: mov [rdx+8],rax; ret
+            ],
+            "a2->wide = (uint32_t)a1->kind;",
+        ),
+        (
+            "void f(Slot *a1, Item *a2)",
+            &[
+                0x8b, 0x42, 0x04, // ASM: mov eax,[rdx+4]
+                0x48, 0x89, 0x41, 0x08, 0xc3, // ASM: mov [rcx+8],rax; ret
+            ],
+            "a1->wide = (uint32_t)a2->kind;",
+        ),
+        ("uint64_t f(Item *a1)", &handed_on, "((uint8_t)a1->tag)"),
+        (
+            "uint32_t f(Item *a1)",
+            &[0x8b, 0x41, 0x04, 0xc3], // ASM: mov eax,[rcx+4]; ret
+            "return a1->kind;",
+        ),
+    ];
+    for (proto, code, want) in cases {
+        let text = with_signed_fields(&program64(code), 0x1_4000_1000, proto);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let cases: [(&str, &[u8], &str); 2] = [
+        (
+            "uint32_t f(Item *a1, int a2)",
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+                0x8b, 0x40, 0x04, // ASM: mov eax,[eax+4]
+                0x25, 0xff, 0, 0, 0, // ASM: and eax,0xff
+                0x0b, 0x44, 0x24, 0x08, // ASM: or eax,[esp+8]
+                0xd1, 0xe8, 0xc3, // ASM: shr eax,1; ret
+            ],
+            "(uint32_t)a1->kind & 0xff",
+        ),
+        (
+            "uint64_t f(Item *a1)",
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+                0x8b, 0x40, 0x04, // ASM: mov eax,[eax+4]
+                0x33, 0xd2, 0xc3, // ASM: xor edx,edx; ret
+            ],
+            "return (uint32_t)a1->kind;",
+        ),
+    ];
+    for (proto, code, want) in cases {
+        let text = with_signed_fields(&program32(code), 0x40_1000, proto);
+        assert!(text.contains(want), "{want}: {text}");
+    }
 }

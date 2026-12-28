@@ -10,6 +10,8 @@ mod signs;
 
 pub(super) use lower::lower_layouts;
 use signs::{Naming, naming};
+pub(super) use signs::{drop_sign_casts, sign_casts};
+use std::ops::Range;
 
 /// Names the fields a function's own assertions name.
 ///
@@ -956,6 +958,9 @@ pub(super) fn sixteen_byte_fields(
 /// Names the fields of user-typed globals through a whole text
 /// ([`typed_globals`]).
 ///
+/// Every load of a line is named as the line stood before any was, so the text
+/// is the same whichever pointer comes first.
+///
 /// Runs before the layout pass of [`apply_layouts`], so a field the user
 /// named suppresses that pointer's `// layout` line the way a class-named
 /// one does.
@@ -973,8 +978,12 @@ pub(super) fn rename_typed(text: &str, typed: &[(String, TypedFields)]) -> Strin
         if line.starts_with("//") {
             continue;
         }
-        for (var, fields) in typed {
-            *line = rename_typed_fields(line, var, fields, " + ");
+        let edits = typed
+            .iter()
+            .flat_map(|(var, fields)| typed_edits(line, var, fields, " + "))
+            .collect::<Vec<_>>();
+        if !edits.is_empty() {
+            *line = with_edits(line, edits);
         }
     }
     let mut out = lines.join("\n");
@@ -1001,7 +1010,20 @@ pub(super) fn rename_typed(text: &str, typed: &[(String, TypedFields)]) -> Strin
 ///   load.
 /// * `op` - ` + ` for the fields above `var`, ` - ` for those below it.
 pub(super) fn rename_typed_fields(line: &str, var: &str, fields: &TypedFields, op: &str) -> String {
-    rename_checked(line, var, op, |off| {
+    with_edits(line, typed_edits(line, var, fields, op))
+}
+
+/// Finds what [`rename_typed_fields`] rewrites on a line.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `var` - The typed pointer.
+/// * `fields` - The field names by distance from `var`, with each field's
+///   load.
+/// * `op` - ` + ` for the fields above `var`, ` - ` for those below it.
+fn typed_edits(line: &str, var: &str, fields: &TypedFields, op: &str) -> Vec<Edit> {
+    field_edits(line, var, op, |off| {
         fields.get(&off).map(|(n, load)| (n.as_str(), Some(*load)))
     })
 }
@@ -1022,65 +1044,102 @@ fn rename_checked<'n>(
     op: &str,
     field: impl Fn(u64) -> Option<(&'n str, Option<FieldLoad>)>,
 ) -> String {
+    with_edits(line, field_edits(line, var, op, field))
+}
+
+/// Bytes of a line and what is written in their place.
+type Edit = (Range<usize>, String);
+
+/// Returns a line with some of its bytes rewritten.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `edits` - The rewrites, in any order; one that starts inside an earlier
+///   one is left out.
+fn with_edits(line: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|(at, _)| at.start);
+    let mut out = String::with_capacity(line.len());
+    let mut done = 0;
+    for (at, text) in edits {
+        if let Some(kept) = line.get(done..at.start) {
+            out.push_str(kept);
+            out.push_str(&text);
+            done = at.end;
+        }
+    }
+    out.push_str(line.get(done..).unwrap_or(""));
+    out
+}
+
+/// Finds what [`rename_checked`] rewrites on a line.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `var` - The object variable.
+/// * `op` - ` + ` for the fields above `var`, ` - ` for those below it.
+/// * `field` - The name at a distance from `var`, with the load that is the
+///   field; `None` takes a load of any width.
+fn field_edits<'n>(
+    line: &str,
+    var: &str,
+    op: &str,
+    field: impl Fn(u64) -> Option<(&'n str, Option<FieldLoad>)>,
+) -> Vec<Edit> {
     let lea = line
         .strip_suffix(';')
         .and_then(|t| t.split_once(" = "))
         .and_then(|(lhs, rhs)| {
             let operand = rhs.strip_prefix(var)?.strip_prefix(op)?;
             let off = parse_const(operand)?;
-            Some(format!("{lhs} = &{var}->{};", field(off)?.0))
+            let at = lhs.len() + " = ".len()..line.len() - 1;
+            Some((at, format!("&{var}->{}", field(off)?.0)))
         });
     if let Some(named) = lea {
-        return named;
+        return vec![named];
     }
     let needle = format!("({var}{op}");
-    let mut s = line.to_owned();
-    let mut from = 0;
-    while let Some(i) = s.get(from..).and_then(|t| t.find(&needle)) {
-        let at = from + i;
+    let mut edits = Vec::new();
+    for (at, _) in line.match_indices(&needle) {
         let inner = at + needle.len();
-        let Some(rest) = s.get(inner..) else {
+        let Some(rest) = line.get(inner..) else {
             break;
         };
         let Some(end) = rest.find([')', ',']) else {
             break;
         };
-        let closer = rest.as_bytes().get(end).copied();
         let Some((name, read)) = rest.get(..end).and_then(parse_const).and_then(&field) else {
-            from = inner;
             continue;
         };
-        if closer == Some(b')')
-            && let Some(cast) = s.get(..at).and_then(deref_cast_start)
-        {
-            let stated = s.get(cast + 2..at.saturating_sub(2)).and_then(c_width);
-            let load = cast..inner + end + 1;
-            let named = match (read, stated) {
-                (None, _) => Naming::Bare,
-                (Some(read), Some(stated)) if stated.letter == read.letter => {
-                    let bits = read.signed_in.and_then(|word| stated.ty.bits(word));
-                    (read.signed_in.zip(bits))
-                        .map_or(Naming::Bare, |(word, bits)| naming(&s, &load, bits, word))
-                }
-                (Some(_), _) => Naming::Kept,
-            };
-            let replacement = match (named, stated) {
-                (Naming::Kept, _) => {
-                    from = inner;
-                    continue;
-                }
-                (Naming::Cast, Some(stated)) => format!("({}){var}->{name}", stated.c),
-                (Naming::Cast, None) | (Naming::Bare, _) => format!("{var}->{name}"),
-            };
-            s.replace_range(load, &replacement);
-            from = cast + replacement.len();
-        } else {
-            let replacement = format!("&{var}->{name}");
-            s.replace_range(at + 1..inner + end, &replacement);
-            from = at + 1 + replacement.len();
+        let loaded = rest.get(end..).is_some_and(|r| r.starts_with(')'));
+        let cast = line.get(..at).and_then(deref_cast_start);
+        let Some(cast) = cast.filter(|_| loaded) else {
+            edits.push((at + 1..inner + end, format!("&{var}->{name}")));
+            continue;
+        };
+        let stated = line.get(cast + 2..at.saturating_sub(2)).and_then(c_width);
+        let load = cast..inner + end + 1;
+        let named = match (read, stated) {
+            (None, _) => Naming::Bare,
+            (Some(read), Some(stated)) if stated.letter == read.letter => {
+                let bits = read.signed_in.and_then(|word| stated.ty.bits(word));
+                (read.signed_in.zip(bits))
+                    .map_or(Naming::Bare, |(word, bits)| naming(line, &load, bits, word))
+            }
+            (Some(_), _) => Naming::Kept,
+        };
+        match (named, stated) {
+            (Naming::Kept, _) => {}
+            (Naming::Cast, Some(stated)) => {
+                edits.push((load, format!("({}){var}->{name}", stated.c)));
+            }
+            (Naming::Cast, None) | (Naming::Bare, _) => {
+                edits.push((load, format!("{var}->{name}")));
+            }
         }
     }
-    s
+    edits
 }
 
 /// Advances multiline `/* ... */` block-comment state across `line`, returning
@@ -1550,6 +1609,11 @@ return x;
     /// A pointer passed whole to an API declaring a structure pointer reads
     /// its fields by the structure's names, at the image's word; one the
     /// text assigns twice stays untyped.
+    ///
+    /// `LockCount` is a `LONG`. In 64-bit text `v`, which no declaration
+    /// sizes, may have 64 bits, and a bare `v = a1->LockCount;` would give it
+    /// `0xffffffffffffffff` where the load gives `0xffffffff`, so the field
+    /// keeps the load's type there.
     #[test]
     fn a_pointer_handed_to_an_api_takes_its_structure() {
         let text =
@@ -1557,7 +1621,10 @@ return x;
         let typed = api_typed(text, BinaryFormat::Pe, 8);
         assert_eq!(typed.len(), 1);
         let renamed = rename_typed(text, &typed);
-        assert!(renamed.contains("v = a1->LockCount;"), "{renamed}");
+        assert!(
+            renamed.contains("v = (uint32_t)a1->LockCount;"),
+            "{renamed}"
+        );
         let typed32 = api_typed(text.replace("0x8", "0x4").as_str(), BinaryFormat::Pe, 4);
         let renamed32 = rename_typed(&text.replace("0x8", "0x4"), &typed32);
         assert!(renamed32.contains("v = a1->LockCount;"), "{renamed32}");
