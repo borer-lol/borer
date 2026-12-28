@@ -264,15 +264,12 @@ fn a_typedef_reads_as_what_it_stands_for() {
     };
     let typedefs = read_in(&info, &abbrev, &strings).typedefs;
     let got: Vec<(&str, &str)> = typedefs
-        .iter()
-        .map(|(n, t)| (n.as_str(), t.as_deref()))
+        .settled()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
     assert_eq!(
         got,
-        [
-            ("Bits", Some("struct Bits")),
-            ("uLong", Some("long unsigned int"))
-        ]
+        [("Bits", "struct Bits"), ("uLong", "long unsigned int")]
     );
 }
 
@@ -307,6 +304,7 @@ fn typedefs_of(units: &[&[(&str, &str)]]) -> super::Typedefs {
 /// whichever comes first, and a third definition does not bring one back.
 #[test]
 fn a_typedef_of_two_types_stands_for_none() {
+    use super::Meaning::{Unsettled, Unstated};
     const NARROW: (&str, &str) = ("value_type", "unsigned int");
     const WIDE: (&str, &str) = ("value_type", "unsigned long");
     const OTHER: (&str, &str) = ("uInt", "unsigned int");
@@ -319,9 +317,9 @@ fn a_typedef_of_two_types_stands_for_none() {
     ];
     for units in cases {
         let typedefs = typedefs_of(units);
-        assert_eq!(typedefs.get("value_type"), Some(&None), "{units:?}");
-        let other = Some("unsigned int".to_owned());
-        assert_eq!(typedefs.get("uInt"), Some(&other), "{units:?}");
+        assert_eq!(typedefs.meaning("value_type"), Unsettled, "{units:?}");
+        assert_eq!(typedefs.get("uInt"), Some("unsigned int"), "{units:?}");
+        assert_eq!(typedefs.meaning("ULONG"), Unstated, "{units:?}");
     }
 }
 
@@ -336,7 +334,7 @@ fn a_typedef_of_one_type_twice_keeps_it() {
         ("long long int", "long long"),
     ] {
         let typedefs = typedefs_of(&[&[("size", first)], &[("size", second)]]);
-        assert_eq!(typedefs.get("size"), Some(&Some(first.to_owned())));
+        assert_eq!(typedefs.get("size"), Some(first));
     }
     for (first, second) in [
         ("long int", "long long int"),
@@ -345,7 +343,7 @@ fn a_typedef_of_one_type_twice_keeps_it() {
         ("int", "void"),
     ] {
         let typedefs = typedefs_of(&[&[("size", first)], &[("size", second)]]);
-        assert_eq!(typedefs.get("size"), Some(&None), "{first}, {second}");
+        assert_eq!(typedefs.get("size"), None, "{first}, {second}");
     }
 }
 
@@ -362,7 +360,7 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
         text: &[],
         lines: &[],
     };
-    for (repeats, known) in [(2, Some(long.clone())), (100, None)] {
+    for (repeats, known) in [(2, Some(long.as_str())), (100, None)] {
         let mut dies = vec![0x02];
         named(&mut dies, &long);
         for _ in 0..repeats {
@@ -371,7 +369,55 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
             dies.extend_from_slice(&12u32.to_le_bytes());
         }
         let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
-        assert_eq!(typedefs.get("T"), Some(&known), "{repeats}");
+        assert_eq!(typedefs.get("T"), known, "{repeats}");
+    }
+}
+
+/// A name the walk did not get to stands for nothing, where one a whole walk
+/// does not find is left to other sources.
+///
+/// The walk stops at a spent budget, at an entry it cannot read and at a unit
+/// it cannot, while zeros that pad the section are no unit.
+#[test]
+fn a_name_past_the_end_of_the_walk_is_unsettled() {
+    use super::Meaning::{Type, Unsettled, Unstated};
+    let abbrev = [
+        0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut dies = vec![0x02];
+    named(&mut dies, "int");
+    dies.push(0x01);
+    named(&mut dies, "T");
+    dies.extend_from_slice(&12u32.to_le_bytes());
+    let whole = unit(&dies);
+    let read = |info: &[u8], budget: Option<usize>| {
+        let mut text = super::Text::new(&strings, info.len());
+        text.copy_left = budget.unwrap_or(text.copy_left);
+        super::read_in(info, &abbrev, &strings, &mut text).typedefs
+    };
+    let padded = [&whole[..], &[0; 32]].concat();
+    for info in [&whole, &padded] {
+        let typedefs = read(info, None);
+        assert_eq!(typedefs.meaning("T"), Type("int"));
+        assert_eq!(typedefs.meaning("ULONG"), Unstated);
+        assert_eq!(typedefs.long(32), Some(32));
+    }
+    let unknown_entry = unit(&[&dies[..], &[0x7f, 0x01]].concat());
+    let unknown_unit = [&whole[..], &[0x20, 0, 0, 0, 0x63, 0], &[1; 32]].concat();
+    for (info, budget) in [
+        (&whole, Some(0)),
+        (&whole, Some(2)),
+        (&unknown_entry, None),
+        (&unknown_unit, None),
+    ] {
+        let typedefs = read(info, budget);
+        assert_eq!(typedefs.meaning("ULONG"), Unsettled, "{budget:?} {info:?}");
+        assert_eq!(typedefs.long(32), None, "{budget:?} {info:?}");
     }
 }
 

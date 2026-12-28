@@ -270,8 +270,7 @@ fn all_rows(p: &Program, a: &Analysis, o: &Overlay) -> Vec<TypeRow> {
     for (name, ty) in &p.debug_types {
         rows.push(row_of(name, ty, &p.debug_types, word, TypeSource::Dwarf));
     }
-    let typedefs = p.debug_typedefs.iter();
-    for (name, spelled) in typedefs.filter_map(|(name, to)| Some((name, to.as_ref()?))) {
+    for (name, spelled) in p.debug_typedefs.settled() {
         let (base, stars) = base_of(spelled);
         if stars == 0 && base == *name && p.debug_types.contains_key(name) {
             continue;
@@ -391,8 +390,7 @@ fn row_of(
 /// * `word` - The image's pointer width in bytes (4 or 8).
 /// * `name` - The user type's name.
 fn hidden(p: &Program, word: u64, name: &str) -> Option<TypeSource> {
-    let typedef = p.debug_typedefs.get(name).is_some_and(Option::is_some);
-    if typedef || p.debug_types.contains_key(name) {
+    if p.debug_types.contains_key(name) || p.debug_typedefs.get(name).is_some() {
         return Some(TypeSource::Dwarf);
     }
     let sdk = p.format == BinaryFormat::Pe
@@ -610,8 +608,7 @@ mod tests {
             ("SAlias", "struct S"),
             ("uint", "unsigned int"),
         ] {
-            p.debug_typedefs
-                .insert(name.to_owned(), Some(to.to_owned()));
+            p.debug_typedefs.state(name, Some(to.to_owned()));
         }
         let mut a = Analysis::compute(&p);
         a.classes.by_name.insert(

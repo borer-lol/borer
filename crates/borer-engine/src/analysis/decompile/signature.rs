@@ -377,13 +377,18 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
 ///
 /// * `text` - The function's text, header first.
 /// * `program` - The file.
+/// * `overlay` - The user's types.
 ///
 /// # Errors
 ///
 /// As [`printed`].
-pub(crate) fn printed_in(text: &str, program: &Program) -> Result<Signature, String> {
+pub(crate) fn printed_in(
+    text: &str,
+    program: &Program,
+    overlay: &Overlay,
+) -> Result<Signature, String> {
     let mut signature = printed(text, program.arch.word_bits())?;
-    for (name, known) in integer_params(text, DataModel::of(program)) {
+    for (name, known) in integer_params(text, DataModel::of(program, overlay)) {
         let mut declared = signature.params.iter_mut();
         if let Some((_, ty)) = declared.find(|(param, _)| *param == name) {
             *ty = known;

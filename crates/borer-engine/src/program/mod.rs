@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::anyhow;
 
+use crate::dwarf::Typedefs;
 use crate::entropy::shannon;
 use crate::headers::{ElfSystem, Headers, from_pe};
 use crate::isa::Isa;
@@ -371,9 +372,9 @@ pub struct Program {
     /// and not in the overlay - nothing applies it until an agent chooses
     /// to, by stating the same entry as a user type.
     pub debug_types: BTreeMap<String, crate::analysis::utypes::UserType>,
-    /// The typedefs the debug information states, by name, with the C
-    /// type each stands for where it has one ([`crate::dwarf::Typedefs`]).
-    pub debug_typedefs: crate::dwarf::Typedefs,
+    /// The type names the debug information defines, each with the C type it
+    /// stands for where it has a certain one.
+    pub debug_typedefs: Typedefs,
     /// The variables of static storage the debug information states, as
     /// [`crate::dwarf::Debug::globals`] orders them: a fact the file
     /// states, which types the globals a decompiled text reads.
@@ -984,7 +985,7 @@ impl Program {
             headers: Headers::default(),
             debug_functions: Vec::new(),
             debug_types: BTreeMap::new(),
-            debug_typedefs: BTreeMap::new(),
+            debug_typedefs: Typedefs::default(),
             debug_globals: Vec::new(),
             pdb: None,
             pdb_record: None,

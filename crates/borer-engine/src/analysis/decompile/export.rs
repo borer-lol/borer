@@ -1166,12 +1166,13 @@ fn own_callees(
             .is_some_and(|f| f.thunk.is_some() || f.bound.is_some())
     };
     let caller = super::unit::Caller::of(text);
+    let model = super::DataModel::of(program, overlay);
     let declare = |name: &str, g: u64, out: &mut String, notes: &mut String| {
         let sig = own_signature(program, analysis, overlay, g);
         let Some(sig) = sig.as_deref() else {
             return false;
         };
-        if let Some((p, reasons)) = super::unit::own_prototype(&caller, name, sig, program.format) {
+        if let Some((p, reasons)) = super::unit::own_prototype(&caller, name, sig, model) {
             out.push_str(&p);
             for reason in reasons {
                 for part in ["// warn: ", name, ": ", reason, "\n"] {

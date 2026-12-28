@@ -506,8 +506,8 @@ pub(crate) fn adopt(program: &mut Program) {
     for import in &mut program.relocs.imports {
         line(&mut import.name);
     }
-    let typedefs = program.debug_typedefs.values_mut();
-    typedefs.flatten().for_each(spelling);
+    let typedefs = &mut program.debug_typedefs;
+    typedefs.spellings_mut().for_each(spelling);
     for global in &mut program.debug_globals {
         global.type_name.iter_mut().for_each(spelling);
     }

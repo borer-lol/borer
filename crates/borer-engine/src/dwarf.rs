@@ -113,6 +113,8 @@ const TAG_UNION: u64 = 0x17;
 const TAG_CLASS: u64 = 0x02;
 /// `DW_TAG_enumeration_type`.
 const TAG_ENUMERATION: u64 = 0x04;
+/// `DW_TAG_base_type`: a type the language has built in.
+const TAG_BASE: u64 = 0x24;
 /// `DW_TAG_subroutine_type`: a function type, reached through a pointer.
 const TAG_SUBROUTINE: u64 = 0x15;
 /// How far a type chain is followed before it is called circular.
@@ -1818,7 +1820,7 @@ fn read_in(
     text: &mut Text,
 ) -> Debug {
     let mut out: Vec<Walked> = Vec::new();
-    let mut typedefs = Typedefs::new();
+    let mut typedefs = Typedefs::default();
     let mut globals: Vec<Global> = Vec::new();
     let mut tables = Abbrevs::new(abbrev);
     let mut at = 0usize;
@@ -1839,6 +1841,7 @@ fn read_in(
         }
         let offset = usize::try_from(abbrev_offset).ok();
         let Some(table) = offset.and_then(|o| tables.at(o, text)) else {
+            typedefs.cut = true;
             continue;
         };
         let first = out.len();
@@ -1876,6 +1879,7 @@ fn read_in(
                 break;
             };
             missed.record(&mut nodes, text, here, abbreviation.tag, &entry);
+            typedefs.cut |= abbreviation.tag == TAG_TYPEDEF && entry.name_unread;
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && text.copy_above(name.len(), reserve)
@@ -1990,24 +1994,17 @@ fn read_in(
         let read = Reread { missed, at: &read };
         let read = partial.then_some(&read);
         resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
+        typedefs.cut |= partial;
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
         collect_user_types(&mut nodes, read, text);
         text.end_unit(drop_undefined(&mut out, first));
     }
-    for (name, to) in &typedefs {
-        if text.has_copy()
-            && let Some(tag) = to.as_deref().and_then(|to| to.strip_prefix("struct "))
-            && tag != name
-            && matches!(text.types.get(tag), Some(UserType::Struct(_)))
-            && !text.types.contains_key(name)
-            && text.copy(name.len().saturating_add(tag.len()))
-        {
-            let alias = UserType::Alias(TypeExpr::Named(tag.to_owned()));
-            text.keep_type(name.clone(), alias);
-        }
-    }
+    let rest = info.get(at..).unwrap_or_default();
+    let unread = rest.iter().any(|&b| b != 0);
+    typedefs.cut |= unread || text.spent() || text.skipped > 0;
+    alias_structs(&typedefs, text);
     out.sort_unstable_by(|l, r| {
         let key = |f: &Walked| (f.extent, f.at);
         l.low_pc
@@ -2097,41 +2094,64 @@ fn resolve_globals(
     }
 }
 
-/// Resolves one compilation unit's `DW_TAG_typedef` entries into `typedefs`.
-///
-/// A name keeps its type only while every definition of it, in this scope, in
-/// another or in an earlier unit, stands for that type ([`same_type`]).
+/// Resolves one compilation unit's `DW_TAG_typedef` entries into `typedefs`,
+/// and the size its base types give a `long`.
 ///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
 /// * `text` - Budgets charged for the spellings kept and repeated.
-/// * `typedefs` - Output map receiving resolved typedefs.
+/// * `typedefs` - Output receiving resolved typedefs.
 fn collect_typedefs(nodes: &BTreeMap<u64, TypeNode>, text: &mut Text, typedefs: &mut Typedefs) {
-    for node in nodes.values().filter(|n| n.tag == TAG_TYPEDEF) {
+    for node in nodes.values() {
+        if node.tag == TAG_BASE {
+            if node.name.as_deref().is_some_and(is_long) {
+                typedefs.state_long(node.scalar.map(|(_, bytes)| bytes));
+            }
+            continue;
+        }
+        if node.tag != TAG_TYPEDEF {
+            continue;
+        }
         let Some(name) = node.name.as_deref().filter(|n| is_ident(n)) else {
             continue;
         };
-        let known = typedefs.get(name);
+        let known = typedefs.types.get(name);
         if matches!(known, Some(None)) {
             continue;
         }
         let repeats = known.is_some();
-        if !repeats && !(text.has_copy() && text.lists(typedefs.len(), TYPES_MAX)) {
+        if !repeats && !(text.has_copy() && text.lists(typedefs.types.len(), TYPES_MAX)) {
+            typedefs.cut = true;
             continue;
         }
         let to = typedef_target(nodes, node.inner, name, text);
-        if let Some(known) = typedefs.get_mut(name) {
-            let same = known.as_deref().zip(to.as_deref());
-            if !same.is_some_and(|(known, to)| same_type(known, to)) {
-                *known = None;
-            }
-        } else if text.copy(
-            name.len()
-                .saturating_add(to.as_ref().map_or(0, String::len)),
-        ) && text.spares(TYPEDEF_HEAP)
+        let len = to.as_ref().map_or(0, String::len);
+        if repeats || text.copy(name.len().saturating_add(len)) && text.spares(TYPEDEF_HEAP) {
+            typedefs.state(name, to);
+        }
+    }
+}
+
+/// Adds an alias of a struct for each typedef that names it by its tag, so a
+/// pointer to the typedef reaches the struct's fields.
+///
+/// # Arguments
+///
+/// * `typedefs` - The file's typedefs.
+/// * `text` - The walk's budgets, with the file's structs and enums, which receive
+///   the aliases.
+fn alias_structs(typedefs: &Typedefs, text: &mut Text) {
+    for (name, to) in typedefs.settled() {
+        if text.has_copy()
+            && let Some(tag) = to.strip_prefix("struct ")
+            && tag != name
+            && matches!(text.types.get(tag), Some(UserType::Struct(_)))
+            && !text.types.contains_key(name)
+            && text.copy(name.len().saturating_add(tag.len()))
         {
-            typedefs.insert(name.to_owned(), to);
+            let alias = UserType::Alias(TypeExpr::Named(tag.to_owned()));
+            text.keep_type(name.clone(), alias);
         }
     }
 }
@@ -2169,6 +2189,25 @@ fn typedef_target(
     (tagged && !to.contains(['(', '[', '&']) && to != name).then_some(to)
 }
 
+/// Tells whether a word is one of those C spells an integer type of.
+///
+/// # Arguments
+///
+/// * `word` - One word of a type.
+fn is_integer_word(word: &str) -> bool {
+    matches!(word, "unsigned" | "signed" | "short" | "long" | "int")
+}
+
+/// Tells whether a base type's name is a `long`, signed or not.
+///
+/// # Arguments
+///
+/// * `name` - The name (`long unsigned int`).
+fn is_long(name: &str) -> bool {
+    name.split_whitespace().all(is_integer_word)
+        && name.split_whitespace().filter(|w| *w == "long").count() == 1
+}
+
 /// Tells whether two spellings are one C type.
 ///
 /// Compilers order the words of an integer type differently (`long unsigned
@@ -2181,8 +2220,7 @@ fn typedef_target(
 fn same_type(a: &str, b: &str) -> bool {
     let read = |spelled| {
         let words = str::split_whitespace(spelled);
-        let (mut integer, rest): (Vec<&str>, Vec<&str>) =
-            words.partition(|w| matches!(*w, "unsigned" | "signed" | "short" | "long" | "int"));
+        let (mut integer, rest): (Vec<&str>, Vec<&str>) = words.partition(|w| is_integer_word(w));
         if integer.len() > 1 {
             integer.retain(|w| *w != "int");
         }
@@ -2369,15 +2407,137 @@ fn debug_section<'a>(sections: &[&Section], bytes: &'a [u8], want: &str) -> &'a 
     fallback.map_or(&[], body)
 }
 
-/// The typedefs of a program's debug information: each name with the C type it
-/// stands for (`uLong` to `unsigned long`, `z_streamp` to `z_stream *`).
+/// What a type's name stands for by a program's debug information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Meaning<'a> {
+    /// This C type, by every definition of the name.
+    Type(&'a str),
+    /// Nothing certain: the definitions disagree, one is a type C spells
+    /// around the name (a function, an array) or does not resolve, or the walk
+    /// left some out. No other source may answer for it, the type library
+    /// neither.
+    Unsettled,
+    /// Nothing, as the information does not define it.
+    Unstated,
+}
+
+/// The bits the base types of a program's debug information give a `long`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Long {
+    /// No base type is a `long`.
+    #[default]
+    Unstated,
+    /// These, by every one that is.
+    Bits(u8),
+    /// Two widths, or one no system has.
+    Unsettled,
+}
+
+/// The type names a program's debug information defines.
 ///
-/// A typedef of an unnamed structure stands for `struct` under its own name.
-/// A name is `None` when its definitions disagree, as two scopes may give
-/// `value_type` two types, or when one is a type C spells around the name (a
-/// function, an array) or does not resolve. Such a name has no meaning any
-/// reader may rely on, the type library's included.
-pub type Typedefs = BTreeMap<String, Option<String>>;
+/// A name stands for a C type (`uLong` for `unsigned long`, `z_streamp` for
+/// `z_stream *`) while every definition of it gives that type, as two scopes
+/// may define `value_type` twice. A typedef of an unnamed structure stands for
+/// `struct` under its own name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Typedefs {
+    /// Each typedef's name with its type, `None` where it has no certain one.
+    types: BTreeMap<String, Option<String>>,
+    /// The width of a `long`.
+    long: Long,
+    /// Whether the walk left entries out, so that a name not here may be
+    /// defined after all.
+    cut: bool,
+}
+
+impl Typedefs {
+    /// Takes one definition of a name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    /// * `to` - The C type it stands for, `None` when that is none C spells
+    ///   before a name or it does not resolve.
+    pub fn state(&mut self, name: &str, to: Option<String>) {
+        match self.types.get_mut(name) {
+            Some(known) => {
+                let same = known.as_deref().zip(to.as_deref());
+                if !same.is_some_and(|(known, to)| same_type(known, to)) {
+                    *known = None;
+                }
+            }
+            None => {
+                self.types.insert(name.to_owned(), to);
+            }
+        }
+    }
+
+    /// Returns the C type a name stands for, or `None` when it has no certain
+    /// one.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.types.get(name)?.as_deref()
+    }
+
+    /// Returns each name with a certain type and that type, in name order.
+    pub fn settled(&self) -> impl Iterator<Item = (&String, &String)> {
+        (self.types.iter()).filter_map(|(name, to)| Some((name, to.as_ref()?)))
+    }
+
+    /// Returns what a name stands for, told apart from one that is not defined.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The type's name.
+    pub(crate) fn meaning(&self, name: &str) -> Meaning<'_> {
+        match self.types.get(name) {
+            Some(Some(to)) => Meaning::Type(to),
+            None if !self.cut => Meaning::Unstated,
+            Some(None) | None => Meaning::Unsettled,
+        }
+    }
+
+    /// Returns the bits of a `long`, or `None` when they are not certain.
+    ///
+    /// # Arguments
+    ///
+    /// * `system` - Those the file's system gives it, which hold where the
+    ///   information names no `long`.
+    pub(crate) fn long(&self, system: u8) -> Option<u8> {
+        match self.long {
+            Long::Bits(bits) => Some(bits),
+            Long::Unstated => (!self.cut).then_some(system),
+            Long::Unsettled => None,
+        }
+    }
+
+    /// Returns each type a name stands for, to be spelled anew.
+    pub(crate) fn spellings_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.types.values_mut().flatten()
+    }
+
+    /// Takes the width one base type gives a `long`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Its size, `None` when it states none.
+    fn state_long(&mut self, bytes: Option<u64>) {
+        let stated = match bytes {
+            Some(4) => Long::Bits(32),
+            Some(8) => Long::Bits(64),
+            Some(_) | None => Long::Unsettled,
+        };
+        if self.long == Long::Unstated {
+            self.long = stated;
+        } else if self.long != stated {
+            self.long = Long::Unsettled;
+        }
+    }
+}
 
 /// What a program's debug information states.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2389,7 +2549,7 @@ pub struct Debug {
     /// proposals: nothing applies them, because the overlay is the agent's
     /// own record and a file's fact is not the agent's choice.
     pub types: BTreeMap<String, UserType>,
-    /// Each typedef's name with the C type it stands for.
+    /// The type names it defines.
     pub typedefs: Typedefs,
     /// The variables of static storage: the declarations of ones defined
     /// elsewhere first, by name, then the defined ones by address.

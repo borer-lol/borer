@@ -7,7 +7,8 @@
 )]
 
 use crate::decompiled;
-use borer_engine::analysis::decompile::{decompile, decompile_all};
+use borer_engine::analysis::decompile::{decompile, decompile_all, decompile_named};
+use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Parameter, Subprogram};
 use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
@@ -686,14 +687,14 @@ fn a_callee_pushed_a_word_it_does_not_read_is_decompiled_once() {
     );
 }
 
-/// Returns the text of `mov eax, <n>; shl rax, 8; ret`, whose one parameter
-/// the debug information names `n`, after a run of it beside the machine.
+/// Returns the program of `mov eax, <n>; shl rax, 8; ret`, whose one parameter
+/// the debug information names `n`.
 ///
 /// # Arguments
 ///
 /// * `format` - The file's format, which picks the register `n` is in.
 /// * `ty` - The type the debug information gives `n`.
-fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
+fn shifting(format: BinaryFormat, ty: &str) -> Program {
     let first = if format == BinaryFormat::Pe {
         0xc8 // ASM: mov eax, ecx
     } else {
@@ -706,8 +707,7 @@ fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
     ]);
     p.format = format;
     for (name, to) in [("uInt", "unsigned int"), ("uLong", "unsigned long")] {
-        p.debug_typedefs
-            .insert(name.to_owned(), Some(to.to_owned()));
+        p.debug_typedefs.state(name, Some(to.to_owned()));
     }
     p.debug_functions.push(Subprogram {
         low_pc: super::ENTRY,
@@ -725,9 +725,94 @@ fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
         addr: super::ENTRY,
         kind: SymbolKind::Export,
     });
-    let text = runs_agree(&p, super::ENTRY);
+    p
+}
+
+/// Returns the text of [`shifting`], after a run of it beside the machine.
+///
+/// # Arguments
+///
+/// * `format` - The file's format.
+/// * `ty` - The type the debug information gives `n`.
+fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
+    let text = runs_agree(&shifting(format, ty), super::ENTRY);
     assert!(text.contains(&format!("({ty} n)")), "{text}");
     text
+}
+
+/// What the text of [`shifting`] returns for an `n` of 32 bits.
+const CAST: &str = "return (uint64_t)n << 8;";
+
+/// What it returns for an `n` of 64 bits, and for one of no certain width.
+const MASKED: &str = "return (n & 0xffffffff) << 8;";
+
+/// A name both Windows and the C library define is as wide as the file's own
+/// system makes it, and one the file's system lacks has no certain width.
+#[test]
+fn a_library_s_type_name_is_read_for_the_file_s_system() {
+    for (ty, on_pe, on_elf, on_macho) in [
+        ("u_long", CAST, MASKED, MASKED),
+        ("clock_t", CAST, MASKED, MASKED),
+        ("u_int", CAST, CAST, MASKED),
+        ("ULONG", CAST, MASKED, MASKED),
+        ("RVA", CAST, MASKED, MASKED),
+    ] {
+        for (format, line) in [
+            (BinaryFormat::Pe, on_pe),
+            (BinaryFormat::Elf, on_elf),
+            (BinaryFormat::MachO, on_macho),
+        ] {
+            let text = shifted_parameter(format, ty);
+            assert!(text.contains(line), "{ty} in {format:?}: {text}");
+        }
+    }
+}
+
+/// The user's own definition of a name comes before the file's and the
+/// library's, through another name too, and a text follows an edit of it.
+///
+/// Each edit starts from a kept text: one read a name nothing defined yet, one
+/// a definition that changes, one a definition behind another.
+#[test]
+fn a_text_follows_the_user_s_own_type_name() {
+    let steps: [(&[(&str, &str)], [&str; 2]); 5] = [
+        (&[], [CAST, MASKED]),
+        (&[("ULONG", "u64")], [MASKED, MASKED]),
+        (&[("ULONG", "u32")], [CAST, CAST]),
+        (&[("ULONG", "Wide"), ("Wide", "u32")], [CAST, CAST]),
+        (&[("ULONG", "Wide"), ("Wide", "u64")], [MASKED, MASKED]),
+    ];
+    for (k, format) in [BinaryFormat::Pe, BinaryFormat::Elf]
+        .into_iter()
+        .enumerate()
+    {
+        let p = shifting(format, "ULONG");
+        let a = Analysis::compute(&p);
+        let mut before = Overlay::default();
+        for (types, lines) in steps {
+            let mut after = Overlay::default();
+            for (name, to) in types {
+                let to = parse_type(to).expect("a type the language spells");
+                after.types.insert((*name).to_owned(), UserType::Alias(to));
+            }
+            a.derived.moved(&a, &before, &after);
+            let text = decompile_named(&p, &a, &after, super::ENTRY).expect("it decompiles");
+            assert!(text.contains(lines[k]), "{types:?} in {format:?}: {text}");
+            before = after;
+        }
+    }
+}
+
+/// The user's definition beats one the file states.
+#[test]
+fn the_user_s_type_name_beats_the_file_s() {
+    let p = shifting(BinaryFormat::Elf, "uInt");
+    let mut o = Overlay::default();
+    let wide = parse_type("u64").expect("a type the language spells");
+    o.types.insert("uInt".to_owned(), UserType::Alias(wide));
+    let text = decompile_named(&p, &Analysis::compute(&p), &o, super::ENTRY);
+    let text = text.expect("it decompiles");
+    assert!(text.contains(MASKED), "{text}");
 }
 
 /// A parameter the debug information names with a type of 32 bits is cast
@@ -739,7 +824,7 @@ fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
 fn a_named_parameter_of_32_bits_is_shifted_in_64() {
     for ty in ["unsigned int", "const unsigned int", "uInt", "const uInt"] {
         let text = shifted_parameter(BinaryFormat::Elf, ty);
-        assert!(text.contains("return (uint64_t)n << 8;"), "{ty}: {text}");
+        assert!(text.contains(CAST), "{ty}: {text}");
     }
 }
 
@@ -750,11 +835,8 @@ fn a_named_parameter_of_32_bits_is_shifted_in_64() {
 fn a_named_long_is_as_wide_as_its_system_makes_it() {
     for ty in ["unsigned long", "uLong"] {
         let text = shifted_parameter(BinaryFormat::Pe, ty);
-        assert!(text.contains("return (uint64_t)n << 8;"), "{ty}: {text}");
+        assert!(text.contains(CAST), "{ty}: {text}");
         let text = shifted_parameter(BinaryFormat::Elf, ty);
-        assert!(
-            text.contains("return (n & 0xffffffff) << 8;"),
-            "{ty}: {text}"
-        );
+        assert!(text.contains(MASKED), "{ty}: {text}");
     }
 }

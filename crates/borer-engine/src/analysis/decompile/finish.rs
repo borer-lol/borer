@@ -151,7 +151,9 @@ pub(super) fn polish_skipping(
     let word = word_type(bitness);
     let word_bits = u8::try_from(bitness).unwrap_or(64);
     let unknown = DataModel::unknown(word_bits);
-    let model = callers.map_or(unknown, |(program, ..)| DataModel::of(program));
+    let model = callers.map_or(unknown, |(program, _, overlay, _)| {
+        DataModel::of(program, overlay)
+    });
     let text = skip.apply(Pass::SplitReturns, text, split_returns);
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
