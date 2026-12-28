@@ -266,6 +266,28 @@ impl Singles {
     }
 }
 
+/// The registers that became `double` after the text had given them another
+/// type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Widened {
+    /// Those declared `float` before.
+    pub(super) singles: RegSet,
+    /// Those declared an integer before, for the bits a mask left.
+    pub(super) bits: RegSet,
+}
+
+impl Widened {
+    /// Forgets every register, as a dataflow does before its first lift.
+    ///
+    /// # Returns
+    ///
+    /// The empty sets.
+    pub(in crate::analysis::decompile) fn restart(&mut self) -> Self {
+        *self = Self::default();
+        *self
+    }
+}
+
 /// The registers and stack slots some instruction wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Written {

@@ -1174,7 +1174,7 @@ pub(super) fn dataflow<L: Lifter>(
     let mut assumes = vec![None; n];
     let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut passes = 0usize;
-    let mut seen = (ctx.escape_floor, ctx.widened);
+    let mut seen = (ctx.escape_floor, ctx.widened.restart());
     let mut clock = 0u64;
     let mut stamp: Vec<u64> = vec![0; n];
     let mut met: Vec<Option<u64>> = vec![None; n];

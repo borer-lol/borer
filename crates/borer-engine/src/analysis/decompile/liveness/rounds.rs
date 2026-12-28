@@ -279,7 +279,7 @@ pub(super) struct Ran {
     pub(super) floor: Option<i64>,
     /// The registers that had become `double` before the lift
     /// ([`Ctx::widened`]).
-    widened: lift::RegSet,
+    widened: lift::Widened,
     /// The rest of what other blocks' lifts change.
     beside: Beside,
     /// What the lift asked.

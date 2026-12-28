@@ -66,7 +66,7 @@ use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use refused::{Lifted, Noted};
 use region::{Asked, Escapes, StackWords, WideTail, agree, raise};
-pub(in crate::analysis::decompile) use regs::{LiveRegs, RegSet};
+pub(in crate::analysis::decompile) use regs::{LiveRegs, RegSet, Widened};
 use regs::{Singles, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;

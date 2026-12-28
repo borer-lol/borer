@@ -499,7 +499,7 @@ fn a_single_operation_beside_a_result_does_not_type_it() {
 /// integer.
 #[test]
 fn a_mask_before_the_double_a_loop_brings_negates_it() {
-    let mut code = vec![
+    let loops = [
         0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
         0x66, 0x0f, 0x57, 0x05, 0xf5, 0x0f, 0x00, 0x00, // ASM: xorpd xmm0,[0x140002000]
         0xf2, 0x0f, 0x58, 0x01, // ASM: addsd xmm0,[rcx]
@@ -508,9 +508,21 @@ fn a_mask_before_the_double_a_loop_brings_negates_it() {
         0x75, 0xec, // ASM: jne 0x140001003
         0xc3, // ASM: ret
     ];
-    code.resize(0x60, 0xcc);
-    let p = program64_with_data(&code, &[0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2));
-    let text = decompiled(&p, 0x1_4000_1000);
-    assert!(text.contains("*(double*)"), "{text}");
-    assert!(!text.contains("0x8000000000000000"), "{text}");
+    let mut after_a_single = vec![
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0xf3, 0x0f, 0x11, 0x01, // ASM: movss [rcx],xmm0
+        0xf2, 0x0f, 0x10, 0x41, 0x08, // ASM: movsd xmm0,[rcx+8]
+        0xf2, 0x0f, 0x11, 0x41, 0x10, // ASM: movsd [rcx+0x10],xmm0
+    ];
+    let disp = after_a_single.len() + 7;
+    after_a_single.extend(loops);
+    after_a_single[disp] -= 22;
+    for mut code in [loops.to_vec(), after_a_single] {
+        code.resize(0x60, 0xcc);
+        let p = program64_with_data(&code, &[0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2));
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains("*(double*)"), "{text}");
+        assert!(!text.contains("0x8000000000000000"), "{text}");
+    }
 }

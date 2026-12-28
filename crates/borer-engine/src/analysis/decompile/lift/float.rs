@@ -484,20 +484,25 @@ impl Exec<'_, '_> {
     /// A mask may be lifted before a loop's back edge brings the double it
     /// negates, and then leaves integer bits ([`Exec::mask_write`]). Every block
     /// is lifted again after a register widens, so a mask that does leave bits
-    /// notes them again, for good: a register widens from bits once, and the
-    /// dataflow ends.
+    /// notes them again, for good: a register widens from bits once in a
+    /// dataflow, which then ends. That it was `float` before does not count.
     ///
     /// # Arguments
     ///
     /// * `key` - The register, which holds a double.
     fn widen_reg_ty(&mut self, key: Key) {
-        let settled = self.emit || self.ctx.widened.contains(&key);
-        if let Some(ty) = self.ctx.reg_ty.get_mut(&key)
-            && (*ty == Ty::F32 || *ty == Ty::U64 && !settled)
-        {
-            *ty = Ty::F64;
-            self.ctx.widened.insert(key);
+        let settled = self.emit || self.ctx.widened.bits.contains(&key);
+        let Some(ty) = self.ctx.reg_ty.get_mut(&key) else {
+            return;
+        };
+        if *ty == Ty::F32 {
+            self.ctx.widened.singles.insert(key);
+        } else if *ty == Ty::U64 && !settled {
+            self.ctx.widened.bits.insert(key);
+        } else {
+            return;
         }
+        *ty = Ty::F64;
     }
 
     /// Records that a register is read whole after a scalar is written to its
