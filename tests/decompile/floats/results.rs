@@ -19,7 +19,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
 
-use crate::decompiled::{program64, replays_clean, runs_agree};
+use crate::decompiled::{decompiled, program64, replays_clean, runs_agree};
 
 /// The single a function leaves in `xmm0` on its exits that return
 /// normally is its result, though another exit ends calling the error
@@ -710,4 +710,20 @@ fn a_double_loaded_through_a_general_register_stays_a_double() {
     call.extend_from_slice(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
     let text = runs_agree(&program64(&call), 0x1_4000_1000);
     assert!(text.contains("sub_140001020(*(double*)a1)"), "{text}");
+}
+
+/// A word stored zero-extended and read back as a `double` is no `float` load:
+/// the `double` has the word in its low half.
+#[test]
+fn a_word_read_back_as_a_double_is_no_single() {
+    let text = decompiled(
+        &program64(&[
+            0x8b, 0x01, // ASM: mov eax,[rcx]
+            0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(!text.contains("*(float*)"), "{text}");
 }

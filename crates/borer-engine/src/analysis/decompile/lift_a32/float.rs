@@ -73,8 +73,8 @@ fn integer(x: Expr) -> Expr {
 }
 
 impl Lift<'_, '_> {
-    /// Reads a VFP register as a float operand: an integer constant is the
-    /// float its bits are.
+    /// Reads a VFP register as a float operand: an integer constant or load is
+    /// the float its bits are.
     ///
     /// # Arguments
     ///
@@ -83,7 +83,7 @@ impl Lift<'_, '_> {
     fn float(&self, i: &Insn, r: Reg) -> Expr {
         match self.get(i, r) {
             Expr::Const(c) => Expr::FConst(c, ty(r)),
-            other => other,
+            other => other.float_load_at(ty(r)),
         }
     }
 
