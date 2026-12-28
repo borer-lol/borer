@@ -192,6 +192,20 @@ enum Step {
     Unreadable(String),
 }
 
+impl Step {
+    /// The expression the step evaluates, if any.
+    fn expression(&self) -> Option<&Ast> {
+        match self {
+            Self::Eval(e) | Self::Test(e, _) | Self::Switch(e, _, _) | Self::Return(Some(e)) => {
+                Some(e)
+            }
+            Self::Return(None) | Self::Jump(_) | Self::Halt | Self::Leave | Self::Unreadable(_) => {
+                None
+            }
+        }
+    }
+}
+
 /// One compiled step and the 1-based line it comes from.
 #[derive(Debug, Clone, PartialEq)]
 struct Op1 {
@@ -551,6 +565,38 @@ pub(super) fn pure(e: &Ast) -> bool {
     }
 }
 
+/// Visits an expression and every one inside it, each before its operands and
+/// those in the text's order.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+/// * `seen` - Takes each.
+fn visit<'e>(e: &'e Ast, seen: &mut dyn FnMut(&'e Ast)) {
+    seen(e);
+    match e {
+        Ast::Name(_) | Ast::Str(_) | Ast::Int(..) | Ast::Float(..) => {}
+        Ast::Un(_, a) | Ast::Cast(_, a) | Ast::Arrow(a, _) | Ast::Step(_, _, a) => visit(a, seen),
+        Ast::Bin(_, a, b) | Ast::Logic(_, a, b) | Ast::Index(a, b) | Ast::Assign(_, a, b) => {
+            visit(a, seen);
+            visit(b, seen);
+        }
+        Ast::Pick(c, m, o) => {
+            visit(c, seen);
+            if let Some(m) = m {
+                visit(m, seen);
+            }
+            visit(o, seen);
+        }
+        Ast::Call(f, args) => {
+            visit(f, seen);
+            for a in args {
+                visit(a, seen);
+            }
+        }
+    }
+}
+
 /// Every name an expression reads, in order.
 ///
 /// # Arguments
@@ -558,28 +604,11 @@ pub(super) fn pure(e: &Ast) -> bool {
 /// * `e` - The expression.
 /// * `out` - Collects the names.
 pub(super) fn names_in<'e>(e: &'e Ast, out: &mut Vec<&'e str>) {
-    match e {
-        Ast::Name(n) => out.push(n),
-        Ast::Int(..) | Ast::Float(..) | Ast::Str(_) => {}
-        Ast::Un(_, a) | Ast::Cast(_, a) | Ast::Arrow(a, _) | Ast::Step(_, _, a) => names_in(a, out),
-        Ast::Bin(_, a, b) | Ast::Logic(_, a, b) | Ast::Index(a, b) | Ast::Assign(_, a, b) => {
-            names_in(a, out);
-            names_in(b, out);
+    visit(e, &mut |e| {
+        if let Ast::Name(n) = e {
+            out.push(n);
         }
-        Ast::Pick(c, m, o) => {
-            names_in(c, out);
-            if let Some(m) = m {
-                names_in(m, out);
-            }
-            names_in(o, out);
-        }
-        Ast::Call(f, args) => {
-            names_in(f, out);
-            for a in args {
-                names_in(a, out);
-            }
-        }
-    }
+    });
 }
 
 /// Every string literal an expression holds.
@@ -589,30 +618,11 @@ pub(super) fn names_in<'e>(e: &'e Ast, out: &mut Vec<&'e str>) {
 /// * `e` - The expression.
 /// * `out` - Collects them.
 fn strings_in<'e>(e: &'e Ast, out: &mut Vec<&'e [u8]>) {
-    match e {
-        Ast::Str(s) => out.push(s),
-        Ast::Name(_) | Ast::Int(..) | Ast::Float(..) => {}
-        Ast::Un(_, a) | Ast::Cast(_, a) | Ast::Arrow(a, _) | Ast::Step(_, _, a) => {
-            strings_in(a, out);
+    visit(e, &mut |e| {
+        if let Ast::Str(s) = e {
+            out.push(s);
         }
-        Ast::Bin(_, a, b) | Ast::Logic(_, a, b) | Ast::Index(a, b) | Ast::Assign(_, a, b) => {
-            strings_in(a, out);
-            strings_in(b, out);
-        }
-        Ast::Pick(c, m, o) => {
-            strings_in(c, out);
-            if let Some(m) = m {
-                strings_in(m, out);
-            }
-            strings_in(o, out);
-        }
-        Ast::Call(f, args) => {
-            strings_in(f, out);
-            for a in args {
-                strings_in(a, out);
-            }
-        }
-    }
+    });
 }
 
 /// Longest literal the index of an image's literals keys, in bytes.
@@ -887,18 +897,7 @@ impl<'p> Script<'p> {
             .collect::<Vec<_>>();
         let mut read: Vec<&str> = Vec::new();
         let mut strings: Vec<&[u8]> = Vec::new();
-        for op in &ops {
-            let e = match &op.step {
-                Step::Eval(e)
-                | Step::Test(e, _)
-                | Step::Switch(e, _, _)
-                | Step::Return(Some(e)) => e,
-                Step::Return(None)
-                | Step::Jump(_)
-                | Step::Halt
-                | Step::Leave
-                | Step::Unreadable(_) => continue,
-            };
+        for e in ops.iter().filter_map(|op| op.step.expression()) {
             names_in(e, &mut read);
             strings_in(e, &mut strings);
         }
