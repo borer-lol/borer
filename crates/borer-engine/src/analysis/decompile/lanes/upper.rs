@@ -39,6 +39,22 @@ const UPPER_DOUBLES_DOWN: u8 = 0x1;
 /// `xmm` register: of two doubles, four singles or eight words.
 const BLEND_UPPER: [u8; 3] = [0x2, 0xc, 0xf0];
 
+/// The immediate bit of an `insertps` that takes the lane from the upper half of
+/// its second source.
+const INSERT_FROM_UPPER: u8 = 0x80;
+
+/// The immediate bits of an `insertps` that each clear a lane of the result.
+const INSERT_CLEARS: u8 = 0xf;
+
+/// The bits of [`INSERT_CLEARS`] for the lanes above the low quadword.
+const INSERT_UPPER: u8 = 0xc;
+
+/// Where the immediate of an `insertps` names the lane it writes.
+const INSERT_TO_SHIFT: u32 = 4;
+
+/// The lane numbers that field of an `insertps` holds.
+const INSERT_TO_LANES: u8 = 0x3;
+
 /// The bytes of an `xmm` register.
 const XMM_BYTES: usize = 16;
 
@@ -312,6 +328,48 @@ fn blend(i: &Instruction) -> Option<Flow> {
     })
 }
 
+/// Returns what an `insertps` leaves above the low quadword of its result.
+///
+/// These are the first source's lanes it neither replaces nor clears, and the
+/// second's lane where the immediate moves an upper one.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+///
+/// # Returns
+///
+/// The bits' flow, or `None` for any other instruction.
+fn insert(i: &Instruction) -> Option<Flow> {
+    if !matches!(i.mnemonic(), Mnemonic::Insertps | Mnemonic::Vinsertps) {
+        return None;
+    }
+    let second = i.op_count().checked_sub(2)?;
+    let select = selector(i)?;
+    let cleared = select & INSERT_CLEARS;
+    let to = 1u8 << ((select >> INSERT_TO_SHIFT) & INSERT_TO_LANES);
+    let moved = if select & INSERT_FROM_UPPER != 0 && to & cleared == 0 {
+        bit(i, second)
+    } else {
+        0
+    };
+    let kept = if INSERT_UPPER & !(cleared | to) != 0 {
+        bit(i, second - 1)
+    } else {
+        0
+    };
+    let stays = to & INSERT_UPPER != 0;
+    let dst = bit(i, 0);
+    Some(Flow {
+        at: i.ip(),
+        dst,
+        sources: kept | if stays { moved } else { 0 },
+        writes: dst,
+        reads: if stays { 0 } else { moved },
+        ..Flow::default()
+    })
+}
+
 /// Returns what an instruction does with the bits of vector registers above
 /// their low quadword, or `None` for nothing.
 ///
@@ -337,7 +395,7 @@ fn flow(i: &Instruction, info: &mut InstructionInfoFactory) -> Option<Flow> {
         flow.writes = dst;
         return Some(flow);
     }
-    if let Some(known) = scalar(i).or_else(|| blend(i)) {
+    if let Some(known) = scalar(i).or_else(|| blend(i)).or_else(|| insert(i)) {
         return Some(known);
     }
     let written = info.info(i).op0_access();
@@ -488,14 +546,18 @@ mod tests {
             assert!(read(&[work, &store].concat()), "{work:x?}");
             assert!(!read(&[work, &low].concat()), "{work:x?}");
         }
-        let blends: [(&[u8], bool); 5] = [
+        let picked: [(&[u8], bool); 9] = [
             (&[0x66, 0x0f, 0x3a, 0x0d, 0xd9, 0x01], false), // ASM: blendpd xmm3,xmm1,1
             (&[0x66, 0x0f, 0x3a, 0x0d, 0xd9, 0x02], true),  // ASM: blendpd xmm3,xmm1,2
             (&[0xc4, 0xe3, 0x71, 0x0d, 0xdc, 0x02], false), // ASM: vblendpd xmm3,xmm1,xmm4,2
             (&[0x66, 0x0f, 0x3a, 0x0c, 0xd9, 0x03], false), // ASM: blendps xmm3,xmm1,3
             (&[0x66, 0x0f, 0x3a, 0x0e, 0xd9, 0x10], true),  // ASM: pblendw xmm3,xmm1,0x10
+            (&[0x66, 0x0f, 0x3a, 0x21, 0xd9, 0x10], false), // ASM: insertps xmm3,xmm1,0x10
+            (&[0x66, 0x0f, 0x3a, 0x21, 0xd9, 0x90], true),  // ASM: insertps xmm3,xmm1,0x90
+            (&[0xc4, 0xe3, 0x71, 0x21, 0xdc, 0x10], true),  // ASM: vinsertps xmm3,xmm1,xmm4,0x10
+            (&[0xc4, 0xe3, 0x71, 0x21, 0xdc, 0x1c], false), // ASM: vinsertps xmm3,xmm1,xmm4,0x1c
         ];
-        for (work, expected) in blends {
+        for (work, expected) in picked {
             assert_eq!(read(&[work, &store].concat()), expected, "{work:x?}");
         }
         let cases: [(&[u8], bool); 14] = [

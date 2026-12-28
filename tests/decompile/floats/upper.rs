@@ -63,6 +63,23 @@ fn an_immediate_says_which_upper_lane_is_read() {
     assert!(!text.contains("movsd("), "{text}");
 }
 
+/// An `insertps` reads the upper half of its second source only where its
+/// immediate takes a lane from there.
+#[test]
+fn a_single_put_in_a_vector_is_read_as_its_lane() {
+    for (select, whole) in [(0x10, false), (0x90, true)] {
+        let code = [
+            0x0f, 0x51, 0x0a, // ASM: sqrtps xmm1,[rdx]
+            0xf3, 0x0f, 0x58, 0xca, // ASM: addss xmm1,xmm2
+            0x66, 0x0f, 0x3a, 0x21, 0xc1, select, // ASM: insertps xmm0,xmm1,select
+            0x0f, 0x11, 0x01, // ASM: movups [rcx],xmm0
+            0xc3, // ASM: ret
+        ];
+        let text = decompiled(&program64(&code), 0x1_4000_1000);
+        assert_eq!(text.contains("movss("), whole, "{select:#x}\n{text}");
+    }
+}
+
 /// The last `addsd` of a vector's sum is its lane alone, though the loop's
 /// `addpd` reads the register whole, and so is a scalar that goes through a
 /// vector instruction to its store.
