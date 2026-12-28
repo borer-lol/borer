@@ -297,7 +297,7 @@ fn unwrapping_a_variable_keeps_call_parentheses() {
                 ty: "uint8_t",
                 was: None,
             }],
-            &super::Declared::read(&[], 64)
+            &super::Declared::read(&[], super::DataModel::unknown(64))
         ),
         "return sub_1020(rax);"
     );

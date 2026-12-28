@@ -1702,15 +1702,15 @@ fn gap_for(lines: &mut Vec<String>, k: usize) -> bool {
 /// # Arguments
 ///
 /// * `text` - A decompiled function, headers and declarations included.
-/// * `word` - The machine word in bits.
+/// * `model` - What the file's type names mean.
 ///
 /// # Returns
 ///
 /// The text with the locals typed.
-pub(super) fn type_locals(text: &str, word: u8) -> String {
+pub(super) fn type_locals(text: &str, model: DataModel<'_>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut typed = infer::narrowed_words(&mut lines);
-    let signed = sign_signed_reads(&mut lines, word);
+    let signed = sign_signed_reads(&mut lines, model);
     let declared_narrow = narrow_declarations(&lines);
     let grouped = |l: &String| l.contains(MASKED_GROUP) && !l.starts_with("//");
     if typed.is_empty() && declared_narrow.is_empty() && !signed && !lines.iter().any(grouped) {
@@ -1723,7 +1723,7 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
     redeclare(&mut lines, &typed);
     let words = typed.len();
     typed.extend(declared_narrow);
-    let types = Declared::read(&lines, word);
+    let types = Declared::read(&lines, model);
     strip_widths(&mut lines, &typed, words, &types, |l| {
         !l.starts_with("//") && !is_declaration(l)
     });
@@ -1765,12 +1765,12 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
 /// # Arguments
 ///
 /// * `lines` - The function, header and declaration lines included.
-/// * `word` - The machine word in bits.
+/// * `model` - What the file's type names mean.
 ///
 /// # Returns
 ///
 /// Whether any declaration changed.
-fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
+fn sign_signed_reads(lines: &mut Vec<String>, model: DataModel<'_>) -> bool {
     const CASTS: [&str; 2] = ["(int64_t)(int32_t)", "(int32_t)"];
     const WRITES: [&str; 5] = [" = ", " += ", " -= ", "++", "--"];
     let returns32 = signature_result(lines)
@@ -1830,7 +1830,7 @@ fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
     }
     out.extend_from_slice(&lines[copied..]);
     *lines = out;
-    let types = Declared::read(lines, word);
+    let types = Declared::read(lines, model);
     strip_widths(lines, &retyped, 0, &types, |l| {
         !l.starts_with("//") && !declares(l)
     });

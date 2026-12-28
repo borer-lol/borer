@@ -4,7 +4,7 @@
 use super::*;
 use crate::analysis::decompile::decompile_named;
 use crate::analysis::decompile::expr_render::reg_name;
-use crate::analysis::decompile::signature::{Passing, passing, printed};
+use crate::analysis::decompile::signature::{Passing, passing, printed_in};
 use crate::text::{one_line, quoted};
 
 /// Check values a standard checksum produces for the probe string.
@@ -399,8 +399,7 @@ fn listed_parameters(
     o: &Overlay,
     entry: u64,
 ) -> Option<(usize, String)> {
-    let word = p.arch.word_bits();
-    let sig = decompile_named(p, a, o, entry).and_then(|t| printed(&t, word).ok())?;
+    let sig = decompile_named(p, a, o, entry).and_then(|t| printed_in(&t, p).ok())?;
     (!sig.text.contains("...")).then(|| (sig.parameter_kinds().len(), sig.text))
 }
 

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::analysis::decompile::ctext::float_bits;
 use crate::analysis::decompile::interp::{Mode, Script};
-use crate::analysis::decompile::signature::{Kind, Passing, Signature, passing, printed};
+use crate::analysis::decompile::signature::{Kind, Passing, Signature, passing, printed_in};
 use crate::analysis::decompile::{Pass, Passes, decompile_named};
 use crate::analysis::render::oracle::compared_constants;
 use crate::analysis::render::*;
@@ -302,8 +302,7 @@ pub(super) fn generated_in(
     mode: Mode,
 ) -> Result<Vec<(String, Outcome)>, String> {
     let text = decompile_named(p, a, o, entry).ok_or("the function does not decompile")?;
-    let word = p.arch.word_bits();
-    let sig = printed(&text, word)?;
+    let sig = printed_in(&text, p)?;
     let pass = passing(p, a, o, entry);
     let kinds = sig.drawn_kinds()?;
     pass.carries(&kinds)?;
@@ -636,8 +635,7 @@ pub(super) fn draw(
     seed: u64,
 ) -> Result<Drawn, String> {
     let text = decompile_named(p, a, o, entry).ok_or("the function does not decompile")?;
-    let word = p.arch.word_bits();
-    let sig = printed(&text, word)?;
+    let sig = printed_in(&text, p)?;
     let pass = passing(p, a, o, entry);
     let kinds = sig.drawn_kinds()?;
     pass.carries(&kinds)?;
@@ -1066,8 +1064,7 @@ pub fn vectors_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     }
     within_total(count, budget)?;
     let text = decompile_named(p, a, o, entry).ok_or("the function does not decompile")?;
-    let word = p.arch.word_bits();
-    let sig = printed(&text, word)?;
+    let sig = printed_in(&text, p)?;
     let constants: Vec<u64> =
         compared_constants(&function_instructions(p, a, entry), Vec::new(), INPUTS_MAX)
             .iter()
@@ -1135,6 +1132,7 @@ mod tests {
         Arg, Checked, Counterexample, Grade, Placed, args_shown, draw, first_breaking,
         first_difference,
     };
+    use crate::analysis::decompile::signature::printed;
     use crate::analysis::decompile::{Pass, Passes};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
@@ -1160,7 +1158,7 @@ mod tests {
             reached: Vec::new(),
         });
         let code = |result: &str| {
-            let sig = super::printed(&format!("// signature: {result} f(void)"), 64).unwrap();
+            let sig = printed(&format!("// signature: {result} f(void)"), 64).unwrap();
             super::harness("f", &sig, &[vec![]], std::slice::from_ref(&run))
         };
         assert!(

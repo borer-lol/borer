@@ -33,7 +33,7 @@ pub(in crate::analysis::decompile) struct Narrow<'t> {
 pub(in crate::analysis::decompile) fn strip_width(
     line: &str,
     variables: &[Narrow<'_>],
-    declared: &Declared,
+    declared: &Declared<'_>,
 ) -> String {
     let mut stripped = strip_casts(line, variables, declared);
     for Narrow { name, .. } in variables {
@@ -62,7 +62,7 @@ pub(in crate::analysis::decompile) fn strip_width(
 pub(super) fn strip_casts<'l>(
     line: &'l str,
     variables: &[Narrow<'_>],
-    declared: &Declared,
+    declared: &Declared<'_>,
 ) -> Cow<'l, str> {
     let opened = line.find(['"', '\'', '/']);
     let lexed = LazyCell::new(|| Line::of(line));
@@ -140,7 +140,7 @@ fn ends_before(line: &str, name: &Range<usize>, opened: usize) -> bool {
 ///
 /// * `line` - One line of the text, rewritten in place.
 /// * `declared` - The function's types.
-pub(super) fn drop_unsigned_masks(line: &mut String, declared: &Declared) {
+pub(super) fn drop_unsigned_masks(line: &mut String, declared: &Declared<'_>) {
     let groups = masked_groups(line, declared).into_iter();
     let groups: Vec<Strip<'_>> = groups.map(Strip::of_group).collect();
     if let Cow::Owned(dropped) = written(line, &groups, &decided(line, &groups, declared)) {
@@ -159,7 +159,7 @@ pub(super) fn drop_unsigned_masks(line: &mut String, declared: &Declared) {
 /// # Returns
 ///
 /// One answer for each, `None` where the value stays as it is.
-fn decided(line: &str, strips: &[Strip<'_>], declared: &Declared) -> Vec<Option<Fate>> {
+fn decided(line: &str, strips: &[Strip<'_>], declared: &Declared<'_>) -> Vec<Option<Fate>> {
     let cuts: Vec<Cut<'_>> = strips.iter().filter_map(|s| s.cut.clone()).collect();
     let mut fates = fates(line, &cuts, declared).into_iter();
     let fate = |strip: &Strip<'_>| strip.cut.as_ref().and_then(|_| fates.next());
@@ -286,7 +286,7 @@ impl Group {
 ///
 /// * `line` - The line.
 /// * `declared` - The function's types.
-fn masked_groups(line: &str, declared: &Declared) -> Vec<Group> {
+fn masked_groups(line: &str, declared: &Declared<'_>) -> Vec<Group> {
     let mut groups = Vec::new();
     if line.len() > LINE_MAX {
         return groups;

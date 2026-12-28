@@ -10,6 +10,7 @@ use crate::isa::x86::Register;
 
 use super::abi;
 use super::ctext::{Base, CTy, Tok, leading_type, split_top, tokens};
+use super::data_model::DataModel;
 use super::line::{is_ident, is_ident_char, is_param_name, word_positions};
 use crate::analysis::{Analysis, Overlay};
 use crate::emulate::Emulator;
@@ -369,6 +370,28 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
     })
 }
 
+/// Reads the signature a function's text prints ([`printed`]), its integer
+/// parameters by the typedefs and the data model of the file.
+///
+/// # Arguments
+///
+/// * `text` - The function's text, header first.
+/// * `program` - The file.
+///
+/// # Errors
+///
+/// As [`printed`].
+pub(crate) fn printed_in(text: &str, program: &Program) -> Result<Signature, String> {
+    let mut signature = printed(text, program.arch.word_bits())?;
+    for (name, known) in integer_params(text, DataModel::of(program)) {
+        let mut declared = signature.params.iter_mut();
+        if let Some((_, ty)) = declared.find(|(param, _)| *param == name) {
+            *ty = known;
+        }
+    }
+    Ok(signature)
+}
+
 /// A bit per argument position that is floating, as
 /// [`Conv::arg_reg`](abi::Conv::arg_reg) reads them: the first eight.
 ///
@@ -435,6 +458,21 @@ pub(super) fn drop_high_halves(lines: &mut [String], sig: usize) {
 /// `(name, type)` per parameter, in order; empty without a signature.
 pub(super) fn signature_params(text: &str) -> Vec<(String, String)> {
     signature_places(text).into_iter().flatten().collect()
+}
+
+/// Returns the parameters the signature declares with an integer type the file
+/// settles, each with that type ([`DataModel::integer`]).
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, header lines first.
+/// * `model` - What the file's type names mean.
+pub(super) fn integer_params(
+    text: &str,
+    model: DataModel<'_>,
+) -> impl Iterator<Item = (String, CTy)> {
+    (signature_params(text).into_iter())
+        .filter_map(move |(name, ty)| Some((name, model.integer(&ty)?)))
 }
 
 /// Finds the parameter list in a generated signature, excluding its parentheses.

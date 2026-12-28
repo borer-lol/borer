@@ -15,12 +15,13 @@ use super::conversions::{
     overflows, result, type_of,
 };
 use super::ctext::{Ast, Base, Bin, CTy, Clause, Tok, Un, clauses, expression, split_top, tokens};
+use super::data_model::DataModel;
 use super::expr::mask_bits;
 use super::helper::{Helper, Operands, Yields};
 use super::interp::header::{self, RESULT, Types};
 use super::line::{is_ident, is_ident_char, is_param_name, opening_paren, word_positions};
 use super::masks::{is_argument, level_open, whole_value};
-use super::signature::parameter;
+use super::signature::{integer_params, parameter};
 use super::types::{is_declaration, needs_parens};
 use super::vars::is_var_name;
 
@@ -32,9 +33,11 @@ const CUTS_MAX: usize = 64;
 /// The types a function's text gives its names, its header read when the first
 /// one is asked for: most functions hold no line that asks.
 #[derive(Debug)]
-pub(super) struct Declared {
+pub(super) struct Declared<'p> {
     /// The machine word in bits.
     pub(super) word: u8,
+    /// What the names of the types mean.
+    model: DataModel<'p>,
     /// The header, a blank line last.
     head: String,
     /// The names retyped before the header was read, each with its type.
@@ -75,21 +78,22 @@ fn with_wide_long(text: &str, word: u8) -> Option<String> {
     Some(wide)
 }
 
-impl Declared {
+impl<'p> Declared<'p> {
     /// Takes a function's header: the lines before the first blank one, or in
     /// a text without one its leading notes and declarations.
     ///
     /// # Arguments
     ///
     /// * `lines` - The function, header first.
-    /// * `word` - The machine word in bits.
-    pub(super) fn read(lines: &[String], word: u8) -> Self {
+    /// * `model` - What the names of the types mean.
+    pub(super) fn read(lines: &[String], model: DataModel<'p>) -> Self {
         let leads = |l: &&String| l.starts_with("//") || is_declaration(l);
         let end = lines.iter().position(|l| l.trim().is_empty());
         let end = end.unwrap_or_else(|| lines.iter().take_while(leads).count());
         let head = lines.get(..end).unwrap_or_default();
         Self {
-            word,
+            word: model.word,
+            model,
             head: head.join("\n") + "\n\n",
             retyped: Vec::new(),
             given: OnceCell::new(),
@@ -118,7 +122,7 @@ impl Declared {
     /// Returns the types, reading the header the first time.
     fn given(&self) -> &Given {
         self.given.get_or_init(|| {
-            let mut given = Given::read(&self.head, self.word);
+            let mut given = Given::read(&self.head, self.model);
             for (name, ty) in &self.retyped {
                 given.retype(name, ty, self.word);
             }
@@ -190,20 +194,28 @@ impl Declared {
 }
 
 impl Given {
-    /// Reads the types off a header.
+    /// Reads the types off a header, a parameter's by the file's typedefs and
+    /// data model where they settle it.
     ///
     /// # Arguments
     ///
     /// * `head` - The header, a blank line last.
-    /// * `word` - The machine word in bits.
-    fn read(head: &str, word: u8) -> Self {
-        let types = header::types(head, word).ok();
+    /// * `model` - What the names of the types mean.
+    fn read(head: &str, model: DataModel<'_>) -> Self {
+        let word = model.word;
+        let mut types = header::types(head, word).ok();
         let long = types.as_ref().and_then(|types| {
             let mut long = header::types(&with_wide_long(head, word)?, word).ok()?;
             long.retain(|name, ty| types.get(name) != Some(&*ty));
             Some(long)
         });
-        let long = long.unwrap_or_default();
+        let mut long = long.unwrap_or_default();
+        if let Some(types) = &mut types {
+            for (name, ty) in integer_params(head, model) {
+                long.remove(&name);
+                types.insert(name, ty);
+            }
+        }
         Self { types, long }
     }
 
@@ -368,7 +380,7 @@ pub(super) struct Fate {
 /// # Returns
 ///
 /// One answer for each.
-pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Vec<Fate> {
+pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Vec<Fate> {
     let bounded = cuts.len() <= CUTS_MAX && line.len() <= LINE_MAX;
     let handed = || cuts.iter().all(|cut| handed_on(line, cut));
     if bounded && (handed() || plainly_read(line, cuts, declared)) {
@@ -455,7 +467,7 @@ fn handed_on(line: &str, cut: &Cut<'_>) -> bool {
 /// * `line` - The line.
 /// * `cuts` - The masks and casts, in the line's order, at least one.
 /// * `declared` - The function's types.
-fn plainly_read(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> bool {
+fn plainly_read(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> bool {
     let returned = || {
         let [cut] = cuts else {
             return false;
@@ -641,7 +653,7 @@ fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
 /// # Returns
 ///
 /// One answer for each, or `None` when the line or the header does not read.
-fn judged(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Option<Vec<Fate>> {
+fn judged(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Option<Vec<Fate>> {
     let read = (1..=CUTS_MAX).contains(&cuts.len()) && line.len() <= LINE_MAX;
     if !read || declared.given().types.is_none() {
         return None;
@@ -815,7 +827,7 @@ struct Line<'t> {
     /// The masks and casts.
     cuts: &'t [Cut<'t>],
     /// The function's types.
-    declared: &'t Declared,
+    declared: &'t Declared<'t>,
     /// The bits this reading takes for a `long` and for a value the text does
     /// not type.
     bits: u8,
@@ -1256,7 +1268,8 @@ impl Line<'_> {
 )]
 mod tests {
     use super::{
-        ALL_BITS, CTy, Cut, Declared, Operand, Wide, handed_on, judged, plainly_read, unread,
+        ALL_BITS, CTy, Cut, DataModel, Declared, Operand, Wide, handed_on, judged, plainly_read,
+        unread,
     };
     use crate::analysis::decompile::line::word_positions;
     use crate::analysis::decompile::verify::Rng;
@@ -1312,7 +1325,7 @@ mod tests {
                     "double d1;".to_owned(),
                     String::new(),
                 ];
-                let types = Declared::read(&head, word);
+                let types = Declared::read(&head, DataModel::unknown(word));
                 for _ in 0..20_000 {
                     let mut line = String::new();
                     for _ in 0..1 + draw.below(8) {
@@ -1395,7 +1408,7 @@ mod tests {
                     "int64_t var1, local_8[4];".to_owned(),
                     String::new(),
                 ];
-                let types = Declared::read(&head, word);
+                let types = Declared::read(&head, DataModel::unknown(word));
                 for _ in 0..4_000 {
                     let mut line = draw.pick(&LEADS).to_owned();
                     for k in 0..1 + draw.below(3) {
@@ -1456,9 +1469,9 @@ mod tests {
             ("char text = \"a;", false),
         ] {
             let head = [signature, declaration, ""].map(str::to_owned);
-            let types = Declared::read(&head, 64);
+            let types = Declared::read(&head, DataModel::unknown(64));
             assert_eq!(types.reads(), reads, "{declaration}");
-            let read = Declared::read(&head, 64);
+            let read = Declared::read(&head, DataModel::unknown(64));
             assert_eq!(read.given().types.is_some(), reads, "{declaration}");
             let cut = Cut {
                 span: 4..6,
@@ -1486,8 +1499,8 @@ mod tests {
             "",
         ]
         .map(str::to_owned);
-        let mut before = Declared::read(&head, 64);
-        let mut after = Declared::read(&head, 64);
+        let mut before = Declared::read(&head, DataModel::unknown(64));
+        let mut after = Declared::read(&head, DataModel::unknown(64));
         assert!(!after.narrow("a1"));
         for types in [&mut before, &mut after] {
             types.retype("a1", "uint32_t");

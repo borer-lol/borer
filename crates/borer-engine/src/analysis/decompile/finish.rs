@@ -148,9 +148,11 @@ pub(super) fn polish_skipping(
     callers: Option<Subject<'_>>,
     shown: &Shown,
 ) -> Traced {
-    let text = before_types(text, bitness, packs, skip, shown);
-    let text = parameters_typed(text, None, bitness, skip, callers, shown);
-    after_types(text, bitness, skip, callers)
+    let unknown = DataModel::unknown(u8::try_from(bitness).unwrap_or(64));
+    let model = callers.map_or(unknown, |(program, ..)| DataModel::of(program));
+    let text = before_types(text, model, packs, skip, shown);
+    let text = parameters_typed(text, None, model, skip, callers, shown);
+    after_types(text, model, skip, callers)
 }
 
 /// A decompile's text taken up to its parameter types, its callee notes
@@ -177,10 +179,10 @@ impl Begun {
     /// * `shown` - What the code shows that the text does not say.
     pub(super) fn new(text: Traced, scope: Subject<'_>, shown: &Shown) -> Self {
         let (program, analysis, overlay, _) = scope;
-        let (bitness, skip) = (bitness(program), overlay.passes);
-        let untyped = before_types(text, bitness, &analysis.packs, skip, shown);
+        let (model, skip) = (DataModel::of(program), overlay.passes);
+        let untyped = before_types(text, model, &analysis.packs, skip, shown);
         let skip = skip.without(Pass::CalleeTypes);
-        let typed = parameters_typed(untyped.clone(), None, bitness, skip, Some(scope), shown);
+        let typed = parameters_typed(untyped.clone(), None, model, skip, Some(scope), shown);
         Self { untyped, typed }
     }
 
@@ -203,10 +205,10 @@ impl Begun {
     /// What [`polish_at`] makes of the raw decompile.
     fn polished(self, scope: Subject<'_>, shown: &Shown) -> Traced {
         let (program, _, overlay, _) = scope;
-        let (bitness, skip) = (bitness(program), overlay.passes);
+        let (model, skip) = (DataModel::of(program), overlay.passes);
         let Self { untyped, typed } = self;
-        let text = parameters_typed(untyped, Some(typed), bitness, skip, Some(scope), shown);
-        after_types(text, bitness, skip, Some(scope))
+        let text = parameters_typed(untyped, Some(typed), model, skip, Some(scope), shown);
+        after_types(text, model, skip, Some(scope))
     }
 }
 
@@ -217,15 +219,6 @@ impl Begun {
 /// * `program` - The loaded image.
 const fn bitness(program: &Program) -> u32 {
     if program.is_64 { 64 } else { 32 }
-}
-
-/// Returns a word's width as the passes take it.
-///
-/// # Arguments
-///
-/// * `bitness` - The image's word in bits.
-fn word_width(bitness: u32) -> u8 {
-    u8::try_from(bitness).unwrap_or(64)
 }
 
 #[cfg(test)]
@@ -240,13 +233,13 @@ thread_local! {
 /// # Arguments
 ///
 /// * `text` - The decompiled function, and the origins of its lines.
-/// * `bitness` - The image's word in bits.
+/// * `model` - What the file's type names mean, and its word.
 /// * `packs` - The packs in force.
 /// * `skip` - The passes left out.
 /// * `shown` - What the code shows that the text does not say.
 fn before_types(
     text: Traced,
-    bitness: u32,
+    model: DataModel<'_>,
     packs: &crate::pack::Packs,
     skip: Passes,
     shown: &Shown,
@@ -254,22 +247,21 @@ fn before_types(
     #[cfg(test)]
     POLISHES.set(POLISHES.get() + 1);
     let streams = packs.list("types", "stream");
-    let word_bits = word_width(bitness);
     let text = skip.apply(Pass::SplitReturns, text, split_returns);
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
     let text = skip.apply(Pass::WireFormat, text, |t| wire_format(t, &streams));
     let text = skip.apply(Pass::SplitWebs, text, vars::split_webs);
     let text = skip.apply(Pass::DecidedLoops, text, |t| {
-        loops::decided_loops(t.to_owned(), word_bits)
+        loops::decided_loops(t.to_owned(), model.word)
     });
     let text = skip.apply(Pass::GuardedLoops, text, |t| {
-        loops::guarded_loops(t.to_owned(), word_bits, &shown.seen)
+        loops::guarded_loops(t.to_owned(), model.word, &shown.seen)
     });
     let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
     skip.apply(Pass::LaneLocals, text, |t| {
-        lane_locals(t, word_bits, &shown.seen)
+        lane_locals(t, model, &shown.seen)
     })
 }
 
@@ -281,14 +273,14 @@ fn before_types(
 /// * `text` - The text [`before_types`] gives, and the origins of its lines.
 /// * `unnoted` - The text typed without the notes, when that ran already:
 ///   the answer where no callee has a note.
-/// * `bitness` - The image's word in bits.
+/// * `model` - What the file's type names mean, and its word.
 /// * `skip` - The passes left out.
 /// * `callers` - The function and what it is decompiled under.
 /// * `shown` - What the code shows that the text does not say.
 fn parameters_typed(
     text: Traced,
     unnoted: Option<Traced>,
-    bitness: u32,
+    model: DataModel<'_>,
     skip: Passes,
     callers: Option<Subject<'_>>,
     shown: &Shown,
@@ -296,7 +288,7 @@ fn parameters_typed(
     if !skip.runs(Pass::TypeParameters) {
         return text;
     }
-    let (word, bytes) = (word_type(bitness), text.len());
+    let (word, bytes) = (word_type(u32::from(model.word)), text.len());
     let text = skip.apply(Pass::CalleeTypes, text, |t| callee::noted(t, word, callers));
     if let Some(typed) = unnoted
         && text.len() == bytes
@@ -304,7 +296,7 @@ fn parameters_typed(
         return typed;
     }
     let callers = callers.map(|(program, analysis, _, entry)| (program, analysis, entry));
-    text.map(|t| type_parameters(&callfmt::noted(t, callers), word, &shown.wide))
+    text.map(|t| type_parameters(&callfmt::noted(t, callers), model, &shown.wide))
 }
 
 /// Runs the passes of [`polish_skipping`] after the parameter types.
@@ -312,12 +304,17 @@ fn parameters_typed(
 /// # Arguments
 ///
 /// * `text` - The text with its parameters typed.
-/// * `bitness` - The image's word in bits.
+/// * `model` - What the file's type names mean, and its word.
 /// * `skip` - The passes left out.
 /// * `callers` - The function and what it is decompiled under.
-fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject<'_>>) -> Traced {
-    let (word, word_bits) = (word_type(bitness), word_width(bitness));
-    let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, word_bits));
+fn after_types(
+    text: Traced,
+    model: DataModel<'_>,
+    skip: Passes,
+    callers: Option<Subject<'_>>,
+) -> Traced {
+    let word = word_type(u32::from(model.word));
+    let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, model));
     let text = skip.apply(Pass::SignedWords, text, |t| {
         words::signed_words(t, stated_types(callers), word)
     });
@@ -325,7 +322,7 @@ fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject
     let text = skip.apply(Pass::NameVars, text, |t| {
         evidence::name_vars(
             t,
-            word_bits,
+            model.word,
             callers.map(|(program, ..)| program.format).filter(|f| {
                 matches!(
                     f,

@@ -50,7 +50,7 @@ use super::expr::{Expr, Op, Sign, TEB_FIELDS, Ty, UnOp, abs_bits, fold, unary};
 use super::floats::integer_to_float;
 use super::helper::{Helper, Operands, Yields, defines};
 use super::line::is_param_name;
-use super::signature::{Passing, Signature, float_mask, passing, poke_word, printed};
+use super::signature::{Passing, Signature, float_mask, passing, poke_word, printed_in};
 use super::traces::{INTRINSICS, Stmt, blank, statements};
 use crate::analysis::{Analysis, BlockTerm, Overlay, bare_name, name_of};
 use crate::emulate::{Emulator, Stop};
@@ -779,7 +779,7 @@ impl<'p> Script<'p> {
     ) -> Result<Self, String> {
         let word = program.arch.word_bits();
         let (all, base) = header::lines(text);
-        let sig = printed(text, word)?;
+        let sig = printed_in(text, program)?;
         let head = header::header(all.get(..base).unwrap_or(&[]), word)?;
         let pass = passing(program, analysis, overlay, entry);
         let entry_sp = Emulator::entry_sp(program).ok_or("this architecture is not emulated")?;
