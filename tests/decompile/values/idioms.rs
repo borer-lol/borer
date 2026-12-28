@@ -7,8 +7,12 @@
     reason = "assertions are the point of a test"
 )]
 
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::decompile::verify::{Fact, verify, verify_tsv};
+use borer_engine::analysis::protos::Proto;
+use borer_engine::analysis::render::run_tsv;
+use borer_engine::analysis::utypes::{build_enum, build_struct, parse_type};
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Arch;
 
 use crate::a32::thumb::agreed_in;
@@ -325,6 +329,127 @@ fn a_double_shift_in_32_bit_code_shows_no_mask() {
         assert!(!text.contains("0xffffffff"), "{text}");
         assert!(!text.contains(" = "), "{text}");
     }
+}
+
+/// The low half of a product of two 32-bit loads shows no mask under a right
+/// shift, of one register or of the product's two halves (the tick count of
+/// Windows), and is written where it is read.
+#[test]
+fn a_shifted_product_of_32_bit_loads_shows_no_mask() {
+    let halves = [0x0f, 0xac, 0xd0, 0x18]; // ASM: shrd eax, edx, 24
+    let low = [0xc1, 0xe8, 0x18]; // ASM: shr eax, 24
+    let whole = [
+        0x8b, 0x01, // ASM: mov eax, [rcx]
+        0xf7, 0x22, // ASM: mul dword [rdx]
+    ];
+    let word = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx, [esp+8]
+        0x8b, 0x00, // ASM: mov eax, [eax]
+        0xf7, 0x21, // ASM: mul dword [ecx]
+    ];
+    let cases: &[(&[u8], &str)] = &[(&halves, ") >> 0x18) | ((mulhi32(*"), (&low, ") >> 0x18;")];
+    for &(shift, want) in cases {
+        let wide = program64(&[&whole[..], shift, &[0xc3][..]].concat());
+        let narrow = program32(&[&word[..], shift, &[0xc3][..]].concat());
+        for (p, entry) in [(wide, 0x1_4000_1000), (narrow, 0x40_1000)] {
+            let text = runs_agree(&p, entry);
+            let line = text.lines().find(|l| l.contains(want));
+            let line = line.unwrap_or_else(|| panic!("{want}: {text}"));
+            assert!(line.trim_start().starts_with("return "), "{text}");
+            assert!(!line.contains("0xffffffff"), "{text}");
+        }
+    }
+}
+
+/// A 32-bit value C does not compute in `unsigned int`, or one read past its
+/// 32 bits, is still the machine's.
+#[test]
+fn a_32_bit_value_c_computes_in_another_type_keeps_its_bits() {
+    let cases: &[(&[u8], &str)] = &[
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax, [rcx]
+                0x0f, 0xaf, 0xc2, // ASM: imul eax, edx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "(*(uint32_t*)a1 * a2)",
+        ),
+        (
+            &[
+                0x0f, 0xb7, 0x01, // ASM: movzx eax, word [rcx]
+                0x0f, 0xb7, 0x12, // ASM: movzx edx, word [rdx]
+                0x0f, 0xaf, 0xc2, // ASM: imul eax, edx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "(uint32_t)*(uint16_t*)a1 * *(uint16_t*)a2) >> 3;",
+        ),
+        (
+            &[
+                0x0f, 0xbf, 0x01, // ASM: movsx eax, word [rcx]
+                0x0f, 0xbf, 0x12, // ASM: movsx edx, word [rdx]
+                0x0f, 0xaf, 0xc2, // ASM: imul eax, edx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "return ((*(int16_t*)a1 * *(int16_t*)a2) & 0xffffffff) >> 3;",
+        ),
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax, [rcx]
+                0x8b, 0x12, // ASM: mov edx, [rdx]
+                0x48, 0xc1, 0xe2, 0x20, // ASM: shl rdx, 32
+                0x48, 0x09, 0xd0, // ASM: or rax, rdx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "return *(uint32_t*)a1 >> 3;",
+        ),
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax, [rcx]
+                0x0f, 0xaf, 0x02, // ASM: imul eax, [rdx]
+                0x48, 0x8d, 0x04, 0x00, // ASM: lea rax, [rax+rax]
+            ][..],
+            "*(uint32_t*)a1 * *(uint32_t*)a2",
+        ),
+    ];
+    for &(code, want) in cases {
+        let text = runs_agree(&program64(&[code, &[0xc3][..]].concat()), 0x1_4000_1000);
+        assert!(text.contains(want), "{want}: {text}");
+        assert_eq!(
+            text.matches("_t*)a1").count(),
+            1,
+            "one load is read once: {text}"
+        );
+    }
+}
+
+/// A field whose type only its structure states may be an `int`, so a masked
+/// value of it keeps the mask: `kind` 0 less 1 shifts to 0x7fffffff.
+#[test]
+fn a_field_that_may_be_signed_keeps_the_mask_over_it() {
+    let code = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
+        0x48, 0xd1, 0xe8, 0xc3, // ASM: dec eax; shr eax, 1; ret
+    ];
+    let p = program32(&code);
+    let a = Analysis::compute(&p);
+    let run = run_tsv(&p, &a, &Overlay::default(), "0x401000/hex:0000000000000000");
+    let run = run.expect("runs");
+    assert!(run.contains("\t0x7fffffff\treturned\t"), "{run}");
+    assert!(run.contains("\tagrees\n"), "{run}");
+    let mut o = Overlay::default();
+    let kinds = [(0, "None".to_owned()), (7, "Last".to_owned())];
+    o.types
+        .insert("Kind".to_owned(), build_enum("Kind", 4, &kinds).unwrap());
+    let kind = (4, "kind".to_owned(), parse_type("Kind").unwrap());
+    let item = build_struct("Item", None, &[kind], &o.types, 4).unwrap();
+    o.types.insert("Item".to_owned(), item);
+    let proto = Proto::parse("uint32_t f(Item *a1)").expect("a prototype");
+    o.prototypes.insert(0x40_1000, proto);
+    let text = decompile(&p, &a, &o, 0x40_1000).unwrap_or_default();
+    let want = "((a1->kind - 1) & 0xffffffff) >> 1";
+    assert!(text.contains(want), "{text}");
 }
 
 /// `cmovb` of zero over an unsigned subtract clamps at zero. A 32-bit
