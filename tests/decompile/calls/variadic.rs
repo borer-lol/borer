@@ -613,6 +613,50 @@ fn a_negative_constant_no_declaration_converts_is_cast() {
     }
 }
 
+/// A negative constant copied by a 32-bit move is handed over as those 32 bits,
+/// in a stack slot and in a register whose callee reads no more.
+///
+/// Each was spelled by all 64 bits of the register it was copied from, which the
+/// cast then handed over: `(int64_t)-1` for `0xffffffff`.
+#[test]
+fn a_negative_constant_copied_in_32_bits_is_cut() {
+    let stacked = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x83, 0xc9, 0xff, // ASM: or rcx,-1
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0x89, 0x4c, 0x24, 0x20, // ASM: mov [rsp+0x20],ecx
+        0xe8, 0x27, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    let copied = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0xc7, 0xc1, 0xfb, 0xff, 0xff, 0xff, // ASM: mov rcx,-5
+        0x89, 0xca, // ASM: mov edx,ecx
+        0xe8, 0x2e, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let fifth = [0x48, 0x8b, 0x44, 0x24, 0x28, 0xc3]; // ASM: mov rax,[rsp+0x28]; ret
+    let second = [0x8b, 0xc2, 0xc3]; // ASM: mov eax,edx; ret
+    let cases: [(&[u8], &[u8], &str); 2] = [
+        (&stacked, &fifth, ", 0xffffffff)"),
+        (&copied, &second, ", 0xfffffffb)"),
+    ];
+    for (caller, callee, last) in cases {
+        let mut code = caller.to_vec();
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend(callee);
+        let mut o = Overlay::default();
+        o.names.insert(ENTRY + 0x40, "_g".to_owned());
+        let p = program64(&code);
+        let text = decompile(&p, &Analysis::compute(&p), &o, ENTRY).expect("decompiles");
+        assert!(text.contains(last), "{last}: {text}");
+    }
+}
+
 /// The line of a callee's second result keeps the cast the line of its first
 /// does: both name one call.
 #[test]

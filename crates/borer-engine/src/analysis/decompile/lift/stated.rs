@@ -1104,7 +1104,8 @@ impl Exec<'_, '_> {
     /// and needs no cut. A fixed parameter converts it to its own type,
     /// which zero-extends. A variable argument keeps the type it is written
     /// in while `%llu` or `va_arg` may read 64 bits, so there it is widened:
-    /// `(uint64_t)(x - y)`.
+    /// `(uint64_t)(x - y)`. A constant passed in 32 bits is those bits,
+    /// `0xffffffff` for a `-1` a 32-bit move copied: `-1` is one with 64 set.
     ///
     /// # Arguments
     ///
@@ -1129,6 +1130,9 @@ impl Exec<'_, '_> {
             let wraps = narrow == Some(&32) && e.computes_uint32(&names);
             let bits = match passed {
                 Passed::Cut(cut) if !wraps => return cut.render_argument(&names, 64),
+                Passed::Low if matches!(e, Expr::Const(_)) => {
+                    return mask(e.clone(), 0xffff_ffff).render_argument(&names, 64);
+                }
                 Passed::Whole if !wraps => 64,
                 Passed::Whole | Passed::Cut(_) | Passed::Low => 32,
             };
