@@ -101,11 +101,42 @@ pub(crate) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
 /// Times [`assert_scales`] measures before it calls the growth real.
 const TRIES: usize = 3;
 
-/// Checks that `times` times the size takes at most `at_most` times as long as
-/// the size, with 100 ms to spare for a loaded machine.
+/// Times two sizes until the larger takes at most `at_most` times as long as
+/// the smaller, with 100 ms to spare for a loaded machine.
 ///
 /// A pause of the machine can fall into either, so both are timed again up to
 /// [`TRIES`] times and the fastest of each are compared.
+///
+/// # Arguments
+///
+/// * `size` - The smaller size.
+/// * `times` - How many times the smaller size the larger is.
+/// * `at_most` - How many times as long the larger may take.
+/// * `took` - How long the work of a size takes ([`timed`]).
+///
+/// # Returns
+///
+/// The fastest times of the smaller and the larger size when the larger always
+/// took longer than that, else `None`.
+fn outgrown(
+    size: usize,
+    times: usize,
+    at_most: u32,
+    took: impl Fn(usize) -> Duration,
+) -> Option<(Duration, Duration)> {
+    let (mut short, mut long) = (Duration::MAX, Duration::MAX);
+    for _ in 0..TRIES {
+        short = short.min(took(size));
+        long = long.min(took(times * size));
+        if long <= short * at_most + Duration::from_millis(100) {
+            return None;
+        }
+    }
+    Some((short, long))
+}
+
+/// Checks that `times` times the size takes at most `at_most` times as long as
+/// the size, as [`outgrown`] times them.
 ///
 /// # Arguments
 ///
@@ -125,18 +156,31 @@ pub(crate) fn assert_scales(
     at_most: u32,
     took: impl Fn(usize) -> Duration,
 ) {
-    let (mut short, mut long) = (Duration::MAX, Duration::MAX);
-    for _ in 0..TRIES {
-        short = short.min(took(size));
-        long = long.min(took(times * size));
-        if long <= short * at_most + Duration::from_millis(100) {
-            return;
-        }
-    }
-    panic!(
-        "{what}: {} took {long:?}, {size} took {short:?}, at most {at_most} times that plus 100 ms",
+    let found = outgrown(size, times, at_most, took);
+    assert!(
+        found.is_none(),
+        "{what}: {size} and {} took {found:?}, at most {at_most} times that plus 100 ms",
         times * size
     );
+}
+
+/// A pause in one run is forgiven, growth in every run is not, and the fastest
+/// times may come from different runs.
+#[test]
+fn growth_is_judged_by_the_fastest_run_of_each_size() {
+    let judged = |runs: [[u64; 2]; TRIES]| {
+        let left = std::cell::RefCell::new(runs.into_iter().flatten());
+        let found = outgrown(1, 8, 10, |_| {
+            Duration::from_millis(left.borrow_mut().next().unwrap())
+        });
+        let found = found.map(|(short, long)| [short.as_millis(), long.as_millis()]);
+        (found, left.into_inner().count())
+    };
+    assert_eq!(judged([[20, 300], [0, 0], [0, 0]]), (None, 4));
+    assert_eq!(judged([[20, 301], [20, 200], [0, 0]]), (None, 2));
+    assert_eq!(judged([[20, 900], [20, 800], [20, 300]]), (None, 0));
+    let grown = [[20, 900], [90, 700], [80, 800]];
+    assert_eq!(judged(grown), (Some([20, 700]), 0));
 }
 
 /// Takes the serial lock, poisoned or not, and counts a resize as the
