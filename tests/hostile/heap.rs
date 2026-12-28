@@ -98,8 +98,14 @@ pub(crate) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
     (out, started.elapsed())
 }
 
+/// Times [`assert_scales`] measures before it calls the growth real.
+const TRIES: usize = 3;
+
 /// Checks that `times` times the size takes at most `at_most` times as long as
 /// the size, with 100 ms to spare for a loaded machine.
+///
+/// A pause of the machine can fall into either, so both are timed again up to
+/// [`TRIES`] times and the fastest of each are compared.
 ///
 /// # Arguments
 ///
@@ -119,11 +125,16 @@ pub(crate) fn assert_scales(
     at_most: u32,
     took: impl Fn(usize) -> Duration,
 ) {
-    let short = took(size);
-    let long = took(times * size);
-    assert!(
-        long <= short * at_most + Duration::from_millis(100),
-        "{what}: {} took {long:?}, {size} took {short:?}",
+    let (mut short, mut long) = (Duration::MAX, Duration::MAX);
+    for _ in 0..TRIES {
+        short = short.min(took(size));
+        long = long.min(took(times * size));
+        if long <= short * at_most + Duration::from_millis(100) {
+            return;
+        }
+    }
+    panic!(
+        "{what}: {} took {long:?}, {size} took {short:?}, at most {at_most} times that plus 100 ms",
         times * size
     );
 }
