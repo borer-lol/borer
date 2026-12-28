@@ -423,33 +423,54 @@ fn a_32_bit_value_c_computes_in_another_type_keeps_its_bits() {
     }
 }
 
-/// A field whose type only its structure states may be an `int`, so a masked
-/// value of it keeps the mask: `kind` 0 less 1 shifts to 0x7fffffff.
+/// A field only its structure types may be an `int`, and so may a parameter of
+/// an unknown type, so a masked value of them keeps the mask.
+///
+/// `kind` 0 less 1 shifts to 0x7fffffff.
 #[test]
-fn a_field_that_may_be_signed_keeps_the_mask_over_it() {
-    let code = [
-        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
-        0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
-        0x48, 0xd1, 0xe8, 0xc3, // ASM: dec eax; shr eax, 1; ret
+fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
+    let cases: &[(&[u8], &str, &str, &str)] = &[
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+                0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
+                0x48, 0xd1, 0xe8, 0xc3, // ASM: dec eax; shr eax, 1; ret
+            ],
+            "hex:0000000000000000",
+            "uint32_t f(Item *a1)",
+            "((a1->kind - 1) & 0xffffffff) >> 1",
+        ),
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x08, // ASM: mov eax, [esp+8]
+                0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
+                0x03, 0x44, 0x24, 0x04, // ASM: add eax, [esp+4]
+                0xd1, 0xe8, 0xc3, // ASM: shr eax, 1; ret
+            ],
+            "0xffffffff,hex:0000000000000000",
+            "uint32_t f(ssize_t a1, Item *a2)",
+            "((a2->kind + a1) & 0xffffffff) >> 1",
+        ),
     ];
-    let p = program32(&code);
-    let a = Analysis::compute(&p);
-    let run = run_tsv(&p, &a, &Overlay::default(), "0x401000/hex:0000000000000000");
-    let run = run.expect("runs");
-    assert!(run.contains("\t0x7fffffff\treturned\t"), "{run}");
-    assert!(run.contains("\tagrees\n"), "{run}");
     let mut o = Overlay::default();
     let kinds = [(0, "None".to_owned()), (7, "Last".to_owned())];
-    o.types
-        .insert("Kind".to_owned(), build_enum("Kind", 4, &kinds).unwrap());
+    let kinds = build_enum("Kind", 4, &kinds).unwrap();
+    o.types.insert("Kind".to_owned(), kinds);
     let kind = (4, "kind".to_owned(), parse_type("Kind").unwrap());
     let item = build_struct("Item", None, &[kind], &o.types, 4).unwrap();
     o.types.insert("Item".to_owned(), item);
-    let proto = Proto::parse("uint32_t f(Item *a1)").expect("a prototype");
-    o.prototypes.insert(0x40_1000, proto);
-    let text = decompile(&p, &a, &o, 0x40_1000).unwrap_or_default();
-    let want = "((a1->kind - 1) & 0xffffffff) >> 1";
-    assert!(text.contains(want), "{text}");
+    for &(code, input, proto, want) in cases {
+        let p = program32(code);
+        let a = Analysis::compute(&p);
+        let run = run_tsv(&p, &a, &Overlay::default(), &format!("0x401000/{input}"));
+        let run = run.expect("runs");
+        assert!(run.contains("\t0x7fffffff\treturned\t"), "{run}");
+        assert!(run.contains("\tagrees\n"), "{run}");
+        let proto = Proto::parse(proto).expect("a prototype");
+        o.prototypes.insert(0x40_1000, proto);
+        let text = decompile(&p, &a, &o, 0x40_1000).unwrap_or_default();
+        assert!(text.contains(want), "{text}");
+    }
 }
 
 /// `cmovb` of zero over an unsigned subtract clamps at zero. A 32-bit
