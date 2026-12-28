@@ -9,10 +9,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::unit::{BODY_INSTRUCTIONS_MAX, read_by_callers};
 use super::{
-    Begun, CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Shown, Subject, TYPES_WEIGHT, decompile_with,
-    fits, stack,
+    Begun, CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Shown, Subject, Traced, decompile_with, fits,
+    polish_at, stack,
 };
-use crate::analysis::reads;
+use crate::analysis::reads::{self, Reads};
 use crate::analysis::{Analysis, Function, ItemKind, Overlay, components, decompiled_cached};
 use crate::program::Program;
 use crate::timing::{Step, timed};
@@ -31,12 +31,56 @@ struct Filed {
     /// The pointer to a named type its own text gives each parameter
     /// ([`Begun::pointer_types`]).
     types: Vec<Option<String>>,
-    /// Its raw decompile's text and what its code shows that the text alone
-    /// does not say, for a callee small enough for a unit to define
+    /// Its own text, for a callee small enough for a unit to define
     /// ([`BODY_INSTRUCTIONS_MAX`]): the only other thing a caller reads.
-    raw: Option<(String, Shown)>,
+    body: Option<Mutex<Arc<Body>>>,
     /// Sweeps holding it.
     holders: AtomicUsize,
+}
+
+/// The text of a callee small enough to define, as its sweep holds it.
+///
+/// Which of the two a caller finds depends on how far the callee's turn
+/// is. Both give the caller the same text and the same reads of the
+/// overlay: it runs on the raw text the polish the callee's turn runs.
+#[derive(Debug)]
+enum Body {
+    /// Its raw decompile's text, and what its code shows that the text alone
+    /// does not say.
+    Raw(String, Shown),
+    /// The text after its whole polish.
+    ///
+    /// The memo carries a filing over an edit that misses what the raw
+    /// decompile read. The polish read more, so its text is good only under
+    /// the names it ran under.
+    Polished {
+        /// [`Overlay::fingerprint`] of the names it ran under.
+        names: u64,
+        /// The text.
+        text: String,
+        /// What the polish read of the overlay.
+        read: Arc<Reads>,
+    },
+}
+
+impl Body {
+    /// The bytes the text and what is kept beside it hold.
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Raw(text, shown) => {
+                    let seen = shown.seen.iter();
+                    text.capacity()
+                        + size_of::<usize>() * shown.wide.len()
+                        + seen
+                            .map(|name| size_of::<String>() + name.capacity())
+                            .sum::<usize>()
+                }
+                Self::Polished { text, read, .. } => {
+                    text.capacity() + size_of::<Reads>() + read.bytes()
+                }
+            }
+    }
 }
 
 /// Renders many functions with `render` across the cores, the results in
@@ -54,7 +98,7 @@ struct Filed {
 /// decompile through the memo. A
 /// callee in the caller's own component, one outside the sweep, and a
 /// function the caller's unit reads that it does not call directly are
-/// read through the memo instead ([`read_callee`]). A binary's few largest
+/// read through the memo instead ([`polished_callee`]). A binary's few largest
 /// functions take seconds each where the rest take milliseconds, so a
 /// sweep lasts as long as its largest function from the moment a worker
 /// starts it, and the small callees it waits for go first. A worker that
@@ -139,33 +183,98 @@ pub(super) fn render_all<T: Send + Clone>(
     out
 }
 
-/// Returns what `read` makes of a callee's raw text and what its code shows.
+/// Returns a callee's text after its whole polish, its fields not named.
 ///
-/// They come from the filing a sweep made for the callers of a callee small
-/// enough to define ([`raw`]), or else from the memoized decompile
-/// ([`decompiled_cached`]); either way they are the same bytes.
+/// It is the text the callee's own turn polished under these names when a
+/// sweep holds that ([`polished_for_callers`]). Else it is polished here to
+/// the same bytes, from the raw text a sweep filed ([`raw`]) or from the
+/// memoized decompile ([`decompiled_cached`]).
 ///
 /// # Arguments
 ///
 /// * `callee` - The callee and what it is decompiled under.
-/// * `read` - Reads the text and what the code shows.
 ///
 /// # Returns
 ///
-/// What `read` returns, or `None` when the callee does not decompile.
-pub(super) fn read_callee<R>(
-    callee: Subject<'_>,
-    read: impl FnOnce(&str, &Shown) -> R,
-) -> Option<R> {
+/// The text, or `None` when the callee does not decompile.
+pub(super) fn polished_callee(callee: Subject<'_>) -> Option<String> {
     let (program, analysis, overlay, entry) = callee;
+    let polished = |text: &str, shown: &Shown| {
+        let text = Traced::new(text.to_owned(), None);
+        let skip = overlay.passes;
+        polish_at(text, skip, program, analysis, overlay, entry, shown).into_text()
+    };
     let names = overlay.fingerprint();
-    if let Some(filed) = FILINGS.peek(&analysis.derived, names, entry)
-        && let Some((text, shown)) = &filed.raw
-    {
-        return Some(read(text, shown));
+    let held = FILINGS
+        .peek(&analysis.derived, names, entry)
+        .and_then(|filed| Some(Arc::clone(&lock(filed.body.as_ref()?))));
+    match held.as_deref() {
+        Some(Body::Polished {
+            names: under,
+            text,
+            read,
+        }) if *under == names => {
+            reads::absorb(read);
+            Some(text.clone())
+        }
+        Some(Body::Raw(text, shown)) => Some(polished(text, shown)),
+        Some(Body::Polished { .. }) | None => {
+            let d = decompiled_cached(program, analysis, overlay, names, entry);
+            d.as_ref().as_ref().map(|d| polished(&d.text, &d.shown))
+        }
     }
-    let d = decompiled_cached(program, analysis, overlay, names, entry);
-    d.as_ref().as_ref().map(|d| read(&d.text, &d.shown))
+}
+
+/// Polishes a swept function's text in its own turn, and puts it in the
+/// place of the raw text a sweep holds of it for its callers.
+///
+/// Only a callee small enough to define has its text held, and one whose
+/// callers are done has no filing left. A polish the request's cancel flag
+/// cut is not filed.
+///
+/// # Arguments
+///
+/// * `subject` - The function and what it is decompiled under.
+/// * `polish` - Polishes its raw text, its fields not named.
+///
+/// # Returns
+///
+/// What `polish` returns.
+pub(super) fn polished_for_callers(
+    subject: Subject<'_>,
+    polish: impl FnOnce() -> Traced,
+) -> Traced {
+    let (_, analysis, overlay, entry) = subject;
+    if !fits(analysis, entry, BODY_INSTRUCTIONS_MAX) {
+        return polish();
+    }
+    let (text, read) = reads::recording(polish);
+    reads::absorb(&read);
+    let names = overlay.fingerprint();
+    if !crate::cancel::Cancel::seen()
+        && let Some(filed) = FILINGS.peek(&analysis.derived, names, entry)
+        && let Some(body) = &filed.body
+    {
+        let polished = Arc::new(Body::Polished {
+            names,
+            text: (*text).to_owned(),
+            read,
+        });
+        let to = polished.bytes();
+        let from = std::mem::replace(&mut *lock(body), polished).bytes();
+        FILINGS.recharge(&analysis.derived, names, entry, &filed, (from, to));
+    }
+    text
+}
+
+/// Returns what a lock guards, also when a worker panicked holding it: no
+/// change made under one here leaves it half made.
+///
+/// # Arguments
+///
+/// * `held` - The lock.
+fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Returns the parameter types a sweep filed for a callee's callers.
@@ -433,10 +542,9 @@ impl<'a> Ready<'a> {
         })
     }
 
-    /// Returns the queue, also when a worker panicked holding it: no
-    /// change to it leaves it half made.
+    /// Returns the queue ([`lock`]).
     fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.queue)
     }
 
     /// Takes the holds of the functions at `positions` that filed.
@@ -612,7 +720,7 @@ impl Drop for Turn<'_> {
 ///
 /// A caller's text reads its callees' own texts: their parameter types
 /// and, for a small one, its definition in the caller's unit. What it
-/// reads comes from what is filed here ([`filed_types`], [`read_callee`]):
+/// reads comes from what is filed here ([`filed_types`], [`polished_callee`]):
 /// the same bytes the memoized decompile would give, since the text does
 /// not depend on what `kept` keeps beside it. The types are read off the
 /// text polished up to them ([`Begun`]), which the function's own render
@@ -625,7 +733,9 @@ impl Drop for Turn<'_> {
 /// render reads them; a caller's text reads its callees' callees through
 /// their definitions, so its callers are released only after that wait.
 /// They read nothing else of the function, so they are released before
-/// its render goes on.
+/// its render goes on. The render then polishes the text, and a caller that
+/// comes to define the callee after that takes the polished one
+/// ([`polished_for_callers`]).
 ///
 /// # Arguments
 ///
@@ -653,14 +763,16 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
                 reads::absorb(&read);
                 Filed {
                     types: own.pointer_types(),
-                    raw: fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
-                        .then(|| (d.text.clone(), d.shown.clone())),
+                    body: fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
+                        .then(|| Mutex::new(Arc::new(Body::Raw(d.text.clone(), d.shown.clone())))),
                     holders: AtomicUsize::new(0),
                 }
             };
             let weigh = |filed: &Filed| {
-                let text = filed.raw.as_ref().map_or(0, |(text, _)| text.capacity());
-                text + TYPES_WEIGHT
+                let types = filed.types.iter().flatten().map(String::capacity);
+                filed.types.capacity() * size_of::<Option<String>>()
+                    + types.sum::<usize>()
+                    + filed.body.as_ref().map_or(0, |body| lock(body).bytes())
             };
             let filing =
                 FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
@@ -679,9 +791,8 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
 #[cfg(test)]
 mod tests {
     use super::super::finish::POLISHES;
-    use super::super::origin::Traced;
     use super::super::{finished_swept, finished_traced};
-    use super::{Kept, Turn, raw, read_callee, render_all};
+    use super::{FILINGS, Kept, Traced, Turn, polished_callee, raw, render_all};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
@@ -755,7 +866,7 @@ mod tests {
                 render_all(program, analysis, overlay, inner, raw_only);
             }
         } else {
-            read_callee((program, analysis, overlay, 0x1010), |_, _| ());
+            polished_callee((program, analysis, overlay, 0x1010))?;
         }
         Some(entry)
     }
@@ -844,10 +955,16 @@ mod tests {
         assert_eq!(one.within(sweep), vec![Some(1), Some(0), Some(1)]);
     }
 
+    /// The no-ops that make [`passing`]'s `g` too large for a unit to define.
+    const TOO_LARGE: usize = 40;
+
     /// Returns the image of an `f` that passes its `rcx` to a `g` which loads
-    /// through it and runs 40 no-ops, too large for a unit to define, and
-    /// their entries.
-    fn passing() -> (Program, Analysis, [u64; 2]) {
+    /// through it and runs `nops` no-ops, and their entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `nops` - The no-ops `g` runs.
+    fn passing(nops: usize) -> (Program, Analysis, [u64; 2]) {
         let mut code = vec![
             0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
             0x48, 0x89, 0xc8, // ASM: mov rax,rcx
@@ -858,7 +975,7 @@ mod tests {
         ];
         code.resize(0x20, 0xcc);
         code.extend_from_slice(&[0x48, 0x8b, 0x01]); // ASM: mov rax,[rcx]
-        code.resize(0x4b, 0x90); // ASM: nop
+        code.resize(code.len() + nops, 0x90); // ASM: nop
         code.push(0xc3); // ASM: ret
         let p = Program::raw_x64(&code);
         let a = Analysis::compute(&p);
@@ -897,12 +1014,90 @@ mod tests {
     /// When `f` did not read the types or a text was polished twice.
     #[test]
     fn a_callee_is_polished_once_for_itself_and_its_caller() {
-        let (p, a, entries) = passing();
+        let (p, a, entries) = passing(TOO_LARGE);
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let sweep = || render_all(&p, &a, &Overlay::default(), &entries, polishes);
         assert_eq!(one.within(sweep), vec![Some(2), Some(1)]);
         assert_eq!(a.derived.held("callee_pointers"), 1, "no types were read");
         assert_eq!(a.derived.held("plain_text"), 0, "decompiled again");
+    }
+
+    /// A callee small enough to define is polished once in a sweep, for its
+    /// own text, its types and its definition in its caller's unit.
+    ///
+    /// The worker ends `g`'s turn before it takes `f`. What the memo is
+    /// charged for `g`'s filing, whose text changed in between, is what it
+    /// gives back.
+    ///
+    /// # Panics
+    ///
+    /// When `f`'s unit asked for no definition, a text was polished twice or
+    /// bytes stayed charged for nothing held.
+    #[test]
+    fn a_defined_callee_is_polished_once_for_itself_and_its_caller() {
+        let (p, a, entries) = passing(0);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, polishes);
+        assert_eq!(one.within(sweep), vec![Some(2), Some(1)]);
+        assert_eq!(a.derived.held("unit_definition"), 1, "none was asked for");
+        assert_eq!(a.derived.held("plain_text"), 0, "decompiled again");
+        a.derived.forget_all();
+        assert_eq!(a.derived.item_bytes(), 0);
+    }
+
+    /// Reads `g`'s text as a unit does before `g`'s own polish, after it, and
+    /// after an edit of a comment `g`'s text does not read, rendering it as
+    /// whether the first two gave the same text with the same reads, and
+    /// how many texts the second and the third polished.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The image.
+    /// * `analysis` - Its analysis.
+    /// * `overlay` - The names in force.
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn reads_of_the_body(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<(bool, usize, usize)> {
+        let (d, begun) = raw(turn, Kept::NOTHING)?;
+        let scope = (program, analysis, overlay, entry);
+        let read = || crate::analysis::reads::recording(|| polished_callee(scope));
+        let early = read();
+        drop(finished_swept(d.traced(), (&d, begun), scope));
+        let polished = POLISHES.get();
+        let late = read();
+        let taken = POLISHES.get() - polished;
+        let mut edited = overlay.clone();
+        edited.comments.insert(0x1800, "note".to_owned());
+        analysis.derived.moved(analysis, overlay, &edited);
+        FILINGS.peek(&analysis.derived, edited.fingerprint(), entry)?;
+        polished_callee((program, analysis, &edited, entry))?;
+        let anew = POLISHES.get() - polished - taken;
+        Some((early.0.is_some() && early == late, taken, anew))
+    }
+
+    /// A caller that defines a callee before the callee's own polish ended
+    /// gets the text and the reads one that comes later gets, and one under
+    /// names an edit made polishes the text anew.
+    ///
+    /// The memo carries `g`'s filing over the edit, which it holds against
+    /// what the raw decompile read and not the polish. `f` files nothing.
+    ///
+    /// # Panics
+    ///
+    /// When the two reads differ, the later one polished the text again, or
+    /// the filing was not carried or its polished text was taken.
+    #[test]
+    fn a_filed_body_is_the_one_a_caller_would_polish() {
+        let (p, a, entries) = passing(0);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, reads_of_the_body);
+        assert_eq!(one.within(sweep), vec![None, Some((true, 0, 1))]);
     }
 
     /// Finishes a function in its turn from another text than its raw one,
@@ -938,10 +1133,12 @@ mod tests {
     /// When a swept text lost what was named.
     #[test]
     fn a_callee_with_named_fields_is_polished_from_its_start() {
-        let (p, a, entries) = passing();
         let one = crate::progress::Workers(NonZeroUsize::MIN);
-        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, renamed_is_whole);
-        assert_eq!(one.within(sweep), vec![Some(true), Some(true)]);
+        for nops in [0, TOO_LARGE] {
+            let (p, a, entries) = passing(nops);
+            let sweep = || render_all(&p, &a, &Overlay::default(), &entries, renamed_is_whole);
+            assert_eq!(one.within(sweep), vec![Some(true), Some(true)], "{nops}");
+        }
     }
 
     /// Decompiles a function in its turn, rendering it as the count of

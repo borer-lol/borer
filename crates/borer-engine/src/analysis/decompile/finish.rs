@@ -15,7 +15,7 @@ pub use crate::timing::step_times;
 use crate::timing::{Step, timed};
 
 mod callee;
-pub(super) use callee::{CALLEE_INSTRUCTIONS_MAX, TYPES_WEIGHT, agreed_params, fits};
+pub(super) use callee::{CALLEE_INSTRUCTIONS_MAX, agreed_params, fits};
 mod callfmt;
 mod selects;
 pub(super) use selects::{decl_type, declares};
@@ -546,7 +546,9 @@ pub(super) fn finished_swept(
     let (d, begun) = swept;
     match begun.filter(|_| *text == *d.text) {
         Some(begun) => closed(
-            timed(Step::Polish, || begun.polished(scope, &d.shown)),
+            timed(Step::Polish, || {
+                polished_for_callers(scope, || begun.polished(scope, &d.shown))
+            }),
             scope,
         ),
         None => finished_traced(text, program, analysis, overlay, entry, &d.shown),

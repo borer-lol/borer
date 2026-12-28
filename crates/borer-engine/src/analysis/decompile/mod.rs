@@ -138,7 +138,7 @@ pub(crate) use sites::{CallArg, CallSite, call_sites};
 use stores::*;
 use strlen::*;
 use structure::*;
-use sweep::{Turn, filed_types, read_callee, render_all};
+use sweep::{Turn, filed_types, polished_callee, polished_for_callers, render_all};
 pub use tidy::*;
 use types::*;
 pub use virtuals::{VirtualCall, virtual_callees, virtual_calls};
