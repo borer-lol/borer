@@ -1389,15 +1389,44 @@ impl Exec<'_, '_> {
         let Some(region) = self.region(&addr, None, false) else {
             return addr;
         };
-        let writes = stored.is_some();
-        let settles = self.settles(region, writes);
+        let settles = self.settles(region, stored.is_some());
         let pending = self.pending(settles);
         let addr = self.hold_index(addr, &pending);
         if let Some((v, ty)) = stored {
             *v = self.hold_pending_reads(v.clone(), ty, &pending);
+            self.settle_region(region, true);
+            self.join_stored(region, v);
+        } else {
+            self.settle_region(region, false);
         }
-        self.settle_region(region, writes);
         addr
+    }
+
+    /// Adds where a stored value points to each slot that holds a frame
+    /// address and that the store may write: `*pp = &b` for a `pp` that may
+    /// be `&p`.
+    ///
+    /// # Arguments
+    ///
+    /// * `region` - The bytes the store may write.
+    /// * `v` - The value.
+    fn join_stored(&mut self, region: Region, v: &Expr) {
+        if self.ctx.symbolic_only {
+            return;
+        }
+        let Some(at) = self.env.pointers.of(v) else {
+            return;
+        };
+        let word = self.ctx.conv.word;
+        let written: Vec<i64> = self
+            .env
+            .pointers
+            .slots(region.first())
+            .filter(|&o| region.covers(o, o.saturating_add(word)))
+            .collect();
+        for o in written {
+            self.env.pointers.join(Key::Slot(o), Some(at));
+        }
     }
 
     /// Reads the elements of one load of several, each as memory was before
