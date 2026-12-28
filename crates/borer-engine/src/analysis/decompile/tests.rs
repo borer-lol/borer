@@ -1623,8 +1623,8 @@ fn a_quoted_parenthesis_keeps_the_float_result() {
     );
 }
 
-/// A name of an anonymous namespace and a call operator read as one token,
-/// so a call of either is a call with its arguments.
+/// A name of an anonymous namespace and an operator's read as one token, so
+/// a call of either is a call with its arguments.
 #[test]
 fn a_parenthesized_name_is_one_token() {
     use super::ctext::{Tok, name_end, tokens};
@@ -1633,6 +1633,10 @@ fn a_parenthesized_name_is_one_token() {
         "ns::(anonymous namespace)::Pool::~Pool",
         "ns::Less::operator()",
         "ns::Less::operator ()",
+        "Ptr<Item>::operator ->",
+        "Array<int>::operator =",
+        "Array<int>::operator []",
+        "ns::List::operator,",
     ] {
         let call = format!("{name}(a1, a2)");
         assert_eq!(name_end(&call), name.len(), "{call}");
@@ -1641,6 +1645,13 @@ fn a_parenthesized_name_is_one_token() {
         assert_eq!(toks.len(), 6, "{call}");
     }
     assert_eq!(name_end("my_operator()"), "my_operator".len());
+    for name in ["A::operator==", "A::operator()", "A::operator,"] {
+        assert_eq!(name_end(name), name.len(), "{name}");
+    }
+    let toks = tokens("f(A::operator==, (a2 + 1))").unwrap_or_default();
+    assert_eq!(toks.get(2), Some(&Tok::Name("A::operator==".to_owned())));
+    assert_eq!(toks.get(3), Some(&Tok::Punct(",")));
+    assert_eq!(toks.len(), 10, "{toks:?}");
 }
 
 /// A switch can emit an arm in a gap in its enclosing while body.
