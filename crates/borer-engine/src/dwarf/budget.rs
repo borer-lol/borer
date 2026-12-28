@@ -122,6 +122,8 @@ pub(super) struct Text {
     pub(super) work_left: usize,
     /// Whether the DIE walk has stopped taking further names.
     pub(super) stopped: bool,
+    /// Whether a cap on the units or their depth left entries unread.
+    pub(super) unread: bool,
     /// Heap bytes the kept functions and the unit's maps may still take, from
     /// the file's length ([`HEAP_PER_FILE_BYTE`]).
     pub(super) heap_left: usize,
@@ -162,6 +164,7 @@ impl Text {
             copy_left: TEXT_MAX,
             work_left: file_len.saturating_mul(WORK_PER_FILE_BYTE).max(WORK_MIN),
             stopped: false,
+            unread: false,
             heap_left: heap,
             heap,
             floor: 0,
