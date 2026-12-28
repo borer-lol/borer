@@ -373,6 +373,64 @@ impl Exec<'_, '_> {
         self.reg_write_all(vec![(instr.op1_register(), lo), (instr.op0_register(), hi)]);
     }
 
+    /// Lifts `adc` or `sbb` over flags that say the carry in.
+    ///
+    /// The flags left state the carry out, or the signed overflow where that
+    /// alone is read: the two differ, and every other code stays undecided.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `mn` - `adc` or `sbb`.
+    /// * `bits` - Operand width.
+    pub(super) fn add_with_carry(&mut self, instr: &Instruction, mn: Mnemonic, bits: u8) {
+        let carry = Cond {
+            cc: Cc(ConditionCode::b),
+            flags: self.flags.clone(),
+        };
+        let cf = match carry.eval() {
+            Some(b) => Expr::Const(u64::from(b)),
+            None => Expr::Cond(Box::new(carry)),
+        };
+        let (op, ovf) = if mn == Mnemonic::Adc {
+            (Op::Add, Op::UAddO(bits))
+        } else {
+            (Op::Sub, Op::USubO(bits))
+        };
+        let l = self.val(instr, 0);
+        let r = self.val(instr, 1);
+        let sum = fold(op, l.clone(), r.clone(), bits);
+        let v = fold(op, sum.clone(), cf.clone(), bits);
+        let read = RflagsBits::CF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::PF;
+        let needed = self.flags_needed & (read | RflagsBits::OF);
+        self.flags = if needed == RflagsBits::OF {
+            let (l, r) = (self.at_width(l, bits), self.at_width(r, bits));
+            Flags::Truth(signed_overflow(mn, l, r, &v, bits), Cc(ConditionCode::o))
+        } else {
+            let first = fold(ovf, l, r, bits);
+            let carry = fold(Op::Or, first, fold(ovf, sum, cf, bits), bits);
+            Flags::Truth(carry, Cc(ConditionCode::b))
+        };
+        self.write_op0(instr, v);
+    }
+
+    /// Returns the flags `bt`, `bts`, `btr` or `btc` leaves.
+    ///
+    /// SPEC: Intel SDM Vol. 2, BT/BTC/BTR/BTS: CF is the bit and OF is
+    /// undefined, so where the overflow may be read the record answers the
+    /// carry alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `bit` - The bit tested, 0 or 1.
+    pub(super) fn bit_test_flags(&self, bit: Expr) -> Flags {
+        if self.flags_needed & RflagsBits::OF == 0 {
+            Flags::Carry(bit)
+        } else {
+            Flags::Truth(bit, Cc(ConditionCode::b))
+        }
+    }
+
     /// Returns the flags a BMI1 instruction leaves for the readers after it.
     ///
     /// Each one sets ZF and SF from its result and clears OF, as
@@ -406,4 +464,29 @@ impl Exec<'_, '_> {
             Cc(ConditionCode::e),
         )
     }
+}
+
+/// Returns the signed overflow of an `adc` or `sbb`, 0 or 1.
+///
+/// An addition overflows where both operands have the sign the result lacks,
+/// a subtraction where they differ in sign and the result has the second's.
+/// The carry in moves the result by one and changes neither rule.
+///
+/// # Arguments
+///
+/// * `mn` - `adc` or `sbb`.
+/// * `l` - The first operand.
+/// * `r` - The second operand.
+/// * `v` - The result.
+/// * `bits` - Operand width.
+fn signed_overflow(mn: Mnemonic, l: Expr, r: Expr, v: &Expr, bits: u8) -> Expr {
+    let against = if mn == Mnemonic::Adc {
+        v.clone()
+    } else {
+        l.clone()
+    };
+    let moved = fold(Op::Xor, l, v.clone(), bits);
+    let signs = fold(Op::And, moved, fold(Op::Xor, r, against, bits), bits);
+    let top = Expr::Const(u64::from(bits) - 1);
+    bit_at(signs, top, bits)
 }

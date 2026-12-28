@@ -518,8 +518,10 @@ pub(super) enum Flags {
     Result(Expr, u8),
     /// `add l, r` at this width (carry and overflow are recoverable).
     Add(Expr, Expr, u8),
-    /// CF = OF = (expr != 0): `bt`, the overflow of `mul`/`imul`, and the
-    /// carry out of `adc`/`sbb` (whose OF is not modeled).
+    /// CF = OF = (expr != 0): the overflow of `mul` and `imul`.
+    ///
+    /// An instruction that sets CF alone (`bt`, a rotate) leaves this only
+    /// where nothing reads OF, else a [`Flags::Truth`] of the carry.
     Carry(Expr),
     /// A shift by a constant: the result (for ZF/SF conditions, as
     /// [`Flags::Result`]) and the bit shifted out last (CF, as

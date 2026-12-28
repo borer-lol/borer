@@ -1038,31 +1038,7 @@ impl Exec<'_, '_> {
                             | Flags::Truth(_, Cc(ConditionCode::b))
                     ) =>
             {
-                let carry = Cond {
-                    cc: Cc(ConditionCode::b),
-                    flags: self.flags.clone(),
-                };
-                let cf = match carry.eval() {
-                    Some(b) => Expr::Const(u64::from(b)),
-                    None => Expr::Cond(Box::new(carry)),
-                };
-                let (op, ovf) = if mn == Mnemonic::Adc {
-                    (Op::Add, Op::UAddO(bits))
-                } else {
-                    (Op::Sub, Op::USubO(bits))
-                };
-                let l = self.val(instr, 0);
-                let r = self.val(instr, 1);
-                let sum = fold(op, l.clone(), r.clone(), bits);
-                let carry = fold(
-                    Op::Or,
-                    fold(ovf, l, r, bits),
-                    fold(ovf, sum.clone(), cf.clone(), bits),
-                    bits,
-                );
-                let v = fold(op, sum, cf, bits);
-                self.flags = Flags::Truth(carry, Cc(ConditionCode::b));
-                self.write_op0(instr, v);
+                self.add_with_carry(instr, mn, bits);
             }
             Mnemonic::Test if instr.op_count() == 2 => {
                 let l = self.val(instr, 0);
@@ -1079,7 +1055,7 @@ impl Exec<'_, '_> {
                     }
                 };
                 let bit = bit_at(v, n, bits);
-                self.flags = Flags::Carry(bit);
+                self.flags = self.bit_test_flags(bit);
             }
             Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
                 if instr.op_count() == 2
@@ -1105,7 +1081,7 @@ impl Exec<'_, '_> {
                     Mnemonic::Btr => fold(Op::And, v, unary(UnOp::Not, bit, bits), bits),
                     _ => fold(Op::Xor, v, bit, bits),
                 };
-                self.flags = Flags::Carry(old);
+                self.flags = self.bit_test_flags(old);
                 match string {
                     Some((addr, _)) => self.store_at(addr, Self::mem_ty(instr), result),
                     None => self.write_op0(instr, result),
