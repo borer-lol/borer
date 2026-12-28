@@ -25,7 +25,7 @@ mod typed;
 
 use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
-pub(super) use cleared::{kept_mask, register_mask};
+pub(super) use cleared::{kept_bits, register_mask};
 use cleared::{low_clear, operand_mask};
 pub(super) use typed::{extended, typed};
 mod reg_shift;

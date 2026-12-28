@@ -2,7 +2,7 @@
 //! call leaves behind.
 
 use super::*;
-use crate::analysis::decompile::expr_render::kept_mask;
+use crate::analysis::decompile::expr_render::kept_bits;
 use crate::analysis::prototypes::Prototype;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
@@ -2159,9 +2159,9 @@ impl Exec<'_, '_> {
                 let n = self.names();
                 match (&merge_pre, narrow_result) {
                     (Some(pre), Some(bits)) => {
-                        let (low, pre) = (mask_bits(bits), pre.render(&n));
-                        let kept = kept_mask(low, n.word);
-                        format!("{} = ({pre} & {kept}) | ({call} & {low:#x});", n.key(rax))
+                        let low = mask_bits(bits);
+                        let kept = kept_bits(pre, low, &n);
+                        format!("{} = ({kept}) | ({call} & {low:#x});", n.key(rax))
                     }
                     _ => format!("{} = {call};", n.key(rax)),
                 }
