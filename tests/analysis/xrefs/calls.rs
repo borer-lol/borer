@@ -225,7 +225,8 @@ const BR_X3: u32 = 0xd61f_0060;
 ///
 /// `return ops[k](a, b);` on arm64 loads the entry and branches to it with
 /// `br`; the callee takes the arguments the table's functions take, the
-/// most any of them reads, and its result is the function's.
+/// most any of them reads, and its result is the function's. It stays a
+/// computed `goto` when the function has not given its stack back.
 #[test]
 fn a_jump_through_a_function_table_is_a_tail_call() {
     let mut head = LOAD_ENTRY.to_vec();
@@ -247,6 +248,9 @@ fn a_jump_through_a_function_table_is_a_tail_call() {
         "{text}"
     );
     assert!(text.contains("(a2, a3);"), "{text}");
+    head.insert(5, 0xd100_43ff); // ASM: sub sp, sp, #16
+    let text = table_jump(&head, &ops);
+    assert!(text.contains("goto *"), "{text}");
 }
 
 /// A jump through a table entry the lifter wrote out early, as an index
