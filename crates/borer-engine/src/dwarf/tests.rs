@@ -1810,8 +1810,7 @@ fn a_string_refused_for_heap_is_read_later() {
     };
     let mut text = super::Text::new(&strings, 0);
     let mut read = |dies: &[u8]| {
-        let indexes = IndexSections::default();
-        let debug = super::read_in(&unit(dies), &abbrev, &strings, indexes, &mut text);
+        let debug = super::read_in(&unit(dies), &abbrev, &strings, &mut text);
         (debug.subprograms, text.interned.len())
     };
     let types = [vec![0x01; 100], [0x02, 0, 0, 0, 0].repeat(3)].concat();
