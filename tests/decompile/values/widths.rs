@@ -1220,9 +1220,10 @@ fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
     assert!(text.contains("(uint32_t)a1->kind >> 1"), "{text}");
 }
 
-/// What takes a field decides whether its sign shows: a wider field, whichever
-/// pointer comes first, a call and a wider result keep the load's type, and a
-/// result as narrow does not.
+/// What takes a field decides whether its sign shows.
+///
+/// A wider field, whichever pointer comes first, a call, a wider result and a
+/// test the value moved into keep the load's type. A result as narrow does not.
 #[test]
 fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
     let mut handed_on = vec![
@@ -1233,7 +1234,31 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
     ];
     handed_on.resize(0x40, 0xcc);
     handed_on.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
-    let cases: [(&str, &[u8], &str); 5] = [
+    let mut tested = vec![
+        0x48, 0x83, 0xec, 0x38, 0x85, 0xd2, // ASM: sub rsp,0x38; test edx,edx
+        0x74, 0x13, 0x8b, 0x41, 0x04, // ASM: je 0x1b; mov eax,[rcx+4]
+        0x89, 0x44, 0x24, 0x24, // ASM: mov [rsp+0x24],eax
+        0x83, 0xf8, 0x05, 0x76, 0x07, // ASM: cmp eax,5; jbe 0x1b
+        0xc7, 0x41, 0x10, 0x01, 0, 0, 0, // ASM: mov dword [rcx+0x10],1
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x1b, 0, 0, 0, // ASM: call +0x40
+        0x48, 0x83, 0xc4, 0x38, 0xc3, // ASM: add rsp,0x38; ret
+    ];
+    tested.resize(0x40, 0xcc);
+    tested.extend([0x8b, 0x01, 0x03, 0x41, 0x04, 0xc3]); // ASM: mov eax,[rcx]; add eax,[rcx+4]; ret
+    let mut ordered = tested.clone();
+    ordered[18] = 0x7e; // ASM: jle 0x1b
+    let cases: [(&str, &[u8], &str); 7] = [
+        (
+            "uint32_t f(Item *a1, uint32_t a2)",
+            &tested,
+            "if (a2 != 0 && ((uint32_t)a1->kind) > 5) {",
+        ),
+        (
+            "uint32_t f(Item *a1, uint32_t a2)",
+            &ordered,
+            "if (a2 != 0 && ((int32_t)a1->kind) > 5) {",
+        ),
         (
             "void f(Item *a1)",
             &[
