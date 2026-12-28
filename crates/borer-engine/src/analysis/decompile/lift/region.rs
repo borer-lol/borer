@@ -2029,7 +2029,7 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `key` - The variable.
-    pub(super) fn kept_bits(&self, key: Key) -> u8 {
+    pub(in crate::analysis::decompile) fn kept_bits(&self, key: Key) -> u8 {
         if self.ctx.bitness == 64 && self.env.narrow.get(&key) == Some(&32) {
             32
         } else {
