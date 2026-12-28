@@ -495,6 +495,8 @@ impl Exec<'_, '_> {
 
     /// The bits a `movd` or `movq` moves of a float into a general register: of a
     /// computed `double` a `movd` takes the low half, which no `float` holds.
+    /// Of a computed single a `movq` takes the 32 bits and the zeros above them
+    /// ([`Exec::single_alone`]).
     ///
     /// # Arguments
     ///
@@ -504,6 +506,8 @@ impl Exec<'_, '_> {
         let computed = !matches!(v, Expr::Var(_)) && v.load_ty().is_none();
         if ty == Ty::U32 && computed && self.float_width(&v) == Some(64) {
             mask(bitcast(v, Ty::U64), 0xffff_ffff)
+        } else if ty == Ty::U64 && computed && self.single_alone(&v) {
+            self.stored_quadword(v, ty)
         } else {
             bitcast(v, ty)
         }

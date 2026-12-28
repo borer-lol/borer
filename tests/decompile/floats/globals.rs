@@ -239,3 +239,18 @@ fn a_double_moved_to_a_dword_register_is_its_low_half() {
     assert!(text.contains("double from; uint64_t to;"), "{text}");
     assert!(!text.contains("float"), "{text}");
 }
+
+/// `movq rax,xmm0` of a loaded single added to a `float` parameter is the 32 bits
+/// of the sum, not those of the sum as a `double`.
+#[test]
+fn a_single_moved_to_a_quadword_register_is_its_bits() {
+    let p = with_a_global(&[
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0xf3, 0x0f, 0x58, 0xc1, // ASM: addss xmm0,xmm1
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, // ASM: movq rax,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("float from; uint32_t to;"), "{text}");
+    assert!(!text.contains("double"), "{text}");
+}
