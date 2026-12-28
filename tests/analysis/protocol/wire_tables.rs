@@ -483,6 +483,8 @@ fn a_buffer_cleared_whole_and_written_whole_is_its_fields() {
 }
 
 /// An attribute whose code a merged stack slot holds is in the catalog.
+///
+/// Its definition is in writable data, as the registrar fills it in.
 #[test]
 fn an_attribute_code_in_a_merged_slot_is_read() {
     let (build, registrar, register) = (START + 0x80, START + 0xa0, START + 0xe0);
@@ -541,7 +543,9 @@ fn an_attribute_code_in_a_merged_slot_is_read() {
             a.ret().expect("ret");
         }),
     );
-    let p = raw::image(Arch::X86_64, &code, b"AudioEvent\0");
+    let mut p = raw::image(Arch::X86_64, &code, b"AudioEvent\0");
+    ".data".clone_into(&mut p.sections[1].name);
+    p.sections[1].writable = true;
     let text = "pack game 1\n[attributes]\nregistrar Attr::Register\n";
     let pack = Pack::parse(text, "game.borer").expect("reads").0;
     let a = Analysis::compute_with(&p, Arc::new(Packs { packs: vec![pack] }));
