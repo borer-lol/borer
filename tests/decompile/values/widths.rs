@@ -5,7 +5,7 @@ use super::*;
 use crate::a32::thumb::agreed_in;
 use crate::a32_image::Code;
 use borer_engine::analysis::render::run_tsv;
-use borer_engine::program::Arch;
+use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
 /// A global of 32 bits is read as the `uint32_t` it is declared, so a sum
 /// that may carry past it is computed in 64 bits.
@@ -251,6 +251,44 @@ fn a_sum_of_loads_before_a_name_in_an_address_agrees_with_the_machine() {
         0x42, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [rax+r8]; ret
     ];
     runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// The name of an address is a pointer however low the address lies, so a load
+/// indexes a table of a position-independent file without a cast.
+#[test]
+fn a_load_beside_the_name_of_a_low_address_takes_no_cast() {
+    let mut bytes = vec![0xff; 0x2000];
+    let code = [
+        0x48, 0x63, 0x07, // ASM: movsxd rax,[rdi]
+        0x48, 0x8d, 0x0d, 0x36, 0x30, 0x00, 0x00, // ASM: lea rcx,[rip+0x3036]
+        0x0f, 0xb6, 0x04, 0x08, 0xc3, // ASM: movzx eax,byte [rax+rcx]; ret
+    ];
+    bytes[..code.len()].copy_from_slice(&code);
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, 0x1000, false, true),
+        Section::mapped(".data", 0x4000, 0x1000, 0x1000, true, false),
+    ];
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+    p.format = BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1000);
+    assert!(
+        text.contains("*(int32_t*)a1 + (uintptr_t)&g64_4040"),
+        "{text}"
+    );
+    assert!(!text.contains("(int64_t)"), "{text}");
+}
+
+/// A Windows constant's name is the 32-bit number it stands for, which leaves
+/// the sum before it to wrap.
+#[test]
+fn a_load_beside_a_status_code_in_an_address_is_widened() {
+    let code = [
+        0x8b, 0x02, // ASM: mov eax,[rdx]
+        0xb9, 0x05, 0x00, 0x00, 0xc0, // ASM: mov ecx,0xc0000005
+        0x0f, 0xb6, 0x04, 0x08, 0xc3, // ASM: movzx eax,byte [rax+rcx]; ret
+    ];
+    let text = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)*(uint32_t*)a2 + "), "{text}");
 }
 
 /// A sum in an address takes no cast after a 64-bit name, nor where its terms
