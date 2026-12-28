@@ -302,6 +302,17 @@ fn address_index(line: &str, at: usize, name: &str) -> bool {
     region.contains("*(") || region.contains(")[")
 }
 
+/// Tells whether the text between two others stands where one whole argument
+/// does: behind a `(` or a `, `, and before a `)` or a `,`.
+///
+/// # Arguments
+///
+/// * `head` - The text before it.
+/// * `tail` - The text after it.
+pub(super) fn is_argument(head: &str, tail: &str) -> bool {
+    tail.starts_with([')', ',']) && (head.ends_with('(') || head.ends_with(", "))
+}
+
 /// Tells whether `name` at `at` hands its value on whole: the entire
 /// argument of a call by name, or the entire value an assignment, a store
 /// or a `+=`, `-=`, `&=`, `|=` or `^=` writes.
@@ -330,7 +341,7 @@ pub(super) fn whole_value(line: &str, at: usize, name: &str) -> bool {
                     .is_some_and(|lhs| !lhs.is_empty() && lhs != name)
             });
     }
-    if !(head.ends_with('(') || head.ends_with(", ")) || !tail.starts_with([')', ',']) {
+    if !is_argument(head, tail) {
         return false;
     }
     let Some(open) = level_open(line, at) else {
@@ -735,7 +746,7 @@ fn assigned_value(level: &str) -> &str {
 ///
 /// * `line` - The line.
 /// * `at` - A byte index.
-fn level_open(line: &str, at: usize) -> Option<usize> {
+pub(super) fn level_open(line: &str, at: usize) -> Option<usize> {
     let mut depth = 0i32;
     for (i, c) in line.get(..at)?.char_indices().rev() {
         match c {
