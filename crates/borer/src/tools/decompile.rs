@@ -1,11 +1,12 @@
 //! The decompile tools and the paging, cutting and headers of the
 //! pseudo-C they answer.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use borer_engine::analysis::decompile::{answer_header, decompile_named};
-use borer_engine::analysis::render;
-use borer_engine::program::Feature;
+use borer_engine::analysis::{Analysis, Overlay, name_of, render};
+use borer_engine::program::{Feature, Program};
 use rayon::prelude::*;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ErrorData, tool, tool_router};
@@ -55,29 +56,49 @@ pub(crate) fn truncated(text: &str, cap: usize, entry: u64, header: usize) -> St
     )
 }
 
-/// Names the functions that run the same code as one of a batch, for its header.
+/// Names functions, the first six and a count of the rest.
 ///
 /// # Arguments
 ///
 /// * `a` - The analysis.
 /// * `o` - User names.
-/// * `clones` - Their entries, of which six are named.
-fn same_code(
-    a: &borer_engine::analysis::Analysis,
-    o: &borer_engine::analysis::Overlay,
-    clones: &[u64],
-) -> String {
-    let named: Vec<String> = clones
+/// * `entries` - Their entries.
+fn first_names(a: &Analysis, o: &Overlay, entries: &[u64]) -> String {
+    const NAMED: usize = 6;
+    let mut named: Vec<String> = entries
         .iter()
-        .take(6)
-        .map(|e| borer_engine::analysis::name_of(a, o, *e))
+        .take(NAMED)
+        .map(|e| name_of(a, o, *e))
         .collect();
-    let more = clones.len().saturating_sub(6);
-    if more > 0 {
-        format!(" (same code: {}, +{more} more)", named.join(", "))
-    } else {
-        format!(" (same code: {})", named.join(", "))
+    if entries.len() > NAMED {
+        named.push(format!("+{} more", entries.len() - NAMED));
     }
+    named.join(", ")
+}
+
+/// Says what was not read of functions a batch shows by another one's text
+/// ([`render::text_notes`]), one line per warning, which names them.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - User names.
+/// * `clones` - Their entries.
+fn clone_notes(p: &Program, a: &Analysis, o: &Overlay, clones: &[u64]) -> String {
+    let mut noted: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for &entry in clones {
+        for note in render::text_notes(p, a, entry) {
+            noted.entry(note).or_default().push(entry);
+        }
+    }
+    noted
+        .iter()
+        .map(|(note, entries)| {
+            let named = first_names(a, o, entries);
+            format!("// {named}: {}\n", note.trim_start_matches(['/', ' ']))
+        })
+        .collect()
 }
 
 /// Returns the visible prefix and the number of functions actually rendered.
@@ -204,13 +225,13 @@ impl BorerServer {
             let classes: Vec<(u64, Vec<u64>)> =
                 a.dedupe_clones(&all).into_iter().take(max).collect();
             let matched: Vec<u64> = classes.iter().map(|(e, _)| *e).collect();
-            let skipped: std::collections::BTreeMap<u64, Vec<u64>> = classes.into_iter().collect();
+            let skipped: BTreeMap<u64, Vec<u64>> = classes.into_iter().collect();
             let flag = borer_engine::cancel::Cancel::current().unwrap_or_default();
             let (texts, rendered) = visible_batch(&matched, PER_FN, TOTAL, |entry| {
                 flag.within(|| decompile_named(p, &a, &o, entry))
                     .unwrap_or_else(|| format!("// decompilation failed at {entry:#x}"))
             });
-            let headers: std::collections::BTreeMap<u64, usize> = texts
+            let headers: BTreeMap<u64, usize> = texts
                 .par_iter()
                 .filter(|(_, text)| text.len() > PER_FN)
                 .map(|(entry, _)| {
@@ -221,15 +242,20 @@ impl BorerServer {
             let mut body = String::new();
             let (mut shown, mut folded) = (0usize, 0usize);
             for (entry, text) in &texts {
-                let name = borer_engine::analysis::name_of(&a, &o, *entry);
-                let same = skipped.get(entry).filter(|c| !c.is_empty());
-                let clones = same.map_or(String::new(), |c| same_code(&a, &o, c));
+                let name = name_of(&a, &o, *entry);
+                let same = skipped.get(entry).map_or(&[][..], Vec::as_slice);
+                let clones = if same.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (same code: {})", first_names(&a, &o, same))
+                };
                 let _ = write!(body, "
 ==== {name} @ {entry:#x} ===={clones}
 ");
                 for note in render::text_notes(p, &a, *entry) {
                     let _ = writeln!(body, "{note}");
                 }
+                body.push_str(&clone_notes(p, &a, &o, same));
                 if text.len() > PER_FN {
                     body.push_str(&truncated(
                         text,
@@ -241,7 +267,7 @@ impl BorerServer {
                     body.push_str(text);
                 }
                 shown += 1;
-                folded += same.map_or(0, Vec::len);
+                folded += same.len();
             }
             let mut out = format!(
                 "# decompiled {shown} of {total_matching} matching {} (max {max}){}{}
@@ -266,7 +292,7 @@ impl BorerServer {
                 let _ = writeln!(
                     out,
                     "# total output cap of {TOTAL} chars reached: {cut} more {status}, not shown, the first {} @ {first:#x}; narrow the filter or lower max_functions",
-                    borer_engine::analysis::name_of(&a, &o, *first)
+                    name_of(&a, &o, *first)
                 );
             }
             Ok(out)
@@ -1257,6 +1283,62 @@ mod tests {
             );
             let noted = batch.contains(" @ 0x1010 ====\n// warning: this function was cut");
             assert_eq!(noted, cut == 1, "{batch}");
+        }
+    }
+
+    /// A batch that shows one function's text for another of the same code still
+    /// says that the other's exception table was not read.
+    ///
+    /// # Panics
+    ///
+    /// When the note is missing, is said of the function shown, or is said of one
+    /// that has no table.
+    #[test]
+    fn a_batch_says_what_was_not_read_of_a_clone() {
+        use borer_engine::headers::ExceptionHandler;
+        use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
+        use rmcp::handler::server::wrapper::Parameters;
+
+        use crate::params::DecompileBatchParams;
+
+        for unread in [false, true] {
+            let mut bytes = vec![0xc3; 0x40]; // ASM: ret
+            bytes[..5].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0]); // ASM: call 0x1010
+            bytes[5..10].copy_from_slice(&[0xe8, 0x16, 0, 0, 0]); // ASM: call 0x1020
+            for at in [0x10, 0x20] {
+                bytes[at..at + 5].copy_from_slice(&[0xb8, 1, 0, 0, 0]); // ASM: mov eax, 1
+            }
+            bytes.extend(4_097u32.to_le_bytes());
+            let sections = vec![
+                Section::mapped(".text", 0x1000, 0, 0x40, false, true),
+                Section::mapped(".xdata", 0x10_0000, 0x40, 4, false, false),
+            ];
+            let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+            p.symbols.push(Symbol {
+                name: "__C_specific_handler".to_owned(),
+                addr: 0x1030,
+                kind: SymbolKind::Local,
+            });
+            if unread {
+                p.headers.exception_handlers = vec![ExceptionHandler {
+                    function: 0x1020,
+                    handler: 0x1030,
+                    data: 0x10_0000,
+                }];
+            }
+            let batch = crate::testing::server_with(p)
+                .decompile_batch(Parameters(DecompileBatchParams {
+                    filter: None,
+                    max_functions: None,
+                    out: None,
+                    library: None,
+                    overwrite: None,
+                }))
+                .expect("batch");
+            assert!(batch.contains("(same code: sub_1020)\n"), "{batch}");
+            let note = "\n// sub_1020: warning: the exception table of this function was not";
+            assert_eq!(batch.contains(note), unread, "{batch}");
+            assert!(!batch.contains("\n// warning: the exception"), "{batch}");
         }
     }
 }
