@@ -1278,7 +1278,8 @@ impl Exec<'_, '_> {
     /// Where something reads the destination above its low quadword and the
     /// register they come from may hold bits there, the move is a call that names
     /// both ([`Exec::reads_above`]), and the text declares the register whole
-    /// if those bits are a packed value ([`Exec::set_whole`]). Else the lane is
+    /// if those bits are a packed value ([`Exec::set_whole`]) or another
+    /// parameter's that may be a vector. Else the lane is
     /// the value, and always over a register a call left behind
     /// ([`Env::clobbered`]), whose bits are nothing the function computed. A
     /// move of one register's lane over that register's own bits is a copy.
@@ -1312,7 +1313,10 @@ impl Exec<'_, '_> {
         }
         let returned =
             self.ctx.ret_float && self.canon(instr.op0_register()) == Key::Reg(Register::XMM0);
-        let whole = read && !returned && self.set_whole(&upper);
+        let merged = kept != moved
+            && !self.ctx.conv.lone_params
+            && matches!(upper, Expr::Var(Key::Param(_)));
+        let whole = read && !returned && (merged || self.set_whole(&upper));
         self.note_reg_ty(instr, if whole { Ty::U128 } else { ty });
         if kept == moved {
             self.write_op0(instr, upper);

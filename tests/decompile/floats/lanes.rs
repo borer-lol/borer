@@ -1287,6 +1287,30 @@ fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
     assert!(text.contains("*(uint128_t*)a1 = vmovsd(a2, a3);"), "{text}");
 }
 
+/// Two System V parameters merged by a scalar move and stored whole in a later
+/// block make a whole vector: `double xmm2` had C convert the number.
+#[test]
+fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
+    let mut p = program64(&[
+        0xc5, 0xfb, 0x10, 0xd1, // ASM: vmovsd xmm2,xmm0,xmm1
+        0x48, 0x85, 0xf6, // ASM: test rsi,rsi
+        0x74, 0x03, // ASM: je 0x14000100c
+        0x48, 0x89, 0x36, // ASM: mov [rsi],rsi
+        0xc5, 0xf8, 0x29, 0x17, // ASM: vmovaps [rdi],xmm2
+        0xc3, // ASM: ret
+    ]);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    for part in [
+        "uint128_t xmm2",
+        "xmm2 = vmovsd(",
+        "*(uint128_t*)a1 = xmm2;",
+    ] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    assert!(!text.contains("double xmm2"), "{text}");
+}
+
 /// A double copied between registers stays a double in a function that calls
 /// another, which may take a whole vector in any argument register.
 ///
