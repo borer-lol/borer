@@ -464,6 +464,63 @@ fn a_reference_into_an_entry_names_no_type() {
     assert_eq!(debug.note(), None);
 }
 
+/// A struct whose member's type had no room is kept with that member when there
+/// is room at the unit's end, and left out whole when there is not.
+///
+/// The heap is 50,004 bytes. An enum of 200 values takes 9976 of them until the
+/// unit ends and 6544 after, the 400 pointers take the rest, and the last of
+/// them, which the struct has, is refused. One enum gives back 3288, too little
+/// to read any type, and two give back enough. Abbreviations: 1 a base type, 2 an
+/// enum with children, 3 a value, 4 a struct with children, 5 a member, 6 a
+/// pointer.
+#[test]
+fn a_member_whose_type_had_no_room_is_read_again_or_its_struct_left_out() {
+    use crate::analysis::utypes::{TypeExpr, UserType};
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x04, 0x01, 0x03,
+        0x08, 0x0b, 0x0b, 0x00, 0x00, 0x03, 0x28, 0x00, 0x03, 0x08, 0x1c, 0x0b, 0x00, 0x00, 0x04,
+        0x13, 0x01, 0x03, 0x08, 0x0b, 0x0b, 0x00, 0x00, 0x05, 0x0d, 0x00, 0x03, 0x08, 0x49, 0x13,
+        0x38, 0x0b, 0x00, 0x00, 0x06, 0x0f, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (enums, kept) in [(1, false), (2, true)] {
+        let mut dies = b"\x01int\0\x04\x05".to_vec();
+        for e in 0..enums {
+            dies.push(0x02);
+            named(&mut dies, &format!("e{e}"));
+            dies.push(4);
+            for value in 0..200u8 {
+                dies.push(0x03);
+                named(&mut dies, &format!("v{e}_{value}"));
+                dies.push(value);
+            }
+            dies.push(0x00);
+        }
+        dies.extend_from_slice(b"\x04s\0\x10\x05m\0\x0b\0\0\0\0\x05n\0");
+        let last = u32::try_from(11 + dies.len() + 6 + 399 * 5).expect("fits");
+        dies.extend_from_slice(&last.to_le_bytes());
+        dies.extend_from_slice(&[8, 0x00]);
+        dies.extend([0x06, 0x0b, 0, 0, 0].repeat(400));
+        let mut text = dwarf::Text::new(&strings, 8334);
+        let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        assert!(debug.skipped > 0);
+        let fields = match debug.types.get("s") {
+            Some(UserType::Struct(s)) => s.fields.values().map(|f| f.ty.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let stated = [TypeExpr::I32, TypeExpr::Ptr(Box::new(TypeExpr::I32))];
+        assert_eq!(
+            fields,
+            if kept { &stated[..] } else { &[] },
+            "{enums} enums"
+        );
+        assert_eq!(debug.types.len(), enums + usize::from(kept));
+    }
+}
+
 /// A type that cannot be read again, as the work is spent, takes no heap of one
 /// kept.
 #[test]
