@@ -39,7 +39,7 @@ use crate::analysis::decompile::lanes::{self, Taken};
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::decompile::unit::implementation_named;
 use crate::analysis::protos::{CallConv, Proto, VarKey};
-use crate::analysis::prototypes::{Pops, Prototype};
+use crate::analysis::prototypes::{Pops, Prototype, fastcall_registers};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
 use crate::analysis::utypes::UserType;
@@ -656,7 +656,8 @@ pub(crate) fn param_positions(
 ///
 /// The callee pops when the declaration's convention says so (`WINAPI` is
 /// `__stdcall`), the caller for a `__cdecl` one: the C library, POSIX and
-/// every variadic function.
+/// every variadic function. A 32-bit `__fastcall` takes its first two in
+/// registers ([`fastcall_registers`]).
 ///
 /// # Arguments
 ///
@@ -674,7 +675,20 @@ pub(in crate::analysis::decompile) fn library_prototype(
         typelib::Conv::Stdcall | typelib::Conv::Fastcall if !decl.variadic => Pops::Callee,
         typelib::Conv::Cdecl | typelib::Conv::Stdcall | typelib::Conv::Fastcall => Pops::Caller,
     };
-    passed(&passes, bitness, pops, decl.variadic)
+    let fits = |p: &Option<Pass>| match p {
+        Some(Pass::Pointer) => true,
+        Some(Pass::Int { bits, .. }) => *bits <= 32,
+        Some(Pass::Float(_) | Pass::Void) | None => false,
+    };
+    let registers = if bitness == 32 && decl.conv == typelib::Conv::Fastcall && !decl.variadic {
+        fastcall_registers(passes.iter().map(fits), false)
+    } else {
+        0
+    };
+    Prototype {
+        registers,
+        ..passed(&passes, bitness, pops, decl.variadic)
+    }
 }
 
 /// Reads a prototype stated for an import as the arity a call passes
@@ -686,9 +700,9 @@ pub(in crate::analysis::decompile) fn library_prototype(
 /// parameter's size is known: one passed by a value borer cannot size (a
 /// structure or union, whose pass is `None`) leaves the pop
 /// [`Pops::Unstated`], for the code after the call to decide, while the
-/// arity still counts it one word. A stated `__thiscall` or `__fastcall`, whose register
-/// parameters a [`Prototype`] does not represent, and a `base` taking
-/// `this` (a C++ method's mangled name) keep `base`.
+/// arity still counts it one word. A stated `__thiscall` or `__fastcall`, a
+/// `base` taking `this` (a C++ method's mangled name), and a `base` with
+/// parameters in `ecx` and `edx` where no convention is stated keep `base`.
 ///
 /// # Arguments
 ///
@@ -716,6 +730,7 @@ pub(in crate::analysis::decompile) fn stated_prototype(
         Some(CallConv::Cdecl) => Pops::Caller,
         Some(CallConv::Stdcall) if !stated.variadic => Pops::Callee,
         Some(CallConv::Stdcall) => Pops::Caller,
+        None if base.is_some_and(|b| b.registers > 0) => return base,
         None if stated.variadic => Pops::Caller,
         None => base.map_or(Pops::Unstated, |b| b.pops),
     };
@@ -755,6 +770,7 @@ fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> 
     Prototype {
         params: u8::try_from(params).unwrap_or(u8::MAX),
         this: false,
+        registers: 0,
         pops,
         hidden_return: false,
         variadic,

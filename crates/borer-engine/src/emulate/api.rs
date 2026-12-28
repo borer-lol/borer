@@ -394,7 +394,7 @@ impl Emulator<'_> {
             let dll = full.split_once('!').map_or("", |(d, _)| d);
             let popped = msvc_prototype(api)
                 .map(|p| match p.pops {
-                    crate::analysis::prototypes::Pops::Callee => p.params,
+                    crate::analysis::prototypes::Pops::Callee => p.stack_params(),
                     crate::analysis::prototypes::Pops::Caller
                     | crate::analysis::prototypes::Pops::Unstated => 0,
                 })

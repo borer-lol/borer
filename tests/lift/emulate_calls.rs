@@ -737,6 +737,16 @@ fn a_32_bit_string_call_takes_its_argument_by_its_convention() {
     }
 }
 
+/// A `__fastcall` import takes its parameter in `ecx` and pops nothing, so the
+/// caller removes the word it pushed and the run returns.
+#[test]
+fn a_fastcall_import_leaves_the_stack_alone() {
+    let p = stack_image("Foo.dll!?baz@@YIHH@Z", true);
+    let mut emu = Emulator::new(&p, 10_000).expect("x86 emulates");
+    emu.install_imports();
+    assert_eq!(emu.run(0x1000).stop, Stop::Returned);
+}
+
 /// A copy of as many bytes as one call is modeled for still copies, and
 /// one byte more stops the run, where it copied part and answered success.
 #[test]

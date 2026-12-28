@@ -682,6 +682,7 @@ pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
     Prototype {
         params,
         this: false,
+        registers: 0,
         pops: if h.stdcall && bitness == 32 {
             super::prototypes::Pops::Callee
         } else {

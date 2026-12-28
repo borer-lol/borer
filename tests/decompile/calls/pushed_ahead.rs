@@ -6,15 +6,18 @@ use borer_engine::program::{Program, Symbol, SymbolKind};
 use crate::decompiled::decompiled;
 use crate::x86_image::image;
 
+/// `int __stdcall bar(int, int)`.
+const BAR: &str = "?bar@@YGHHH@Z";
+
 /// Returns an image of `entry` at 0x401000, `body` at 0x401040 and a function
-/// that returns 5 at 0x401060, with `int __stdcall bar(int, int)` imported
-/// through the slot at 0x402000.
+/// that returns 5 at 0x401060, with an import through the slot at 0x402000.
 ///
 /// # Arguments
 ///
+/// * `import` - The import's name, without its library's.
 /// * `entry` - The caller's code, at most 0x40 bytes.
 /// * `body` - The code of the function it calls, at most 0x20 bytes.
-fn calls_bar(entry: &[u8], body: &[u8]) -> Program {
+fn calls(import: &str, entry: &[u8], body: &[u8]) -> Program {
     let mut code = entry.to_vec();
     code.resize(0x40, 0xcc);
     code.extend_from_slice(body);
@@ -25,7 +28,7 @@ fn calls_bar(entry: &[u8], body: &[u8]) -> Program {
     ]);
     let mut p = image(&code);
     p.symbols = vec![Symbol {
-        name: "Foo.dll!?bar@@YGHHH@Z".to_owned(),
+        name: format!("Foo.dll!{import}"),
         addr: 0x40_2000,
         kind: SymbolKind::Import,
     }];
@@ -44,7 +47,8 @@ const PUSHES_AHEAD: [u8; 14] = [
 /// The register is the function's parameter, and its caller passes it.
 #[test]
 fn a_register_pushed_ahead_of_another_call_is_a_parameter() {
-    let p = calls_bar(
+    let p = calls(
+        BAR,
         &[
             0xb9, 0x44, 0x33, 0x22, 0x11, // ASM: mov ecx,0x11223344
             0xe8, 0x36, 0x00, 0x00, 0x00, // ASM: call 0x401040
@@ -63,7 +67,8 @@ fn a_register_pushed_ahead_of_another_call_is_a_parameter() {
 /// A wrapper that calls such a function straight on takes the register too.
 #[test]
 fn a_wrapper_hands_on_a_register_pushed_ahead() {
-    let p = calls_bar(
+    let p = calls(
+        BAR,
         &[
             0xe8, 0x3b, 0x00, 0x00, 0x00, // ASM: call 0x401040
             0xc3, // ASM: ret
@@ -78,7 +83,8 @@ fn a_wrapper_hands_on_a_register_pushed_ahead() {
 /// A push that only makes room for a value stored over it reads nothing.
 #[test]
 fn a_pushed_word_stored_over_is_no_parameter() {
-    let p = calls_bar(
+    let p = calls(
+        BAR,
         &[
             0x51, // ASM: push ecx
             0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
@@ -91,4 +97,33 @@ fn a_pushed_word_stored_over_is_no_parameter() {
     );
     let text = decompiled(&p, 0x40_1000);
     assert!(!text.contains("this"), "{text}");
+}
+
+/// Checks that the function at 0x401000 takes no parameter.
+///
+/// # Arguments
+///
+/// * `import` - The import's name ([`calls`]).
+/// * `entry` - The function's code.
+/// * `body` - The code of the function at 0x401040.
+///
+/// # Panics
+///
+/// When its text lists one.
+fn takes_nothing(import: &str, entry: &[u8], body: &[u8]) {
+    let text = decompiled(&calls(import, entry, body), 0x40_1000);
+    assert!(text.contains("sub_401000()"), "{import}: {text}");
+}
+
+/// An import that takes its parameter in `ecx` takes no word of the stack.
+#[test]
+fn a_fastcall_import_takes_no_pushed_word() {
+    let entry = [
+        0x51, // ASM: push ecx
+        0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x8b, 0xc8, // ASM: mov ecx,eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0xc3, // ASM: ret
+    ];
+    takes_nothing("?baz@@YIHH@Z", &entry, &[]);
 }

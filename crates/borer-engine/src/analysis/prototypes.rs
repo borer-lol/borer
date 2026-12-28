@@ -51,6 +51,9 @@ pub struct Prototype {
     /// The callee takes `this` first: in `ecx` on a 32-bit `__thiscall`, in
     /// the first argument register of a 64-bit method.
     pub this: bool,
+    /// How many of the declared parameters a 32-bit `__fastcall` takes in
+    /// `ecx` and `edx`, `this` not counted.
+    pub registers: u8,
     /// Who pops its stack arguments on return.
     pub pops: Pops,
     /// The callee returns a class by value, through a pointer the caller
@@ -70,11 +73,33 @@ pub struct Prototype {
 }
 
 impl Prototype {
-    /// Words the call passes on a 32-bit stack: the declared parameters and
-    /// the hidden return pointer.
+    /// Words the call passes on a 32-bit stack: the declared parameters no
+    /// register takes and the hidden return pointer.
     #[must_use]
     pub fn stack_params(&self) -> u8 {
-        self.params.saturating_add(u8::from(self.hidden_return))
+        self.params
+            .saturating_sub(self.registers)
+            .saturating_add(u8::from(self.hidden_return))
+    }
+
+    /// Argument registers a 32-bit call fills, `ecx` then `edx`: `this` and
+    /// the parameters of a `__fastcall`.
+    #[must_use]
+    pub fn register_params(&self) -> usize {
+        usize::from(self.this) + usize::from(self.registers)
+    }
+
+    /// Arguments a call passes: `this`, the declared parameters, and on a
+    /// 32-bit target the hidden return pointer.
+    ///
+    /// # Arguments
+    ///
+    /// * `bitness` - 32 or 64.
+    #[must_use]
+    pub fn arguments(&self, bitness: u32) -> u8 {
+        self.params
+            .saturating_add(u8::from(self.this))
+            .saturating_add(u8::from(self.hidden_return && bitness == 32))
     }
 
     /// Positions a 64-bit call fills, `this` first when the callee takes
@@ -84,6 +109,18 @@ impl Prototype {
         let floats = self.floats.checked_shl(u32::from(self.this)).unwrap_or(0);
         (usize::from(self.params) + usize::from(self.this), floats)
     }
+}
+
+/// Counts the parameters a 32-bit `__fastcall` takes in `ecx` and `edx`: the
+/// first two of one word that are no float, `this` among them.
+///
+/// # Arguments
+///
+/// * `fits` - Per declared parameter in order, whether it is such a word.
+/// * `this` - Whether `this` takes `ecx`.
+pub(crate) fn fastcall_registers(fits: impl Iterator<Item = bool>, this: bool) -> u8 {
+    let free = if this { 1 } else { 2 };
+    fits.filter(|fits| *fits).take(free).map(|_| 1u8).sum()
 }
 
 /// Reads an import's prototype from its MSVC-mangled name.
@@ -103,7 +140,8 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
     let (conv, params, ret, this) = match parsed.symbol_type {
         Type::MemberFunction(class, conv, params, this, ret) => {
             let own = !class.contains(FuncClass::STATIC);
-            let this = conv == CallingConv::Thiscall || (own && this.contains(StorageClass::PTR64));
+            let this = conv == CallingConv::Thiscall
+                || own && (conv == CallingConv::Fastcall || this.contains(StorageClass::PTR64));
             (conv, params, ret, this)
         }
         Type::NonMemberFunction(conv, params, _, ret) => (conv, params, ret, false),
@@ -115,6 +153,27 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
         .iter()
         .filter(|t| !matches!(t, Type::Void(_) | Type::VarArgs | Type::EmptyParameterPack))
         .collect();
+    let one_word = |t: &Type<'_>| {
+        !matches!(
+            t,
+            Type::Class(..)
+                | Type::Struct(..)
+                | Type::Union(..)
+                | Type::Alias(..)
+                | Type::Int64(_)
+                | Type::Uint64(_)
+                | Type::Int128(_)
+                | Type::Uint128(_)
+                | Type::Double(_)
+                | Type::Ldouble(_)
+        )
+    };
+    let registers = if conv == CallingConv::Fastcall {
+        let fits = |t: &&Type<'_>| one_word(t) && !matches!(t, Type::Float(_));
+        fastcall_registers(fixed.iter().map(fits), this)
+    } else {
+        0
+    };
     let mask = |of: fn(&Type<'_>) -> bool| {
         (0..8)
             .zip(&fixed)
@@ -126,6 +185,7 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
     Some(Prototype {
         params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
         this,
+        registers,
         pops: if matches!(
             conv,
             CallingConv::Thiscall
@@ -228,6 +288,7 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
     Some(Prototype {
         params,
         this: false,
+        registers: 0,
         pops,
         hidden_return: false,
         variadic,
@@ -358,6 +419,7 @@ mod tests {
             Some(Prototype {
                 params: p,
                 this: t,
+                registers: 0,
                 pops: if c { Pops::Callee } else { Pops::Caller },
                 hidden_return: h,
                 variadic: false,
@@ -404,6 +466,23 @@ mod tests {
         );
         assert_eq!(msvc_prototype("?x@@3HA"), None);
         assert_eq!(msvc_prototype("CreateFileW"), None);
+    }
+
+    /// A 32-bit `__fastcall` takes its first two parameters of one word in
+    /// `ecx` and `edx`, `this` before them, and the rest on the stack.
+    #[test]
+    fn a_fastcall_leaves_its_register_parameters_off_the_stack() {
+        for (name, registers, stack, arguments) in [
+            ("?baz@@YIHH@Z", 1, 0, 1),
+            ("?baz@@YIHHHH@Z", 2, 1, 3),
+            ("?baz@@YIHMHH@Z", 2, 1, 3),
+            ("?m@C@@QAIHHH@Z", 2, 1, 3),
+            ("?bar@@YGHHH@Z", 0, 2, 2),
+        ] {
+            let p = msvc_prototype(name).expect(name);
+            let counted = (p.register_params(), p.stack_params(), p.arguments(32));
+            assert_eq!(counted, (registers, stack, arguments), "{name}");
+        }
     }
 
     /// The C runtimes are `__cdecl`; the rest of Windows is not.

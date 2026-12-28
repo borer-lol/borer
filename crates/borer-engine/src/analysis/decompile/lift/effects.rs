@@ -781,11 +781,8 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     };
     if let Some(p) = import_prototype(ctx, Some(t)) {
         if ctx.bitness == 32 {
-            return Forwarded::plain(if p.this {
-                vec![Register::ECX]
-            } else {
-                Vec::new()
-            });
+            let read = FASTCALL_X86.args.iter().take(p.register_params());
+            return Forwarded::plain(read.copied().collect());
         }
         let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
         let count = usize::from(p.params) + usize::from(p.this);

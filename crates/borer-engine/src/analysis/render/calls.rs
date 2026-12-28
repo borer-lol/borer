@@ -774,12 +774,7 @@ fn declared_params<'o>(
 ) -> Option<usize> {
     let bitness = p.arch.bitness()?;
     let proto = prototype_at(p, a, o, imports, memo, bitness, reached)?;
-    let params = if bitness == 32 {
-        proto.stack_params()
-    } else {
-        proto.params
-    };
-    Some(usize::from(params) + usize::from(proto.this))
+    Some(usize::from(proto.arguments(bitness)))
 }
 
 /// A call's arguments as a row lists them: padded with `?` to what the

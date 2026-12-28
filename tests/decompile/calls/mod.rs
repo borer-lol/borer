@@ -6,6 +6,7 @@ pub(crate) mod arguments;
 mod com;
 mod escaped_slots;
 mod escapes;
+mod fastcall_imports;
 mod guids;
 mod library;
 mod noise;

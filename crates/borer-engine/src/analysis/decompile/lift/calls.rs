@@ -108,7 +108,7 @@ impl Exec<'_, '_> {
                 self.note_handed(FASTCALL_X86.args.iter().map(|r| Key::Reg(*r)));
             }
             let regs32 = match prototype {
-                Some(p) => usize::from(p.this),
+                Some(p) => p.register_params(),
                 None => cap.unwrap_or(self.this_in_ecx(target, method)),
             };
             let known = cap.is_some() || prototype.is_some();
@@ -469,13 +469,7 @@ impl Exec<'_, '_> {
     /// The total arity, `this` included, or `None` when the target is not a
     /// named import or nothing declares its prototype.
     pub(super) fn callee_import_arity(&self, prototype: Option<Prototype>) -> Option<u8> {
-        let p = prototype?;
-        let params = if self.bitness() == 32 {
-            p.stack_params()
-        } else {
-            p.params
-        };
-        Some(params.saturating_add(u8::from(p.this)))
+        Some(prototype?.arguments(self.bitness()))
     }
 
     /// Returns the prototype of the import a call reaches ([`import_prototype`]).
