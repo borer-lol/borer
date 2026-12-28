@@ -1556,8 +1556,9 @@ struct Claimed {
 
 /// Decides a block from its claims.
 ///
-/// A claim made twice is searched once, and a state found twice is given
-/// once, since a repeat changes no answer.
+/// Two equal sides stay equal however few bits are compared, so only the
+/// others are narrowed. A claim made twice is searched once, and a state
+/// found twice is given once, since a repeat changes no answer.
 ///
 /// # Arguments
 ///
@@ -1567,7 +1568,7 @@ struct Claimed {
 fn decide(claims: &[Claimed], width: u8, owned: Owned) -> Proof {
     let mut lacking = false;
     let mut differ: Vec<Claimed> = Vec::new();
-    for c in claims {
+    for c in claims.iter().filter(|c| c.text != c.machine) {
         let (t, m) = (narrow(&c.text, c.bits), narrow(&c.machine, c.bits));
         if t == m || t == Term::Undef {
             continue;
