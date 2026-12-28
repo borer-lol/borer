@@ -349,23 +349,25 @@ fn exports() -> Vec<u8> {
     b
 }
 
-/// Returns the exports read of [`exports`] with 32-bit words replaced, as
-/// `(name, address relative to the image base, forwarder)`.
-fn exported(damage: &[(usize, u32)]) -> Vec<(String, u64, bool)> {
+/// Returns what is read of [`exports`] with 32-bit words replaced: each export as
+/// `(name, address relative to the image base, forwarder)`, and the notes on the
+/// table.
+fn exported(damage: &[(usize, u32)]) -> (Vec<(String, u64, bool)>, Vec<String>) {
     let mut table = exports();
     for &(at, v) in damage {
         put32(&mut table, at, v);
     }
     let p = load(image(EXPORT_DIR, vec![0; 0x200], table, 0x100));
     assert_eq!(p.headers.implausible_exports, None);
-    p.symbols
-        .iter()
-        .filter_map(|s| match s.kind {
-            SymbolKind::Export => Some((s.name.clone(), s.addr - IMAGE_BASE, false)),
-            SymbolKind::Forwarder => Some((s.name.clone(), s.addr - IMAGE_BASE, true)),
-            _ => None,
-        })
-        .collect()
+    let notes = p.headers.lenient.iter();
+    let notes = notes.filter(|n| n.starts_with("the export table"));
+    let read = p.symbols.iter();
+    let read = read.filter_map(|s| match s.kind {
+        SymbolKind::Export => Some((s.name.clone(), s.addr - IMAGE_BASE, false)),
+        SymbolKind::Forwarder => Some((s.name.clone(), s.addr - IMAGE_BASE, true)),
+        _ => None,
+    });
+    (read.collect(), notes.cloned().collect())
 }
 
 /// An export table's names, its forwarder and the code only an ordinal
@@ -402,17 +404,45 @@ fn an_export_table_loses_only_what_is_damaged() {
             &[("sub_1000", 0x1000, false), forwarder, unnamed],
         ),
         ("no names", &[(24, 0)], &by_ordinal),
+        ("names nowhere", &[(32, NOWHERE)], &by_ordinal),
         ("ordinals nowhere", &[(36, NOWHERE)], &by_ordinal),
         ("addresses nowhere", &[(28, NOWHERE)], &[]),
         ("no addresses", &[(20, 0)], &[]),
         ("fewer addresses than ordinals", &[(20, 1)], &[alpha]),
     ] {
-        let read = exported(damage);
+        let (read, _) = exported(damage);
         let read: Vec<_> = read
             .iter()
             .map(|(n, at, f)| (n.as_str(), *at, *f))
             .collect();
         assert_eq!(read, want, "{what}");
+    }
+}
+
+/// An export table says how many of its names and addresses the file lacks, and
+/// nothing when it holds them all.
+#[test]
+fn a_damaged_export_table_says_what_is_missing() {
+    let names = |lost: u32| {
+        format!(
+            "the export table states 2 names, {lost} of them with no name, ordinal or address in the file: a function left without a name is listed by its ordinal"
+        )
+    };
+    let addresses =
+        "the export table states 4 addresses, the file holds 0: the others are not listed";
+    for (what, damage, want) in [
+        ("nothing", (24, 2), vec![]),
+        ("no names", (24, 0), vec![]),
+        ("names nowhere", (32, NOWHERE), vec![names(2)]),
+        ("ordinals nowhere", (36, NOWHERE), vec![names(2)]),
+        ("an ordinal past the addresses", (0x80, 9), vec![names(1)]),
+        (
+            "addresses nowhere",
+            (28, NOWHERE),
+            vec![names(2), addresses.to_owned()],
+        ),
+    ] {
+        assert_eq!(exported(&[damage]).1, want, "{what}");
     }
 }
 

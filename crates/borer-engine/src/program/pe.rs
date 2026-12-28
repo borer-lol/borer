@@ -883,8 +883,8 @@ pub(super) struct ImportMarks {
 /// holds. A named export's address comes from the address table at its
 /// ordinal-table index, and one whose index or address is missing is skipped;
 /// its name is read as its head and taken through the budget, `sub_<rva>`
-/// when it maps nowhere. An address-table entry no name points at, a
-/// `NONAME` export, is `Ordinal_<n>` with `n` its ordinal (the index plus the
+/// when it maps nowhere. An address-table entry no name that reads points at, a
+/// `NONAME` export among them, is `Ordinal_<n>` with `n` its ordinal (the index plus the
 /// ordinal base); an empty one (address zero) is no export. An address inside
 /// the directory's own range is a forwarder's text.
 ///
@@ -897,6 +897,8 @@ pub(super) struct ImportMarks {
 /// * `symbols` - The symbol table, appended to.
 /// * `(left, allowance)` - Symbols the load may still add, and those it
 ///   could add before the other tables took theirs ([`SYMBOL_BYTES`]).
+/// * `notes` - Where a line goes for the names and one for the addresses the
+///   directory states and its tables do not hold.
 ///
 /// # Returns
 ///
@@ -908,6 +910,7 @@ fn read_exports(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
     (left, allowance): (u64, u64),
+    notes: &mut Vec<String>,
 ) -> Option<ExportsUnread> {
     let dir = pe
         .header
@@ -950,7 +953,7 @@ fn read_exports(
         .map(field(28))
         .map_or(0, |m| bytes.len().saturating_sub(m.off) / 4);
     let mut named = vec![false; usize::try_from(functions).unwrap_or(0).min(words)];
-    for o in (0usize..).map_while(&ordinal) {
+    for o in (0usize..).map_while(|k| name(k).and_then(|_| ordinal(k))) {
         if let Some(seen) = usize::try_from(o).ok().and_then(|i| named.get_mut(i)) {
             *seen = true;
         }
@@ -967,6 +970,7 @@ fn read_exports(
         return Some(ExportsUnread::Starved { wanted, left });
     }
     symbols.reserve_exact(usize::try_from(wanted).unwrap_or_default());
+    let mut read = 0u32;
     for (k, ptr) in (0usize..).map_while(|k| Some((k, name(k)?))) {
         let index = ordinal(k).and_then(|o| usize::try_from(o).ok());
         let Some(rva) = index.and_then(&address) else {
@@ -977,6 +981,19 @@ fn read_exports(
             .map(|m| c_name(bytes, m.off).unwrap_or_default());
         let text = text.map_or_else(|| format!("sub_{rva:x}"), |t| names.take(&t));
         symbols.push(symbol(rva, text));
+        read += 1;
+    }
+    if read < count {
+        notes.push(format!(
+            "the export table states {count} names, {} of them with no name, ordinal or address in the file: a function left without a name is listed by its ordinal",
+            count - read
+        ));
+    }
+    if from_usize(named.len()) < u64::from(functions) {
+        notes.push(format!(
+            "the export table states {functions} addresses, the file holds {}: the others are not listed",
+            named.len()
+        ));
     }
     let base = u64::from(field(16));
     for (index, _) in named.iter().enumerate().filter(|(_, seen)| !**seen) {
@@ -1170,7 +1187,15 @@ pub(super) fn pe_symbols(
     let dll = pe.is_lib;
     if dll {
         let room = left(symbols, &tables);
-        tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
+        tables.refused_exports = read_exports(
+            pe,
+            bytes,
+            &layout,
+            names,
+            symbols,
+            (room, alone),
+            &mut tables.notes,
+        );
     }
     if refused.is_none() {
         let room = left(symbols, &tables);
@@ -1179,7 +1204,15 @@ pub(super) fn pe_symbols(
     }
     if !dll {
         let room = left(symbols, &tables);
-        tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
+        tables.refused_exports = read_exports(
+            pe,
+            bytes,
+            &layout,
+            names,
+            symbols,
+            (room, alone),
+            &mut tables.notes,
+        );
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(cut.map(|c| c.note(&tables_alone)));
