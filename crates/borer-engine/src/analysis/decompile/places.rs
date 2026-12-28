@@ -141,24 +141,23 @@ pub(super) fn named_type(name: &str) -> Option<Ty> {
     .find(|ty| ty.name() == name)
 }
 
-/// Reads a store through the address of a variable that covers the bytes
-/// asked for: `*(uint32_t*)&local_28 = rax;` does for 32 bits of `local_28`
-/// and not for 64.
+/// Reads a store through the address of a variable:
+/// `*(uint32_t*)&local_28 = rax;` stores the first 32 bits of `local_28`.
 ///
 /// # Arguments
 ///
 /// * `line` - One line of the text.
 /// * `name` - The variable.
-/// * `bits` - How many of its first bits must be stored.
 ///
 /// # Returns
 ///
-/// The value stored, or `None` when the line is no such store.
-pub(crate) fn covering_store<'l>(line: &'l str, name: &str, bits: u64) -> Option<&'l str> {
+/// How many bits are stored and the value, or `None` when the line is no such
+/// store.
+pub(crate) fn address_store<'l>(line: &'l str, name: &str) -> Option<(u64, &'l str)> {
     let (target, value) = line.trim().split_once(" = ")?;
     let (ty, address, _) = part_access(target)?;
-    let covers = u64::from(named_type(ty)?.bits()) >= bits;
-    (covers && address.strip_prefix('&') == Some(name)).then(|| value.trim_end_matches(';'))
+    let bits = u64::from(named_type(ty)?.bits());
+    (address.strip_prefix('&') == Some(name)).then(|| (bits, value.trim_end_matches(';')))
 }
 
 /// A stack slot another variable of the text holds.
@@ -369,7 +368,7 @@ fn pointer_cast(head: &str) -> (&str, Option<&str>) {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{Part, Parts, covering_store, part_access, slots_by_name};
+    use super::{Part, Parts, address_store, part_access, slots_by_name};
 
     /// Returns the slots `local_28`, `local_18`, `home_0` and `packet` hold.
     fn parts() -> Parts {
@@ -451,17 +450,14 @@ mod tests {
         );
     }
 
-    /// A store covers what it is at least as wide as, in its own variable.
+    /// A store through a variable's address is as wide as its type, and one
+    /// of another variable or a read is none.
     #[test]
-    fn a_narrow_store_covers_no_wider_read() {
+    fn a_store_through_an_address_says_its_width() {
         let line = "  *(uint32_t*)&local_28 = rax;";
-        assert_eq!(covering_store(line, "local_28", 32), Some("rax"));
-        assert_eq!(covering_store(line, "local_28", 64), None);
-        assert_eq!(covering_store(line, "local_2", 32), None);
-        assert_eq!(
-            covering_store("f(*(uint32_t*)&local_28);", "local_28", 32),
-            None
-        );
+        assert_eq!(address_store(line, "local_28"), Some((32, "rax")));
+        assert_eq!(address_store(line, "local_2"), None);
+        assert_eq!(address_store("f(*(uint32_t*)&local_28);", "local_28"), None);
     }
 
     /// An access names its type, address and variable, and one at a computed

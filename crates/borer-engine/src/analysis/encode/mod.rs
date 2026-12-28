@@ -475,7 +475,7 @@ fn sites_in(
 /// * `bytes` - How many bytes of it are written.
 fn packed_write(lines: &[&str], site: &Site, local: &str, bytes: u64) -> Write {
     let bits = bytes * 8;
-    let (source, via) = match buffer_source(lines, site.line, local, bits) {
+    let (source, via) = match buffer_source(lines, site.line, local, Some(bits)) {
         Some(source) => (source, "packed".to_owned()),
         None => out_arg_source(lines, site.line, local).map_or_else(
             || ("?".to_owned(), "packed".to_owned()),
@@ -691,7 +691,7 @@ impl<'a> Ctx<'a> {
                             order: String::new(),
                             kind: fixed_kind(*bits, types.get(buffer).map(String::as_str)),
                             bits: *bits,
-                            source: buffer_source(lines, site.line, buffer, *bits)
+                            source: buffer_source(lines, site.line, buffer, Some(*bits))
                                 .or_else(|| {
                                     out_arg_source(lines, site.line, buffer).map(|(f, _)| f)
                                 })

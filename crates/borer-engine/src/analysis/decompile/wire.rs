@@ -1,6 +1,6 @@
 //! Wire formats: what a serializer writes onto its stream, read from its text.
 
-use super::places::{Parts, covering_store, slots_by_name};
+use super::places::{Parts, address_store, slots_by_name};
 use super::*;
 
 /// Fewest serialized fields before a function earns a wire header.
@@ -171,8 +171,8 @@ pub(super) fn stream_write(call: &str) -> Option<(u64, String)> {
 /// * `lines` - The function's lines.
 /// * `at` - Index of the write; the search runs backwards from there.
 /// * `var` - The variable the call writes from.
-/// * `bits` - How many bits of it; a store to fewer is not where they came
-///   from.
+/// * `bits` - How many bits of it; after a store to fewer they come from no
+///   one place.
 ///
 /// # Returns
 ///
@@ -185,11 +185,11 @@ pub(super) fn source_of(lines: &[&str], at: usize, var: &str, bits: u64) -> Opti
         let mut found = None;
         for (k, line) in lines[..end].iter().enumerate().rev().take(WIRE_SOURCE_MAX) {
             let whole = line.trim().strip_prefix(&head);
-            if let Some(rest) = whole
-                .map(|rest| rest.trim_end_matches(';'))
-                .or_else(|| covering_store(line, &want, bits))
+            if let Some((stored, rest)) = whole
+                .map(|rest| (u64::MAX, rest.trim_end_matches(';')))
+                .or_else(|| address_store(line, &want))
             {
-                found = Some((k, rest));
+                found = Some((k, rest)).filter(|_| stored >= bits);
                 break;
             }
         }

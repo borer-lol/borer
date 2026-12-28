@@ -395,9 +395,10 @@ fn a_float_of_a_buffer_cleared_whole_is_one() {
     assert_eq!(writes(&code, &Overlay::default()), want);
 }
 
-/// A store to fewer bytes than are written is not where they came from.
+/// Bytes of which a later store replaced some come from no one field, neither
+/// the one stored first nor the one stored last.
 #[test]
-fn a_narrower_store_is_no_source_of_a_field() {
+fn a_field_stored_over_in_part_has_no_one_source() {
     let code = [
         0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
         0x48, 0x8b, 0x42, 0x10, // ASM: mov rax,[rdx+0x10]
@@ -411,7 +412,7 @@ fn a_narrower_store_is_no_source_of_a_field() {
         0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
         0xc3, // ASM: ret
     ];
-    let want = [("u64".to_owned(), "a2+0x10".to_owned())];
+    let want = [("u64".to_owned(), "?".to_owned())];
     assert_eq!(writes(&code, &Overlay::default()), want);
 }
 
