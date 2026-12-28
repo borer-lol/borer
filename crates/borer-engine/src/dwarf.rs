@@ -2128,7 +2128,8 @@ fn collect_typedefs(nodes: &BTreeMap<u64, TypeNode>, text: &mut Text, typedefs: 
         let to = typedef_target(nodes, node.inner, name, text);
         let len = to.as_ref().map_or(0, String::len);
         if repeats || text.copy(name.len().saturating_add(len)) && text.spares(TYPEDEF_HEAP) {
-            typedefs.state(name, to);
+            let base = base_end(nodes, node.inner);
+            typedefs.define(name, to.map(|to| Definition { to, base }));
         }
     }
 }
@@ -2187,6 +2188,25 @@ fn typedef_target(
         .all(|(kw, next)| !matches!(*kw, "struct" | "union" | "enum") || is_ident(next))
         && !matches!(words.last(), Some(&("struct" | "union" | "enum")));
     (tagged && !to.contains(['(', '[', '&']) && to != name).then_some(to)
+}
+
+/// Returns the encoding and the size of the base type a chain of typedefs and
+/// qualifiers ends in, or `None` when it ends in anything else or states none.
+///
+/// # Arguments
+///
+/// * `nodes` - Unit type graph keyed by DIE offset.
+/// * `at` - Where to start, or `None` for `void`.
+fn base_end(nodes: &BTreeMap<u64, TypeNode>, mut at: Option<u64>) -> Option<(u64, u64)> {
+    for _ in 0..TYPE_DEPTH {
+        let node = nodes.get(&at?)?;
+        match node.tag {
+            TAG_CONST | TAG_VOLATILE | TAG_TYPEDEF => at = node.inner,
+            TAG_BASE => return node.scalar,
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Tells whether a word is one of those C spells an integer type of.
@@ -2435,16 +2455,27 @@ enum Long {
     Unsettled,
 }
 
+/// What one definition of a type's name says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Definition {
+    /// The C type the name stands for.
+    to: String,
+    /// The base type its chain of typedefs ends in ([`base_end`]).
+    base: Option<(u64, u64)>,
+}
+
 /// The type names a program's debug information defines.
 ///
 /// A name stands for a C type (`uLong` for `unsigned long`, `z_streamp` for
 /// `z_stream *`) while every definition of it gives that type, as two scopes
-/// may define `value_type` twice. A typedef of an unnamed structure stands for
+/// may define `value_type` twice. Two types that end in one base type are the
+/// same: `off_t` is `__off_t` in one unit and `__off64_t` in the next, and both
+/// have 64 bits. The first one's spelling stands then. A typedef of an unnamed structure stands for
 /// `struct` under its own name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Typedefs {
     /// Each typedef's name with its type, `None` where it has no certain one.
-    types: BTreeMap<String, Option<String>>,
+    types: BTreeMap<String, Option<Definition>>,
     /// The width of a `long`.
     long: Long,
     /// Whether the walk left entries out, so that a name not here may be
@@ -2461,15 +2492,28 @@ impl Typedefs {
     /// * `to` - The C type it stands for, `None` when that is none C spells
     ///   before a name or it does not resolve.
     pub fn state(&mut self, name: &str, to: Option<String>) {
+        self.define(name, to.map(|to| Definition { to, base: None }));
+    }
+
+    /// Takes one definition of a name with the base type it ends in
+    /// ([`Typedefs::state`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    /// * `stated` - The definition, `None` when it gives no type.
+    fn define(&mut self, name: &str, stated: Option<Definition>) {
         match self.types.get_mut(name) {
             Some(known) => {
-                let same = known.as_deref().zip(to.as_deref());
-                if !same.is_some_and(|(known, to)| same_type(known, to)) {
+                let same = known.as_ref().zip(stated.as_ref()).is_some_and(|(a, b)| {
+                    same_type(&a.to, &b.to) || a.base.is_some() && a.base == b.base
+                });
+                if !same {
                     *known = None;
                 }
             }
             None => {
-                self.types.insert(name.to_owned(), to);
+                self.types.insert(name.to_owned(), stated);
             }
         }
     }
@@ -2482,12 +2526,13 @@ impl Typedefs {
     /// * `name` - The typedef's name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.types.get(name)?.as_deref()
+        let definition = self.types.get(name)?.as_ref()?;
+        Some(&definition.to)
     }
 
     /// Returns each name with a certain type and that type, in name order.
     pub fn settled(&self) -> impl Iterator<Item = (&String, &String)> {
-        (self.types.iter()).filter_map(|(name, to)| Some((name, to.as_ref()?)))
+        (self.types.iter()).filter_map(|(name, to)| Some((name, &to.as_ref()?.to)))
     }
 
     /// Returns what a name stands for, told apart from one that is not defined.
@@ -2497,7 +2542,7 @@ impl Typedefs {
     /// * `name` - The type's name.
     pub(crate) fn meaning(&self, name: &str) -> Meaning<'_> {
         match self.types.get(name) {
-            Some(Some(to)) => Meaning::Type(to),
+            Some(Some(definition)) => Meaning::Type(&definition.to),
             Some(None) => Meaning::Unsettled,
             None if self.cut => Meaning::Unread,
             None => Meaning::Unstated,
@@ -2526,7 +2571,7 @@ impl Typedefs {
 
     /// Returns each type a name stands for, to be spelled anew.
     pub(crate) fn spellings_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        self.types.values_mut().flatten()
+        (self.types.values_mut().flatten()).map(|definition| &mut definition.to)
     }
 
     /// Takes the width one base type gives a `long`.
