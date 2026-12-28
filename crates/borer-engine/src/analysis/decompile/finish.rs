@@ -1110,14 +1110,13 @@ pub(super) fn float_bit_copies(text: &str) -> String {
         let bits = integer_bits(ty).or_else(|| (ty == "uint64_t").then_some(64))?;
         Some((bits, address.to_owned()))
     };
-    let mut changed = false;
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    for line in lines.iter_mut().filter(|l| !l.starts_with("//")) {
-        let indent = " ".repeat(line.len() - line.trim_start().len());
-        let Some(body) = line.trim().strip_suffix(';') else {
-            continue;
-        };
-        let rewritten = if let Some(local) = body.strip_prefix("return ") {
+    let respelled = |line: &str| -> Option<String> {
+        if line.starts_with("//") {
+            return None;
+        }
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let body = line.trim().strip_suffix(';')?;
+        if let Some(local) = body.strip_prefix("return ") {
             result
                 .zip(bits_at(local))
                 .filter(|((_, bits), (held, _))| held >= bits)
@@ -1129,14 +1128,19 @@ pub(super) fn float_bit_copies(text: &str) -> String {
                 .map(|(ty, _)| format!("{indent}{lhs} = *({ty}*)&{rhs};"))
         } else {
             None
-        };
-        if let Some(new) = rewritten {
-            *line = new;
-            changed = true;
         }
-    }
-    if !changed {
+    };
+    let changed: Vec<(usize, String)> = text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| Some((i, respelled(line)?)))
+        .collect();
+    if changed.is_empty() {
         return text.to_owned();
+    }
+    let mut lines: Vec<&str> = text.lines().collect();
+    for (i, line) in &changed {
+        lines[*i] = line;
     }
     let mut out = lines.join("\n");
     out.push('\n');
