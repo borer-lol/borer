@@ -2,8 +2,8 @@
 //! size of the file.
 
 use super::{
-    STRING_MAX, Stated, Strings, TAG_ENUMERATOR, TAG_MEMBER, TEXT_MAX, Walked, lays_out, string_at,
-    take_local,
+    STRING_MAX, Stated, Strings, TAG_ENUMERATOR, TAG_MEMBER, TEXT_MAX, TYPES_MAX, Walked, lays_out,
+    string_at, take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
 use std::collections::BTreeMap;
@@ -147,7 +147,7 @@ pub(super) struct Text {
     pub(super) work_left: usize,
     /// Whether the DIE walk has stopped taking further names.
     pub(super) stopped: bool,
-    /// Whether a cap on the units or their depth left entries unread.
+    /// Whether a cap on the units, their depth or the types left entries unread.
     pub(super) unread: bool,
     /// Whether a unit was left where its bytes did not read
     /// ([`Text::leave_unit`]).
@@ -590,6 +590,16 @@ impl Text {
         let fits = self.takes(n, floor);
         self.stopped |= !fits;
         fits
+    }
+
+    /// Whether a list of types has room for one more, noting one left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - Types it has.
+    pub(super) fn lists_type(&mut self, held: usize) -> bool {
+        self.unread |= held >= TYPES_MAX;
+        held < TYPES_MAX
     }
 
     /// Whether the DIE walk budget is spent.
