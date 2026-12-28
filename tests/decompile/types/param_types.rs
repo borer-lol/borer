@@ -969,3 +969,14 @@ fn a_type_name_that_leads_to_an_unread_one_is_not_the_library_s() {
     let text = text_with_foo(&p, "int Foo(u_long n)");
     assert!(!text.contains("#define u_long unsigned long"), "{text}");
 }
+
+/// A parameter of a name left unread has no certain width, though the C library
+/// has one for the name, so the mask that cuts it stays.
+#[test]
+fn a_parameter_of_an_unread_type_name_keeps_its_mask() {
+    let mut p = shifting(BinaryFormat::Elf, "u_int");
+    p.debug_typedefs = unread_typedefs();
+    let text = runs_agree(&p, super::ENTRY);
+    assert!(text.contains("(u_int n)"), "{text}");
+    assert!(text.contains(MASKED), "{text}");
+}
