@@ -93,9 +93,7 @@ fn plain_relocations_load_within_the_heap_bar() {
             let table = |at: u64| plain(at, slots, relative);
             let bytes = image(machine, &PLAIN, table, PLAIN_LEN, slots);
             let p = within_the_heap_bar(bytes);
-            if machine == EM_386 {
-                assert_eq!(p.relocated_words().len(), slots);
-            }
+            assert_eq!(p.relocated_words().len(), slots);
         }
     }
 }
