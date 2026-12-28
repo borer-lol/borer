@@ -654,6 +654,13 @@ fn a_table_function_that_writes_a_saved_register_by_condition_is_called() {
         0x46b9, 0x46b0, // ASM: mov r9, r7; mov r8, r6
         0xbdf0, // ASM: pop {r4, r5, r6, r7, pc}
     ];
+    let moved_between: &[u16] = &[
+        0xb510, 0x2800, // ASM: push {r4, lr}; cmp r0, #0
+        0xbf08, 0x2401, // ASM: it eq; moveq r4, #1
+        0xee17, 0xff10, // ASM: mrc p15, #0, apsr_nzcv, c7, c0, #0
+        0xbf18, 0x2402, // ASM: it ne; movne r4, #2
+        0x4620, 0xbd10, // ASM: mov r0, r4; pop {r4, pc}
+    ];
     let copied: &[u16] = &[
         0xb5f0, // ASM: push {r4, r5, r6, r7, lr}
         0x465f, 0x4638, // ASM: mov r7, r11; mov r0, r7
@@ -664,6 +671,7 @@ fn a_table_function_that_writes_a_saved_register_by_condition_is_called() {
         (one, false),
         (compared_between, false),
         (early, true),
+        (moved_between, false),
         (high, true),
         (through_lr, true),
         (copied, false),

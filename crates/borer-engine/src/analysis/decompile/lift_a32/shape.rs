@@ -322,7 +322,8 @@ fn moves_saved(i: &Insn) -> Option<(Reg, Reg)> {
 /// copy of such a register does not either, but leaves its destination as
 /// unknown as the source. Under a condition an instruction writes its
 /// destination for that condition alone, until one under the opposite writes it
-/// too.
+/// too. An instruction the engine does not model may change the flags between
+/// the two.
 ///
 /// # Arguments
 ///
@@ -388,9 +389,10 @@ fn given_after(i: &Insn, given: Given) -> Option<Given> {
     } else {
         after.always |= written;
     }
-    if super::flags::sets_flags(i) {
+    let unread = matches!(i.op, AOp::Unknown);
+    if unread || super::flags::sets_flags(i) {
         after.when = [0; 2];
-        if !i.predicated() {
+        if !unread && !i.predicated() {
             after.always |= FLAGS_HELD;
         }
     }
