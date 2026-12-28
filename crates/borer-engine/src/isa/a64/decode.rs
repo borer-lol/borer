@@ -44,6 +44,9 @@ pub fn decode(word: u32, va: u64) -> Insn {
 
 /// Returns the decoder instruction shared by modeling and listing.
 ///
+/// The decoder reads four of the five bits that name an `msr`'s register, so
+/// that operand is read from the word.
+///
 /// # Arguments
 ///
 /// * `word` - The encoded instruction.
@@ -53,10 +56,16 @@ pub fn decode(word: u32, va: u64) -> Insn {
 /// The instruction, or `None` if the decoder rejected it.
 pub(super) fn raw(word: u32) -> Option<Instruction> {
     let bytes = word.to_le_bytes();
-    InstDecoder::default()
+    let mut inst = InstDecoder::default()
         .decode(&mut U8Reader::new(&bytes))
         .ok()
-        .filter(|inst| inst.opcode != Opcode::Invalid)
+        .filter(|inst| inst.opcode != Opcode::Invalid)?;
+    if inst.opcode == Opcode::MSR
+        && let [Operand::SystemReg(_), Operand::Register(_, n), ..] = &mut inst.operands
+    {
+        *n = u16::from(lo8(u64::from(word & 0x1f)));
+    }
+    Some(inst)
 }
 
 /// Reads constants in the listing's syntax from one decode.
@@ -437,7 +446,7 @@ fn mnemonic(opcode: Opcode) -> Mnemonic {
         Opcode::ST1 | Opcode::ST2 | Opcode::ST3 | Opcode::ST4 => Mnemonic::Stn,
         Opcode::SVC => Mnemonic::Svc,
         Opcode::MRS => Mnemonic::Mrs,
-        Opcode::MSR => Mnemonic::Msr,
+        Opcode::MSR | Opcode::SYS(_) => Mnemonic::Msr,
         Opcode::DMB(_)
         | Opcode::DSB(_)
         | Opcode::ISB

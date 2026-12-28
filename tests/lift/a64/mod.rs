@@ -547,6 +547,10 @@ const MNEMONICS: &[(u32, Mnemonic)] = &[
     (0xd53b_d040, Mnemonic::Mrs),
     // ASM: msr TPIDR_EL0, x0
     (0xd51b_d040, Mnemonic::Msr),
+    // ASM: dc zva, x0
+    (0xd50b_7420, Mnemonic::Msr),
+    // ASM: tlbi vae1, x0
+    (0xd508_8720, Mnemonic::Msr),
     // ASM: dmb ish
     (0xd503_3bbf, Mnemonic::Barrier),
     // ASM: isb
@@ -615,6 +619,12 @@ fn operands_name_the_registers_they_read_and_write() {
             &[(Reg::X(19), 64), (Reg::X(20), 64), (Reg::Sp, 64)],
             &[Reg::Sp],
         ),
+        // ASM: msr vbar_el1, x17
+        (0xd518_c011, &[(Reg::X(17), 64)], &[]),
+        // ASM: msr vbar_el1, xzr
+        (0xd518_c01f, &[], &[]),
+        // ASM: dc zva, x9
+        (0xd50b_7429, &[(Reg::X(9), 64)], &[]),
     ];
     for &(word, reads, writes) in cases {
         let r = a64::decode(word, 0).registers();

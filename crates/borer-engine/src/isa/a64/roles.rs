@@ -164,6 +164,7 @@ impl Insn {
             | Mnemonic::Fcmp
             | Mnemonic::Fcmpe
             | Mnemonic::Fccmp
+            | Mnemonic::Msr
             | Mnemonic::Svc => r.rest(ops, 0),
             Mnemonic::Ldr(_) | Mnemonic::Mrs | Mnemonic::Stxr(_) | Mnemonic::Stxp => {
                 r.write(ops[0]);
@@ -204,7 +205,6 @@ impl Insn {
                 r.rest(ops, 0);
                 r.write(ops[0]);
             }
-            Mnemonic::Msr => r.rest(ops, 1),
             Mnemonic::Barrier => {}
             Mnemonic::Movz
             | Mnemonic::Movn

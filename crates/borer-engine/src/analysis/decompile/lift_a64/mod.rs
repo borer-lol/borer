@@ -494,7 +494,10 @@ impl Lift<'_, '_> {
     /// its second, the `v` register a vector form names in its low five
     /// bits, a written-back base, and those a call out of the program
     /// (`svc`, `hvc`, `smc`) hands its results back in
-    /// ([`live::handed_back`]); such a call may write any memory. What the
+    /// ([`live::handed_back`]); such a call may write any memory. A write of
+    /// the system's state (`msr`, `sys`) writes none, but may change what an
+    /// address means, so every value read from memory is written out before
+    /// it, and the operation that zeroes a cache line writes one. What the
     /// instruction reads is written out first ([`Exec::show_reads`]), so the
     /// text holds the values it takes. It counts as unmodeled whatever it
     /// writes, since a check cannot tell what it left.
@@ -504,7 +507,9 @@ impl Lift<'_, '_> {
     /// * `i` - The instruction.
     fn unmodeled(&mut self, i: &Insn) {
         let mut written = Vec::new();
+        let system = i.mnemonic == Mnemonic::Msr;
         match i.operands[0] {
+            _ if system => {}
             Opnd::Reg { reg, .. } => written.push(reg),
             Opnd::Other => written.push(Reg::V(crate::num::lo8(u64::from(i.word & 0x1f)))),
             Opnd::None
@@ -537,8 +542,10 @@ impl Lift<'_, '_> {
             written.extend(live::handed_back(self.ex.ctx, i));
         }
         let kept = self.ex.keep_reads(read.iter().copied());
-        if place.is_some() || scalable || leaves {
+        if place.is_some() || scalable || leaves || zeroes_line(i) {
             self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
+        } else if system {
+            self.ex.protect_memory();
         }
         self.ex.show_reads(&read, &kept);
         for r in written {
@@ -691,6 +698,18 @@ impl Lift<'_, '_> {
         out.local_flags = ex.leave_flags(flags_out);
         ex.close(out, Some(start))
     }
+}
+
+/// Tells whether an instruction zeroes a cache line in memory: `dc zva` and the
+/// two forms that write its allocation tags (`dc gva`, `dc gzva`).
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn zeroes_line(i: &Insn) -> bool {
+    /// The three words above the byte that names the form and the register.
+    const ZERO_LINE: u32 = 0x00d5_0b74;
+    i.word >> 8 == ZERO_LINE
 }
 
 #[cfg(test)]

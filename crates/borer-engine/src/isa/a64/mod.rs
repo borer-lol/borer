@@ -563,7 +563,9 @@ pub enum Mnemonic {
     Svc,
     /// `mrs`: a system register read.
     Mrs,
-    /// `msr`: a system register or processor state write.
+    /// `msr` or `sys`: a write of a system register or of processor state, or a
+    /// cache, translation table or address operation (`dc`, `ic`, `tlbi`, `at`).
+    /// It writes no general register.
     Msr,
     /// A barrier (`dmb`, `dsb`, `isb`, `sb`, `ssbb`, `pssbb`) or `clrex`:
     /// orders memory and execution but changes no register.

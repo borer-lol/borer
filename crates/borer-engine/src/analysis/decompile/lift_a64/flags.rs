@@ -504,8 +504,8 @@ pub(super) fn live_after(instrs: &[Insn], flags_out: bool) -> Vec<u32> {
 /// The general register, system-register field and register form of an
 /// `mrs` or `msr`, read from the word as the machine reads them.
 ///
-/// The decoder keeps only four bits of an `msr`'s register, so the field
-/// is not an operand.
+/// The field is not an operand: the decoder's names a register the engine has
+/// no name for.
 ///
 /// # Arguments
 ///

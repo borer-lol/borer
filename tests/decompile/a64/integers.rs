@@ -395,29 +395,78 @@ fn a_number_only_a_system_call_reads_is_kept() {
     }
 }
 
-/// A value only a system register takes is in the text before the `msr`.
+/// A value only the system takes is in the text before the instruction that
+/// hands it over.
 #[test]
 fn a_value_only_a_system_register_takes_is_kept() {
+    for (set, instruction, shown) in [
+        // ASM: mov x9, #5; msr vbar_el1, x9
+        (0xd280_00a9, 0xd518_c009, "x9 = 5;"),
+        // ASM: mov x17, #5; msr vbar_el1, x17
+        (0xd280_00b1, 0xd518_c011, "x17 = 5;"),
+        // ASM: mov x9, #5; dc zva, x9
+        (0xd280_00a9, 0xd50b_7429, "x9 = 5;"),
+        // ASM: mov x9, #5; tlbi vae1, x9
+        (0xd280_00a9, 0xd508_8729, "x9 = 5;"),
+    ] {
+        // ASM: ret
+        let (_, _, text) = decompiled_words(&[set, instruction, 0xd65f_03c0]);
+        let (before, _) = text.split_once("/* asm: ").unwrap_or_default();
+        assert!(before.contains(shown), "{text}");
+    }
+}
+
+/// A load before an instruction that changes the system stays before it: the
+/// memory or what its address means may be another after it.
+#[test]
+fn a_load_stays_before_a_change_of_the_system() {
+    for instruction in [
+        0xd518_2001, // ASM: msr ttbr0_el1, x1
+        0xd503_42df, // ASM: msr daifset, #2
+        0xd50b_7421, // ASM: dc zva, x1
+        0xd508_8721, // ASM: tlbi vae1, x1
+    ] {
+        let (_, _, text) = decompiled_words(&[
+            // ASM: ldr x9, [x0]
+            0xf940_0009,
+            instruction,
+            // ASM: mov x0, x9
+            0xaa09_03e0,
+            // ASM: ret
+            0xd65f_03c0,
+        ]);
+        let (before, _) = text.split_once("/* asm: ").unwrap_or_default();
+        assert!(before.contains("*(uint64_t*)a1;"), "{text}");
+    }
+}
+
+/// A write of a system register leaves the vector register its low bits would
+/// name alone.
+#[test]
+fn a_system_register_write_leaves_the_vectors_alone() {
     let (_, _, text) = decompiled_words(&[
-        // ASM: mov x9, #5
-        0xd280_00a9,
-        // ASM: msr vbar_el1, x9
-        0xd518_c009,
+        // ASM: fmov d1, #1.0
+        0x1e6e_1001,
+        // ASM: msr vbar_el1, x1
+        0xd518_c001,
+        // ASM: str d1, [x0]
+        0xfd00_0001,
         // ASM: ret
         0xd65f_03c0,
     ]);
-    let (before, _) = text.split_once("/* asm: msr ").unwrap_or_default();
-    assert!(before.contains("x9 = 5;"), "{text}");
+    let (_, after) = text.split_once("/* asm: ").unwrap_or_default();
+    assert!(after.contains(" = 1.0"), "{text}");
 }
 
-/// A call out of the program may write the frame, so a slot is read again
-/// after it.
+/// A call out of the program may write the frame, and `dc zva` zeroes a line of
+/// it, so a slot is read again after it.
 #[test]
 fn a_call_out_ends_what_the_frame_held() {
     for call in [
         0xd400_0002, // ASM: hvc #0
         0xd400_0003, // ASM: smc #0
         0xd400_1001, // ASM: svc #0x80
+        0xd50b_7420, // ASM: dc zva, x0
     ] {
         let (_, _, text) = decompiled_words(&[
             // ASM: sub sp, sp, #16
