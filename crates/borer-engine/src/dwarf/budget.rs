@@ -5,6 +5,7 @@ use super::{
     STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, Walked, is_type, string_at, take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 /// Heap bytes the walk may hold per byte of the file, in the functions, types
@@ -460,6 +461,27 @@ impl Text {
     pub(super) fn end_unit(&mut self, dropped: usize) {
         let freed = std::mem::take(&mut self.unit_heap) + dropped;
         self.heap_left = self.heap_left.saturating_add(freed);
+    }
+
+    /// Returns the name an entry holds itself as text.
+    ///
+    /// One that is no UTF-8 takes up to three times its bytes of the file, so it
+    /// is charged for them, as heap that is not given back.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name's bytes.
+    ///
+    /// # Returns
+    ///
+    /// The name, or `None` when a budget is spent.
+    pub(super) fn own(&mut self, name: &[u8]) -> Option<Arc<str>> {
+        let name = String::from_utf8_lossy(name);
+        let fits = match &name {
+            Cow::Borrowed(_) => true,
+            Cow::Owned(text) => self.works(text.len()) && self.spares(text.len()),
+        };
+        fits.then(|| Arc::from(name))
     }
 
     /// Reads the string at an offset of a string section, once when it names a

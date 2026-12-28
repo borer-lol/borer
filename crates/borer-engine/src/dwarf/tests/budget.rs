@@ -541,6 +541,24 @@ fn a_walk_without_work_drops_no_type() {
     assert!(text.types.is_empty());
 }
 
+/// A name an entry holds itself is charged for the text it becomes when that is
+/// longer than its bytes: three for each that is no UTF-8.
+#[test]
+fn a_name_that_is_no_utf8_is_charged_for_its_text() {
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = dwarf::Text::new(&strings, 0);
+    let (work, heap) = (text.work_left, text.heap_left);
+    assert_eq!(text.own(&[b'n'; 4096]).map(|n| n.len()), Some(4096));
+    assert_eq!((text.work_left, text.heap_left), (work, heap));
+    assert_eq!(text.own(&[0xff; 100]).map(|n| n.len()), Some(300));
+    assert_eq!((text.work_left, text.heap_left), (work - 300, heap - 300));
+    assert_eq!(text.own(&[0xff; 4096]), None);
+    assert_eq!((text.heap_left, text.skipped), (heap - 300, 1));
+}
+
 /// Structs a unit states again count once against the most a file may state.
 #[test]
 fn structs_stated_again_leave_room_for_a_new_one() {
