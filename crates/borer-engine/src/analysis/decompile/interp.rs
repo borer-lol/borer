@@ -2185,12 +2185,12 @@ impl Running<'_, '_> {
                 })
             }
             Place::Mem(at, ty) => {
-                let Some(n) = ty.bits(self.word()).map(|b| u64::from(b / 8)) else {
+                let Some(n) = ty.bits(self.word()).map(|b| b / 8) else {
                     return unchecked("a load of a type without a value");
                 };
                 let mut v = 0u64;
-                for k in (0..n).rev() {
-                    let a = at.wrapping_add(k) & mask(self.word());
+                for k in 0..n {
+                    let a = at.wrapping_add(u64::from(k)) & mask(self.word());
                     let b = match self.emu.byte_stated(a) {
                         Some(b) => b,
                         None => {
@@ -2212,7 +2212,7 @@ impl Running<'_, '_> {
                             }
                         }
                     };
-                    v = (v << 8) | u64::from(b);
+                    v |= u64::from(b).unbounded_shl(8 * u32::from(k));
                 }
                 Ok(Val { bits: v, ty })
             }
