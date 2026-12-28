@@ -240,7 +240,9 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
             let proto = o.prototypes.get(&entry).map(Proto::spell).or_else(|| {
                 let text = decompile_named(p, a, o, entry)?;
                 let name = name_of(a, o, entry);
-                let own = |proto: &mut Proto| state_own(p, a, o, entry, proto);
+                let own = |proto: &mut Proto| {
+                    state_own(p, a, o, entry, proto);
+                };
                 signature_line(&text).map(|sig| stated(sig, &bare(p.arch, &name), own))
             });
             Offer {

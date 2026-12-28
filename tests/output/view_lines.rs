@@ -577,19 +577,89 @@ fn a_prototypes_parameter_named_like_a_register_renames() {
 /// what the text prints of it, however often it is stated.
 ///
 /// One image is [`filling`]'s, its one parameter named `x1` by a hand-built
-/// debug record. The other is arm64 code that takes the address of its result
-/// in `x8`, which is no parameter a prototype states.
+/// debug record. The others are arm64 code that takes the address of its
+/// result in `x8`, which is no parameter a prototype states, beside a
+/// parameter of its own called `count` or `result`.
 #[test]
 fn a_printed_signature_stated_again_prints_the_same() {
     let one = debugged(vec![parameter("x1")], BTreeMap::new());
+    stated_again(&one, "(void *x1_)");
+    let count = through_x8(vec![parameter("count")]);
+    stated_again(&count, "(void *result, void *count)");
+    let own = through_x8(vec![parameter("result")]);
+    stated_again(&own, "(void *result, void *result_)");
+}
+
+/// Returns arm64 code that stores its argument through the address of its
+/// result, with a hand-built debug record, and its analysis.
+///
+/// # Arguments
+///
+/// * `parameters` - The parameters the record names, in order.
+fn through_x8(parameters: Vec<borer_engine::dwarf::Parameter>) -> (Program, Analysis) {
     let words: [u32; 2] = [0xb900_0100, 0xd65f_03c0]; // ASM: str w0, [x8]; ret
     let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let text = Section::mapped(".text", TEXT, 0, 8, false, true);
-    let mut hidden = Program::raw(code, Arch::Arm64, 0, Some(TEXT), vec![text]);
-    hidden.debug_functions = vec![recorded(vec![parameter("count")], BTreeMap::new())];
-    let analysis = Analysis::compute(&hidden);
-    stated_again(&one, "(void *x1_)");
-    stated_again(&(hidden, analysis), "(void *result, void *count)");
+    let mut p = Program::raw(code, Arch::Arm64, 0, Some(TEXT), vec![text]);
+    p.debug_functions = vec![recorded(parameters, BTreeMap::new())];
+    let a = Analysis::compute(&p);
+    (p, a)
+}
+
+/// A parameter of the function's own called `result` stays in the prototype
+/// offered, however often that is accepted unchanged.
+///
+/// The text prints it as `result_` beside the address in `x8`. The offer
+/// leaves that address out and calls the parameter by its name.
+#[test]
+fn an_offered_prototype_keeps_a_parameter_called_result() {
+    let (p, a) = through_x8(vec![parameter("result")]);
+    let mut o = Overlay::default();
+    for _ in 0..3 {
+        let text = decompile_named(&p, &a, &o, TEXT).expect("a text");
+        assert!(text.contains("(void *result, void *result_)\n"), "{text}");
+        let made = offer(&p, &a, &o, &Ref::Function(TEXT), edit::Kind::Retype).expect("offered");
+        let proto = Proto::parse(&made.now).expect("a prototype");
+        let names: Vec<&str> = proto.params.iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(names, ["result"], "{}", made.now);
+        let edits = [Edit::Proto { entry: TEXT, proto }];
+        let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+        commit(&p, &a, &mut o, &made).expect("committed");
+    }
+}
+
+/// A stated `result` is the hidden address only where the text would print
+/// that one: at its place, of its type, and no name of a parameter there.
+///
+/// The reply says so when it is left out. Neither the function nor its record
+/// names a parameter.
+#[test]
+fn a_stated_result_is_the_hidden_one_only_by_its_place_and_type() {
+    let (p, a) = through_x8(Vec::new());
+    for (line, kept, told) in [
+        ("Big (Big *result, int n)", vec!["n"], true),
+        ("Big (Grid *this, Big *result)", vec!["this"], true),
+        ("Big (Foo *result)", vec!["result"], false),
+        ("Big (int n, Big *result)", vec!["n", "result"], false),
+        ("Big (Foo *result, Big *result_)", vec!["result_"], true),
+    ] {
+        let edits = [Edit::Proto {
+            entry: TEXT,
+            proto: Proto::parse(line).expect("a prototype"),
+        }];
+        let mut o = Overlay::default();
+        let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+        let Some(Line::Stated { would, done }) = made.lines().first() else {
+            panic!("{line}: {:?}", made.lines());
+        };
+        for said in [would, done] {
+            assert_eq!(said.contains("the address in x8"), told, "{line}: {said}");
+        }
+        commit(&p, &a, &mut o, &made).expect("committed");
+        let stated = o.prototypes.get(&TEXT).expect("stated");
+        let names = stated.params.iter().map(|q| q.name.as_str());
+        assert!(names.eq(kept), "{line}: {}", stated.spell());
+    }
 }
 
 /// States the signature line of [`TEXT`]'s function twice and checks that the

@@ -31,7 +31,7 @@ use super::decompile::abi::{self, ResultAt};
 use super::decompile::expr_render;
 use super::edit::{Change, VarNames, to};
 use super::naming::split_params;
-use super::protos::{CType, PROTOTYPES_MAX, Param, Proto, is_type_word};
+use super::protos::{CType, PROTOTYPES_MAX, Param, Proto, VarKey, is_type_word};
 use super::schema::{signature_line, signature_params};
 use super::utypes::{self, TypeExpr, UserType, build_struct};
 use super::{Analysis, Overlay, name_of};
@@ -568,13 +568,14 @@ fn typed(
     Ok(proto)
 }
 
-/// Makes the prototype a function's header reads as the one to state, so that
+/// Makes a prototype read off a function's header the one to state, so that
 /// the header prints the same again.
 ///
-/// The `result` it lists goes where the convention passes that address apart
-/// from the parameters: a prototype states argument places, and `x8` on arm64
-/// is none. Left in, `result` would take the place of the parameter after it.
-/// Each parameter is then stated as it was given ([`VarNames::restate`]).
+/// The hidden `result` goes ([`hidden_result`]): a prototype states argument
+/// places, and `x8` on arm64 is none. Left in, it would take the place of the
+/// parameter after it. Each parameter is then stated as it was given
+/// ([`VarNames::restate`]). One the file calls `a2` is stated as the `a2_`
+/// printed, and prints as `a2__` once it is.
 ///
 /// # Arguments
 ///
@@ -582,17 +583,60 @@ fn typed(
 /// * `a` - The analysis.
 /// * `o` - User names, types and prototypes.
 /// * `entry` - The function.
-/// * `proto` - The prototype its header reads as.
-pub(super) fn state_own(p: &Program, a: &Analysis, o: &Overlay, entry: u64, proto: &mut Proto) {
-    if !abi::result_at(p).takes_place() {
-        let listed = abi::of(p, a, o, entry).filter(|f| f.indirect_result.is_some());
-        let at = listed.map(|f| abi::indirect_result_position(f.this));
-        if let Some(at) = at.filter(|&at| proto.params.get(at).is_some_and(|q| q.name == "result"))
-        {
-            proto.params.remove(at);
-        }
+/// * `proto` - The prototype.
+///
+/// # Returns
+///
+/// Whether a hidden `result` was taken out.
+pub(super) fn state_own(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    entry: u64,
+    proto: &mut Proto,
+) -> bool {
+    let names = VarNames::of(p, a, o, entry);
+    let listed = (!abi::result_at(p).takes_place())
+        .then(|| abi::of(p, a, o, entry))
+        .flatten()
+        .filter(|f| f.indirect_result.is_some());
+    let hidden = listed.and_then(|f| hidden_result(proto, f.this, &names));
+    if let Some(at) = hidden {
+        proto.params.remove(at);
     }
-    VarNames::of(p, a, o, entry).restate(&mut proto.params);
+    names.restate(&mut proto.params);
+    hidden.is_some()
+}
+
+/// Finds the parameter of a prototype that is the hidden address of the
+/// function's result, not one of the function's own called `result`.
+///
+/// A header that prints both calls the own one `result_`. Where there is one
+/// alone, it is the function's own when the function has a parameter of that
+/// name there, or when it points to anything but what the function returns,
+/// which is how a header types the hidden one.
+///
+/// # Arguments
+///
+/// * `proto` - The prototype, of a function that takes such an address.
+/// * `this` - Whether the function takes `this`.
+/// * `names` - The names of the function's variables.
+///
+/// # Returns
+///
+/// Its position, or `None` when the prototype lists none.
+fn hidden_result(proto: &Proto, this: bool, names: &VarNames<'_>) -> Option<usize> {
+    let this = this || proto.params.first().is_some_and(|q| q.name == "this");
+    let at = abi::indirect_result_position(this);
+    let listed = proto.params.get(at).filter(|q| q.name == "result")?;
+    let both = proto.params.iter().any(|q| q.name == "result_");
+    let own = || names.given(VarKey::Param(u8::from(this))) == Some("result");
+    let (base, stars) = proto
+        .ret
+        .as_ref()
+        .map_or(("void", 0), |ret| (ret.base.as_str(), ret.stars));
+    let returned = listed.ty.base == base && listed.ty.stars == stars.saturating_add(1);
+    (both || (returned && !own())).then_some(at)
 }
 
 /// Tells whether a method's first parameter shows something other than its

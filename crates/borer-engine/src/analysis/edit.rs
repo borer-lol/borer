@@ -959,7 +959,8 @@ impl Draft {
 
     /// States a function's prototype, noting the types it names that pass
     /// as a word. One read off the function's text is stated so that the text
-    /// prints it again ([`apply::state_own`]).
+    /// prints it again, and a hidden `result` it lists is left out, which the
+    /// line says ([`apply::state_own`]).
     ///
     /// # Arguments
     ///
@@ -984,14 +985,18 @@ impl Draft {
             ));
         }
         let mut proto = proto.clone();
-        apply::state_own(p, a, o, entry, &mut proto);
+        let left_out = if apply::state_own(p, a, o, entry, &mut proto) {
+            "; `result` is left out, the address in x8 is no parameter"
+        } else {
+            ""
+        };
         let fname = name_of(a, o, entry);
         let spelled = proto.spell();
         self.said(
             format!(
-                "state {fname} ({entry:#x}) as {spelled}; decompile then renders its signature, its body and every call to it by it"
+                "state {fname} ({entry:#x}) as {spelled}; decompile then renders its signature, its body and every call to it by it{left_out}"
             ),
-            format!("stated {fname} ({entry:#x}) as {spelled}"),
+            format!("stated {fname} ({entry:#x}) as {spelled}{left_out}"),
         );
         self.note_unknown(
             p,
@@ -1456,24 +1461,25 @@ impl<'a> VarNames<'a> {
     /// function's text prints ([`Self::restated`]), so that a prototype read
     /// off the text prints as it did.
     ///
-    /// The name of a local stays as it is printed, and so does one whose given
-    /// name another parameter has already.
+    /// A name the text prints for a local or for a parameter at another place
+    /// stays, and so does one whose given name another parameter has already
+    /// or no statement takes. The last, a first `a2`, prints with a `_` more.
     ///
     /// # Arguments
     ///
     /// * `params` - The parameters.
     pub(crate) fn restate(&self, params: &mut [protos::Param]) {
-        let given = |q: &protos::Param| {
-            let parameter = matches!(self.named(&q.name), Some(VarKey::Param(_)));
+        let given = |(i, q): (u8, &protos::Param)| {
+            let own = self.named(&q.name) == Some(VarKey::Param(i));
             let given = self.restated(&q.name);
             let free = params.iter().all(|other| other.name != given);
-            if parameter && free {
+            if own && free {
                 given.to_owned()
             } else {
                 q.name.clone()
             }
         };
-        let names: Vec<String> = params.iter().map(given).collect();
+        let names: Vec<String> = (0..=u8::MAX).zip(params.iter()).map(given).collect();
         for (q, name) in params.iter_mut().zip(names) {
             q.name = name;
         }
@@ -1846,7 +1852,8 @@ fn variable_names_must_end_at_a_word_boundary() {
 }
 
 /// A prototype read off a text takes the given names back, but not a local's,
-/// one another parameter has already, or one no prototype states.
+/// one of a parameter at another place, one another parameter has already, or
+/// one no prototype states.
 ///
 /// # Panics
 ///
@@ -1868,6 +1875,7 @@ fn a_restated_name_is_no_other_parameters() {
     for (line, want) in [
         ("void (int *result, int result_)", ["result", "result_"]),
         ("void (int *first, int result_)", ["first", "result"]),
+        ("void (int result_, int *second)", ["result_", "second"]),
         ("void (int a2_, int x1_)", ["a2_", "x1"]),
         ("void (int x2_, int x1_)", ["x2_", "x1"]),
     ] {
