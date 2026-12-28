@@ -1074,8 +1074,10 @@ impl Draft {
             format!("name {what}; decompile then renders it so"),
             format!("named {what}"),
         );
-        let local = matches!(key, VarKey::Slot(_));
-        self.note_unknown(p, named.ty.iter().filter(|_| local));
+        let types = &self.overlay.types;
+        let sized = named.ty.as_ref().is_some_and(|ty| ty.is_defined(types));
+        let noted = matches!(key, VarKey::Slot(_)) && !sized;
+        self.note_unknown(p, named.ty.iter().filter(|_| noted));
         self.put(Change::Var(entry, key, to(Some(named))));
         Ok(())
     }

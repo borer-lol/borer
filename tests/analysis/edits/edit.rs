@@ -14,7 +14,7 @@ use borer_engine::analysis::edit::{
 use borer_engine::analysis::project::NAMES_MAX;
 use borer_engine::analysis::protos::{Proto, Var, VarKey};
 use borer_engine::analysis::stated::{Field, Mode};
-use borer_engine::analysis::utypes::{UserType, parse_type};
+use borer_engine::analysis::utypes::{UserType, build_struct, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::cancel::Cancel;
 use borer_engine::num::from_usize;
@@ -638,7 +638,8 @@ fn an_annotation_no_section_declares_is_refused_by_the_plan() {
 }
 
 /// A type no system of the file gives a width is noted with the way out: on a
-/// prototype, and on a local, whose declaration then keeps its own type.
+/// prototype, and on a local, whose declaration then keeps its own type. A
+/// structure the user defined has a width.
 #[test]
 fn a_type_of_no_certain_width_is_noted_with_the_way_out() {
     use borer_engine::program::BinaryFormat;
@@ -651,6 +652,9 @@ fn a_type_of_no_certain_width_is_noted_with_the_way_out() {
         .entry(entry)
         .or_default()
         .insert(VarKey::Slot(-8), low);
+    let fields = [(0, "first".to_owned(), parse_type("u32").expect("a type"))];
+    let pair = build_struct("Pair", Some(8), &fields, &o.types, 8).expect("a structure");
+    o.types.insert("Pair".to_owned(), pair);
     let typed = |var: &str, ty: &str| Edit::Var {
         entry,
         var: var.to_owned(),
@@ -667,6 +671,7 @@ fn a_type_of_no_certain_width_is_noted_with_the_way_out() {
         (typed("low", "DWORD"), true),
         (typed("low", "uint32_t"), false),
         (typed("low", "DWORD *"), false),
+        (typed("low", "Pair"), false),
         (typed("x", "DWORD"), false),
         (stated("int f(DWORD a)"), true),
         (stated("int f(uint32_t a)"), false),

@@ -113,6 +113,17 @@ impl CType {
         )
     }
 
+    /// Tells whether the overlay's user types give the type a width: a structure
+    /// by value does, which passes as nothing known ([`CType::pass`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `types` - The overlay's user types.
+    pub(crate) fn is_defined(&self, types: &BTreeMap<String, UserType>) -> bool {
+        let user = self.as_user(types);
+        user.is_some_and(|ty| utypes::named_width(types, &ty, "", 8).is_some())
+    }
+
     /// Reads what the machine passes the type as.
     ///
     /// A user type the overlay defines is followed: an enum passes as an
