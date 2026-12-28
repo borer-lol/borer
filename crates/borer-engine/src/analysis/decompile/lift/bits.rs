@@ -405,7 +405,8 @@ impl Exec<'_, '_> {
         let needed = self.flags_needed & (read | RflagsBits::OF);
         self.flags = if needed == RflagsBits::OF {
             let (l, r) = (self.at_width(l, bits), self.at_width(r, bits));
-            Flags::Truth(signed_overflow(mn, l, r, &v, bits), Cc(ConditionCode::o))
+            let overflow = signed_overflow(op, &l, &r, v.clone(), bits, bits);
+            Flags::Truth(overflow, Cc(ConditionCode::o))
         } else {
             let first = fold(ovf, l, r, bits);
             let carry = fold(Op::Or, first, fold(ovf, sum, cf, bits), bits);
@@ -466,27 +467,35 @@ impl Exec<'_, '_> {
     }
 }
 
-/// Returns the signed overflow of an `adc` or `sbb`, 0 or 1.
+/// Returns the signed overflow of an addition or a subtraction, 0 or 1.
 ///
-/// An addition overflows where both operands have the sign the result lacks,
-/// a subtraction where they differ in sign and the result has the second's.
-/// The carry in moves the result by one and changes neither rule.
+/// A subtraction overflows where the operands differ in sign and the result
+/// differs from the first, an addition where the operands have one sign and
+/// the result the other. A carry in moves the result by one and changes
+/// neither rule.
 ///
 /// # Arguments
 ///
-/// * `mn` - `adc` or `sbb`.
+/// * `op` - [`Op::Add`], or a subtraction.
 /// * `l` - The first operand.
 /// * `r` - The second operand.
 /// * `v` - The result.
-/// * `bits` - Operand width.
-fn signed_overflow(mn: Mnemonic, l: Expr, r: Expr, v: &Expr, bits: u8) -> Expr {
-    let against = if mn == Mnemonic::Adc {
-        v.clone()
-    } else {
-        l.clone()
-    };
-    let moved = fold(Op::Xor, l, v.clone(), bits);
-    let signs = fold(Op::And, moved, fold(Op::Xor, r, against, bits), bits);
-    let top = Expr::Const(u64::from(bits) - 1);
-    bit_at(signs, top, bits)
+/// * `width` - The width the operation has; only the low `width` bits of
+///   each value count.
+/// * `bits` - The width the text computes in, no less than `width`.
+pub(in crate::analysis::decompile) fn signed_overflow(
+    op: Op,
+    l: &Expr,
+    r: &Expr,
+    v: Expr,
+    width: u8,
+    bits: u8,
+) -> Expr {
+    let mut signs = fold(Op::Xor, l.clone(), r.clone(), bits);
+    if op == Op::Add {
+        signs = fold(Op::Xor, signs, Expr::Const(mask_bits(bits)), bits);
+    }
+    let moved = fold(Op::Xor, l.clone(), v, bits);
+    let top = Expr::Const(u64::from(width.saturating_sub(1)));
+    bit_at(fold(Op::And, signs, moved, bits), top, bits)
 }

@@ -18,6 +18,7 @@
 
 use super::super::expr::{Cc, Cond, Expr, Flags, Op, fold, ternary};
 use super::super::fcmp::FPred;
+use super::super::lift::bits::signed_overflow;
 use crate::emulate::a64::{SYSREG_NZCV, SYSREG_TPIDR_EL0};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
@@ -229,10 +230,14 @@ pub(in crate::analysis::decompile) fn condition(flags: &Flags, c: a64::Cond) -> 
     match flags {
         Flags::Float(a, b, bits) => float_condition(a, b, *bits, c),
         Flags::Cmp(a, b, bits) => match c {
-            a64::Cond::Vs | a64::Cond::Vc => Cond {
-                cc,
-                flags: Flags::Truth(sub_overflow(a, b, *bits), Cc(ConditionCode::o)),
-            },
+            a64::Cond::Vs | a64::Cond::Vc => {
+                let difference = fold(Op::Sub, a.clone(), b.clone(), 64);
+                let overflow = signed_overflow(Op::Sub, a, b, difference, *bits, 64);
+                Cond {
+                    cc,
+                    flags: Flags::Truth(overflow, Cc(ConditionCode::o)),
+                }
+            }
             a64::Cond::Eq
             | a64::Cond::Ne
             | a64::Cond::Hs
@@ -319,32 +324,6 @@ pub(in crate::analysis::decompile) fn answer(c: a64::Cond, e: Expr) -> Flags {
 /// * `c` - The condition.
 pub(in crate::analysis::decompile) fn value(flags: &Flags, c: a64::Cond) -> Expr {
     ternary(condition(flags, c), Expr::Const(1), Expr::Const(0))
-}
-
-/// The signed overflow of `a - b` at a width, as 1 or 0: the operands'
-/// signs differ and the difference's differs from the first's.
-///
-/// # Arguments
-///
-/// * `a` - The minuend.
-/// * `b` - The subtrahend.
-/// * `bits` - The width, 32 or 64; only the low `bits` of each operand
-///   count.
-fn sub_overflow(a: &Expr, b: &Expr, bits: u8) -> Expr {
-    let difference = fold(Op::Sub, a.clone(), b.clone(), 64);
-    let signs = fold(
-        Op::And,
-        fold(Op::Xor, a.clone(), b.clone(), 64),
-        fold(Op::Xor, a.clone(), difference, 64),
-        64,
-    );
-    let top = fold(
-        Op::Shr(64),
-        signs,
-        Expr::Const(u64::from(bits.saturating_sub(1))),
-        64,
-    );
-    fold(Op::And, top, Expr::Const(1), 64)
 }
 
 /// Tells whether a condition holds on four immediate flags, as a `ccmp`
