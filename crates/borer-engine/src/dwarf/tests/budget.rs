@@ -399,7 +399,7 @@ fn a_unit_left_before_its_end_says_so() {
 /// the functions after them take, which still name a struct that does not.
 ///
 /// A struct takes 701 bytes of the 360,000 while its unit is read, 85 of them
-/// for its name, and 776 when it is kept. By that 510 are read, and 255 kept once
+/// for its name, and 776 when it is kept. By that 509 are read, and 255 kept once
 /// the 101 functions have taken 45,447, where 365 would be without them. The last
 /// function returns and takes a pointer to the last struct, which has no room.
 #[test]

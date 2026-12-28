@@ -310,7 +310,7 @@ fn an_entry_of_many_names_does_not_multiply_the_walk() {
 ///
 /// The enums spend the heap, so the type that follows them, whose name of 4096
 /// bytes is no UTF-8, and most of the 15 pointers around it are refused. Each of
-/// the function's 900 parameters needs them: 37 MB of text out of this 75 KB
+/// the function's 900 parameters needs them: 37 MB of text out of this 83 KB
 /// file. Abbreviations: 1 an enum with children, 2 a value, 3 a base type, 4 a
 /// pointer, 5 a function with children, 6 a parameter without a name.
 #[test]
@@ -343,7 +343,7 @@ fn a_type_read_again_for_a_signature_does_not_multiply_the_walk() {
     let [a, b, c, d] = inner;
     dies.extend([0x06, a, b, c, d].repeat(PARAMETERS));
     dies.push(0x00);
-    let strings = [&[0xff; 4096][..], &[0; 36_000]].concat();
+    let strings = [vec![0xff; 4096], vec![0; 36_000]].concat();
     let p = load_counted(debug_elf(&abbrev, unit(&dies), &strings));
     let read = p.debug_functions.iter().map(|f| f.parameters.len());
     assert_eq!(read.collect::<Vec<_>>(), [PARAMETERS]);
