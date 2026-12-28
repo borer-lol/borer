@@ -19,6 +19,7 @@ use borer_engine::program::{Feature, Program, SymbolKind};
 mod dwarf;
 mod lsda;
 mod reloc;
+mod tables;
 
 /// Builds the fixture as a real dynamically linked executable.
 ///
