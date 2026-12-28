@@ -2110,12 +2110,7 @@ fn scalar_lane(v: Expr, ty: Ty) -> Expr {
         && !name.starts_with("__lane_")
         && super::vector::packs(name)
     {
-        let lane = if ty == Ty::F32 {
-            "__lane_f32"
-        } else {
-            "__lane_f64"
-        };
-        return Expr::Call(lane.to_owned(), vec![v]);
+        return float::first_lane(v, ty.bits());
     }
     let want = ty.bits();
     let Some(have) = float_lane(&v) else {

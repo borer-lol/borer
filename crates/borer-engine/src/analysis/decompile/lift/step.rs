@@ -372,7 +372,7 @@ impl Exec<'_, '_> {
                     let ty = if bits <= 32 { Ty::U32 } else { Ty::U64 };
                     (ty, src)
                 } else {
-                    scalar_moved(src, bits)
+                    scalar_moved(self.whole_lane(src, bits), bits)
                 };
                 let addr = self.tls_to_global(self.addr(instr, 0));
                 self.store_at(addr, ty, v);

@@ -2136,7 +2136,7 @@ impl Exec<'_, '_> {
                 (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => Ty::F32,
                 (None, _) => Ty::F64,
             };
-            self.ctx.reg_ty.entry(xmm0).or_insert(ty);
+            self.note_float_result(xmm0, ty);
             self.declare(xmm0, ty);
             emit_line!(self, format!("{} = {call};", self.names().key(xmm0)));
         } else if uses_result {

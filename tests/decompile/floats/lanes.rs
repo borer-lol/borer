@@ -1208,6 +1208,39 @@ fn a_scalar_move_keeps_the_high_lane_of_a_packed_result() {
     }
 }
 
+/// A scalar move into a register another block stores whole declares the
+/// register whole, and a scalar read of it there names the lane.
+///
+/// `double xmm1` once held the merged value, so the 128-bit store converted a
+/// number.
+#[test]
+fn a_merged_register_stored_by_a_later_block_is_declared_whole() {
+    let merge = [
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+        0x74, 0x06, // ASM: je 0x14000100b
+        0x0f, 0x28, 0x4a, 0x10, // ASM: movaps xmm1,[rdx+0x10]
+        0xeb, 0x07, // ASM: jmp 0x140001012
+        0x0f, 0x28, 0x0a, // ASM: movaps xmm1,[rdx]
+        0xf2, 0x0f, 0x10, 0xca, // ASM: movsd xmm1,xmm2
+        0x0f, 0x29, 0x09, // ASM: movaps [rcx],xmm1
+    ];
+    let square = [
+        0xf2, 0x0f, 0x59, 0xc9, // ASM: mulsd xmm1,xmm1
+        0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
+    ];
+    let product = "*(double*)(a1 + 0x10) = ((f64x2)xmm1)[0] * ((f64x2)xmm1)[0];";
+    let cases: [(&[u8], &str); 2] = [(&[], "*(uint128_t*)a1 = xmm1;"), (&square, product)];
+    for (tail, stored) in cases {
+        let p = program64(&[&merge[..], tail, &[0xc3]].concat()); // ASM: ret
+        let text = decompiled(&p, 0x1_4000_1000);
+        for part in ["uint128_t xmm1", "movsd(*(uint128_t*)a2, a3)", stored] {
+            assert!(text.contains(part), "missing `{part}`\n{text}");
+        }
+        assert!(!text.contains("double xmm1"), "{text}");
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
+}
+
 /// A masked register the text never sets is an operand, so the text still
 /// reads as C and a strict run names what is unset.
 ///

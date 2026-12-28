@@ -244,6 +244,22 @@ pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<Expr> {
     Some(if bits < moved { low_single(lane) } else { lane })
 }
 
+/// Returns the lowest lane of a whole vector register as the float a scalar
+/// instruction reads there.
+///
+/// # Arguments
+///
+/// * `v` - The register's value.
+/// * `bits` - The lane's width, 32 or 64.
+pub(super) fn first_lane(v: Expr, bits: u8) -> Expr {
+    let name = if bits <= 32 {
+        "__lane_f32"
+    } else {
+        "__lane_f64"
+    };
+    Expr::Call(name.to_owned(), vec![v])
+}
+
 impl Exec<'_, '_> {
     /// Returns what a store of `ty` writes of a value: of a float stored over
     /// 128 bits its bits, which C would convert to an integer.
@@ -261,6 +277,34 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Reads the lane a scalar instruction takes of a register the text
+    /// declares as a whole vector, whose name alone is an integer in C.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The operand's value.
+    /// * `bits` - The lane's width, 32 or 64.
+    pub(super) fn whole_lane(&self, v: Expr, bits: u8) -> Expr {
+        match v {
+            Expr::Var(key) if self.ctx.reg_ty.get(&key) == Some(&Ty::U128) => first_lane(v, bits),
+            _ => v,
+        }
+    }
+
+    /// Reads a float written to a register the text declares as a whole
+    /// vector as its bits, as a store of one does ([`Exec::stored_whole`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register written.
+    /// * `v` - Its value.
+    pub(super) fn whole_bits(&self, key: Key, v: Expr) -> Expr {
+        if self.ctx.reg_ty.get(&key) != Some(&Ty::U128) {
+            return v;
+        }
+        self.stored_whole(Ty::U128, v)
+    }
+
     /// Records the scalar float type a vector register holds after `instr`.
     ///
     /// The first type seen becomes the register's declaration type.
@@ -268,11 +312,28 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `instr` - An instruction whose operand 0 may be a vector register.
-    /// * `ty` - [`Ty::F32`] or [`Ty::F64`].
+    /// * `ty` - [`Ty::F32`] or [`Ty::F64`], or [`Ty::U128`] where the register
+    ///   is read whole.
     pub(super) fn note_reg_ty(&mut self, instr: &Instruction, ty: Ty) {
         if instr.op0_kind() == OpKind::Register && instr.op0_register().is_vector_register() {
             let key = self.canon(instr.op0_register());
             self.ctx.reg_ty.entry(key).or_insert(ty);
+        }
+    }
+
+    /// Records the scalar float type a call's result gives its register.
+    ///
+    /// The text assigns the call to the register, so a type noted for a whole
+    /// read gives way: C would convert the result to an integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The result register.
+    /// * `ty` - [`Ty::F32`] or [`Ty::F64`].
+    pub(super) fn note_float_result(&mut self, key: Key, ty: Ty) {
+        let noted = self.ctx.reg_ty.entry(key).or_insert(ty);
+        if *noted == Ty::U128 {
+            *noted = ty;
         }
     }
 
@@ -555,7 +616,7 @@ impl Exec<'_, '_> {
         ty: Ty,
     ) -> Expr {
         self.note_float_read(instr, k, &v);
-        self.float_read(scalar_lane(v, ty), ty)
+        self.float_read(scalar_lane(self.whole_lane(v, ty.bits()), ty), ty)
     }
 
     /// Returns operand `k` of a scalar float operation in the lane it
@@ -1191,7 +1252,11 @@ impl Exec<'_, '_> {
     /// the first source's for the VEX one, which clears those above bit 127.
     /// Where something reads the destination above its low quadword and the
     /// register they come from may hold bits there, the move is a call that names
-    /// both ([`Exec::holds_upper`]). Else the lane is the value.
+    /// both ([`Exec::holds_upper`]), and the text declares the register whole.
+    /// Else the lane is the value.
+    ///
+    /// A register the function returns a float in keeps the float's type, as a
+    /// `return` names the register.
     ///
     /// # Arguments
     ///
@@ -1208,12 +1273,14 @@ impl Exec<'_, '_> {
         let legacy = from == 0 && keeps_vector(&upper);
         let read = self.ctx.lanes.reads_upper(instr.op0_register());
         if !(legacy || read && self.holds_upper(instr.op_register(from), &upper)) {
-            self.write_scalar_lane(instr, scalar_lane(src, ty), ty, &upper);
+            let lane = scalar_lane(self.whole_lane(src, ty.bits()), ty);
+            self.write_scalar_lane(instr, lane, ty, &upper);
             return;
         }
-        if legacy {
-            self.note_reg_ty(instr, ty);
-        }
+        let returned =
+            self.ctx.ret_float && self.canon(instr.op0_register()) == Key::Reg(Register::XMM0);
+        let declared = if read && !returned { Ty::U128 } else { ty };
+        self.note_reg_ty(instr, declared);
         let name = format!("{mn:?}").to_lowercase();
         self.write_op0(instr, Expr::Call(name, vec![upper, float_bits(src, ty)]));
     }
