@@ -186,6 +186,18 @@ const AT_CONST_VALUE: u64 = 0x1c;
 const AT_MEMBER_LOCATION: u64 = 0x38;
 /// `DW_AT_encoding`: how a base type's bits are read.
 const AT_ENCODING: u64 = 0x3e;
+/// `DW_UT_type`: a unit of one type, whose header adds the type's signature and
+/// its offset.
+const UT_TYPE: u8 = 0x02;
+/// `DW_UT_skeleton`: what a split unit leaves in the program, whose header adds
+/// the other's identifier.
+const UT_SKELETON: u8 = 0x04;
+/// `DW_UT_split_compile`: that other unit, with the same identifier.
+const UT_SPLIT_COMPILE: u8 = 0x05;
+/// `DW_UT_split_type`: a split unit of one type, whose header is [`UT_TYPE`]'s.
+const UT_SPLIT_TYPE: u8 = 0x06;
+/// Bytes of a type's signature or a split unit's identifier.
+const SIGNATURE_LEN: usize = 8;
 /// `DW_AT_prototyped`: the declaration is a C prototype.
 const AT_PROTOTYPED: u64 = 0x27;
 /// `DW_AT_frame_base`: the base a subprogram's `DW_OP_fbreg` offsets
@@ -1623,8 +1635,9 @@ struct Stated {
 
 /// Reads one unit's header, returning what walking its entries needs.
 ///
-/// DWARF 5 puts the unit's kind before the address size; 2 through 4 put the
-/// abbreviation offset first and the address size last.
+/// DWARF 5 puts the unit's kind before the address size, and after the
+/// abbreviation offset what that kind adds; 2 through 4 put the abbreviation
+/// offset first and the address size last.
 ///
 /// # Arguments
 ///
@@ -1647,9 +1660,15 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
     let end = usize::try_from(length).ok()?.checked_add(c.at)?;
     let version = c.uint(2)?;
     let (address, abbrev_offset) = if version >= 5 {
-        c.skip(1)?;
+        let kind = c.u8()?;
         let size = c.u8()?;
-        (usize::from(size), c.uint(offset)?)
+        let abbrev_offset = c.uint(offset)?;
+        c.skip(match kind {
+            UT_TYPE | UT_SPLIT_TYPE => SIGNATURE_LEN + offset,
+            UT_SKELETON | UT_SPLIT_COMPILE => SIGNATURE_LEN,
+            _ => 0,
+        })?;
+        (usize::from(size), abbrev_offset)
     } else if version >= 2 {
         let off = c.uint(offset)?;
         (usize::from(c.u8()?), off)
