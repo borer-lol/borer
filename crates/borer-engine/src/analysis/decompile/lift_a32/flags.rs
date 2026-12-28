@@ -12,7 +12,7 @@
 
 use super::super::expr::{Cc, Cond as XCond, Expr, Flags, Op, fold, ternary};
 use super::super::lift::FLAGS_MAX;
-use super::super::lift::bits::signed_overflow;
+use super::super::lift::bits::{Sum, signed_overflow};
 use crate::isa::a32::{Cond, DpKind, Flow, Insn, Op as AOp, Operand, PC, Reg, Shift};
 use crate::isa::x86::ConditionCode;
 
@@ -391,7 +391,7 @@ pub(super) fn with_carry(x: &Expr, y: &Expr, cin: &Expr, r: &Expr) -> Flags {
         ),
         32,
     );
-    let v = signed_overflow(Op::Add, x, y, r.clone(), 32, 32);
+    let v = signed_overflow(Sum::Add, x, y, r.clone(), 32, 32);
     let (n, z) = nz(r);
     pack(n, z, carry, v)
 }

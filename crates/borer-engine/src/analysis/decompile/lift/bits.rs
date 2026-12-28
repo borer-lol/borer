@@ -392,10 +392,10 @@ impl Exec<'_, '_> {
             Some(b) => Expr::Const(u64::from(b)),
             None => Expr::Cond(Box::new(carry)),
         };
-        let (op, ovf) = if mn == Mnemonic::Adc {
-            (Op::Add, Op::UAddO(bits))
+        let (kind, op, ovf) = if mn == Mnemonic::Adc {
+            (Sum::Add, Op::Add, Op::UAddO(bits))
         } else {
-            (Op::Sub, Op::USubO(bits))
+            (Sum::Sub, Op::Sub, Op::USubO(bits))
         };
         let l = self.val(instr, 0);
         let r = self.val(instr, 1);
@@ -405,7 +405,7 @@ impl Exec<'_, '_> {
         let needed = self.flags_needed & (read | RflagsBits::OF);
         self.flags = if needed == RflagsBits::OF {
             let (l, r) = (self.at_width(l, bits), self.at_width(r, bits));
-            let overflow = signed_overflow(op, &l, &r, v.clone(), bits, bits);
+            let overflow = signed_overflow(kind, &l, &r, v.clone(), bits, bits);
             Flags::Truth(overflow, Cc(ConditionCode::o))
         } else {
             let first = fold(ovf, l, r, bits);
@@ -467,6 +467,15 @@ impl Exec<'_, '_> {
     }
 }
 
+/// Which of the two operations [`signed_overflow`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) enum Sum {
+    /// `l + r`, with a carry in or without.
+    Add,
+    /// `l - r`, with a borrow in or without.
+    Sub,
+}
+
 /// Returns the signed overflow of an addition or a subtraction, 0 or 1.
 ///
 /// A subtraction overflows where the operands differ in sign and the result
@@ -476,7 +485,7 @@ impl Exec<'_, '_> {
 ///
 /// # Arguments
 ///
-/// * `op` - [`Op::Add`], or a subtraction.
+/// * `sum` - Which of the two it is.
 /// * `l` - The first operand.
 /// * `r` - The second operand.
 /// * `v` - The result.
@@ -484,17 +493,18 @@ impl Exec<'_, '_> {
 ///   each value count.
 /// * `bits` - The width the text computes in, no less than `width`.
 pub(in crate::analysis::decompile) fn signed_overflow(
-    op: Op,
+    sum: Sum,
     l: &Expr,
     r: &Expr,
     v: Expr,
     width: u8,
     bits: u8,
 ) -> Expr {
-    let mut signs = fold(Op::Xor, l.clone(), r.clone(), bits);
-    if op == Op::Add {
-        signs = fold(Op::Xor, signs, Expr::Const(mask_bits(bits)), bits);
-    }
+    let differ = fold(Op::Xor, l.clone(), r.clone(), bits);
+    let signs = match sum {
+        Sum::Add => fold(Op::Xor, differ, Expr::Const(mask_bits(bits)), bits),
+        Sum::Sub => differ,
+    };
     let moved = fold(Op::Xor, l.clone(), v, bits);
     let top = Expr::Const(u64::from(width.saturating_sub(1)));
     bit_at(fold(Op::And, signs, moved, bits), top, bits)
