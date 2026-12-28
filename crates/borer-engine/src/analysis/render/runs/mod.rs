@@ -19,6 +19,8 @@ mod diff;
 pub(in crate::analysis) mod random;
 mod repair;
 mod spec;
+#[cfg(test)]
+mod stopped_tests;
 pub(in crate::analysis) mod vectors;
 
 pub use blame::blame_tsv;
@@ -586,7 +588,8 @@ fn run_a64(
 pub enum Verdict {
     /// Both returned the same value and left the same bytes in every
     /// buffer, calling the same imports in the same order; or both faulted
-    /// on the same address, a value the text computed.
+    /// on the same address, a value the text computed, after the same writes
+    /// and calls.
     Agrees,
     /// They differ: the text's line and what differs there.
     Differs(usize, String),
@@ -722,7 +725,16 @@ fn judge(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>], ret: Option<(Kind, u8
     let line = t.line;
     if m.value.is_none() {
         return match (&t.end, &m.stop) {
-            (End::Fault(x), Stop::Fault(y)) if x == y => Verdict::Agrees,
+            (End::Fault(x), Stop::Fault(y)) if x == y => match effects(m, t, at) {
+                None => Verdict::Agrees,
+                Some(Verdict::Differs(line, what)) => Verdict::Unchecked(
+                    Some(line),
+                    format!(
+                        "both stop at {x:#x}, but {what}; a text may order a store and a load differently"
+                    ),
+                ),
+                Some(verdict @ (Verdict::Agrees | Verdict::Unchecked(..))) => verdict,
+            },
             (End::Budget, Stop::Budget) => Verdict::Unchecked(
                 None,
                 "both ran out of steps before returning, so no result was compared".to_owned(),
@@ -771,9 +783,7 @@ fn judge(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>], ret: Option<(Kind, u8
             );
         }
     };
-    let stack = |v: u64| {
-        v <= t.entry_sp.wrapping_add(STACK_ABOVE) && t.entry_sp - v.min(t.entry_sp) <= STACK_BELOW
-    };
+    let stack = |v| on_stack(v, t.entry_sp);
     if let (Some((Kind::Int(..) | Kind::Pointer, bits)), Some(text), Some(machine)) =
         (ret, returned, m.value)
         && text != machine
@@ -842,6 +852,34 @@ fn judge(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>], ret: Option<(Kind, u8
             format!("the text returns {text:#x}, the binary {machine:#x}{low}{from}"),
         );
     }
+    effects(m, t, at).unwrap_or_else(|| floating_verdict(ret, returned, m.value, line))
+}
+
+/// Tells whether a value may be an address on the stack of a run.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+/// * `entry_sp` - The stack pointer at entry.
+fn on_stack(v: u64, entry_sp: u64) -> bool {
+    v <= entry_sp.wrapping_add(STACK_ABOVE) && entry_sp - v.min(entry_sp) <= STACK_BELOW
+}
+
+/// Compares what two runs left in the buffers and which imports they called,
+/// however they ended.
+///
+/// # Arguments
+///
+/// * `m` - The binary's run.
+/// * `t` - The text's run.
+/// * `at` - Each buffer argument's address.
+///
+/// # Returns
+///
+/// The first difference, or why one is not compared; `None` when all agree.
+fn effects(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>]) -> Option<Verdict> {
+    let line = t.line;
+    let stack = |v| on_stack(v, t.entry_sp);
     for (k, addr) in at.iter().enumerate() {
         let (Some(addr), Some(Some(after))) = (addr, m.buffers.get(k)) else {
             continue;
@@ -855,33 +893,25 @@ fn judge(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>], ret: Option<(Kind, u8
                     .fold(0u64, |w, (n, x)| w | (u64::from(*x) << (8 * n)))
             })
         };
-        let mut diff: Option<(usize, u8, u8)> = None;
-        for (i, (x, y)) in text.iter().zip(after.iter()).enumerate() {
-            if x == y {
-                continue;
-            }
-            if i >= own && (*x != 0) == (*y != 0) {
-                continue;
-            }
-            diff = Some((i, *x, *y));
-            break;
-        }
-        let Some((i, x, y)) = diff else {
+        let mut bytes = text.iter().zip(after).enumerate();
+        let Some((i, (x, y))) =
+            bytes.find(|(i, (x, y))| x != y && (*i < own || (**x != 0) != (**y != 0)))
+        else {
             continue;
         };
         for s in i.saturating_sub(7)..=i {
             if let (Some(tw), Some(mw)) = (word(&text, s), word(after, s)) {
                 if t.literals.contains(&tw) {
-                    return Verdict::Unchecked(
+                    return Some(Verdict::Unchecked(
                         Some(line),
                         "the text writes a string literal's address, and which copy of its bytes it means the text does not say".to_owned(),
-                    );
+                    ));
                 }
                 if stack(tw) && stack(mw) {
-                    return Verdict::Unchecked(
+                    return Some(Verdict::Unchecked(
                         Some(line),
                         "both write an address on the stack, which differs with the depth a call is made from".to_owned(),
-                    );
+                    ));
                 }
             }
         }
@@ -898,24 +928,21 @@ fn judge(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>], ret: Option<(Kind, u8
                 "; no line of the text writes it"
             }
         );
-        return Verdict::Differs(writer.unwrap_or(line), what);
+        return Some(Verdict::Differs(writer.unwrap_or(line), what));
     }
     let (machine_calls, text_calls) = (&m.calls, t.emu.api_names());
-    if let Some(i) = (0..machine_calls.len().max(text_calls.len()))
-        .find(|&i| machine_calls.get(i).map(String::as_str) != text_calls.get(i).copied())
-    {
-        let say = |c: Option<&str>| c.map_or_else(|| "nothing".to_owned(), ToOwned::to_owned);
-        return Verdict::Differs(
-            line,
-            format!(
-                "call {} of an import is {} in the text, {} in the binary",
-                i + 1,
-                say(text_calls.get(i).copied()),
-                say(machine_calls.get(i).map(String::as_str))
-            ),
-        );
-    }
-    floating_verdict(ret, returned, m.value, line)
+    let i = (0..machine_calls.len().max(text_calls.len()))
+        .find(|&i| machine_calls.get(i).map(String::as_str) != text_calls.get(i).copied())?;
+    let say = |c: Option<&str>| c.map_or_else(|| "nothing".to_owned(), ToOwned::to_owned);
+    Some(Verdict::Differs(
+        line,
+        format!(
+            "call {} of an import is {} in the text, {} in the binary",
+            i + 1,
+            say(text_calls.get(i).copied()),
+            say(machine_calls.get(i).map(String::as_str))
+        ),
+    ))
 }
 
 /// The verdict on a run whose memory and calls agree, from its result: a
