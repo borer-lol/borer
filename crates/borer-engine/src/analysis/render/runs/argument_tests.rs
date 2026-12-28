@@ -2,7 +2,7 @@
 //! sets 64.
 
 use super::held::Fault;
-use super::stopped_tests::ran;
+use super::stopped_tests::{ran, ran_as};
 use super::{Arg, Verdict};
 use crate::analysis::Overlay;
 use crate::analysis::protos::Proto;
@@ -226,8 +226,11 @@ fn a_negative_constant_that_reaches_an_import_agrees_with_a_note() {
     }
 }
 
-/// A parameter handed on as it came agrees for a negative input, given widened to
-/// 64 bits, and still differs where the binary extends its sign.
+/// A parameter handed on as it came agrees for a negative drawn input, and still
+/// differs where the binary extends its sign.
+///
+/// The input is drawn widened to 64 bits. One the reader typed runs with every
+/// bit typed.
 ///
 /// # Panics
 ///
@@ -242,12 +245,24 @@ fn a_parameter_handed_on_as_it_came_is_not_held_to_the_input_s_sign() {
     ];
     let mut o = Overlay::default();
     o.names.insert(0x1040, "_g".to_owned());
-    for (mut code, agrees) in [(bare, true), (extended, false)] {
+    for (mut code, typed, agrees) in [
+        (bare.clone(), false, true),
+        (bare, true, false),
+        (extended, false, false),
+    ] {
         code.resize(0x40, 0xcc); // ASM: int3
         code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
         let text = "// signature: int64_t f(int a1, int a2)\n\nreturn _g(a1, a2);\n";
         let input = [Arg::Int(1), Arg::Int(whole)];
-        let verdict = ran(&Program::raw_x64(&code), &o, text, &input).verdict;
+        let p = Program::raw_x64(&code);
+        let run = if typed {
+            ran(&p, &o, text, &input)
+        } else {
+            ran_as(&p, &o, text, |shared| shared.drawn(&input))
+        };
+        let returned = if agrees { whole & 0xffff_ffff } else { whole };
+        let verdict = run.verdict;
+        assert_eq!(run.value, Some(returned), "{verdict:?}");
         assert_eq!(verdict == Verdict::Agrees, agrees, "{verdict:?}");
         assert_eq!(matches!(verdict, Verdict::Differs(..)), !agrees);
     }

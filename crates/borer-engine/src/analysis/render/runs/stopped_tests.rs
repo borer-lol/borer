@@ -1,6 +1,6 @@
 //! Runs of a text and of the binary that both stop before they return.
 
-use super::{Arg, Outcome, Script, Verdict, run_one, shared_for};
+use super::{Arg, Outcome, Script, Shared, Verdict, run_one, shared_for};
 use crate::analysis::decompile::signature::printed;
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Program, Symbol, SymbolKind};
@@ -18,11 +18,33 @@ use crate::program::{Program, Symbol, SymbolKind};
 ///
 /// When the text does not read.
 pub(super) fn ran(p: &Program, o: &Overlay, text: &str, input: &[Arg]) -> Outcome {
+    ran_as(p, o, text, |_| input.to_vec())
+}
+
+/// Runs a text as [`ran`] does, on an input the text may decide.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `o` - The names and prototypes in force.
+/// * `text` - The text, header first.
+/// * `input` - Returns the arguments.
+///
+/// # Panics
+///
+/// When the text does not read.
+pub(super) fn ran_as(
+    p: &Program,
+    o: &Overlay,
+    text: &str,
+    input: impl Fn(&Shared<'_>) -> Vec<Arg>,
+) -> Outcome {
     let a = Analysis::compute(p);
     let (_, mut shared) = shared_for(p, &a, o, 0x1000);
     shared.sig = Ok(printed(text, 64).unwrap());
     shared.script = Ok(Script::read(p, &a, o, 0x1000, text).unwrap());
-    run_one(p, &a, &shared, 0x1000, input, 1000)
+    let input = input(&shared);
+    run_one(p, &a, &shared, 0x1000, &input, 1000)
 }
 
 /// Two runs that stop at one address agree only where they wrote the same

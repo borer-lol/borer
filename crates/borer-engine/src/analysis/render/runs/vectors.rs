@@ -4,7 +4,7 @@
 
 use super::{
     Arg, BUDGET, BUDGET_MAX, Grade, INPUTS_MAX, Outcome, Shared, Verdict, args_shown, commonest,
-    float_shown, run_one, small_hex, writes_shown,
+    float_shown, lay_out, run_one, small_hex, writes_shown,
 };
 use crate::analysis::decompile::ctext::float_bits;
 use crate::analysis::decompile::interp::{Mode, Script};
@@ -313,10 +313,11 @@ pub(super) fn generated_in(
         .inputs
         .iter()
         .map(|input| {
+            let input = shared.drawn(input);
             let shown: Vec<String> = input.iter().map(Arg::shown).collect();
             (
                 shown.join(" "),
-                run_one(p, a, &shared, entry, input, budget),
+                run_one(p, a, &shared, entry, &input, budget),
             )
         })
         .collect())
@@ -607,6 +608,30 @@ impl Drawn {
     }
 }
 
+impl Shared<'_> {
+    /// Returns a generated input without the copies of a sign the text hands on
+    /// and no instruction made ([`Script::clear_copied_signs`]).
+    ///
+    /// An input the reader typed is run as typed.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The arguments, as drawn from the signature.
+    pub(super) fn drawn(&self, input: &[Arg]) -> Vec<Arg> {
+        let mut input = input.to_vec();
+        if let Ok(script) = &self.script {
+            let mut values = lay_out(0, &input).values;
+            script.clear_copied_signs(&mut values);
+            for (arg, cleared) in input.iter_mut().zip(values) {
+                if let Arg::Int(value) = arg {
+                    *value = cleared;
+                }
+            }
+        }
+        input
+    }
+}
+
 /// Draws the inputs a function's texts are checked on, as
 /// [`check_generated_iso`] draws them.
 ///
@@ -721,6 +746,7 @@ pub(super) fn first_difference(
     };
     let shared = drawn.shared(p, a, u, entry, &text, Mode::Iso);
     for (n, input) in drawn.inputs.iter().enumerate() {
+        let input = &shared.drawn(input);
         match run_one(p, a, &shared, entry, input, budget).verdict {
             Verdict::Differs(line, why) => {
                 let line = line
@@ -1081,6 +1107,7 @@ pub fn vectors_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         ret_sse: super::sse_result(p, a, o, entry),
         sig: Ok(sig.clone()),
     };
+    let inputs: Vec<Vec<Arg>> = inputs.iter().map(|input| shared.drawn(input)).collect();
     let names = o.fingerprint();
     let outcomes: Vec<Arc<Outcome>> = inputs
         .iter()

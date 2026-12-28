@@ -1043,23 +1043,6 @@ struct Shared<'p> {
     ret_sse: bool,
 }
 
-impl Shared<'_> {
-    /// Lays out an input as [`lay_out`] does, without the copies of a sign the
-    /// text hands on and no instruction made ([`Script::clear_copied_signs`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `base` - Where the first buffer goes.
-    /// * `input` - The arguments.
-    fn lay_out(&self, base: u64, input: &[Arg]) -> Layout {
-        let mut layout = lay_out(base, input);
-        if let Ok(script) = &self.script {
-            script.clear_copied_signs(&mut layout.values);
-        }
-        layout
-    }
-}
-
 /// Reads the 32-bit return convention that produced the printed signature.
 ///
 /// # Arguments
@@ -1095,7 +1078,7 @@ fn run_one(
     budget: usize,
 ) -> Outcome {
     let buffers = input.iter().filter(|a| a.is_buffer()).count();
-    let layout = shared.lay_out(buffer_base(p, buffers.max(input.len())), input);
+    let layout = lay_out(buffer_base(p, buffers.max(input.len())), input);
     let ret = shared.sig.as_ref().ok().and_then(Signature::return_kind);
     let Some(m) = run_machine(p, a, entry, shared, ret, input, &layout, budget, false) else {
         return Outcome {
