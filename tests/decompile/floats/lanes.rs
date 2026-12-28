@@ -1477,9 +1477,21 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
         0xc3, // ASM: ret
     ];
+    let either = [
+        0xf3, 0x0f, 0x11, 0x09, // ASM: movss [rcx],xmm1
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x04, // ASM: je 0x14000108d
+        0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+        0xff, 0x41, 0x04, // ASM: inc dword [rcx+4]
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x05, // ASM: je 0x14000109a
+        0xf2, 0x0f, 0x11, 0x49, 0x08, // ASM: movsd [rcx+8],xmm1
+        0xc3, // ASM: ret
+    ];
     let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
     let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
-    let cases: [(u8, &[u8], &[u8], &str, &str); 13] = [
+    let cases: [(u8, &[u8], &[u8], &str, &str); 14] = [
+        (0xf3, &CALL, &either, handed, "f64x2"),
         (0xf3, &CALL, &single, handed, "f64x2"),
         (0xf2, &CALL, &branched, handed, "f64x2"),
         (0xf2, &CALL, &spilled, handed, "f64x2"),

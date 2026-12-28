@@ -37,8 +37,19 @@ enum Shown {
     Nothing,
     /// It reads a single.
     Single,
-    /// It may read bits 32 to 63, and does where a width is given.
-    More(Option<u8>),
+    /// It reads 64 bits as one scalar.
+    Double,
+    /// It may read bits 32 to 63.
+    Open,
+}
+
+/// What the scalar operations found so far read of a parameter.
+#[derive(Debug, Clone, Copy, Default)]
+struct Read {
+    /// One reads a single.
+    single: bool,
+    /// One reads 64 bits.
+    double: bool,
 }
 
 /// Returns the width of the scalar a function certainly takes in a vector
@@ -52,6 +63,9 @@ enum Shown {
 /// bits on, and a return of a convention that returns such a pair in `xmm0`, or
 /// two of them in `xmm0` and `xmm1`.
 ///
+/// A single on one path and 64 bits on another leave it open as well: two
+/// branches on one condition may keep the two apart in registers of their own.
+///
 /// # Arguments
 ///
 /// * `blocks` - The function's blocks, by address.
@@ -62,8 +76,8 @@ enum Shown {
 ///
 /// # Returns
 ///
-/// 32, 64 where a scalar operation or a `movq` reads 64 bits first, or `None`
-/// where the code does not say.
+/// 32, 64 where a scalar operation or a `movq` reads 64 bits and nothing found
+/// reads a single, or `None` where the code does not say.
 pub(in crate::analysis::decompile) fn taken_width(
     blocks: &[BasicBlock],
     entry: u64,
@@ -71,60 +85,100 @@ pub(in crate::analysis::decompile) fn taken_width(
     r: Register,
     conv: &Conv,
 ) -> Option<u8> {
-    let find = |at: u64| {
-        let i = blocks.binary_search_by_key(&at, |b| b.start).ok()?;
-        blocks.get(i)
-    };
-    let param = 1u32 << index(r)?;
-    let whole = Held {
-        low: param,
-        high: param,
-        results: 0,
-    };
-    let mut entries = BTreeMap::from([(entry, whole)]);
-    let mut pending = BTreeSet::from([entry]);
-    let mut info = InstructionInfoFactory::new();
-    let (mut single, mut left) = (false, CODE_MAX);
-    while let Some(start) = pending.pop_first() {
-        let block = find(start)?;
-        let mut held = *entries.get(&start)?;
-        let mut va = start;
-        while va < block.end && held.high != 0 {
-            left = left.checked_sub(1)?;
-            let i = decode(va)?;
-            match held.step(&i, &mut info, conv) {
-                Shown::Nothing => {}
-                Shown::Single => single = true,
-                Shown::More(width) => return width,
-            }
-            va = i.next_ip();
-        }
-        if held.high == 0 {
-            continue;
-        }
-        let ways = match block.term {
-            BlockTerm::Jmp | BlockTerm::Indirect | BlockTerm::Fall => 1,
-            BlockTerm::Cond => 2,
-            BlockTerm::Ret | BlockTerm::Call | BlockTerm::Invalid => 0,
-        };
-        if block.successors.len() < ways {
-            return None;
-        }
-        for &next in &block.successors {
-            find(next)?;
-            let known = entries.entry(next).or_default();
-            let joined = Held {
-                low: known.low | held.low,
-                high: known.high | held.high,
-                results: known.results | held.results,
-            };
-            if *known != joined {
-                *known = joined;
-                pending.insert(next);
-            }
-        }
+    let mut read = Read::default();
+    let followed = read.follow(blocks, entry, decode, 1u32 << index(r)?, conv);
+    match read {
+        Read {
+            single: false,
+            double: true,
+        } => Some(64),
+        Read {
+            single: true,
+            double: false,
+        } => followed.map(|()| 32),
+        Read { .. } => None,
     }
-    single.then_some(32)
+}
+
+impl Read {
+    /// Records what a function's scalar operations read of a parameter.
+    ///
+    /// # Arguments
+    ///
+    /// * `blocks` - The function's blocks, by address.
+    /// * `entry` - Its entry.
+    /// * `decode` - Decodes the instruction at an address.
+    /// * `param` - The parameter's register, its bit set.
+    /// * `conv` - The calling convention.
+    ///
+    /// # Returns
+    ///
+    /// `None` where the code is not followed to its end, or does something
+    /// else with the parameter's bits 32 to 63 before anything reads all 64.
+    fn follow(
+        &mut self,
+        blocks: &[BasicBlock],
+        entry: u64,
+        decode: impl Fn(u64) -> Option<Instruction>,
+        param: u32,
+        conv: &Conv,
+    ) -> Option<()> {
+        let find = |at: u64| {
+            let i = blocks.binary_search_by_key(&at, |b| b.start).ok()?;
+            blocks.get(i)
+        };
+        let whole = Held {
+            low: param,
+            high: param,
+            results: 0,
+        };
+        let mut entries = BTreeMap::from([(entry, whole)]);
+        let mut pending = BTreeSet::from([entry]);
+        let mut info = InstructionInfoFactory::new();
+        let mut left = CODE_MAX;
+        while let Some(start) = pending.pop_first() {
+            let block = find(start)?;
+            let mut held = *entries.get(&start)?;
+            let mut va = start;
+            while va < block.end && held.high != 0 {
+                left = left.checked_sub(1)?;
+                let i = decode(va)?;
+                match held.step(&i, &mut info, conv) {
+                    Shown::Nothing => {}
+                    Shown::Single => self.single = true,
+                    Shown::Double => self.double = true,
+                    Shown::Open if self.double => {}
+                    Shown::Open => return None,
+                }
+                va = i.next_ip();
+            }
+            if held.high == 0 {
+                continue;
+            }
+            let ways = match block.term {
+                BlockTerm::Jmp | BlockTerm::Indirect | BlockTerm::Fall => 1,
+                BlockTerm::Cond => 2,
+                BlockTerm::Ret | BlockTerm::Call | BlockTerm::Invalid => 0,
+            };
+            if block.successors.len() < ways {
+                return None;
+            }
+            for &next in &block.successors {
+                find(next)?;
+                let known = entries.entry(next).or_default();
+                let joined = Held {
+                    low: known.low | held.low,
+                    high: known.high | held.high,
+                    results: known.results | held.results,
+                };
+                if *known != joined {
+                    *known = joined;
+                    pending.insert(next);
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 impl Held {
@@ -151,18 +205,12 @@ impl Held {
                 let returned = RESULT | (self.results & SECOND_RESULT);
                 let pair = !conv.lone_params && self.high & returned != 0;
                 self.forget(u32::MAX);
-                return if pair {
-                    Shown::More(None)
-                } else {
-                    Shown::Nothing
-                };
+                return if pair { Shown::Open } else { Shown::Nothing };
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                if self.high & bits(conv.float_args) != 0 {
-                    return Shown::More(None);
-                }
+                let handed = self.high & bits(conv.float_args) != 0;
                 self.forget(bits(conv.volatile));
-                return Shown::Nothing;
+                return if handed { Shown::Open } else { Shown::Nothing };
             }
             FlowControl::UnconditionalBranch
             | FlowControl::ConditionalBranch
@@ -228,10 +276,13 @@ impl Held {
                 None => true,
             })
             .fold(0, |all, op| all | named(op));
-        if width != 32 && self.high & read != 0 {
-            return Shown::More(Some(64));
-        }
-        let single = self.low & read != 0;
+        let shown = if width != 32 && self.high & read != 0 {
+            Shown::Double
+        } else if self.low & read != 0 {
+            Shown::Single
+        } else {
+            Shown::Nothing
+        };
         self.results &= !read;
         if let (Some(bits), Some(to)) = (result, reg(i, 0)) {
             let loads = moves && i.op1_kind() == OpKind::Memory;
@@ -242,11 +293,7 @@ impl Held {
                 self.results |= 1 << to;
             }
         }
-        if single {
-            Shown::Single
-        } else {
-            Shown::Nothing
-        }
+        shown
     }
 
     /// Follows the parameter over any other instruction: a whole copy, or one
@@ -271,7 +318,7 @@ impl Held {
             }
             return Shown::Nothing;
         }
-        let (mut read, mut written) = (0, 0);
+        let (mut read, mut written, mut changed) = (0, 0, 0);
         for u in info.used_registers() {
             let bit = index(u.register()).map_or(0, |x| 1u32 << x);
             if u.access() == OpAccess::Write {
@@ -279,13 +326,20 @@ impl Held {
             } else {
                 read |= bit;
             }
+            if !matches!(u.access(), OpAccess::Read | OpAccess::CondRead) {
+                changed |= bit;
+            }
         }
-        if self.high & read != 0 {
-            let qword = matches!(i.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq);
-            return Shown::More(qword.then_some(64));
+        if self.high & read == 0 {
+            self.forget(written);
+            return Shown::Nothing;
         }
-        self.forget(written);
-        Shown::Nothing
+        self.forget(changed);
+        if matches!(i.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq) {
+            Shown::Double
+        } else {
+            Shown::Open
+        }
     }
 }
 
@@ -450,7 +504,31 @@ mod tests {
         let left = [(5, BlockTerm::Cond, &[5][..]), blocks[1], ret];
         assert_eq!(shown(&code, &left), None);
         code[5] = 0xf2; // ASM: movsd [rcx],xmm1
+        assert_eq!(shown(&code, &blocks), None);
+        code[0..3].copy_from_slice(&[0x48, 0x85, 0xc9]); // ASM: test rcx,rcx
         assert_eq!(shown(&code, &blocks), Some(64));
+    }
+
+    /// A single in a block after a read of 64 bits leaves the width open, also
+    /// where a System V return between them may hand the parameter on.
+    #[test]
+    fn a_single_and_a_double_leave_the_width_open() {
+        let code = [
+            0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+            0x74, 0x05, // ASM: je 0x100a
+            0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+            0xc3, // ASM: ret
+            0xf3, 0x0f, 0x11, 0x02, // ASM: movss [rdx],xmm0
+            0xc3, // ASM: ret
+        ];
+        let blocks = [
+            (5, BlockTerm::Cond, &[5, 10][..]),
+            (10, BlockTerm::Ret, &[][..]),
+            (15, BlockTerm::Ret, &[][..]),
+        ];
+        for conv in [&MS_X64, &SYSV_X64] {
+            assert_eq!(width(&code, &blocks, Register::XMM0, conv), None);
+        }
     }
 
     /// A call takes the registers its convention passes floats in, and leaves
