@@ -198,6 +198,22 @@ fn a_quotient_or_a_count_that_fits_takes_no_cut() {
     }
 }
 
+/// A selector is 16 bits wide, so a cut to them says nothing, but `fs` and
+/// `gs` also name a segment's base, which the cut would change.
+#[test]
+fn a_selector_takes_no_cut_to_its_own_width() {
+    use crate::isa::x86::Register;
+    for r in [Register::ES, Register::CS, Register::SS, Register::DS] {
+        let selector = Expr::Var(Key::Reg(r));
+        assert_eq!(super::mask(selector.clone(), 0xffff), selector);
+        assert_ne!(super::mask(selector.clone(), 0xff), selector);
+    }
+    for r in [Register::FS, Register::GS] {
+        let base = Expr::Var(Key::Reg(r));
+        assert_ne!(super::mask(base.clone(), 0xffff), base);
+    }
+}
+
 /// A multiply and shift is a division only when it divides every
 /// dividend of its width.
 ///

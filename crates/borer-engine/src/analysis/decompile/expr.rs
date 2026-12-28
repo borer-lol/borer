@@ -3077,11 +3077,14 @@ pub(super) fn table_index(e: &Expr) -> Option<Expr> {
 
 /// Over-approximates the bits that may be set in the value of `e`.
 ///
+/// `es`, `cs`, `ss` and `ds` name a 16-bit selector. `fs` and `gs` also name
+/// the base their segment starts at, which is a whole address.
+///
 /// # Arguments
 ///
 /// * `e` - Any expression; unknown shapes yield all ones.
 pub(super) fn known_bits(e: &Expr) -> u64 {
-    let typed_mask = |x: Option<&Expr>| match x {
+    let ty_mask = |x: Option<&Expr>| match x {
         Some(Expr::Cast(_, t, _) | Expr::Bitcast(_, t) | Expr::Deref(_, t)) => mask_bits(t.bits()),
         _ => u64::MAX,
     };
@@ -3098,15 +3101,14 @@ pub(super) fn known_bits(e: &Expr) -> u64 {
         Expr::Bin(Op::Div | Op::Rem, a, _) => u64::MAX.unbounded_shr(known_bits(a).leading_zeros()),
         Expr::Un(UnOp::Popcnt | UnOp::Tzcnt | UnOp::Lzcnt, _) => 0x7f,
         Expr::Bin(Op::MulHi(w) | Op::Rol(w) | Op::Ror(w), ..) => mask_bits(*w),
-        Expr::Un(UnOp::Bswap, x) => typed_mask(Some(x)),
+        Expr::Un(UnOp::Bswap, x) => ty_mask(Some(x)),
         Expr::Helper(Helper::Cls, _) => 0x3f,
         Expr::Helper(Helper::Crc32c(_), _) => 0xffff_ffff,
         Expr::Helper(Helper::Pdep(w) | Helper::Pext(w), _) => mask_bits(*w),
         Expr::Helper(Helper::RoundToInt(round), _) if round.bits() == 32 => 0xffff_ffff,
-        Expr::Helper(Helper::Rbit | Helper::Rev16 | Helper::Rev32, args) => {
-            typed_mask(args.first())
-        }
+        Expr::Helper(Helper::Rbit | Helper::Rev16 | Helper::Rev32, args) => ty_mask(args.first()),
         Expr::Var(Key::Reg(r)) if r.size() == 4 => 0xffff_ffff,
+        Expr::Var(Key::Reg(Register::ES | Register::CS | Register::SS | Register::DS)) => 0xffff,
         Expr::Var(_)
         | Expr::Str(_)
         | Expr::Sp(_)
