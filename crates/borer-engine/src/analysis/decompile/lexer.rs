@@ -221,7 +221,7 @@ pub(super) fn lex(line: &str) -> Vec<Tok> {
 }
 
 /// One line and its tokens.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Line<'t> {
     /// The line as written.
     pub(super) text: &'t str,

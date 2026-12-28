@@ -690,38 +690,6 @@ pub(super) fn parts(text: &str) -> Option<Parts<'_>> {
     })
 }
 
-/// The names the declarations declare, each with its type; a name
-/// declared twice is left out.
-///
-/// # Arguments
-///
-/// * `decls` - The declaration lines.
-///
-/// # Returns
-///
-/// Name to type, a pointer's stars written after the type (`void *`).
-fn declared(decls: &[&str]) -> BTreeMap<String, String> {
-    let mut out: BTreeMap<String, String> = BTreeMap::new();
-    let mut twice: BTreeSet<String> = BTreeSet::new();
-    for d in decls {
-        let Some((ty, items)) = declaration(d) else {
-            continue;
-        };
-        for (stars, name) in items {
-            let full = if stars.is_empty() {
-                ty.to_owned()
-            } else {
-                format!("{ty} {stars}")
-            };
-            if out.insert(name.to_owned(), full).is_some() {
-                twice.insert(name.to_owned());
-            }
-        }
-    }
-    out.retain(|n, _| !twice.contains(n));
-    out
-}
-
 /// Reads a declaration line: its type and its items, each its pointer
 /// stars and its name.
 ///
@@ -838,12 +806,10 @@ fn floating(ty: &str) -> bool {
 /// The text with webs as variables, or unchanged when it holds nothing to
 /// split or a shape this does not read.
 pub(super) fn split_webs(text: &str) -> String {
-    let split = split(text).unwrap_or_else(|| text.to_owned());
-    let out = fold(&split, FOLDS).unwrap_or(split);
-    if out == text {
-        return out;
+    match after_split(text, |source| fold_rounds(source, FOLDS)).flatten() {
+        Some(out) if out != text => renumber(&out, text),
+        Some(_) | None => text.to_owned(),
     }
-    renumber(&out, text)
 }
 
 /// Most rounds of folding: a fold can leave its use a single-use
@@ -853,18 +819,44 @@ const FOLDS: usize = 6;
 /// Most statements a fold carries a right side past to its one read.
 const REACH: usize = 8;
 
+/// Splits a text's webs and hands the lines on as they then stand, read
+/// once: only the lines the split rewrote are read again.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function.
+/// * `then` - Takes the split text, or `text` where nothing splits, with
+///   the names a fold tracks ([`foldable`]).
+///
+/// # Returns
+///
+/// What `then` returns, or `None` when the text declares no such name or
+/// holds no body.
+fn after_split<R>(text: &str, then: impl FnOnce(Source<'_>) -> R) -> Option<R> {
+    let mut source = Source::read(text, foldable)?;
+    source.track(splits);
+    let Some((rewrite, fresh_of)) = renamed(&source) else {
+        source.track(foldable);
+        return Some(then(source));
+    };
+    let respelled = source.respelled(rewrite.edits, &rewrite.gone);
+    let mut split: Source<'_> = source;
+    split.change(&respelled, &rewrite.gone);
+    let head = split.declaring(&fresh_of);
+    drop((fresh_of, rewrite.gone));
+    let mut split = split.under(&head);
+    split.track(foldable);
+    Some(then(split))
+}
+
 /// [`split_webs`] before the folding, `None` where the text stays as it is.
 ///
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
+#[cfg(test)]
 fn split(text: &str) -> Option<String> {
-    let source = Source::read(text, splits)?;
-    let (rewrite, fresh_of) = renamed(&source)?;
-    let respelled = source.respelled(rewrite.edits, &rewrite.gone);
-    let mut next: Source<'_> = source;
-    next.change(&respelled, &rewrite.gone);
-    Some(next.written(&fresh_of))
+    after_split(text, |source| fold_rounds(source, 0)).flatten()
 }
 
 /// Drops what nothing reads in a text and names its webs ([`Text::rename`]).
@@ -900,24 +892,43 @@ fn short_circuits_before(l: &Line<'_>, k: usize) -> bool {
         .any(|t| t.lex == Lex::Punct && matches!(l.text.get(t.at..t.end), Some("&&" | "||")))
 }
 
+/// Tells whether a name is one a fold tracks: a web's or a register's.
+///
+/// # Arguments
+///
+/// * `name` - The name.
+fn foldable(name: &str) -> bool {
+    is_var_name(name) || splits(name)
+}
+
 /// Folds the single-use definitions into their reads, and the copies whose
 /// sources read the same, round after round until nothing folds.
 ///
 /// # Arguments
 ///
-/// * `text` - A decompiled function, its webs split.
+/// * `source` - A decompiled function, its webs split.
 /// * `rounds` - The most rounds.
 ///
 /// # Returns
 ///
-/// The folded text, or `None` when nothing folds.
-fn fold(text: &str, rounds: usize) -> Option<String> {
-    let source = Source::read(text, |n| is_var_name(n) || splits(n))?;
+/// The text, or `None` when neither the split nor a fold changed it.
+fn fold_rounds(source: Source<'_>, rounds: usize) -> Option<String> {
     let ret = return_type(&source.head);
     settle(source, ret.as_deref(), rounds)
 }
 
-/// Runs the rounds of [`fold`] left on a text already read.
+/// [`fold_rounds`] on a text read afresh.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, its webs split.
+/// * `rounds` - The most rounds.
+#[cfg(test)]
+fn fold(text: &str, rounds: usize) -> Option<String> {
+    fold_rounds(Source::read(text, foldable)?, rounds)
+}
+
+/// Runs the rounds of [`fold_rounds`] left on a text already read.
 ///
 /// A round reads again only the lines the last one rewrote. The text is
 /// written once, after the last round: a name's declaration goes when a
@@ -932,12 +943,12 @@ fn fold(text: &str, rounds: usize) -> Option<String> {
 ///
 /// # Returns
 ///
-/// The folded text, or `None` when no round folded anything.
+/// The text, or `None` when nothing changed since it was read.
 fn settle(source: Source<'_>, ret: Option<&str>, rounds: usize) -> Option<String> {
     let left = rounds.checked_sub(1);
     let round = left.and_then(|left| Some((left, folds(&source, ret)?)));
     let Some((left, rewrite)) = round else {
-        return source.changed().then(|| source.written(&BTreeMap::new()));
+        return source.changed().then(|| source.written());
     };
     let respelled = source.respelled(rewrite.edits, &rewrite.gone);
     let mut next: Source<'_> = source;
@@ -1181,8 +1192,8 @@ impl<'t> Text<'t> {
     ///
     /// # Returns
     ///
-    /// The reading, or `None` when the text holds a shape this does not
-    /// read, or is past [`WORK_MAX`].
+    /// The reading, or `None` when no name is tracked, the text holds a
+    /// shape this does not read, or it is past [`WORK_MAX`].
     fn of(source: &'t Source<'t>) -> Option<Self> {
         let Source {
             head,
@@ -1193,6 +1204,9 @@ impl<'t> Text<'t> {
             blanked,
             ..
         } = source;
+        if names.is_empty() {
+            return None;
+        }
         let stmts = statements(blanked, 0).ok()?;
         let mut graph = Graph::default();
         graph.add(None, (0, 0), Form::Entry);
