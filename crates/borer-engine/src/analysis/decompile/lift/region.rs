@@ -1846,8 +1846,8 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Writes out the pending stores and reads of the locals whose address
-    /// escaped, before a store through an address that may be one handed out.
+    /// Writes out the pending stores and reads of the slots whose address
+    /// escaped, the caller's among them, before a store through an address that may be one handed out.
     ///
     /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
     /// what `x` held before the store, and `x` what it left there. An address
@@ -1865,13 +1865,17 @@ impl Exec<'_, '_> {
     /// * `flight` - The other operands, each with the type of a temporary
     ///   that holds it.
     fn settle_escaped(&mut self, addr: &mut Expr, flight: &mut [(&mut Expr, Ty)]) {
-        let Some(lowest) = self.env.escapes.local else {
-            return;
-        };
         if self.ctx.symbolic_only || addr.never_frame() {
             return;
         }
-        let locals = Region::Span(lowest, 0);
+        let reach = CalleeReach {
+            escapes: self.env.escapes,
+            passed: None,
+            word: self.ctx.conv.word,
+        };
+        if reach.regions().next().is_none() {
+            return;
+        }
         let left = |o: &i64| {
             let slot = Key::Slot(*o);
             self.env
@@ -1879,18 +1883,11 @@ impl Exec<'_, '_> {
                 .get(&slot)
                 .is_some_and(|v| *v != Expr::Var(slot) && !self.is_save(v) && !self.mixes_cookie(v))
         };
-        let stores: Vec<i64> = self
-            .pending_stores(locals.first(), locals)
+        let stores: BTreeSet<i64> = reach
+            .regions()
+            .flat_map(|part| self.pending_stores(part.first(), part))
             .filter(left)
             .collect();
-        let reach = CalleeReach {
-            escapes: Escapes {
-                local: Some(lowest),
-                ..Escapes::default()
-            },
-            passed: None,
-            word: self.ctx.conv.word,
-        };
         let wide = std::mem::take(&mut self.env.wide_reads);
         let held = self.env.pointers.clone();
         let reads = |e: &Expr| reach.read_by(e, &held, &wide);
@@ -1898,7 +1895,7 @@ impl Exec<'_, '_> {
         if !(readers.is_empty() && stores.is_empty()) {
             let written = self.written_with(&|k, _| {
                 readers.binary_search(&k).is_ok()
-                    || matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok())
+                    || matches!(k, Key::Slot(o) if stores.contains(&o))
             });
             self.hold_operands(&written, Some(addr), flight);
         }

@@ -158,3 +158,23 @@ fn a_store_to_a_local_another_cannot_reach_is_not_written_for_it() {
     assert!(text.contains("return a3;"), "{text}");
     assert!(!text.contains("local_10 = "), "{text}");
 }
+
+/// A parameter whose address left is written and read like a local.
+#[test]
+fn a_store_to_an_escaped_parameter_is_written_before_one_through_a_loaded_pointer() {
+    let code = [
+        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+        0x48, 0x8d, 0x44, 0x24, 0x08, // ASM: lea rax,[rsp+8]
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x49, 0xc7, 0x02, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [r10],5
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+        0x48, 0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rdx],0
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&code);
+    let text = lifted(&p, ENTRY);
+    ordered(&text, "home_0 = a1;", " = 5;");
+    assert!(!text.contains("return a1;"), "{text}");
+    runs_agree(&p, ENTRY);
+}
