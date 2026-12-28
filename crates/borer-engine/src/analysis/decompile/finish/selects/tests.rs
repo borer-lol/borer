@@ -507,6 +507,18 @@ fn an_equality_at_one_width_takes_no_cast() {
             "(*(int32_t*)a1) == 5",
         ),
         (
+            "uint32_t",
+            "*(int32_t*)a1",
+            "(uint32_t)var1 == 5",
+            "(*(int32_t*)a1) == 5",
+        ),
+        (
+            "uint32_t",
+            "*(int32_t*)a1",
+            "(uint32_t)var1 > 5",
+            "((uint32_t)(*(int32_t*)a1)) > 5",
+        ),
+        (
             "int32_t",
             "*(uint32_t*)a1",
             "0xffffffff != var1",

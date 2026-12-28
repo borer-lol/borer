@@ -323,6 +323,7 @@ pub(super) fn with_values(
 ) -> Option<String> {
     let declared = Declared::read(lines, known.model);
     held.iter().try_fold(test, |test, (variable, value)| {
+        let test = without_own_casts(lines, test, variable);
         let simple = value
             .replace("->", ".")
             .chars()
@@ -337,6 +338,28 @@ pub(super) fn with_values(
         let read = if whole { read } else { format!("({read})") };
         Some(rename_word(&test, variable, &read))
     })
+}
+
+/// Drops the casts of an integer variable to the type it is declared, which
+/// change nothing and would hide from [`holds`] what reads it.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header first.
+/// * `test` - The test. One with a literal text in it stays as it is.
+/// * `variable` - The variable.
+fn without_own_casts(lines: &[String], mut test: String, variable: &str) -> String {
+    let ty = decl_type(lines, variable).filter(|ty| integer_bits(ty).is_some());
+    let Some(ty) = ty.filter(|_| !test.contains(['"', '\''])) else {
+        return test;
+    };
+    let cast = format!("({ty})");
+    for at in word_positions(&test, variable).into_iter().rev() {
+        if test.get(..at).is_some_and(|head| head.ends_with(&cast)) {
+            test.replace_range(at - cast.len()..at, "");
+        }
+    }
+    test
 }
 
 /// Tells whether a test reads a value as it reads the variable that holds it.
