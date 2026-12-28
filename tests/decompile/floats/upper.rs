@@ -147,3 +147,37 @@ fn a_sum_in_a_register_stored_by_a_later_block_is_declared_whole() {
     assert!(!text.contains("double xmm1"), "{text}");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
+
+/// A call hands over the sum in the low lane, not the move of it into the
+/// vector whose upper half another argument reads.
+///
+/// `movaps xmm2,xmm1; unpckhpd xmm2,xmm2` reads above the lane `addsd` wrote,
+/// so `xmm1` was handed over as `movsd(v, sum)`, 128 bits, to a callee that
+/// takes a `double`.
+///
+/// # Panics
+///
+/// When the first float handed over is the move.
+#[test]
+fn a_sum_is_handed_over_without_the_vector_it_is_in() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x0f, 0x28, 0x0a, // ASM: movaps xmm1,[rdx]
+        0xf2, 0x0f, 0x58, 0xca, // ASM: addsd xmm1,xmm2
+        0x0f, 0x28, 0xd1, // ASM: movaps xmm2,xmm1
+        0x66, 0x0f, 0x15, 0xd2, // ASM: unpckhpd xmm2,xmm2
+        0xe8, 0x69, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x80, 0xcc);
+    code.extend([
+        0xf2, 0x0f, 0x59, 0xca, // ASM: mulsd xmm1,xmm2
+        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("sub_140001080(a1, "), "{text}");
+    assert!(text.contains(")[0] + a3, "), "{text}");
+    assert!(!text.contains("(a1, movsd("), "{text}");
+}
