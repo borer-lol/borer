@@ -6,6 +6,8 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
 use super::overlaps::{lifted, lifted_words, ordered};
+use crate::a32::thumb::agreed_in;
+use crate::a32_image::Code;
 use crate::decompiled::{program64, replays_clean, runs_agree};
 use crate::raw;
 
@@ -253,6 +255,46 @@ fn a_pointer_one_path_reads_from_a_slot_may_land_anywhere() {
         assert!(text.contains("return local_30;"), "{text}");
         agrees_on(&p, "0,out:8,8,1");
     }
+}
+
+/// A pointer that starts in the last word below the parameters, or at the save
+/// below an x64 return address, is stepped into them, so a store there is
+/// written out before the loop that reads it.
+#[test]
+fn a_pointer_a_word_below_the_parameters_reaches_them() {
+    let p = program64(&[
+        0x53, // ASM: push rbx
+        0x48, 0x89, 0x4c, 0x24, 0x10, // ASM: mov [rsp+0x10],rcx
+        0x48, 0x89, 0x54, 0x24, 0x18, // ASM: mov [rsp+0x18],rdx
+        0x49, 0x89, 0xe2, // ASM: mov r10,rsp
+        0x41, 0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov r8d,2
+        0x31, 0xc0, // ASM: xor eax,eax
+        0x49, 0x03, 0x42, 0x10, // ASM: add rax,[r10+0x10]
+        0x49, 0x83, 0xc2, 0x08, // ASM: add r10,8
+        0x41, 0xff, 0xc8, // ASM: dec r8d
+        0x75, 0xf3, // ASM: jne 0x140001016
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("home_0 = a1;"), "{text}");
+    assert!(text.contains("home_8 = a2;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+    let text = agreed_in(Code::Arm(&[
+        0xe52d_4004, // ASM: str r4,[sp,#-4]!
+        0xe3a0_c005, // ASM: mov r12,#5
+        0xe58d_c004, // ASM: str r12,[sp,#4]
+        0xe1a0_300d, // ASM: mov r3,sp
+        0xe3a0_2002, // ASM: mov r2,#2
+        0xe3a0_0000, // ASM: mov r0,#0
+        0xe5b3_1004, // ASM: ldr r1,[r3,#4]!
+        0xe080_0001, // ASM: add r0,r0,r1
+        0xe252_2001, // ASM: subs r2,r2,#1
+        0x1aff_fffb, // ASM: bne 0x401018
+        0xe49d_4004, // ASM: ldr r4,[sp],#4
+        0xe12f_ff1e, // ASM: bx lr
+    ]));
+    assert!(text.contains(" = 5;"), "{text}");
 }
 
 /// A store on one path, or one whose index reaches the slot, may leave a number
