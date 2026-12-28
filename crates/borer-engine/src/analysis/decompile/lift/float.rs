@@ -762,7 +762,8 @@ impl Exec<'_, '_> {
     /// ([`Exec::note_float_read`]).
     ///
     /// The lane of a vector a `movq` cut ([`Exec::vector_qword`]) is the
-    /// vector's own.
+    /// vector's own. That of a 128-bit load is read out of it, an integer
+    /// in C.
     ///
     /// # Arguments
     ///
@@ -786,7 +787,7 @@ impl Exec<'_, '_> {
             }
             v => v,
         };
-        let lane = if named_floats(&v) {
+        let lane = if named_floats(&v) || matches!(v, Expr::Deref(_, Ty::U128)) {
             first_lane(v, ty.bits())
         } else {
             self.whole_lane(v, ty.bits())
