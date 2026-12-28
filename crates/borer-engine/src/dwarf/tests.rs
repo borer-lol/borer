@@ -347,6 +347,45 @@ fn a_typedef_of_one_type_twice_keeps_it() {
     }
 }
 
+/// Two chains of typedefs that end in one base type give a name one meaning,
+/// spelled as the first, and two that end in others none.
+#[test]
+fn a_typedef_of_two_names_for_one_integer_keeps_the_first() {
+    let abbrev = [
+        0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x3e,
+        0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (encoding, size, expected) in [(0x05, 8, Some("__off_t")), (0x05, 4, None), (0x07, 8, None)]
+    {
+        let mut info = Vec::new();
+        for (base, name, end) in [
+            ("long int", "__off_t", [0x05, 8]),
+            ("other int", "__off64_t", [encoding, size]),
+        ] {
+            let mut dies = vec![0x02];
+            named(&mut dies, base);
+            dies.extend_from_slice(&end);
+            let mut to = info.len() + 12;
+            for typedef in [name, "off_t"] {
+                let at = info.len() + 12 + dies.len();
+                dies.push(0x01);
+                named(&mut dies, typedef);
+                let within = u32::try_from(to - info.len()).expect("fits");
+                dies.extend_from_slice(&within.to_le_bytes());
+                to = at;
+            }
+            info.extend(unit(&dies));
+        }
+        let typedefs = read_in(&info, &abbrev, &strings).typedefs;
+        assert_eq!(typedefs.get("off_t"), expected, "{encoding} {size}");
+        assert_eq!(typedefs.get("__off64_t"), Some("other int"));
+    }
+}
+
 /// Entries that repeat a typedef of a long name are spelled up to a budget of
 /// the file's size, and past it the name stands for nothing.
 ///

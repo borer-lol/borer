@@ -69,9 +69,9 @@ const TYPE_HEAP: usize = 144;
 /// Heap bytes one value costs its enum.
 const VALUE_HEAP: usize = 32;
 
-/// Heap bytes one typedef costs the answer: its two strings, in map nodes half
-/// full.
-pub(super) const TYPEDEF_HEAP: usize = 112;
+/// Heap bytes one typedef costs the answer: its two strings and the base type it
+/// ends in, in map nodes half full.
+pub(super) const TYPEDEF_HEAP: usize = 168;
 
 /// Heap bytes one variable of static storage costs its unit: 56, 126 while the
 /// list grows by a quarter.
