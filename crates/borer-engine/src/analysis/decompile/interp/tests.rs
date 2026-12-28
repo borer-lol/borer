@@ -403,6 +403,29 @@ fn union_members_keep_their_bits() {
     }
 }
 
+/// A line's statement is read behind its own `if` or its case label, and not
+/// behind both, where nothing would test the condition.
+///
+/// # Panics
+///
+/// When a statement is not the one expected.
+#[test]
+fn a_statement_behind_a_label_and_an_if_is_refused() {
+    for (line, expected) in [
+        ("if (a1) rax = 1;", Some("rax = 1")),
+        ("case 3: rax = 1;", Some("rax = 1")),
+        ("case 3: if (a1) rax = 1;", None),
+        ("default: if (a1) rax = 1;", None),
+        ("else rax = 1;", None),
+        ("else if (a1) rax = 1;", None),
+        ("rax = 1; rcx = 2;", None),
+    ] {
+        let toks = super::tokens(line).unwrap();
+        let expected = expected.map(|text| super::tokens(text).unwrap());
+        assert_eq!(super::statement(&toks), expected.as_deref(), "{line}");
+    }
+}
+
 /// What the reader does not model stops the run at its line, unchecked,
 /// rather than guessing.
 ///

@@ -17,7 +17,9 @@
 use std::collections::BTreeSet;
 
 use super::super::conversions::type_of;
-use super::super::ctext::{Ast, Base, CTy, Tok, Un, closing, expression, float_bits, tokens};
+use super::super::ctext::{
+    Ast, Base, CTy, Clause, Tok, Un, clauses, expression, float_bits, tokens,
+};
 use super::super::expr::{Ty, signed_ty};
 use super::super::helper::Helper;
 use super::super::interp::{End, Script, header};
@@ -299,58 +301,52 @@ impl<'t> Side<'t> {
         let is_value = |n: &str| self.types.contains_key(n) || is_param_name(n);
         let read = |toks: &[Tok]| expression(toks, &is_value, self.line.word).ok();
         let toks = tokens(line).ok().filter(|_| !line.contains("/*"))?;
-        let close = |t: &&Tok| **t == Tok::Punct("}") || **t == Tok::Name("else".to_owned());
-        let mut rest = toks.get(toks.iter().take_while(close).count()..)?;
         let mut all = Vec::new();
-        if let [Tok::Name(n), Tok::Punct("("), ..] = rest
-            && matches!(n.as_str(), "if" | "while" | "switch")
-        {
-            let close = closing(rest, 1)?;
-            let value = read(rest.get(2..close)?)?;
-            all.push(if n == "switch" {
-                Read(word, Role::Value, value)
-            } else {
-                let not = |x: Ast| Ast::Un(Un::LogNot, Box::new(x));
-                Read(CTy::int(8, false), Role::Value, not(not(value)))
-            });
-            rest = rest.get(close + 1..)?;
-        }
-        match rest {
-            [] | [Tok::Punct("{" | ";")] => {}
-            [Tok::Name(n), ..] if matches!(n.as_str(), "goto" | "break" | "continue") => {}
-            [Tok::Name(n), Tok::Punct(";")] if n == "return" => {}
-            [Tok::Name(n), value @ .., Tok::Punct(";")] if n == "return" => {
-                let ty = self.types.get(RESULT).unwrap_or(&word);
-                all.push(Read(*ty, Role::Value, read(value)?));
-            }
-            [statement @ .., Tok::Punct(";")] => {
-                let e = read(statement)?;
-                let Ast::Assign(op, place, value) = e else {
-                    all.push(Read(word, Role::Value, e));
-                    return Some(all);
-                };
-                let by = |types: &Types| Side::of(self.line, types).typed(&place);
-                let now = by(&self.line.now)?;
-                let last = by(&self.line.last).filter(|last| {
-                    matches!(*place, Ast::Name(_) | Ast::Arrow(..))
-                        && matches!((last.ptr, last.base), (0, Base::Int(..)))
-                        && last.bits(64) < now.bits(64)
-                });
-                let wider = self.typed(&place);
-                let wider = wider.filter(|own| own.bits(64) > now.bits(64));
-                let ty = wider.or(last).unwrap_or(now);
-                let value = match op {
-                    Some(op) => Ast::Bin(op, place.clone(), value),
-                    None => *value,
-                };
-                all.push(Read(ty, Role::Value, value));
-                if let Ast::Name(name) = *place {
-                    self.target = Some(name);
-                } else {
-                    all.push(Read(word, Role::Address, Ast::Un(Un::Addr, place)));
+        for clause in clauses(&toks)? {
+            match clause {
+                Clause::Group("for", _) => return None,
+                Clause::Group("switch", group) => all.push(Read(word, Role::Value, read(group)?)),
+                Clause::Group(_, group) => {
+                    let not = |x: Ast| Ast::Un(Un::LogNot, Box::new(x));
+                    let truth = not(not(read(group)?));
+                    all.push(Read(CTy::int(8, false), Role::Value, truth));
+                }
+                Clause::Statement([Tok::Name(n), value @ ..]) if n == "return" => {
+                    if !value.is_empty() {
+                        let ty = self.types.get(RESULT).unwrap_or(&word);
+                        all.push(Read(*ty, Role::Value, read(value)?));
+                    }
+                }
+                Clause::Statement([Tok::Name(n), ..])
+                    if matches!(n.as_str(), "goto" | "break" | "continue") => {}
+                Clause::Statement(statement) => {
+                    let e = read(statement)?;
+                    let Ast::Assign(op, place, value) = e else {
+                        all.push(Read(word, Role::Value, e));
+                        continue;
+                    };
+                    let by = |types: &Types| Side::of(self.line, types).typed(&place);
+                    let now = by(&self.line.now)?;
+                    let last = by(&self.line.last).filter(|last| {
+                        matches!(*place, Ast::Name(_) | Ast::Arrow(..))
+                            && matches!((last.ptr, last.base), (0, Base::Int(..)))
+                            && last.bits(64) < now.bits(64)
+                    });
+                    let wider = self.typed(&place);
+                    let wider = wider.filter(|own| own.bits(64) > now.bits(64));
+                    let ty = wider.or(last).unwrap_or(now);
+                    let value = match op {
+                        Some(op) => Ast::Bin(op, place.clone(), value),
+                        None => *value,
+                    };
+                    all.push(Read(ty, Role::Value, value));
+                    if let Ast::Name(name) = *place {
+                        self.target = Some(name);
+                    } else {
+                        all.push(Read(word, Role::Address, Ast::Un(Un::Addr, place)));
+                    }
                 }
             }
-            _ => return None,
         }
         (!all.is_empty()).then_some(all)
     }

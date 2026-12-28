@@ -671,6 +671,55 @@ pub(super) fn split_top<'t>(toks: &'t [Tok], p: &str) -> Vec<&'t [Tok]> {
     out
 }
 
+/// A piece of a line of text.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Clause<'t> {
+    /// The keyword `if`, `while`, `for` or `switch`, and what its parentheses
+    /// hold.
+    Group(&'t str, &'t [Tok]),
+    /// A statement without its `;`.
+    Statement(&'t [Tok]),
+}
+
+/// Splits a line into its pieces, leaving out the braces, `else`, `do` and
+/// the labels of a `switch`.
+///
+/// # Arguments
+///
+/// * `toks` - The line's tokens.
+///
+/// # Returns
+///
+/// The pieces in order, or `None` when a group, a label or a statement does
+/// not end.
+pub(super) fn clauses(toks: &[Tok]) -> Option<Vec<Clause<'_>>> {
+    let mut all = Vec::new();
+    let mut rest = toks;
+    loop {
+        rest = match rest {
+            [] => return Some(all),
+            [Tok::Punct("{" | "}" | ";"), tail @ ..] => tail,
+            [Tok::Name(word), tail @ ..] if matches!(word.as_str(), "else" | "do") => tail,
+            [Tok::Name(word), ..] if matches!(word.as_str(), "case" | "default") => {
+                let end = rest.iter().position(|t| *t == Tok::Punct(":"))?;
+                rest.get(end + 1..)?
+            }
+            [Tok::Name(word), Tok::Punct("("), ..]
+                if matches!(word.as_str(), "if" | "while" | "for" | "switch") =>
+            {
+                let close = closing(rest, 1)?;
+                all.push(Clause::Group(word, rest.get(2..close)?));
+                rest.get(close + 1..)?
+            }
+            _ => {
+                let statement = *split_top(rest, ";").first()?;
+                all.push(Clause::Statement(statement));
+                rest.get(statement.len() + 1..)?
+            }
+        };
+    }
+}
+
 /// Reads a type at `at`, moving past it only when one reads.
 ///
 /// Qualifiers are skipped, the integer keywords combine as C combines them
