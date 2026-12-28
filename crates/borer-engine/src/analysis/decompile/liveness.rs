@@ -896,7 +896,9 @@ pub(super) fn join_reader_cc(instrs: &[Instruction]) -> Option<Cc> {
 /// [`Rebase::Registers`]. Otherwise each must compare one register, and one
 /// register must hold, on every edge, the value that edge compared (the
 /// compared register itself, or an alias of it such as the `r15d` in
-/// `mov r15d, r13d`): that is [`Rebase::Alias`], the lowest such register.
+/// `mov r15d, r13d`): that is [`Rebase::Alias`], the lowest such register. A
+/// 32-bit copy of a whole register holds only its low half, so it is no alias
+/// for a compare of 64 bits.
 /// [`Rebase::Truth`] is the caller's fallback when neither applies.
 ///
 /// # Arguments
@@ -946,10 +948,12 @@ pub(super) fn join_rebase(
         let single = regs.iter().all(|r| *r == reg);
         reg_lists.push(regs);
         let value = out.get(Key::Reg(reg));
+        let low = |k: Key| out.narrow.get(&k) == Some(&32);
+        let cut = bits > 32 && !low(Key::Reg(reg));
         let mut cands: BTreeSet<Key> = if single {
             out.vals
                 .iter()
-                .filter(|(k, v)| matches!(k, Key::Reg(_)) && **v == value)
+                .filter(|&(&k, v)| matches!(k, Key::Reg(_)) && *v == value && !(cut && low(k)))
                 .map(|(k, _)| *k)
                 .collect()
         } else {

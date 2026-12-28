@@ -239,6 +239,39 @@ fn a_second_branch_on_a_frame_load_reads_what_the_compare_read() {
     runs_agree(&p, 0x1_4000_1000);
 }
 
+/// A 64-bit test two paths share does not read the 32-bit copy both made of
+/// the value they test.
+///
+/// `movsxd rax,ecx; mov r8d,eax; test rax,rax` and the same through `r10` meet
+/// at one `js`. `r8` is an alias of both registers but for its upper half: for
+/// `ecx` of -1 and `r9` of 1 the binary returns 5, and the text that tested
+/// `r8` returned 0xffffffff.
+///
+/// # Panics
+///
+/// When the text disagrees with its binary.
+#[test]
+fn a_shared_test_does_not_read_a_dword_copy_of_its_register() {
+    let p = program64(&[
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+        0x74, 0x0b, // ASM: je +0xb
+        0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+        0x41, 0x89, 0xc0, // ASM: mov r8d,eax
+        0x48, 0x85, 0xc0, // ASM: test rax,rax
+        0xeb, 0x09, // ASM: jmp +9
+        0x4c, 0x63, 0xd2, // ASM: movsxd r10,edx
+        0x45, 0x89, 0xd0, // ASM: mov r8d,r10d
+        0x4d, 0x85, 0xd2, // ASM: test r10,r10
+        0x78, 0x04, // ASM: js +4
+        0x44, 0x89, 0xc0, // ASM: mov eax,r8d
+        0xc3, // ASM: ret
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+        0xc3, // ASM: ret
+    ]);
+    replayed(&p);
+    runs_agree(&p, 0x1_4000_1000);
+}
+
 /// A switch on a register compared at 32 bits reads the name of the
 /// register that keeps its low dword.
 ///
