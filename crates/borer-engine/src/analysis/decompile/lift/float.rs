@@ -456,7 +456,8 @@ impl Exec<'_, '_> {
 
     /// Records the scalar float type a vector register holds after `instr`.
     ///
-    /// The first type seen becomes the register's declaration type.
+    /// The first type seen becomes the register's declaration type, but a
+    /// double widens a single ([`Exec::widen_reg_ty`]).
     ///
     /// # Arguments
     ///
@@ -467,6 +468,24 @@ impl Exec<'_, '_> {
         if instr.op0_kind() == OpKind::Register && instr.op0_register().is_vector_register() {
             let key = self.canon(instr.op0_register());
             self.ctx.reg_ty.entry(key).or_insert(ty);
+            if ty == Ty::F64 {
+                self.widen_reg_ty(key);
+            }
+        }
+    }
+
+    /// Declares a register `double` that a single had declared `float`.
+    ///
+    /// One declaration serves every value the register holds. A `double` holds
+    /// each single exactly, where a `float` would round a double.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register, which holds a double.
+    fn widen_reg_ty(&mut self, key: Key) {
+        if let Some(ty @ Ty::F32) = self.ctx.reg_ty.get_mut(&key) {
+            *ty = Ty::F64;
+            self.ctx.widened += 1;
         }
     }
 
@@ -485,22 +504,53 @@ impl Exec<'_, '_> {
         self.note_reg_ty(instr, Ty::U128);
     }
 
-    /// Records the scalar float type a call's result gives its register.
+    /// Records the scalar float type a call's result gives its register, and
+    /// returns the one the text declares the register with.
     ///
     /// The text assigns the call to the register, so a type noted for a whole
-    /// read gives way: C would convert the result to an integer.
+    /// read gives way: C would convert the result to an integer. So does
+    /// `float` to a result known to be a `double` ([`Exec::widen_reg_ty`]). The
+    /// callee or its declaration says so, or the next instruction, reading the
+    /// result as one. A result none of them tells the width of is a `double`
+    /// that widens no `float`.
     ///
     /// # Arguments
     ///
     /// * `key` - The result register.
-    /// * `ty` - [`Ty::F32`] or [`Ty::F64`].
-    pub(super) fn note_float_result(&mut self, key: Key, ty: Ty) {
+    /// * `target` - The callee, if known.
+    /// * `stated` - What a declaration says the callee returns, if one does.
+    /// * `next` - The instruction after the call.
+    pub(super) fn float_result(
+        &mut self,
+        key: Key,
+        target: Option<u64>,
+        stated: Option<Returns>,
+        next: Option<&Instruction>,
+    ) -> Ty {
+        let known = target
+            .and_then(|t| self.ctx.analysis.function(t))
+            .and_then(|f| f.ret_float);
+        let (ty, certain) = match (known, next) {
+            (Some(32), _) => (Ty::F32, true),
+            (Some(_), _) => (Ty::F64, true),
+            (None, Some(n)) if is_float(n.memory_size()) => {
+                (Self::mem_ty(n), self.reads_register(n, key))
+            }
+            (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => (Ty::F32, true),
+            (None, _) => (Ty::F64, matches!(stated, Some(Returns::Float(64)))),
+        };
         if self.reg_type(key).is_none_or(|noted| noted == Ty::U128) {
             self.ctx.reg_ty.insert(key, ty);
         }
         if ty == Ty::F32 {
             self.env.singles.insert(key);
+        } else if certain {
+            self.env.singles.insert_double(key);
+            self.widen_reg_ty(key);
         }
+        self.reg_type(key)
+            .filter(|noted| *noted == Ty::F64)
+            .unwrap_or(ty)
     }
 
     /// Tells whether a vector register's value is a float, so that a move
@@ -649,6 +699,7 @@ impl Exec<'_, '_> {
         };
         let x = self.val(instr, 0);
         self.note_float_read(instr, 0, &x);
+        let x = self.single_in(x, ty);
         let bits = lane_mask(abs, ty, broadcast)
             .filter(|_| self.ctx.bitness == 64 && !self.mask_negates(instr, ty));
         let operand = match &x {
@@ -699,8 +750,8 @@ impl Exec<'_, '_> {
     }
 
     /// Tells whether a mask's destination holds a float the text declares
-    /// at the mask's width, so the mask is that float's negation or
-    /// magnitude, not bits.
+    /// at the mask's width, or a single it declares `double`, so the mask is
+    /// that float's negation or magnitude, not bits.
     ///
     /// # Arguments
     ///
@@ -709,7 +760,12 @@ impl Exec<'_, '_> {
     fn mask_negates(&self, instr: &Instruction, ty: Ty) -> bool {
         let key = self.canon(instr.op0_register());
         let x = self.env.vals.get(&key).cloned().unwrap_or(Expr::Var(key));
-        self.float_value(&x) && self.declared_ty(key) == ty
+        let declared = self.declared_ty(key);
+        self.float_value(&x)
+            && (declared == ty
+                || ty == Ty::F32
+                    && declared == Ty::F64
+                    && self.float_width(&self.single_in(x, ty)) == Some(32))
     }
 
     /// Tells whether a value is a float in the text: a float expression, a
@@ -728,6 +784,9 @@ impl Exec<'_, '_> {
 
     /// Writes what a move copies into operand 0, remembering the slot a
     /// vector register is copied from ([`Exec::copied`]).
+    ///
+    /// A copy of a double widens the register it is written to
+    /// ([`Exec::widen_reg_ty`]).
     ///
     /// # Arguments
     ///
@@ -753,9 +812,17 @@ impl Exec<'_, '_> {
             self.env.singles.clear_above(key);
             return;
         }
+        let double = matches!(instr.mnemonic(), Mnemonic::Movsd | Mnemonic::Vmovsd)
+            || matches!(v, Expr::Var(Key::Param(_))) && self.float_width(&v) == Some(64);
         self.write_op0(instr, v);
         if vector(1) {
             self.env.singles.copy(self.canon(instr.op1_register()), key);
+        }
+        if double {
+            self.env.singles.insert_double(key);
+        }
+        if self.env.singles.holds_double(&key) {
+            self.widen_reg_ty(key);
         }
     }
 
@@ -813,6 +880,28 @@ impl Exec<'_, '_> {
         matches!(v, Expr::Var(k) if self.declared_ty(*k) == Ty::F64
             && !self.env.vals.contains_key(k)
             && self.env.singles.holds(k))
+    }
+
+    /// Reads a single out of a variable the text declares `double`, `(float)x`
+    /// ([`FloatCast::Held`]): C would compute on the `double` and leave the
+    /// result unrounded. Any other value is itself.
+    ///
+    /// An operation that reads a single says that the variable holds one, unless
+    /// a double is known to be there.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `ty` - The width read, [`Ty::F32`] or [`Ty::F64`].
+    fn single_in(&self, v: Expr, ty: Ty) -> Expr {
+        let widened = matches!(v, Expr::Var(k @ Key::Reg(_)) if self.declared_ty(k) == Ty::F64
+            && !self.env.vals.contains_key(&k)
+            && !self.env.singles.holds_double(&k));
+        if ty == Ty::F32 && widened {
+            FloatCast::Held.cast(v, ty)
+        } else {
+            v
+        }
     }
 
     /// Tells whether a `movd`, `movq` or `movlps` copies the bits of a float
@@ -969,7 +1058,7 @@ impl Exec<'_, '_> {
     ///
     /// The lane of a vector a `movq` cut ([`Exec::vector_qword`]) is the
     /// vector's own. That of a 128-bit load is read out of it, an integer
-    /// in C.
+    /// in C. A single in a `double` is read as one ([`Exec::single_in`]).
     ///
     /// # Arguments
     ///
@@ -998,7 +1087,7 @@ impl Exec<'_, '_> {
         } else {
             self.whole_lane(v, ty.bits())
         };
-        self.float_read(scalar_lane(lane, ty), ty)
+        self.float_read(scalar_lane(self.single_in(lane, ty), ty), ty)
     }
 
     /// Returns operand `k` of a scalar float operation in the lane it
@@ -1579,6 +1668,10 @@ impl Exec<'_, '_> {
             self.write_single(instr, v);
         } else {
             self.write_op0(instr, v);
+            if ty == Ty::F64 && instr.op0_kind() == OpKind::Register {
+                let key = self.canon(instr.op0_register());
+                self.env.singles.insert_double(key);
+            }
         }
     }
 

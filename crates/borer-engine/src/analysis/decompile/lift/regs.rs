@@ -146,6 +146,10 @@ impl BitOrAssign for RegSet {
 
 /// The vector registers a single was last written to, on every path here.
 ///
+/// A double written to one is told as well. A register cleared to zero holds
+/// both, as a sum of either starts there, and a path that writes one of them
+/// says which where the two meet.
+///
 /// A register written out says the same of its variable, which C may have
 /// widened to the `double` it is declared.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -154,6 +158,8 @@ pub(in crate::analysis::decompile) struct Singles {
     held: RegSet,
     /// The registers whose bits 63:32 a load of a single cleared.
     cleared: RegSet,
+    /// The registers whose low lane is a double.
+    doubles: RegSet,
 }
 
 impl Singles {
@@ -185,6 +191,24 @@ impl Singles {
         self.held.insert(k);
     }
 
+    /// Tells whether a register's low lane is a double and cannot be a single.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn holds_double(&self, k: &Key) -> bool {
+        self.doubles.contains(k) && !self.held.contains(k)
+    }
+
+    /// Notes a double written to a register's low lane.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn insert_double(&mut self, k: Key) {
+        self.doubles.insert(k);
+    }
+
     /// Notes that bits 63:32 of a register are zero.
     ///
     /// # Arguments
@@ -211,6 +235,7 @@ impl Singles {
     pub(super) fn forget(&mut self, k: &Key) {
         self.held.remove(k);
         self.cleared.remove(k);
+        self.doubles.remove(k);
     }
 
     /// Notes that a register is a copy of another.
@@ -220,7 +245,7 @@ impl Singles {
     /// * `from` - The register copied.
     /// * `to` - The copy.
     pub(super) fn copy(&mut self, from: Key, to: Key) {
-        for set in [&mut self.held, &mut self.cleared] {
+        for set in [&mut self.held, &mut self.cleared, &mut self.doubles] {
             if set.contains(&from) {
                 set.insert(to);
             } else {
@@ -237,6 +262,7 @@ impl Singles {
     pub(super) fn meet(&mut self, other: Self) {
         self.held &= other.held;
         self.cleared &= other.cleared;
+        self.doubles &= other.doubles;
     }
 }
 

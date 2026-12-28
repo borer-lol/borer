@@ -277,6 +277,9 @@ impl SlotRec {
 pub(super) struct Ran {
     /// The escape floor before the lift.
     pub(super) floor: Option<i64>,
+    /// How many registers went from `float` to `double` before the lift
+    /// ([`Ctx::widened`]).
+    widened: usize,
     /// The rest of what other blocks' lifts change.
     beside: Beside,
     /// What the lift asked.
@@ -312,6 +315,7 @@ impl Ran {
     pub(super) fn now(ctx: &Ctx<'_>, at_entry: &Env) -> Self {
         Self {
             floor: ctx.escape_floor,
+            widened: ctx.widened,
             beside: Beside {
                 rounded: (at_entry.rounding.sp, at_entry.rounding.fp),
                 parameters_from: ctx.frame.reaches_parameters_from(ctx.conv),
@@ -319,6 +323,16 @@ impl Ran {
             },
             asked: Asked::default(),
         }
+    }
+
+    /// Tells whether nothing a lift from the same entry state reads changed
+    /// for the whole function since this one.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - What the lift would run under.
+    pub(super) fn stands(&self, now: &Self) -> bool {
+        self.floor == now.floor && self.widened == now.widened
     }
 
     /// Returns this under another escape floor, which the lift did not ask.

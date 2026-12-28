@@ -4,10 +4,13 @@
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::{Analysis, Overlay};
 
-use crate::decompiled::{decompiled, program64, replays_clean, runs_agree, runs_agree_under};
+use crate::decompiled::{
+    decompiled, program64, program64_with_data, replays_clean, runs_agree, runs_agree_under,
+};
 
 /// A function at `0x140001000` with `cvtsi2sd xmm0,rcx; ret` at
-/// `0x140001060` and `cvtsi2ss xmm0,ecx; ret` at `0x140001070` to call.
+/// `0x140001060` and `cvtsi2ss xmm0,ecx; ret` at `0x140001070` to call, and
+/// the sign bits of four singles at `0x140002000`.
 ///
 /// # Arguments
 ///
@@ -22,7 +25,7 @@ fn checked(body: &[u8]) -> String {
     code.extend([0xf2, 0x48, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2sd xmm0,rcx; ret
     code.resize(0x70, 0xcc);
     code.extend([0xf3, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2ss xmm0,ecx; ret
-    let p = program64(&code);
+    let p = program64_with_data(&code, &[0, 0, 0, 0x80].repeat(4));
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     runs_agree(&p, 0x1_4000_1000)
 }
@@ -183,5 +186,155 @@ fn the_low_half_of_a_double_is_not_converted() {
         0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax,xmm0
         0xc3, // ASM: ret
     ]);
+    assert!(!text.contains("(float)"), "{text}");
+}
+
+/// Returns a body that calls with `rdx` kept in `rbx` over the 0x20 bytes a
+/// callee may use, and gives both back.
+///
+/// # Arguments
+///
+/// * `body` - What runs between, from offset 8.
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+    ];
+    code.extend(body);
+    code.extend([
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    code
+}
+
+/// A `double` result in a register that held a `float` result first is not
+/// rounded.
+///
+/// `float xmm0` had C round the integer the second call converts to 24 bits.
+#[test]
+fn a_double_result_after_a_single_one_is_not_rounded() {
+    let text = checked(&framed(&[
+        0xe8, 0x63, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0xf3, 0x0f, 0x11, 0x03, // ASM: movss [rbx],xmm0
+        0x48, 0x8b, 0x4b, 0x08, // ASM: mov rcx,[rbx+8]
+        0xe8, 0x46, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x83, 0x3b, 0x00, // ASM: cmp dword [rbx],0
+        0x74, 0x06, // ASM: je 0x140001025
+        0xc7, 0x03, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rbx],1
+        0xf2, 0x0f, 0x11, 0x43, 0x08, // ASM: movsd [rbx+8],xmm0
+    ]));
+    assert!(text.contains("double var1, var2;"), "{text}");
+}
+
+/// A `double` loaded into a register that held a single first is not rounded.
+#[test]
+fn a_double_loaded_over_a_single_is_not_rounded() {
+    let text = checked(&[
+        0xf3, 0x0f, 0x10, 0x49, 0x10, // ASM: movss xmm1,[rcx+0x10]
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0xf3, 0x0f, 0x11, 0x49, 0x10, // ASM: movss [rcx+0x10],xmm1
+        0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x02, // ASM: je 0x140001018
+        0x89, 0x11, // ASM: mov [rcx],edx
+        0xf2, 0x0f, 0x11, 0x49, 0x08, // ASM: movsd [rcx+8],xmm1
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("double var1;"), "{text}");
+}
+
+/// A whole copy of a `double` into a register that held a single first is not
+/// rounded: `movaps` says no type, the value it copies does.
+#[test]
+fn a_double_copied_over_a_single_is_not_rounded() {
+    let text = checked(&framed(&[
+        0xf3, 0x0f, 0x10, 0x0a, // ASM: movss xmm1,[rdx]
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0xf3, 0x0f, 0x11, 0x0a, // ASM: movss [rdx],xmm1
+        0xe8, 0x47, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+        0x83, 0x3b, 0x00, // ASM: cmp dword [rbx],0
+        0x74, 0x03, // ASM: je 0x140001024
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x4b, 0x08, // ASM: movsd [rbx+8],xmm1
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+    ]));
+    assert!(!text.contains("float var"), "{text}");
+}
+
+/// A copy of a `double` that is zero on one path is one all the same.
+#[test]
+fn a_double_or_zero_copied_over_a_single_is_not_rounded() {
+    let text = checked(&framed(&[
+        0xf3, 0x0f, 0x10, 0x0a, // ASM: movss xmm1,[rdx]
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0xf3, 0x0f, 0x11, 0x0a, // ASM: movss [rdx],xmm1
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0x83, 0x7b, 0x08, 0x00, // ASM: cmp dword [rbx+8],0
+        0x74, 0x09, // ASM: je 0x140001026
+        0x48, 0x8b, 0x4b, 0x18, // ASM: mov rcx,[rbx+0x18]
+        0xe8, 0x3a, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+        0x83, 0x3b, 0x00, // ASM: cmp dword [rbx],0
+        0x74, 0x03, // ASM: je 0x140001031
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x4b, 0x08, // ASM: movsd [rbx+8],xmm1
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+    ]));
+    assert!(!text.contains("float var"), "{text}");
+}
+
+/// Each product with a single in a register declared `double` is rounded to a
+/// single, as the machine rounds it.
+///
+/// `x * xmm0 * xmm0` over a `double` kept the bits the first product drops.
+#[test]
+fn a_product_with_a_single_in_a_double_is_rounded_each_time() {
+    let text = checked(&framed(&[
+        0xe8, 0x53, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf2, 0x0f, 0x11, 0x43, 0x08, // ASM: movsd [rbx+8],xmm0
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x57, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0xf3, 0x0f, 0x10, 0x0b, // ASM: movss xmm1,[rbx]
+        0xf3, 0x0f, 0x59, 0xc8, // ASM: mulss xmm1,xmm0
+        0xf3, 0x0f, 0x59, 0xc8, // ASM: mulss xmm1,xmm0
+        0xf3, 0x0f, 0x11, 0x0b, // ASM: movss [rbx],xmm1
+    ]));
+    assert!(text.contains("* (float)var2 * (float)var2"), "{text}");
+}
+
+/// A sign mask over a single in a register declared `double` negates it.
+///
+/// The mask's bits were once applied to the `double`, whose sign is elsewhere.
+#[test]
+fn a_single_in_a_double_is_negated_as_a_float() {
+    let text = checked(&framed(&[
+        0xe8, 0x53, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf2, 0x0f, 0x11, 0x43, 0x08, // ASM: movsd [rbx+8],xmm0
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x57, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x0f, 0x57, 0x05, 0xe0, 0x0f, 0x00, 0x00, // ASM: xorps xmm0,[0x140002000]
+        0xf3, 0x0f, 0x11, 0x03, // ASM: movss [rbx],xmm0
+    ]));
+    assert!(text.contains("-(float)var2"), "{text}");
+}
+
+/// A register only singles are written to stays a `float`, and nothing in it
+/// is converted.
+#[test]
+fn a_register_of_singles_stays_a_float() {
+    let text = checked(&[
+        0xf3, 0x0f, 0x10, 0x09, // ASM: movss xmm1,[rcx]
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x02, // ASM: je 0x14000100e
+        0x89, 0x11, // ASM: mov [rcx],edx
+        0xf3, 0x0f, 0x11, 0x49, 0x04, // ASM: movss [rcx+4],xmm1
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("float var1;"), "{text}");
     assert!(!text.contains("(float)"), "{text}");
 }

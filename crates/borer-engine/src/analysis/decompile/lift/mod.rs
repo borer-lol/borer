@@ -550,7 +550,13 @@ impl Env {
         self.fresh.insert(k);
         match &v {
             Expr::Var(src) if !self.vals.contains_key(src) => self.singles.copy(*src, k),
-            _ => self.singles.forget(&k),
+            _ => {
+                self.singles.forget(&k);
+                if v == Expr::Const(0) && matches!(k, Key::Reg(r) if r.is_vector_register()) {
+                    self.singles.insert(k);
+                    self.singles.insert_double(k);
+                }
+            }
         }
         let bits = match &v {
             Expr::Var(src) if self.vals.contains_key(src) => None,

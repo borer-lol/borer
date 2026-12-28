@@ -1174,7 +1174,7 @@ pub(super) fn dataflow<L: Lifter>(
     let mut assumes = vec![None; n];
     let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut passes = 0usize;
-    let mut escapes_seen = ctx.escape_floor;
+    let mut seen = (ctx.escape_floor, ctx.widened);
     let mut clock = 0u64;
     let mut stamp: Vec<u64> = vec![0; n];
     let mut met: Vec<Option<u64>> = vec![None; n];
@@ -1264,7 +1264,7 @@ pub(super) fn dataflow<L: Lifter>(
             }
             let now = Ran::now(ctx, &ins[b]);
             let last = ran[b].filter(|_| !in_changed);
-            if last.is_some_and(|last| last.floor == now.floor) {
+            if last.is_some_and(|last| last.stands(&now)) {
                 continue;
             }
             let start = Start::<L> {
@@ -1288,8 +1288,8 @@ pub(super) fn dataflow<L: Lifter>(
             clock += 1;
             stamp[b] = clock;
         }
-        if ctx.escape_floor != escapes_seen {
-            escapes_seen = ctx.escape_floor;
+        if seen != (ctx.escape_floor, ctx.widened) {
+            seen = (ctx.escape_floor, ctx.widened);
             passes = 0;
             changed = true;
         }

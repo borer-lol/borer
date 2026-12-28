@@ -2124,17 +2124,7 @@ impl Exec<'_, '_> {
                 emit_line!(self, format!("{call};"));
             }
         } else if float_result {
-            let known = target
-                .and_then(|t| self.ctx.analysis.function(t))
-                .and_then(|f| f.ret_float);
-            let ty = match (known, next) {
-                (Some(32), _) => Ty::F32,
-                (Some(_), _) => Ty::F64,
-                (None, Some(n)) if is_float(n.memory_size()) => Self::mem_ty(n),
-                (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => Ty::F32,
-                (None, _) => Ty::F64,
-            };
-            self.note_float_result(xmm0, ty);
+            let ty = self.float_result(xmm0, target, declared, next);
             self.declare(xmm0, ty);
             emit_line!(self, format!("{} = {call};", self.names().key(xmm0)));
         } else if uses_result {
