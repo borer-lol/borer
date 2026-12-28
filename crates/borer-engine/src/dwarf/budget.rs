@@ -146,6 +146,9 @@ pub(super) struct Text {
     pub(super) stopped: bool,
     /// Whether a cap on the units or their depth left entries unread.
     pub(super) unread: bool,
+    /// Whether a unit was left where its bytes did not read
+    /// ([`Text::leave_unit`]).
+    pub(super) unparsed: bool,
     /// Heap bytes the kept functions and the unit's maps may still take, from
     /// the file's length ([`HEAP_PER_FILE_BYTE`]).
     pub(super) heap_left: usize,
@@ -187,6 +190,7 @@ impl Text {
             work_left: file_len.saturating_mul(WORK_PER_FILE_BYTE).max(WORK_MIN),
             stopped: false,
             unread: false,
+            unparsed: false,
             heap_left: heap,
             heap,
             floor: 0,
@@ -553,6 +557,11 @@ impl Text {
     /// refused.
     pub(super) fn spent(&self) -> bool {
         self.stopped || self.copy_left == 0
+    }
+
+    /// Notes a unit left where its bytes do not read, unless a budget ended it.
+    pub(super) fn leave_unit(&mut self) {
+        self.unparsed |= !self.spent();
     }
 
     /// Whether post-walk type resolution still has copy budget left.
