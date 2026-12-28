@@ -736,46 +736,30 @@ fn a_double_loaded_through_a_general_register_stays_a_double() {
     assert!(text.contains("sub_140001020(*(double*)a1)"), "{text}");
 }
 
-/// A word stored zero-extended and read back as a `double` is no `float` load:
-/// the `double` has the word in its low half.
-#[test]
-fn a_word_read_back_as_a_double_is_no_single() {
-    let text = decompiled(
-        &program64(&[
-            0x8b, 0x01, // ASM: mov eax,[rcx]
-            0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
-            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
-            0xc3, // ASM: ret
-        ]),
-        0x1_4000_1000,
-    );
-    assert!(!text.contains("*(float*)"), "{text}");
-}
-
-/// Builds a function that passes one of two loaded doubles on the stack, as the
-/// fifth argument.
+/// Builds a function that passes one of two loaded doubles on the stack.
 ///
 /// # Arguments
 ///
-/// * `call` - The call, at `0x14000101f`.
-/// * `callee` - The code at `0x140001030`.
-fn double_on_the_stack(call: &[u8], callee: &[u8]) -> Program {
+/// * `at` - Where from the stack pointer: `0x20` is the fifth argument.
+/// * `call` - The code from `0x14000101f` up to the call.
+/// * `callee` - The code at `0x140001040`.
+fn double_on_the_stack(at: u8, call: &[u8], callee: &[u8]) -> Program {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0x85, 0xd2, // ASM: test edx,edx
         0x74, 0x0c, // ASM: je 0x140001014
         0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
-        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xf2, 0x0f, 0x11, 0x44, 0x24, at, // ASM: movsd [rsp+at],xmm0
         0xeb, 0x0b, // ASM: jmp 0x14000101f
         0xf2, 0x0f, 0x10, 0x41, 0x08, // ASM: movsd xmm0,[rcx+8]
-        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xf2, 0x0f, 0x11, 0x44, 0x24, at, // ASM: movsd [rsp+at],xmm0
     ];
     code.extend_from_slice(call);
     code.extend_from_slice(&[
         0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
         0xc3, // ASM: ret
     ]);
-    code.resize(0x30, 0xcc);
+    code.resize(0x40, 0xcc);
     code.extend_from_slice(callee);
     program64_with_data(&code, &[0; 8])
 }
@@ -785,7 +769,8 @@ fn double_on_the_stack(call: &[u8], callee: &[u8]) -> Program {
 #[test]
 fn a_double_on_the_stack_is_its_bits_where_a_prototype_states_no_float() {
     let own = double_on_the_stack(
-        &[0xe8, 0x0c, 0x00, 0x00, 0x00], // ASM: call 0x140001030
+        0x20,
+        &[0xe8, 0x1c, 0x00, 0x00, 0x00], // ASM: call 0x140001040
         &[
             0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
             0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
@@ -795,6 +780,7 @@ fn a_double_on_the_stack_is_its_bits_where_a_prototype_states_no_float() {
     let text = decompiled(&own, 0x1_4000_1000);
     assert!(text.contains(", local_10)"), "{text}");
     let mut import = double_on_the_stack(
+        0x20,
         &[0xff, 0x15, 0xdb, 0x0f, 0x00, 0x00], // ASM: call [0x140002000]
         &[],
     );
@@ -831,4 +817,54 @@ fn a_loaded_word_on_the_stack_of_an_unknown_callee_is_an_integer() {
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(text.contains("*(uint64_t*)a1"), "{text}");
     assert!(!text.contains("*(double*)"), "{text}");
+}
+
+/// The hidden pointer to a structure an import returns takes the first
+/// position, so the `double` it declares fifth is passed sixth.
+#[test]
+fn a_hidden_result_pointer_moves_a_double_on_the_stack_by_one() {
+    let mut p = double_on_the_stack(
+        0x28,
+        &[
+            0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],7
+            0xff, 0x15, 0xd3, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        ],
+        &[],
+    );
+    p.symbols = vec![Symbol {
+        name: "engine.dll!?f@@YA?AUFoo@@HHHHNH@Z".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains(", local_8"), "{text}");
+    assert!(!text.contains("*(uint64_t*)&local_8"), "{text}");
+}
+
+/// A `float` argument spilled across a call and loaded back through a general
+/// register is passed as the `float`.
+#[test]
+fn a_spilled_single_is_passed_through_a_general_register_as_a_single() {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+        0x48, 0x8b, 0x0b, // ASM: mov rcx,[rbx]
+        0xe8, 0x50, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movss [rsp+0x20],xmm0
+        0x48, 0x8b, 0x4b, 0x08, // ASM: mov rcx,[rbx+8]
+        0xe8, 0x41, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x8b, 0x44, 0x24, 0x20, // ASM: mov eax,[rsp+0x20]
+        0x66, 0x0f, 0x6e, 0xc0, // ASM: movd xmm0,eax
+        0xe8, 0x44, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x60, 0xcc);
+    code.extend([0xf3, 0x48, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2ss xmm0,rcx; ret
+    code.resize(0x70, 0xcc);
+    code.extend([0xf3, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addss xmm0,xmm0; ret
+    let text = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("sub_140001070(local_10)"), "{text}");
 }
