@@ -24,7 +24,7 @@ use super::super::abi::{self, a64 as a64_abi};
 use super::super::expr::{Expr, Key, Ty};
 use super::super::header;
 use super::super::lift::{
-    ArgAt, Callee, EffectKind, Returns, Shown, printed, returned_text, stated_returns,
+    ArgAt, Callee, EffectKind, Returns, Shown, call_through, printed, returned_text, stated_returns,
 };
 use super::Lift;
 use super::shape::{self, FLOAT_ARGS, INT_ARGS, RESULT_REG, arg_reg};
@@ -267,7 +267,7 @@ impl Lift<'_, '_> {
                 let text = printed(self.ex.emit, || {
                     let names = self.ex.names();
                     slot.and_then(|s| names.import_at(s))
-                        .unwrap_or_else(|| format!("(*{})", e.render(&names)))
+                        .unwrap_or_else(|| call_through(e, &names))
                 });
                 (text, slot)
             }

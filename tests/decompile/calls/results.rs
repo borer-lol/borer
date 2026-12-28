@@ -1248,3 +1248,68 @@ fn the_bits_a_byte_result_keeps_are_cut_from_the_whole_value() {
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(text.contains("((a1 | a2) & ~0xff) | ("), "{text}");
 }
+
+/// A call through a sum calls the sum: `(*a1 + 16)(..)` is C for a call of
+/// what `*a1` holds plus 16.
+///
+/// The last pass casts the sum to a function of the words the call passes: none
+/// where no argument register was set, and `r0` to `r3` where the sum is in
+/// `r3`. Without that pass the text has the call as it was lifted.
+#[test]
+fn a_call_through_a_sum_groups_the_sum() {
+    use crate::a32_image::{Code, image as a32};
+    use crate::rv_image::{AT, assemble, image as rv};
+    use borer_engine::analysis::decompile::{Pass, Site};
+    use borer_engine::program::Arch;
+    let on_arm64 = [
+        0xa9bf_7bfd, // ASM: stp x29, x30, [sp, #-16]!
+        0x9100_4008, // ASM: add x8, x0, #0x10
+        0xd63f_0100, // ASM: blr x8
+        0xa8c1_7bfd, // ASM: ldp x29, x30, [sp], #16
+        0xd65f_03c0, // ASM: ret
+    ];
+    let on_a32 = [
+        0xe92d_4010, // ASM: push {r4, lr}
+        0xe280_3008, // ASM: add r3, r0, #8
+        0xe12f_ff33, // ASM: blx r3
+        0xe8bd_8010, // ASM: pop {r4, pc}
+    ];
+    let on_rv64 = [
+        (0xff01_0113, 4), // ASM: addi sp, sp, -16
+        (0x0011_3423, 4), // ASM: sd ra, 8(sp)
+        (0x0085_00e7, 4), // ASM: jalr ra, 8(a0)
+        (0x0081_3083, 4), // ASM: ld ra, 8(sp)
+        (0x0101_0113, 4), // ASM: addi sp, sp, 16
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let words: Vec<u8> = on_arm64
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+    for (p, at, want, lifted) in [
+        (
+            raw::image(Arch::Arm64, &words, &[]),
+            0x40_1000,
+            "((uint64_t (*)(void))(a1 + 16))()",
+            "(*(a1 + 16))()",
+        ),
+        (
+            a32(0x8000, Code::Arm(&on_a32)),
+            0x8000,
+            "((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(a1 + 8))(a1, ",
+            "(*(a1 + 8))(a1, ",
+        ),
+        (
+            rv(&assemble(&on_rv64), Arch::RiscV64),
+            AT,
+            "((uint64_t (*)(void))(a1 + 8))()",
+            "(*(a1 + 8))()",
+        ),
+    ] {
+        let text = decompiled(&p, at);
+        assert!(text.contains(want), "{want}: {text}");
+        let o = Site::Pass(Pass::CallablePointers).moved(&Overlay::default());
+        let text = decompile(&p, &Analysis::compute(&p), &o, at).expect("decompiles");
+        assert!(text.contains(lifted), "{lifted}: {text}");
+    }
+}
