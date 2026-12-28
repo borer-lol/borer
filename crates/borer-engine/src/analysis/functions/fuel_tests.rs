@@ -6,6 +6,8 @@
 //! [`VISITED_KEPT`] entries between walks, few decoders open, and
 //! reads overlapping sections as every other lane does.
 
+use std::num::NonZeroUsize;
+
 use super::room::{block_records, code_bytes};
 use super::sets::AddrSet;
 use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Walked, Worker, walk_capped};
@@ -18,6 +20,7 @@ use crate::cancel::Cancel;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::Mnemonic;
 use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
+use crate::progress::Workers;
 
 /// Builds an entry that calls `leaves` leaves, each one `jmp` into a
 /// shared run of `nops` `nop`s ending in a `ret`, so every leaf's walk
@@ -101,7 +104,7 @@ fn functions_sharing_a_run_stop_at_the_room_there_is() {
 /// A walk made again past its first cap is whole, wherever it stands among
 /// the ones made again with it.
 ///
-/// Seven arm64 functions of one block, six of them past the 4,096
+/// Seven arm64 functions of one block, six of them past the 1,024
 /// instructions a walk decodes at first.
 ///
 /// # Panics
@@ -109,7 +112,7 @@ fn functions_sharing_a_run_stop_at_the_room_there_is() {
 /// When a function is missing or cut.
 #[test]
 fn walks_past_the_first_cap_are_whole() {
-    let lengths = [5_000, 4_096, 9, 4_097, 6_000, 7_000, 8_000];
+    let lengths = [5_000, 1_024, 9, 1_025, 6_000, 7_000, 8_000];
     let (mut code, mut symbols) = (Vec::new(), Vec::new());
     for len in lengths {
         let at = 0x1000 + 4 * u64::try_from(code.len()).expect("a small image");
@@ -239,6 +242,48 @@ fn spent_fuel_cuts_the_same_walks_at_any_lane_count() {
             assert_eq!((many.0, &many.1), (one.0, &one.1), "{lanes} lanes");
             assert!(many.2 == one.2, "{leaves} leaves on {lanes} lanes");
         }
+    }
+}
+
+/// Discovery of arm64 code finds the same functions, cut at the same
+/// instruction, on one core and on many, when the budget runs out inside a
+/// batch.
+///
+/// The budget is two million instructions. Each of 128 exports is a jump into
+/// one run of 40,000 instructions, and the walks past the budget are not kept.
+///
+/// # Panics
+///
+/// When the budget does not run out, or a core count finds other functions
+/// than one core.
+#[test]
+fn spent_fuel_cuts_the_same_arm64_walks_at_any_core_count() {
+    const LEAVES: u32 = 128;
+    let bytes: Vec<u8> = (0..LEAVES)
+        .map(|k| 0x1400_0000 | (LEAVES - k)) // ASM: b run
+        .chain(std::iter::repeat_n(0x9100_0400, 40_000)) // ASM: add x0, x0, #1
+        .chain([0xd65f_03c0]) // ASM: ret
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let size = u64::try_from(bytes.len()).expect("a small image");
+    let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+    let mut p = Program::raw(bytes, Arch::Arm64, 0, Some(0x1000), vec![text]);
+    p.symbols = (0..u64::from(LEAVES))
+        .map(|k| Symbol {
+            name: format!("leaf_{k}"),
+            addr: 0x1000 + 4 * k,
+            kind: SymbolKind::Export,
+        })
+        .collect();
+    let found = |cores: usize| {
+        let cores = NonZeroUsize::new(cores).expect("a core");
+        let a = Workers(cores).within(|| Analysis::compute(&p));
+        (a.incomplete, format!("{:?}", (&a.functions, &a.xrefs)))
+    };
+    let one = found(1);
+    assert!(one.0, "the leaves fit the budget");
+    for cores in [2, 8] {
+        assert!(found(cores) == one, "{cores} cores");
     }
 }
 
