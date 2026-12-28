@@ -751,7 +751,12 @@ pub(super) fn flatten_early_exits(lines: &mut Vec<String>) -> bool {
 /// The cleaned text.
 pub fn cleanup(body: &str) -> String {
     cleanup_text(
-        &cir::fold(body, &[], Some(&BTreeSet::new()), cir::Tails::Copied),
+        &cir::fold(
+            body,
+            &[],
+            Some((&BTreeSet::new(), &Seen::default())),
+            cir::Tails::Copied,
+        ),
         None,
     )
 }
@@ -794,7 +799,7 @@ pub fn cleanup(body: &str) -> String {
 /// The cleaned body, newline-terminated.
 pub(super) fn cleanup_text(body: &str, live_out: Option<&str>) -> String {
     let body = Traced::new(body.to_owned(), None);
-    cleanup_traced(body, live_out, Passes::NONE, None, &BTreeSet::new())
+    cleanup_traced(body, live_out, Passes::NONE, None, &Seen::default())
         .0
         .into_text()
 }
@@ -810,8 +815,7 @@ pub(super) fn cleanup_text(body: &str, live_out: Option<&str>) -> String {
 /// * `live_out` - The register a second result comes back in, if any.
 /// * `skip` - The passes left out ([`Passes`]).
 /// * `word` - The image's word in bits, `None` where it is not known.
-/// * `seen` - The names a reader outside the function sees
-///   ([`super::Shown::seen`]).
+/// * `seen` - The names a reader the text does not show sees.
 ///
 /// # Returns
 ///
@@ -821,7 +825,7 @@ pub(super) fn cleanup_traced(
     live_out: Option<&str>,
     skip: Passes,
     word: Option<u8>,
-    seen: &BTreeSet<String>,
+    seen: &Seen,
 ) -> (Traced, Settle) {
     match body.into_parts() {
         (text, Some(origins)) => {
@@ -865,7 +869,7 @@ fn jumps_back(lines: &[String]) -> bool {
 /// * `live_out` - The register a second result comes back in, if any.
 /// * `skip` - The passes left out ([`Passes`]).
 /// * `word` - The image's word in bits, `None` where it is not known.
-/// * `seen` - The names a reader outside the function sees.
+/// * `seen` - The names a reader the text does not show sees.
 ///
 /// # Returns
 ///
@@ -875,7 +879,7 @@ fn cleanup_settled(
     live_out: Option<&str>,
     skip: Passes,
     word: Option<u8>,
-    seen: &BTreeSet<String>,
+    seen: &Seen,
 ) -> Settle {
     let fuel = CLEANUP_PASSES.saturating_add(lines.lines().len());
     let mut settle = cleanup_passes(lines, fuel, live_out, skip, seen);
@@ -884,7 +888,7 @@ fn cleanup_settled(
         let folded = cir::fold(
             &rejoin(lines.lines(), "\n"),
             &[],
-            Some(&BTreeSet::new()),
+            Some((&BTreeSet::new(), seen)),
             cir::Tails::Copied,
         );
         *lines.lines() = folded.lines().map(str::to_owned).collect();
@@ -896,7 +900,7 @@ fn cleanup_settled(
             churn: again.churn,
         };
     }
-    if skip.runs(Pass::RecoverLoops) && loops::recover_loops(lines.lines(), word, seen) {
+    if skip.runs(Pass::RecoverLoops) && loops::recover_loops(lines.lines(), word, &seen.all) {
         lines.rewrote();
     }
     settle
@@ -1055,7 +1059,7 @@ pub(super) fn cleanup_passes(
     fuel: usize,
     live_out: Option<&str>,
     skip: Passes,
-    seen: &BTreeSet<String>,
+    seen: &Seen,
 ) -> Settle {
     let mut passes = 0;
     let mut round = Round {
@@ -1068,11 +1072,9 @@ pub(super) fn cleanup_passes(
         round.churn.clear();
         let mut changed = round.run(Pass::MergeChains, lines, merge_chains);
         changed |= round.run(Pass::FoldTempCopies, lines, fold_temp_copies);
-        changed |= round.run(
-            Pass::MergeReturnAssignments,
-            lines,
-            merge_return_assignments,
-        );
+        changed |= round.run(Pass::MergeReturnAssignments, lines, |lines| {
+            merge_return_assignments(lines, &seen.returned)
+        });
         changed |= round.run(Pass::UnnamedLabels, lines, |lines| {
             let handlers = handler_labels(lines);
             let threaded = thread_label_gotos(lines, &handlers);
@@ -1093,7 +1095,7 @@ pub(super) fn cleanup_passes(
             fold_unordered_compares(l)
         });
         changed |= round.run(Pass::DropDeadAssignments, lines, |lines| {
-            drop_dead_assignments(lines, live_out, seen)
+            drop_dead_assignments(lines, live_out, &seen.all)
                 .map(|kept| *lines = kept)
                 .is_some()
         });
@@ -1348,7 +1350,48 @@ fn note(churn: &mut Vec<&'static str>, name: &'static str, did: bool) -> bool {
 mod fuel_tests {
     use std::collections::BTreeSet;
 
-    use super::{Pass, Passes, Round, cleanup_passes, flatten_early_exits};
+    use super::super::finish::split_returns;
+    use super::{Pass, Passes, Round, Seen, cleanup_passes, flatten_early_exits};
+
+    /// `v = f(); return v;` is one `return` where only an instruction left as
+    /// assembly reads `v`, which ran before, and stays where a global or a
+    /// second result is `v`.
+    ///
+    /// # Panics
+    ///
+    /// When a store is kept or folded otherwise.
+    #[test]
+    fn a_register_only_assembly_reads_folds_into_its_return() {
+        let body = ["/* asm: out dx, al */", "rax = f(a1);", "return rax;"];
+        let rax = || BTreeSet::from(["rax".to_owned()]);
+        let after = |returned| {
+            let mut lines = body.map(str::to_owned).to_vec();
+            let all = rax();
+            let seen = Seen { all, returned };
+            cleanup_passes(&mut lines, usize::MAX, None, Passes::NONE, &seen);
+            lines
+        };
+        assert_eq!(after(BTreeSet::new()), [body[0], "return f(a1);"]);
+        assert_eq!(after(rax()), body);
+    }
+
+    /// The arms of an `if` that each set a named global keep the one `return`
+    /// that reads it, and those that set a register each return.
+    ///
+    /// # Panics
+    ///
+    /// When the shared `return` is copied for a global, or kept for a register.
+    #[test]
+    fn a_named_global_the_arms_set_keeps_one_return() {
+        let text =
+            |v: &str| format!("if (a1) {{\n  {v} = 1;\n}} else {{\n  {v} = 2;\n}}\nreturn {v};\n");
+        let global = BTreeSet::from(["counter".to_owned()]);
+        assert_eq!(split_returns(&text("counter"), &global), text("counter"));
+        assert_eq!(
+            split_returns(&text("rax"), &global),
+            "if (a1) {\n  return 1;\n}\nreturn 2;\n"
+        );
+    }
 
     /// An `if` whose body never falls out turns into an early exit across
     /// blank lines and nested blocks, and one whose block goes on into an
@@ -1465,7 +1508,7 @@ mod fuel_tests {
             "return rax;",
         ];
         let lines = || -> Vec<String> { body.iter().map(|l| (*l).to_owned()).collect() };
-        let seen = BTreeSet::new();
+        let seen = Seen::default();
         let mut settled = lines();
         let passes = cleanup_passes(&mut settled, usize::MAX, None, Passes::NONE, &seen).passes;
         assert!(passes >= 3, "{passes} passes: {settled:?}");

@@ -789,17 +789,22 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
 }
 
 /// Folds `v = X;` directly followed by `return v;` into `return X;` when
-/// `v` is a register, temporary, local or parameter (a global keeps its
-/// store).
+/// `v` is a register, temporary, local or parameter. A global keeps its
+/// store, whatever its name.
 ///
 /// # Arguments
 ///
 /// * `lines` - The body lines, edited in place.
+/// * `returned` - The names read once the function returned, whose store
+///   stays ([`Seen::returned`]).
 ///
 /// # Returns
 ///
 /// Whether anything changed.
-pub(super) fn merge_return_assignments(lines: &mut Vec<String>) -> bool {
+pub(super) fn merge_return_assignments(
+    lines: &mut Vec<String>,
+    returned: &BTreeSet<String>,
+) -> bool {
     let before = lines.len();
     lines.dedup_by(|next, prev| {
         let (pad, rest) = prev.split_at(indent_of(prev));
@@ -807,6 +812,7 @@ pub(super) fn merge_return_assignments(lines: &mut Vec<String>) -> bool {
             return false;
         };
         if !is_plain_var(v)
+            || returned.contains(v)
             || next
                 .strip_prefix(pad)
                 .and_then(|r| r.strip_prefix("return "))

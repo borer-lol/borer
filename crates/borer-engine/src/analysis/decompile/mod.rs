@@ -118,7 +118,7 @@ pub use asserts::*;
 pub use checked::{checked_header, text_check};
 pub use choice::{Choices, Site};
 use data_model::DataModel;
-use declared::Shown;
+use declared::{Seen, Shown};
 use emit::*;
 pub use enums::*;
 use fields::*;
@@ -1630,7 +1630,9 @@ fn decompile_in<L: Lifter>(
     let ends = st.ends(&ctx, cleanup, skip);
     let body = Traced::seeded(body, ctx.spelled.as_ref());
     let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
-    let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref(), tails));
+    let [result_reg, second_reg] = L::result_keys(bitness).map(|k| ctx.names().key(k));
+    let (live_out, seen) = declared::outside(&ctx, f, bitness, &second_reg);
+    let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref().map(|e| (e, &seen)), tails));
     let body = body.map_if(drops, drop_returned_values);
     let returns_nothing = match declared_returns {
         Some(r) => r == lift::Returns::Nothing,
@@ -1643,8 +1645,6 @@ fn decompile_in<L: Lifter>(
             |r| r == "void",
         ),
     };
-    let [result_reg, second_reg] = L::result_keys(bitness).map(|k| ctx.names().key(k));
-    let (live_out, seen) = declared::outside(&ctx, f, bitness, &second_reg);
     lap.end(crate::timing::Step::Structure);
     (!crate::cancel::Cancel::raised()).then_some(())?;
     let (body, settle) = if cleanup {
@@ -1664,7 +1664,7 @@ fn decompile_in<L: Lifter>(
         (body, Vec::new())
     };
     let body = body.map_if(returns_nothing && skip.runs(Pass::DropDeadResults), |b| {
-        drop_dead_results(b, &result_reg, &seen)
+        drop_dead_results(b, &result_reg, &seen.all)
     });
     let own = declared_names(&ctx, analysis, overlay, f.entry, shape.count);
     let body = skip.apply(Pass::ApplyEnums, body, |b| {

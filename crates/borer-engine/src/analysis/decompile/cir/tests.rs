@@ -501,7 +501,8 @@ return x;
 /// value tail and is copied.
 #[test]
 fn a_value_tail_is_written_once_where_no_jump_is_left() {
-    let run = |text: &str, tails| fold(text, &[], Some(&BTreeSet::new()), tails);
+    let run =
+        |text: &str, tails| fold(text, &[], Some((&BTreeSet::new(), &Seen::default())), tails);
     let shared = "if (a1 != 0) {
   a2 = f();
   if (a2 != 0) {
@@ -553,7 +554,14 @@ return a2;
 /// once the jump is dropped the arm is empty and is dropped with it.
 #[test]
 fn an_arm_left_empty_goes() {
-    let run = |text: &str| fold(text, &[], Some(&BTreeSet::new()), Tails::Copied);
+    let run = |text: &str| {
+        fold(
+            text,
+            &[],
+            Some((&BTreeSet::new(), &Seen::default())),
+            Tails::Copied,
+        )
+    };
     let lone = "if (a1 != 0) {\n  f();\n} else {\n  goto L_10;\n}\nL_10:\nreturn a2;\n";
     assert_eq!(run(lone), "if (a1 != 0) {\n  f();\n}\nreturn a2;\n");
     let chain = "if (a1 != 0) {\n  f();\n} else if (a2 != 0) {\n  g();\n} else {\n  goto L_10;\n}\nL_10:\nreturn a2;\n";

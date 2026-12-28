@@ -1,6 +1,6 @@
 //! Tests of the jump folding.
 
-use super::super::{StmtKind, build, print};
+use super::super::{Seen, StmtKind, build, print};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +22,7 @@ fn folded(text: &str) -> String {
 /// * `ends` - The start addresses of those blocks.
 fn folded_past(text: &str, ends: &BTreeSet<u64>) -> String {
     let mut body = build(text);
-    super::fold_jumps(&mut body, ends, super::Tails::Copied);
+    super::fold_jumps(&mut body, (ends, &Seen::default()), super::Tails::Copied);
     print(&body)
 }
 
@@ -339,10 +339,11 @@ fn chain(depth: usize, arms: &dyn Fn(&str, &str, &str) -> String) -> String {
 fn read_chain(text: &str, depth: usize) -> (usize, usize) {
     let mut body = build(text);
     assert_eq!(super::goto_count(&body), depth, "{text}");
-    let ends = BTreeSet::new();
+    let (ends, seen) = (BTreeSet::new(), Seen::default());
     let facts = super::Facts {
         refs: BTreeMap::new(),
         ends: &ends,
+        returned: &seen.returned,
         sets: &body.prov,
     };
     let labels: BTreeMap<_, _> = body
@@ -718,7 +719,8 @@ fn drawn_run(draw: &mut crate::analysis::decompile::verify::Rng, depth: usize, o
 #[test]
 fn a_fork_folds_as_a_fold_from_the_start() {
     use super::{ROUNDS, Tails, Valued, fold_jumps, fold_rounds, goto_count};
-    let ends = BTreeSet::new();
+    let (ends, seen) = (BTreeSet::new(), Seen::default());
+    let known = (&ends, &seen);
     let mut draw = crate::analysis::decompile::verify::Rng(0x666f_726b);
     let mut forks = 0;
     let mut spent = 0;
@@ -731,28 +733,28 @@ fn a_fork_folds_as_a_fold_from_the_start() {
             text.push_str(draw.pick(&["return a2;\n", "return 0;\n", "return;\n", ""]));
         }
         let mut want = build(&text);
-        if fold_rounds(&mut want, &ends, Tails::Copied, ROUNDS, Valued::Watched).is_some() {
+        if fold_rounds(&mut want, known, Tails::Copied, ROUNDS, Valued::Watched).is_some() {
             forks += 1;
             let mut once = build(&text);
-            fold_rounds(&mut once, &ends, Tails::Once, ROUNDS, Valued::Ignored);
-            fold_rounds(&mut once, &ends, Tails::Copied, ROUNDS, Valued::Ignored);
+            fold_rounds(&mut once, known, Tails::Once, ROUNDS, Valued::Ignored);
+            fold_rounds(&mut once, known, Tails::Copied, ROUNDS, Valued::Ignored);
             if goto_count(&once) <= goto_count(&want) {
                 want = once;
             }
         }
         let mut got = build(&text);
-        fold_jumps(&mut got, &ends, Tails::Once);
+        fold_jumps(&mut got, known, Tails::Once);
         assert_eq!(got, want, "{text}");
         for rounds in 1..=4 {
             let mut body = build(&text);
             let copied = Tails::Copied;
-            let Some(fork) = fold_rounds(&mut body, &ends, copied, rounds, Valued::Watched) else {
+            let Some(fork) = fold_rounds(&mut body, known, copied, rounds, Valued::Watched) else {
                 continue;
             };
             body.stmts = fork.stmts;
-            fold_rounds(&mut body, &ends, Tails::Once, fork.rounds, Valued::Ignored);
+            fold_rounds(&mut body, known, Tails::Once, fork.rounds, Valued::Ignored);
             let mut start = build(&text);
-            fold_rounds(&mut start, &ends, Tails::Once, rounds, Valued::Ignored);
+            fold_rounds(&mut start, known, Tails::Once, rounds, Valued::Ignored);
             assert_eq!(body.stmts, start.stmts, "{rounds} rounds of {text}");
             spent += usize::from(rounds > 1 && fork.rounds < rounds);
         }
