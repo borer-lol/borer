@@ -81,7 +81,7 @@ impl Line {
     }
 
     /// Returns the note a line carries, as a sentence: a name that also
-    /// reads as a number, or a type no word borer knows names; `None` for
+    /// reads as a number, or a type of no certain width; `None` for
     /// a line with none.
     #[must_use]
     pub fn note(&self) -> Option<String> {
@@ -94,7 +94,7 @@ impl Line {
                 "'{new}' also reads as the number {n:#x}; an address argument finds the name first, and 0x-prefixed text is always an address"
             )),
             Self::Unknown(types) => Some(format!(
-                "{} names no user type or C type word borer knows for this file, so it passes as a word",
+                "borer is not sure how wide {} is in this file, so a value of it reads as a word and a local keeps the type its code shows; state a type of a known width such as uint32_t, or define the name with typedef",
                 types.join(", ")
             )),
             Self::Named { number: None, .. }

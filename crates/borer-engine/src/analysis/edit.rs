@@ -548,8 +548,9 @@ pub enum Line {
         /// What was done.
         done: String,
     },
-    /// The types a stated prototype names that no user type and no C
-    /// type word borer knows spells, so each passes as a word.
+    /// The types a stated prototype or local names whose width as one value
+    /// borer is not sure of in the file: a value of one reads as a word, and
+    /// a local keeps the type its code shows.
     Unknown(Vec<String>),
     /// A layout is defined as a struct.
     Laid {
@@ -978,14 +979,6 @@ impl Draft {
             ));
         }
         let fname = name_of(a, o, entry);
-        let bits = if p.is_64 { 64 } else { 32 };
-        let unknown: Vec<String> = proto
-            .ret
-            .iter()
-            .chain(proto.params.iter().map(|q| &q.ty))
-            .filter(|t| t.pass(&o.types, bits, p.format).is_none())
-            .map(protos::CType::spell)
-            .collect();
         let spelled = proto.spell();
         self.said(
             format!(
@@ -993,11 +986,30 @@ impl Draft {
             ),
             format!("stated {fname} ({entry:#x}) as {spelled}"),
         );
+        self.note_unknown(
+            p,
+            proto.ret.iter().chain(proto.params.iter().map(|q| &q.ty)),
+        );
+        self.put(Change::Proto(entry, to(Some(proto.clone()))));
+        Ok(())
+    }
+
+    /// Keeps a line naming the types of `types` whose width borer is not sure
+    /// of in the file ([`Line::Unknown`]), when there is one.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The program.
+    /// * `types` - The types a statement names.
+    fn note_unknown<'t>(&mut self, p: &Program, types: impl Iterator<Item = &'t protos::CType>) {
+        let bits = if p.is_64 { 64 } else { 32 };
+        let unknown: Vec<String> = types
+            .filter(|t| t.pass(&self.overlay.types, bits, p.format).is_none())
+            .map(protos::CType::spell)
+            .collect();
         if !unknown.is_empty() {
             self.lines.push(Line::Unknown(unknown));
         }
-        self.put(Change::Proto(entry, to(Some(proto.clone()))));
-        Ok(())
     }
 
     /// Names, and types when a type is stated, a variable of a function,
@@ -1062,6 +1074,8 @@ impl Draft {
             format!("name {what}; decompile then renders it so"),
             format!("named {what}"),
         );
+        let local = matches!(key, VarKey::Slot(_));
+        self.note_unknown(p, named.ty.iter().filter(|_| local));
         self.put(Change::Var(entry, key, to(Some(named))));
         Ok(())
     }
