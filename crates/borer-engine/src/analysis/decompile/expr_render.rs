@@ -2023,10 +2023,10 @@ fn global_element(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> Option<(String
     let e = super::globals::table_at(n.program, at, ty).filter(|e| e.table.size == factor)?;
     let table = n.key(Key::Global(e.table.start, Ty::U8));
     let index = match e.index {
-        0 => index.render(n),
-        k => format!("{} + {k}", index.render(n)),
+        0 => index.clone(),
+        k => Expr::Bin(Op::Add, Box::new(index.clone()), Box::new(Expr::Const(k))),
     };
-    let element = format!("{table}[{index}]{}", e.field);
+    let element = format!("{table}[{}]{}", index.render(n), e.field);
     Some(if e.reads == name {
         (element, ATOM)
     } else {
