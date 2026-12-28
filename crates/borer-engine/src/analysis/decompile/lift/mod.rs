@@ -1415,8 +1415,9 @@ fn strip_partial_result(v: Expr) -> (Expr, u8) {
 /// `mov r8b, 1` before a call passes a `bool` or a `char`: the callee reads
 /// the byte and the rest of the register is whatever it held, so
 /// `(r8 & ~0xff) | 1` is `1`. A merge into anything but the register
-/// itself is a value the code computed and stays. An integer load in a vector
-/// register is the float load ([`Expr::float_load`]).
+/// itself is a value the code computed and stays. A vector register passes
+/// a 64-bit load as the `double` a parameter is declared
+/// ([`Expr::float_load_at`]).
 ///
 /// # Arguments
 ///
@@ -1432,7 +1433,7 @@ fn strip_own_merge(e: &Expr, r: Register) -> Expr {
         return placed.as_ref().clone();
     }
     if r.is_vector_register() {
-        e.clone().float_load()
+        e.clone().float_load_at(Ty::F64)
     } else {
         e.clone()
     }
@@ -1559,7 +1560,7 @@ fn slot_method(method: &str) -> &str {
 /// integer ([`integer_bits`]), as `movd` cuts its source: `mov [rsp+8],
 /// ecx` then `movss xmm0, [rsp+8]` loads the 32 bits of `ecx`, not the
 /// 64-bit value the lifter holds `rcx` as. An integer load of the width read
-/// is the float load ([`Expr::float_load`]). A double's integer is all 64
+/// is the float load ([`Expr::float_load_at`]). A double's integer is all 64
 /// bits already, and a value that may be a float stays as it is.
 ///
 /// # Arguments

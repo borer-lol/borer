@@ -59,8 +59,7 @@ const EXTENDED_BYTES: u32 = 10;
 /// The value a float `return` hands back from xmm0.
 ///
 /// A scalar single that kept the bits above its lane leaves a merged
-/// value, of which the caller reads only the low lane. An integer load is the
-/// float load ([`Expr::float_load`]).
+/// value, of which the caller reads only the low lane.
 ///
 /// # Arguments
 ///
@@ -68,34 +67,25 @@ const EXTENDED_BYTES: u32 = 10;
 pub(super) fn float_result(v: Expr) -> Expr {
     match merged_parts(&v) {
         Some((_, low)) => merged_low(low),
-        None => v.float_load(),
+        None => v,
     }
 }
 
 impl Expr {
-    /// Reads an integer load as the float of its width: a float instruction
+    /// Reads an integer load as the float a reader takes it for: the reader
     /// takes the bits, where C would convert the number.
     ///
-    /// Any other value is itself.
-    pub(in crate::analysis::decompile) fn float_load(self) -> Expr {
-        match self {
-            Expr::Deref(at, Ty::U32) => Expr::Deref(at, Ty::F32),
-            Expr::Deref(at, Ty::U64) => Expr::Deref(at, Ty::F64),
-            v => v,
-        }
-    }
-
-    /// Reads an integer load a float instruction takes at the load's own width
-    /// as that float ([`Expr::float_load`]).
+    /// Any other value is itself, and so is a load of another width.
     ///
     /// # Arguments
     ///
-    /// * `ty` - The float type read; a load of another width stays as it is.
+    /// * `ty` - The type read; an integer one changes nothing.
     pub(in crate::analysis::decompile) fn float_load_at(self, ty: Ty) -> Expr {
-        if matches!(&self, Expr::Deref(_, from) if from.bits() == ty.bits()) {
-            self.float_load()
-        } else {
-            self
+        match self {
+            Expr::Deref(at, from) if ty.is_float() && from.bits() == ty.bits() => {
+                Expr::Deref(at, ty)
+            }
+            v => v,
         }
     }
 }
@@ -512,8 +502,23 @@ impl Exec<'_, '_> {
         match ty {
             Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
             Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
-            Ty::F32 | Ty::F64 => v.clone().float_load(),
+            Ty::F32 | Ty::F64 => v.clone().float_load_at(ty),
             Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => v.clone(),
+        }
+    }
+
+    /// The value a float `return` hands back, an integer load read as the float
+    /// the function returns ([`Ctx::ret_width`]).
+    ///
+    /// [`Ctx::ret_width`]: crate::analysis::decompile::Ctx::ret_width
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value of the result register.
+    pub(in crate::analysis::decompile) fn returned_load(&self, v: Expr) -> Expr {
+        match self.ctx.ret_width {
+            Some(bits) => v.float_load_at(Ty::from_size(usize::from(bits / 8), true)),
+            None => v,
         }
     }
 

@@ -201,7 +201,7 @@ impl Exec<'_, '_> {
         let (line, value) = match self.env.vals.get(&rax).cloned() {
             _ if self.ctx.library_void() => ("return;".to_owned(), None),
             Some(v) if self.ctx.ret_sse => {
-                let v = float::float_result(v);
+                let v = self.returned_load(float::float_result(v));
                 let bits = match v {
                     Expr::Deref(_, Ty::F32)
                     | Expr::Cast(_, Ty::F32, _)
@@ -214,7 +214,7 @@ impl Exec<'_, '_> {
                 (format!("return {};", v.render(&self.names())), Some(v))
             }
             Some(v) if self.ctx.ret_float && !x87 => {
-                let v = float::float_result(v);
+                let v = self.returned_load(float::float_result(v));
                 (format!("return {};", v.render(&self.names())), Some(v))
             }
             Some(v) => {
