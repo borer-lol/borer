@@ -250,6 +250,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{Key, LiveRegs, RegSet, Written, code};
+    use crate::analysis::decompile::expr::Ty;
     use crate::isa::x86::Register;
     use crate::isa::{a32, a64, rv};
 
@@ -281,7 +282,7 @@ mod tests {
         }
         for k in [
             Key::Slot(-8),
-            Key::Global(0x1000, 32),
+            Key::Global(0x1000, Ty::U32),
             Key::Tmp(1),
             Key::Param(1),
         ] {

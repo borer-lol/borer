@@ -312,8 +312,8 @@ impl Names<'_> {
         match k {
             Key::Reg(r) => reg_name(r),
             Key::Slot(off) => self.slot(off),
-            Key::Global(addr, bits) => {
-                super::unreserved(self.global_name(addr, bits).into()).into_owned()
+            Key::Global(addr, ty) => {
+                super::unreserved(self.global_name(addr, ty.bits()).into()).into_owned()
             }
             Key::Tmp(n) => tmp_name(n),
             Key::A64(r) => a64_name(r),
@@ -628,77 +628,75 @@ impl Names<'_> {
                 (name, ATOM)
             };
         }
-        match self.slot_types.get(&off) {
-            Some(declared)
-                if declared.bits() != ty.bits() || declared.is_float() != ty.is_float() =>
-            {
-                (format!("*({}*)&{name}", ty.name()), UNARY)
-            }
-            _ => (name, ATOM),
-        }
+        at_declared(name, self.slot_types.get(&off).copied(), ty)
     }
 
-    /// Names a read of `bits` from the global at `addr`: the place
-    /// [`Names::global_place`] names, cast to the read's unsigned type
+    /// Names a read of `ty` from the global at `addr`: the place
+    /// [`Names::global_place`] names, cast to the type read
     /// where an element of a stated table reads as another,
     /// `(uint16_t)prec_table[0].prec`.
     ///
     /// # Arguments
     ///
     /// * `addr` - The global's address.
-    /// * `bits` - The access width in bits.
+    /// * `ty` - The access type.
     ///
     /// # Returns
     ///
     /// `(text, precedence)`.
-    pub(super) fn global(&self, addr: u64, bits: u8) -> (String, u8) {
-        let read = Ty::from_bits(bits).name();
-        match super::globals::table_at(self.program, addr, u64::from(bits) / 8) {
-            Some(e) if e.reads != read => (
-                format!("({read}){}", self.global_place(addr, bits).0),
-                UNARY,
-            ),
-            Some(_) | None => self.global_place(addr, bits),
+    pub(super) fn global(&self, addr: u64, ty: Ty) -> (String, u8) {
+        let read = ty.name();
+        match super::globals::table_at(self.program, addr, ty) {
+            Some(e) if e.reads != read => {
+                (format!("({read}){}", self.global_place(addr, ty).0), UNARY)
+            }
+            Some(_) | None => self.global_place(addr, ty),
         }
     }
 
-    /// Names an access of `bits` to the global at `addr` as a place: the
+    /// Names an access of `ty` to the global at `addr` as a place: the
     /// element of a stated table it lies in, `file_desc[1]` or
     /// `prec_table[0].prec`, or the bytes of that table it reads,
-    /// `*(uint16_t*)((uint8_t*)&file_desc + 0x2)`; else its name where the
-    /// access is as wide as
-    /// its declaration ([`Names::global_types`]); else a load or a store of
-    /// that width through its address, `*(uint128_t*)&newtime` beside a
-    /// `uint64_t newtime`.
+    /// `*(uint16_t*)((uint8_t*)&file_desc + 0x2)`; else the global itself
+    /// ([`Names::declared_global`]).
     ///
     /// # Arguments
     ///
     /// * `addr` - The global's address.
-    /// * `bits` - The access width in bits.
+    /// * `ty` - The access type.
     ///
     /// # Returns
     ///
     /// `(text, precedence)`.
-    pub(super) fn global_place(&self, addr: u64, bits: u8) -> (String, u8) {
-        if let Some(e) = super::globals::table_at(self.program, addr, u64::from(bits) / 8) {
-            let table = self.key(Key::Global(e.table.start, 8));
+    pub(super) fn global_place(&self, addr: u64, ty: Ty) -> (String, u8) {
+        if let Some(e) = super::globals::table_at(self.program, addr, ty) {
+            let table = self.key(Key::Global(e.table.start, Ty::U8));
             return (format!("{table}[{}]{}", e.index, e.field), ATOM);
         }
         if let Some(t) = super::globals::table_holding(self.program, addr) {
-            let table = self.key(Key::Global(t.start, 8));
-            let ty = Ty::from_bits(bits).name();
+            let table = self.key(Key::Global(t.start, Ty::U8));
+            let ty = ty.name();
             return match addr - t.start {
                 0 => (format!("*({ty}*)&{table}"), UNARY),
                 off => (format!("*({ty}*)((uint8_t*)&{table} + {off:#x})"), UNARY),
             };
         }
-        match self.global_types.get(&addr) {
-            Some(declared) if declared.bits() != bits => {
-                let name = self.key(Key::Global(addr, declared.bits()));
-                (format!("*({}*)&{name}", Ty::from_bits(bits).name()), UNARY)
-            }
-            Some(_) | None => (self.key(Key::Global(addr, bits)), ATOM),
-        }
+        self.declared_global(addr, ty)
+    }
+
+    /// Names an access to a global that lies in no stated table: its name
+    /// where the access is of the type it is declared
+    /// ([`Names::global_types`]), else a load or a store of that type through
+    /// its address, `*(uint128_t*)&newtime` beside a `uint64_t newtime`.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The global's address.
+    /// * `ty` - The access type.
+    fn declared_global(&self, addr: u64, ty: Ty) -> (String, u8) {
+        let declared = self.global_types.get(&addr).copied();
+        let name = self.key(Key::Global(addr, declared.unwrap_or(ty)));
+        at_declared(name, declared, ty)
     }
 
     /// The parameter index of an incoming stack-argument slot.
@@ -718,6 +716,27 @@ impl Names<'_> {
         let nth = u32::try_from(past / self.word).ok()?;
         (nth < self.stack_params).then_some(())?;
         u8::try_from(self.reg_params.checked_add(nth)?).ok()
+    }
+}
+
+/// Spells an access to a variable: its name where the access is of the type it
+/// is declared, else a load or a store of that type through its address, since
+/// C would convert the number.
+///
+/// # Arguments
+///
+/// * `name` - The variable's name.
+/// * `declared` - The type it is declared, if it is.
+/// * `ty` - The access type.
+///
+/// # Returns
+///
+/// `(text, precedence)`.
+fn at_declared(name: String, declared: Option<Ty>, ty: Ty) -> (String, u8) {
+    if declared.is_some_and(|own| own != ty) {
+        (format!("*({}*)&{name}", ty.name()), UNARY)
+    } else {
+        (name, ATOM)
     }
 }
 
@@ -1027,7 +1046,7 @@ impl Expr {
                     .unwrap_or_else(|| render_const_in(*v, hex, n.word)),
                 ATOM,
             ),
-            Expr::Var(Key::Global(a, bits)) => n.global(*a, *bits),
+            Expr::Var(Key::Global(a, ty)) => n.global(*a, *ty),
             Expr::Var(k) => (n.key(*k), ATOM),
             Expr::Str(s) => (s.clone(), ATOM),
             Expr::Sp(k) => (format!("&{}", n.slot(*k)), UNARY),
@@ -1282,8 +1301,8 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
         Ty::F64 => Ty::U64,
         Ty::U8 | Ty::U16 | Ty::U128 => return e.render_prec(n, false, false),
     };
-    if let Expr::Deref(a, _) = e {
-        return Expr::Deref(a.clone(), ty).render_prec(n, false, false);
+    if e.load_ty().is_some() {
+        return e.clone().load_as(ty).render_prec(n, false, false);
     }
     let (s, p) = e.render_prec(n, false, false);
     if p == ATOM && s.chars().all(super::line::is_ident_char) {
@@ -1909,7 +1928,7 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
             .is_some_and(|s| !s.executable && s.file_size > 0)
         && name.starts_with('u')
     {
-        return (n.key(Key::Global(*at, ty.bits())), ATOM);
+        return n.declared_global(*at, ty);
     }
     if ty == Ty::U8
         && matches!(name, "uint8_t" | "int8_t")
@@ -1988,9 +2007,8 @@ fn global_element(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> Option<(String
         let (index, factor) = term_of(term);
         (!matches!(index, Expr::Const(_))).then(|| (c.wrapping_add(extra), index, factor))
     })?;
-    let e = super::globals::table_at(n.program, at, u64::from(ty.bits()) / 8)
-        .filter(|e| e.table.size == factor)?;
-    let table = n.key(Key::Global(e.table.start, 8));
+    let e = super::globals::table_at(n.program, at, ty).filter(|e| e.table.size == factor)?;
+    let table = n.key(Key::Global(e.table.start, Ty::U8));
     let index = match e.index {
         0 => index.render(n),
         k => format!("{} + {k}", index.render(n)),
@@ -2212,17 +2230,12 @@ fn sum_relation(n: &Names<'_>, l: &Expr, r: &Expr, bits: u8, rel: &str) -> Strin
 /// # Returns
 ///
 /// The quoted literal, or `None` unless `e` is a 16-byte read of a global
-/// whose bytes are all printable text. Widths are held in a `u8`, so 128
-/// bits is the widest a global read can name.
+/// whose bytes are all printable text.
 fn packed_literal(n: &Names<'_>, e: &Expr) -> Option<Expr> {
-    let Expr::Var(Key::Global(addr, bits)) = e else {
+    let Expr::Var(Key::Global(addr, Ty::U128)) = e else {
         return None;
     };
-    if *bits != 128 {
-        return None;
-    }
-    let len = usize::from(*bits) / 8;
-    let raw = n.program.read_va(*addr, len)?;
+    let raw = n.program.read_va(*addr, usize::from(Ty::U128.bits()) / 8)?;
     if !raw.iter().all(|&b| crate::strings::printable(b)) {
         return None;
     }

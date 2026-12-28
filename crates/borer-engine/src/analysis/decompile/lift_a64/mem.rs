@@ -17,6 +17,7 @@ use super::super::expr::{
     Cc, Cond, Expr, Flags, FloatCast, Key, Op, Ty, UnOp, either_width, fold, mask, mask_bits,
     sign_extend, ternary, unary,
 };
+use super::super::floats::float_lane;
 use super::super::helper::Helper;
 use super::super::lift::EffectKind;
 use super::super::lift::bits::whole;
@@ -154,7 +155,7 @@ pub(in crate::analysis::decompile) fn put_at(v: Expr, ty: Ty, known: Option<u8>)
         }
         return (ty, cut);
     }
-    let have = known.or_else(|| float_width(&v));
+    let have = known.or_else(|| float_lane(&v));
     if matches!(ty, Ty::F32 | Ty::F64) && have.is_none() {
         let integer = if bits <= 32 { Ty::U32 } else { Ty::U64 };
         return (integer, cut_to(v, integer, None));
@@ -302,7 +303,7 @@ pub(in crate::analysis::decompile) fn as_integer_bits(v: Expr, bits: u16) -> Exp
 
 /// The float width `v` carries, including a variable declared as one.
 ///
-/// [`float_width`] sees a float expression. A parameter or a register the
+/// [`float_lane`] sees a float expression. A parameter or a register the
 /// instruction already typed has no float node, so `ty_of` supplies the
 /// width the declaration recorded. A select or a float operation takes a
 /// width when either side has one. Anything else is an integer.
@@ -312,7 +313,7 @@ pub(in crate::analysis::decompile) fn as_integer_bits(v: Expr, bits: u16) -> Exp
 /// * `v` - The value a store writes.
 /// * `ty_of` - The declared float width of a variable, if it has one.
 fn named_width(v: &Expr, ty_of: &dyn Fn(Key) -> Option<u8>) -> Option<u8> {
-    if let Some(width) = float_width(v) {
+    if let Some(width) = float_lane(v) {
         return Some(width);
     }
     match v {
@@ -352,37 +353,6 @@ pub(super) fn float_ty_bits(ty: Ty) -> Option<u8> {
     }
 }
 
-/// The width of a float expression, or `None` when `v` is not one.
-///
-/// A select carries a width when either arm does. Two bare registers
-/// carry none.
-///
-/// # Arguments
-///
-/// * `v` - The value a store writes.
-pub(in crate::analysis::decompile) fn float_width(v: &Expr) -> Option<u8> {
-    match v {
-        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
-            matches!(ty, Ty::F32 | Ty::F64).then_some(ty.bits())
-        }
-        Expr::Bin(op, l, r) if op.is_float() => Some(float_width(l)?.max(float_width(r)?)),
-        Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_width(inner),
-        Expr::Ternary(_, a, b) => either_width(float_width(a), float_width(b)),
-        Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_width),
-        Expr::Call(name, _) if libm_width(name).is_some() => libm_width(name),
-        Expr::Const(_)
-        | Expr::Var(_)
-        | Expr::Str(_)
-        | Expr::Sp(_)
-        | Expr::Bin(..)
-        | Expr::Un(..)
-        | Expr::Cond(_)
-        | Expr::Sext(..)
-        | Expr::Call(..)
-        | Expr::Helper(..) => None,
-    }
-}
-
 /// Whether `v` is a float whose representation already fits in `bits`.
 ///
 /// # Arguments
@@ -390,7 +360,7 @@ pub(in crate::analysis::decompile) fn float_width(v: &Expr) -> Option<u8> {
 /// * `v` - The value a store writes.
 /// * `bits` - The store's width.
 fn float_fits(v: &Expr, bits: u8) -> bool {
-    float_width(v).is_some_and(|width| width <= bits)
+    float_lane(v).is_some_and(|width| width <= bits)
 }
 
 /// Stamps `t` on a float operation that carries no width of its own.
@@ -409,7 +379,7 @@ fn float_fits(v: &Expr, bits: u8) -> bool {
 /// * `v` - The operation.
 /// * `t` - The width the instruction computed it at.
 pub(in crate::analysis::decompile) fn bear_width(v: Expr, t: Ty) -> Expr {
-    if v.is_float() && float_width(&v).is_none() {
+    if v.is_float() && float_lane(&v).is_none() {
         FloatCast::Resize.cast(v, t)
     } else {
         v
@@ -465,7 +435,7 @@ pub(super) fn as_encoding_at(v: Expr, bits: u16, known: Option<u8>) -> Expr {
     let Ok(want) = u8::try_from(bits) else {
         return v;
     };
-    let Some(have) = float_width(&v).or(known.filter(|&width| width > want)) else {
+    let Some(have) = float_lane(&v).or(known.filter(|&width| width > want)) else {
         return v;
     };
     if have != want && matches!(want, 32 | 64) && matches!(have, 32 | 64) {
@@ -632,7 +602,7 @@ impl Lift<'_, '_> {
         let ty_of = |k: Key| {
             self.ex
                 .early_value(k)
-                .and_then(float_width)
+                .and_then(float_lane)
                 .or_else(|| self.ex.ctx.reg_ty.get(&k).copied().and_then(float_ty_bits))
         };
         let known = named_width(&held, &ty_of);

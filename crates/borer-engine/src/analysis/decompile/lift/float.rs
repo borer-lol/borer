@@ -92,11 +92,11 @@ impl Expr {
     ///
     /// * `ty` - The type read; an integer one changes nothing.
     pub(in crate::analysis::decompile) fn float_load_at(self, ty: Ty) -> Expr {
-        match self {
-            Expr::Deref(at, from) if ty.is_float() && from.bits() == ty.bits() => {
-                Expr::Deref(at, ty)
-            }
-            v => v,
+        let same_width = self.load_ty().is_some_and(|from| from.bits() == ty.bits());
+        if ty.is_float() && same_width {
+            self.load_as(ty)
+        } else {
+            self
         }
     }
 }
@@ -267,7 +267,7 @@ impl Exec<'_, '_> {
         let bits = lane_mask(abs, ty, broadcast)
             .filter(|_| self.ctx.bitness == 64 && !self.mask_negates(instr, ty));
         let operand = match &x {
-            Expr::Var(_) => Some(x.clone()),
+            Expr::Var(k) if !matches!(k, Key::Global(..)) => Some(x.clone()),
             e if e.is_float() => float_lane(e).map(|w| bitcast(x.clone(), Ty::from_bits(w))),
             _ => Some(x.clone()),
         };
@@ -509,12 +509,13 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` where the store converts nothing whatever the types (zero), or
-    /// where the type is not certain: a float of another width, a global, a
+    /// where the type is not certain: a float of another width, a
     /// register that held a float but is declared an integer.
     pub(super) fn text_ty(&self, v: &Expr, bits: u8) -> Option<Ty> {
         let integer = Ty::from_bits(bits);
         let ty = match v {
-            Expr::Const(0) | Expr::Var(Key::Global(..)) => return None,
+            Expr::Const(0) => return None,
+            Expr::Var(Key::Global(_, ty)) => *ty,
             Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).copied().unwrap_or(integer),
             Expr::Var(k) if self.declared_float(*k) => self.declared_ty(*k),
             Expr::Var(k) if self.ctx.reg_ty.get(k).is_some_and(|ty| ty.is_float()) => return None,
@@ -704,7 +705,6 @@ impl Exec<'_, '_> {
     fn low_float(&self, e: Expr) -> Expr {
         let bits = match (self.text_ty(&e, 64), e) {
             (_, Expr::Deref(at, Ty::F64)) => return Expr::deref(*at, Ty::F32),
-            (_, e @ Expr::Var(Key::Global(_, 64))) => bitcast(e, Ty::U64),
             (Some(ty), e) if ty.is_float() => bitcast(e, Ty::U64),
             (Some(_), e) => e,
             (None, e) => return self.word_as(e, Ty::F32),
@@ -1662,7 +1662,7 @@ impl Exec<'_, '_> {
         const EXPONENTS: u128 = 0x4530_0000_4330_0000;
         const BIASES: u128 = 0x4530_0000_0000_0000_4330_0000_0000_0000;
         let constant = |e: &Expr, want: u128| {
-            let Expr::Var(Key::Global(a, 128)) = e else {
+            let Expr::Var(Key::Global(a, Ty::U128)) = e else {
                 return None;
             };
             let readonly = self

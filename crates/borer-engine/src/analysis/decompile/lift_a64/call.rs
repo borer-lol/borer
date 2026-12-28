@@ -85,7 +85,7 @@ fn stack_words(sig: Option<Signature>) -> usize {
 ///
 /// * `v` - The register's value.
 fn slot_of(v: &Expr) -> Option<u64> {
-    if let Expr::Var(Key::Global(a, 64)) = v {
+    if let Expr::Var(Key::Global(a, Ty::U64)) = v {
         return Some(*a);
     }
     if let Expr::Deref(a, Ty::U64) = v

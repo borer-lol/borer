@@ -879,10 +879,10 @@ pub(super) fn eval<M: Bench>(
             reads.push((at, 8));
             st.read(at, 8)
         }
-        Expr::Var(Key::Global(at, bits)) => {
+        Expr::Var(Key::Global(at, ty)) => {
             let at =
                 tls_slot(*at).map_or(*at, |off| st.tls_block.wrapping_add(off) & low(st.width));
-            let n = u64::from(*bits / 8);
+            let n = u64::from(ty.bits() / 8);
             reads.push((at, n));
             st.read(at, n)
         }
@@ -984,14 +984,7 @@ pub(super) fn eval<M: Bench>(
 /// * `st` - The starting state, whose temporaries are looked through.
 pub(super) fn float_bits<M: Bench>(e: &Expr, st: &State<'_, M>) -> Option<u8> {
     match e {
-        Expr::Deref(_, Ty::F32)
-        | Expr::Cast(_, Ty::F32, _)
-        | Expr::Bitcast(_, Ty::F32)
-        | Expr::FConst(_, Ty::F32) => Some(32),
-        Expr::Deref(_, Ty::F64)
-        | Expr::Cast(_, Ty::F64, _)
-        | Expr::Bitcast(_, Ty::F64)
-        | Expr::FConst(_, Ty::F64) => Some(64),
+        _ if e.own_width().is_some() => e.own_width(),
         Expr::Var(Key::Tmp(id)) => float_bits(st.temps.get(id)?, st),
         Expr::Bin(op, l, r) if op.is_float() => Some(float_bits(l, st)?.max(float_bits(r, st)?)),
         Expr::Ternary(_, a, b) => either_width(float_bits(a, st), float_bits(b, st)),
@@ -1014,18 +1007,16 @@ fn declared_width<M: Bench>(e: &Expr, st: &State<'_, M>) -> Option<u8> {
 
 /// Reads the value a float store stores as the float it is.
 ///
-/// The lifter keys a global by its width alone, so the double an x87
-/// `fld qword [g]` loads is `Var(Global(g, 64))`, a float only by the
-/// declaration the text gives it; under a float store it is the float at
-/// its address.
+/// An integer read of a global, as `movq` makes, is the float at its address
+/// under a float store.
 ///
 /// # Arguments
 ///
 /// * `e` - The stored value.
 fn as_float(e: &Expr) -> Expr {
     let ty = match e {
-        Expr::Var(Key::Global(at, 32)) if *at < TLS_BASE => Some((*at, Ty::F32)),
-        Expr::Var(Key::Global(at, 64)) if *at < TLS_BASE => Some((*at, Ty::F64)),
+        Expr::Var(Key::Global(at, Ty::U32 | Ty::F32)) if *at < TLS_BASE => Some((*at, Ty::F32)),
+        Expr::Var(Key::Global(at, Ty::U64 | Ty::F64)) if *at < TLS_BASE => Some((*at, Ty::F64)),
         _ => None,
     };
     match (ty, e) {

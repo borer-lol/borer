@@ -1406,6 +1406,7 @@ fn floating(e: &Expr) -> bool {
     match e {
         Expr::FConst(..)
         | Expr::Deref(_, Ty::F32 | Ty::F64)
+        | Expr::Var(Key::Global(_, Ty::F32 | Ty::F64))
         | Expr::Cast(_, Ty::F32 | Ty::F64, _)
         | Expr::Bitcast(_, Ty::F32 | Ty::F64)
         | Expr::Un(UnOp::Sqrt | UnOp::Fabs, _) => true,
@@ -1833,9 +1834,9 @@ impl<M: Bench> Text<'_, M> {
                 }
                 self.read(self.sp0.wrapping_add_signed(o), n)
             }
-            Key::Global(a, bits) => (a < TLS_BASE)
+            Key::Global(a, ty) => (a < TLS_BASE)
                 .then_some(())
-                .and_then(|()| self.read(a, u64::from(bits / 8).max(1))),
+                .and_then(|()| self.read(a, u64::from(ty.bits() / 8).max(1))),
             Key::Reg(Register::RSP | Register::ESP)
             | Key::A64(crate::isa::a64::Reg::Sp)
             | Key::A32(crate::isa::a32::SP)
@@ -1917,14 +1918,7 @@ impl<M: Bench> Text<'_, M> {
     /// * `e` - The expression.
     fn float_bits(&self, e: &Expr) -> Option<u8> {
         match e {
-            Expr::Deref(_, Ty::F32)
-            | Expr::Cast(_, Ty::F32, _)
-            | Expr::Bitcast(_, Ty::F32)
-            | Expr::FConst(_, Ty::F32) => Some(32),
-            Expr::Deref(_, Ty::F64)
-            | Expr::Cast(_, Ty::F64, _)
-            | Expr::Bitcast(_, Ty::F64)
-            | Expr::FConst(_, Ty::F64) => Some(64),
+            _ if e.own_width().is_some() => e.own_width(),
             Expr::Bin(op, l, r) if op.is_float() => {
                 Some(self.float_bits(l)?.max(self.float_bits(r)?))
             }
@@ -2077,7 +2071,7 @@ impl<M: Bench> Text<'_, M> {
         }
         match k {
             Key::Slot(o) if !self.foreign(o, 16) => self.read_vec(self.sp0.wrapping_add_signed(o)),
-            Key::Global(a, 128) if a < TLS_BASE => self.read_vec(a),
+            Key::Global(a, Ty::U128) if a < TLS_BASE => self.read_vec(a),
             Key::Reg(r) if !r.is_gpr() && !r.is_xmm() => None,
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
                 self.vecs.get(&k).copied()
@@ -2406,9 +2400,9 @@ impl<M: Bench> Text<'_, M> {
                     self.names.insert(at.wrapping_add(i) & low(self.width), o);
                 }
             }
-            Key::Global(a, gb) => {
+            Key::Global(a, ty) => {
                 if a < TLS_BASE {
-                    self.write(a, u64::from(gb / 8).max(1), value);
+                    self.write(a, u64::from(ty.bits() / 8).max(1), value);
                 }
             }
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
@@ -3176,7 +3170,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     Some(bits) => (sp0.wrapping_add_signed(*o), u64::from(*bits / 8).max(1)),
                     None => continue,
                 },
-                Key::Global(a, bits) if *a < TLS_BASE => (*a, u64::from(*bits / 8).max(1)),
+                Key::Global(a, ty) if *a < TLS_BASE => (*a, u64::from(ty.bits() / 8).max(1)),
                 Key::Global(..) | Key::Tmp(_) | Key::Param(_) => continue,
                 Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => continue,
             };
@@ -3491,8 +3485,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 .map_or(&BTreeMap::new(), |e| &e.vals)
                 .keys()
             {
-                if let Key::Global(a, bits) = *k {
-                    kept.extend((0..u64::from(bits / 8).max(1)).map(|i| a.wrapping_add(i) & mask));
+                if let Key::Global(a, ty) = *k {
+                    kept.extend(
+                        (0..u64::from(ty.bits() / 8).max(1)).map(|i| a.wrapping_add(i) & mask),
+                    );
                 }
             }
         }

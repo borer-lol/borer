@@ -36,8 +36,8 @@ pub(super) enum Key {
     /// Stack slot at this byte offset from the rsp value at function entry
     /// (negative: local; positive: caller frame).
     Slot(i64),
-    /// Absolute data address, accessed with this width in bits.
-    Global(u64, u8),
+    /// Absolute data address, accessed at this type.
+    Global(u64, Ty),
     /// Branch condition materialized into a named temporary.
     Tmp(u32),
     /// The function's incoming argument at this position of the calling
@@ -68,7 +68,7 @@ impl Key {
 }
 
 /// Access width and interpretation of a memory operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Ty {
     /// One byte.
     U8,
@@ -926,39 +926,6 @@ impl Expr {
     /// * `ty` - The access type.
     pub(super) fn deref(addr: Expr, ty: Ty) -> Expr {
         Expr::Deref(Box::new(addr), ty)
-    }
-
-    /// Tells whether the value is floating point by its own shape: a float
-    /// constant, load or conversion, a float operation, a C library call
-    /// returning a float, or a vector or x87 register.
-    ///
-    /// A comparison of such a value is a floating-point one, whose
-    /// unordered outcome (a NaN operand) sets the flags `comiss` and
-    /// `fcomi` leave apart from any ordered one.
-    pub(super) fn is_float(&self) -> bool {
-        match self {
-            Expr::FConst(..) => true,
-            Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) => ty.is_float(),
-            Expr::Bin(op, ..) => op.is_float(),
-            Expr::Un(UnOp::Sqrt | UnOp::Fabs, _) => true,
-            Expr::Un(UnOp::Neg, inner) => inner.is_float(),
-            Expr::Var(Key::Reg(r)) => {
-                r.is_vector_register() || (*r >= Register::ST0 && *r <= Register::ST7)
-            }
-            Expr::Call(f, _) => {
-                matches!(f.as_str(), "__lane_f32" | "__lane_f64")
-                    || super::lift_a64::mem::libm_width(f).is_some()
-            }
-            Expr::Helper(h, _) => *h == Helper::Fabs,
-            Expr::Ternary(_, a, b) => a.is_float() || b.is_float(),
-            Expr::Const(_)
-            | Expr::Var(_)
-            | Expr::Str(_)
-            | Expr::Sp(_)
-            | Expr::Un(..)
-            | Expr::Cond(_)
-            | Expr::Sext(..) => false,
-        }
     }
 }
 
@@ -3121,7 +3088,9 @@ pub(super) fn known_bits(e: &Expr) -> u64 {
     match e {
         Expr::Const(c) => *c,
         Expr::Cond(_) => 1,
-        Expr::Deref(_, ty) | Expr::Bitcast(_, ty) => mask_bits(ty.bits().min(64)),
+        Expr::Deref(_, ty) | Expr::Bitcast(_, ty) | Expr::Var(Key::Global(_, ty)) => {
+            mask_bits(ty.bits().min(64))
+        }
         Expr::Bin(Op::And, a, b) => known_bits(a) & known_bits(b),
         Expr::Bin(Op::Or | Op::Xor, a, b) | Expr::Ternary(_, a, b) => known_bits(a) | known_bits(b),
         Expr::Bin(Op::Shl, a, s) if let Expr::Const(s @ ..64) = **s => known_bits(a) << s,
@@ -3138,7 +3107,6 @@ pub(super) fn known_bits(e: &Expr) -> u64 {
             typed_mask(args.first())
         }
         Expr::Var(Key::Reg(r)) if r.size() == 4 => 0xffff_ffff,
-        Expr::Var(Key::Global(_, bits)) => mask_bits(*bits),
         Expr::Var(_)
         | Expr::Str(_)
         | Expr::Sp(_)

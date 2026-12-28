@@ -270,7 +270,7 @@ impl Exec<'_, '_> {
                     Expr::Sp(k) if self.env.slot_bits.get(&k) == Some(&ty.bits()) => {
                         self.assumed(self.env.get(Key::Slot(k)), ty.bits())
                     }
-                    Expr::Const(a) if self.is_data(a) => Expr::Var(Key::Global(a, ty.bits())),
+                    Expr::Const(a) if self.is_data(a) => Expr::Var(Key::Global(a, ty)),
                     a => self.assumed(Expr::deref(a, ty), ty.bits()),
                 }
             }
