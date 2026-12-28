@@ -726,20 +726,46 @@ const SECTOR: u64 = 0x200;
 /// # Returns
 ///
 /// 0 also where the section alignment is below a [`PAGE`] or the file alignment
-/// below a sector: Windows maps such a file whole, and a driver or firmware image
-/// states its sections at any offset.
+/// below a sector, since Windows maps such a file whole, and in an image that EFI
+/// firmware loads, which reads a section from the offset as stated.
 fn past_the_sector(
     row: &goblin::pe::section_table::SectionTable,
     fields: Option<&goblin::pe::optional_header::WindowsFields>,
 ) -> u32 {
     let paged = fields.is_some_and(|w| {
-        u64::from(w.section_alignment) >= PAGE && u64::from(w.file_alignment) >= SECTOR
+        u64::from(w.section_alignment) >= PAGE
+            && u64::from(w.file_alignment) >= SECTOR
+            && !crate::headers::runs_in_firmware(w.subsystem)
     });
     if paged {
         crate::num::lo32(u64::from(row.pointer_to_raw_data) % SECTOR)
     } else {
         0
     }
+}
+
+/// Returns a note on the sections read from another offset than their row states
+/// ([`past_the_sector`]).
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image, its rows given back ([`give_back`]).
+/// * `bytes` - The file as it states them.
+///
+/// # Returns
+///
+/// How many there are and the offsets of the first, `None` without any.
+pub(super) fn rounded(pe: &goblin::pe::PE<'_>, bytes: &[u8]) -> Option<String> {
+    let mut moved = raw_rows(bytes)
+        .zip(&pe.sections)
+        .filter(|(stated, _)| stated.raw > 0)
+        .map(|(stated, read)| (stated.off, read.pointer_to_raw_data))
+        .filter(|(stated, read)| stated != read);
+    let (stated, read) = moved.next()?;
+    Some(format!(
+        "{} section(s) state a file offset that is no multiple of {SECTOR:#x} and are read from it rounded down, as Windows maps them; the first states {stated:#x} and is read at {read:#x}",
+        1 + moved.count()
+    ))
 }
 
 /// Returns an upper bound on what the parser's walk of any TLS table in

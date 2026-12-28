@@ -1072,6 +1072,22 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+/// Tells whether an image's subsystem is one that EFI firmware loads.
+///
+/// # Arguments
+///
+/// * `subsystem` - `Subsystem` of the optional header.
+pub(crate) fn runs_in_firmware(subsystem: u16) -> bool {
+    use goblin::pe::subsystem as ss;
+    matches!(
+        subsystem,
+        ss::IMAGE_SUBSYSTEM_EFI_APPLICATION
+            | ss::IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
+            | ss::IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER
+            | ss::IMAGE_SUBSYSTEM_EFI_ROM
+    )
+}
+
 /// Reads the PE header facts.
 ///
 /// Mitigations come from the optional header's DLL characteristics and the
@@ -1146,10 +1162,7 @@ pub(crate) fn from_pe(
             ss::IMAGE_SUBSYSTEM_WINDOWS_GUI => "gui",
             ss::IMAGE_SUBSYSTEM_WINDOWS_CUI => "console",
             ss::IMAGE_SUBSYSTEM_POSIX_CUI => "posix",
-            ss::IMAGE_SUBSYSTEM_EFI_APPLICATION
-            | ss::IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
-            | ss::IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER
-            | ss::IMAGE_SUBSYSTEM_EFI_ROM => "efi",
+            s if runs_in_firmware(s) => "efi",
             ss::IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION => "boot",
             _ => "other",
         });

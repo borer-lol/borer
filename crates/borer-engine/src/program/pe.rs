@@ -1184,6 +1184,7 @@ pub(super) fn pe_symbols(
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(cut.map(|c| c.note(&tables_alone)));
     tables.notes.extend(damage.line());
+    tables.notes.extend(loosen::rounded(pe, bytes));
     for h in hidden.hidden().filter(|h| h.tangle == Tangle::Mapped) {
         tables.notes.push(format!(
             "the {} entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off",
