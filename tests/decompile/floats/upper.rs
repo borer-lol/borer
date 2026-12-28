@@ -231,3 +231,29 @@ fn a_scalar_move_of_one_register_twice_is_a_copy() {
     assert!(text.contains("*(uint128_t*)a1 = vsqrtps("), "{text}");
     assert!(!text.contains("vmovsd("), "{text}");
 }
+
+/// Where two paths leave a register the merge or the first parameter alone, the
+/// variable that holds either is declared whole, not `double`.
+#[test]
+fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
+    let mut p = program64(&[
+        0x48, 0x85, 0xf6, // ASM: test rsi,rsi
+        0x74, 0x06, // ASM: je 0x14000100b
+        0xc5, 0xfb, 0x10, 0xd1, // ASM: vmovsd xmm2,xmm0,xmm1
+        0xeb, 0x04, // ASM: jmp 0x14000100f
+        0xc5, 0xf8, 0x28, 0xd0, // ASM: vmovaps xmm2,xmm0
+        0xc5, 0xf8, 0x29, 0x17, // ASM: vmovaps [rdi],xmm2
+        0xc3, // ASM: ret
+    ]);
+    p.format = BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    for part in [
+        "uint128_t var1;",
+        "var1 = vmovsd(a3, a4);",
+        "*(uint128_t*)a1 = var1;",
+    ] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    assert!(!text.contains("double var"), "{text}");
+    assert!(!text.contains("var1 = a3;"), "{text}");
+}

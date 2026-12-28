@@ -1344,7 +1344,7 @@ fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
 /// Two System V parameters merged by a scalar move and stored whole in a later
 /// block are stored as a whole vector: a `double` variable had C convert the number.
 #[test]
-fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
+fn a_merged_system_v_parameter_is_stored_whole_by_a_later_block() {
     let mut p = program64(&[
         0xc5, 0xfb, 0x10, 0xd1, // ASM: vmovsd xmm2,xmm0,xmm1
         0x48, 0x85, 0xf6, // ASM: test rsi,rsi

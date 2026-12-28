@@ -39,14 +39,18 @@ fn a_wide_load_copied_narrow_is_the_bytes_copied() {
     let call = [0xe8, 0x27, 0x00, 0x00, 0x00]; // ASM: call 0x140001040
     let handed = [&COPIED[..], &call].concat();
     let whole = [&COPIED[..], &[0x0f, 0x11, 0x02]].concat(); // ASM: movups [rdx],xmm0
-    let cases: [(&[u8], &str); 7] = [
-        (&shifted, "*(uint64_t*)a2 = a1->field_0x0 >> 32;"),
-        (&moved, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 32;"),
-        (&widened, "*(uint128_t*)a2 = *(uint64_t*)a1;"),
-        (&direct, "*(double*)a2 = *(double*)a1;"),
-        (&COPIED, "return *(double*)a1;"),
-        (&handed, "sub_140001040(*(double*)a1)"),
-        (&whole, "*(uint128_t*)a2 = *(uint64_t*)a1;"),
+    let field = [
+        "*(uint64_t*)a2 = a1->field_0x0 >> 32;",
+        "// layout a1: 0x0 u64",
+    ];
+    let cases: [(&[u8], &[&str]); 7] = [
+        (&shifted, &field),
+        (&moved, &["*(uint64_t*)a2 = *(uint64_t*)a1 >> 32;"]),
+        (&widened, &["*(uint128_t*)a2 = *(uint64_t*)a1;"]),
+        (&direct, &["*(double*)a2 = *(double*)a1;"]),
+        (&COPIED, &["return *(double*)a1;"]),
+        (&handed, &["sub_140001040(*(double*)a1)"]),
+        (&whole, &["*(uint128_t*)a2 = *(uint64_t*)a1;"]),
     ];
     for (body, expected) in cases {
         let mut code = [&LOADED[..], body, &LEFT].concat();
@@ -54,7 +58,9 @@ fn a_wide_load_copied_narrow_is_the_bytes_copied() {
         code.extend([0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
         let p = program64(&code);
         let text = decompiled(&p, 0x1_4000_1000);
-        assert!(text.contains(expected), "{expected}: {text}");
+        for part in expected {
+            assert!(text.contains(part), "{part}: {text}");
+        }
         replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     }
 }
@@ -91,7 +97,7 @@ fn a_double_stored_over_sixteen_bytes_is_its_bits() {
 /// `comisd` right after the store reads the value the local was just given. The
 /// text named the local alone, which is an integer in C.
 #[test]
-fn a_double_kept_in_a_sixteen_byte_local_is_compared_by_its_lane() {
+fn a_double_kept_in_a_sixteen_byte_local_is_compared_as_a_double() {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
@@ -146,4 +152,31 @@ fn a_double_stored_over_a_sixteen_byte_local_is_its_bits() {
         assert!(text.contains(part), "missing `{part}`\n{text}");
     }
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// Scalar arithmetic on what a 128-bit load left reads the lane it names out of
+/// the load, which alone is an integer in C.
+#[test]
+fn scalar_arithmetic_on_a_128_bit_load_reads_its_lane() {
+    let cases: [(u8, &str); 2] = [
+        (
+            0xf2,
+            "*(double*)a2 = ((f64x2)*(uint128_t*)a1)[0] * *(double*)a3;",
+        ),
+        (
+            0xf3,
+            "*(float*)a2 = ((f32x4)*(uint128_t*)a1)[0] * *(float*)a3;",
+        ),
+    ];
+    for (scalar, expected) in cases {
+        let p = program64(&[
+            0x0f, 0x10, 0x01, // ASM: movups xmm0,[rcx]
+            scalar, 0x41, 0x0f, 0x59, 0x00, // ASM: mulsd / mulss xmm0,[r8]
+            scalar, 0x0f, 0x11, 0x02, // ASM: movsd / movss [rdx],xmm0
+            0xc3, // ASM: ret
+        ]);
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(expected), "missing `{expected}`\n{text}");
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
 }
