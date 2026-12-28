@@ -1180,7 +1180,8 @@ impl<'a> Exec<'_, 'a> {
     /// `float` slot) is its bits, not the number converted. A subnormal
     /// stored as a float of its width is taken for an integer or an
     /// address copied through a float register, by the [`subnormal`]
-    /// heuristic, and stored as the integer.
+    /// heuristic, and stored as the integer. A single stored as a quadword is
+    /// its bits ([`Exec::stored_quadword`]).
     ///
     /// # Arguments
     ///
@@ -1196,7 +1197,7 @@ impl<'a> Exec<'_, 'a> {
             {
                 (Ty::from_bits(ty.bits()), Expr::Const(bits))
             }
-            other => (ty, other),
+            other => (ty, self.stored_quadword(other, ty)),
         };
         match addr {
             Expr::Sp(k) => self.slot_write(k, ty, bytes, v),

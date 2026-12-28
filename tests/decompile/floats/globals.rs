@@ -161,3 +161,59 @@ fn an_integer_store_of_a_float_is_the_float() {
     let text = runs_agree(&single, 0x1_4000_1000);
     assert!(text.contains("*(float*)a1 = "), "{text}");
 }
+
+/// A sum of two `double` parameters is a `double` though neither operand is a
+/// load, so `movd` stores its low 32 bits and not the sum rounded to a `float`.
+/// So does one of a square root and of a product with a constant, and one to the
+/// stack that `eax` reads back.
+#[test]
+fn a_dword_of_a_double_is_never_the_rounded_number() {
+    const STORE: [u8; 6] = [
+        0x66, 0x41, 0x0f, 0x7e, 0x00, // ASM: movd [r8],xmm0
+        0xc3, // ASM: ret
+    ];
+    const SPILL: [u8; 11] = [
+        0x66, 0x0f, 0x7e, 0x44, 0x24, 0x08, // ASM: movd [rsp+8],xmm0
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+        0xc3, // ASM: ret
+    ];
+    let sum: &[u8] = &[
+        0xf2, 0x0f, 0x58, 0xc1, // ASM: addsd xmm0,xmm1
+    ];
+    let root: &[u8] = &[
+        0xf2, 0x0f, 0x51, 0xc0, // ASM: sqrtsd xmm0,xmm0
+    ];
+    let scaled: &[u8] = &[
+        0xf2, 0x0f, 0x59, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: mulsd xmm0,[0x140002000]
+    ];
+    for work in [sum, root, scaled] {
+        for end in [&STORE[..], &SPILL[..]] {
+            let program = program64_with_data(&[work, end].concat(), &1.1f64.to_le_bytes());
+            let text = runs_agree(&program, 0x1_4000_1000);
+            assert!(!text.contains("float"), "{text}");
+        }
+    }
+}
+
+/// A `movq` of a loaded single, and of its sum with a `float` parameter, stores
+/// the 32 bits and the zeros above them, not the number as a `double`.
+#[test]
+fn a_quadword_of_a_single_is_its_bits() {
+    let sum = with_a_global(&[
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0xf3, 0x0f, 0x58, 0xc1, // ASM: addss xmm0,xmm1
+        0x66, 0x41, 0x0f, 0xd6, 0x00, // ASM: movq [r8],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&sum, 0x1_4000_1000);
+    assert!(text.contains("*(uint64_t*)a3 = "), "{text}");
+    assert!(!text.contains("double"), "{text}");
+    let load = with_a_global(&[
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0x66, 0x0f, 0xd6, 0x02, // ASM: movq [rdx],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&load, 0x1_4000_1000);
+    assert!(text.contains("*(uint64_t*)a2 = "), "{text}");
+    assert!(text.contains("*(uint32_t*)a1"), "{text}");
+}
