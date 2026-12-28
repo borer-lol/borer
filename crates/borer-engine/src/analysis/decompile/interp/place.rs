@@ -108,7 +108,8 @@ impl Running<'_, '_> {
     /// # Returns
     ///
     /// The value as written. A variable written at a narrower type keeps its
-    /// other bytes.
+    /// other bytes, and one no line set before stays unset: C does not say what
+    /// those bytes are.
     ///
     /// # Errors
     ///
@@ -121,7 +122,12 @@ impl Running<'_, '_> {
                 if let Some(slot) = self.vals.get_mut(k) {
                     *slot = (*slot & !lane) | w.bits;
                 }
-                if let Some(slot) = self.set_at.get_mut(k) {
+                let cell = self.s.cells.get(k);
+                let whole = cell.is_some_and(|(_, _, own)| self.lane(*own) & !lane == 0);
+                let given = self.s.inputs.get(k) == Some(&true);
+                if let Some(slot) = self.set_at.get_mut(k)
+                    && (whole || given || *slot > 0)
+                {
                     *slot = self.line;
                 }
                 Ok(w)
