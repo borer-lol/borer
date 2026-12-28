@@ -148,8 +148,10 @@ pub(super) struct Text {
     pub(super) work_left: usize,
     /// Whether the DIE walk has stopped taking further names.
     pub(super) stopped: bool,
-    /// Whether a cap on the units, their depth or a list left entries unread.
+    /// Whether a unit was left for its depth.
     pub(super) unread: bool,
+    /// Whether the rest of a list was left out ([`Text::lists`]).
+    pub(super) capped: bool,
     /// Whether a unit was left where its bytes did not read
     /// ([`Text::leave_unit`]).
     pub(super) unparsed: bool,
@@ -196,6 +198,7 @@ impl Text {
             work_left: file_len.saturating_mul(WORK_PER_FILE_BYTE).max(WORK_MIN),
             stopped: false,
             unread: false,
+            capped: false,
             unparsed: false,
             heap_left: heap,
             heap,
@@ -595,7 +598,7 @@ impl Text {
     /// * `held` - Entries it has.
     /// * `most` - Entries it may have.
     pub(super) fn lists(&mut self, held: usize, most: usize) -> bool {
-        self.unread |= held >= most;
+        self.capped |= held >= most;
         held < most
     }
 
