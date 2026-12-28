@@ -189,7 +189,7 @@ pub(super) fn source_of(lines: &[&str], at: usize, var: &str, bits: u64) -> Opti
                 .map(|rest| (u64::MAX, rest.trim_end_matches(';')))
                 .or_else(|| address_store(line, &want))
             {
-                found = Some((k, rest)).filter(|_| stored >= bits);
+                found = (stored >= bits).then_some((k, rest));
                 break;
             }
         }

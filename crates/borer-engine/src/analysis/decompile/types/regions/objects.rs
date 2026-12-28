@@ -89,7 +89,7 @@ impl Objects {
     /// * `group` - The slots, by offset.
     /// * `lines` - How many lines read or write each slot.
     /// * `fills` - The regions constant fills and copies run over
-    ///   ([`regions`]), the lowest address first and none sharing a byte. An
+    ///   ([`regions()`]), the lowest address first and none sharing a byte. An
     ///   array one reaches stays apart, since [`filled_regions`] declares the
     ///   whole fill.
     fn hold(&mut self, group: &[Span], lines: &BTreeMap<&str, usize>, fills: &[(i64, i64)]) {
@@ -538,7 +538,7 @@ fn typed_access(head: &str) -> Option<(&str, Ty)> {
 /// * `partial` - Each such slot's type, by name.
 fn typed_accesses(line: &str, partial: &BTreeMap<String, Ty>) -> String {
     let mut out = line.to_owned();
-    for (at, name, ty) in uses(line, partial) {
+    for (at, _, ty) in uses(line, partial) {
         if !takes_address(&line[..at]) {
             out.insert_str(at, &format!("*({}*)&", ty.name()));
         }

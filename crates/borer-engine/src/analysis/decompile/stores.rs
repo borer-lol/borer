@@ -382,9 +382,10 @@ fn frame_slots<'t>(
     Some((first?, covered))
 }
 
-/// Declares each frame array a rewrite made, in place of the slots it
-/// covers, and spells the first slot's address as the array's name. An array
-/// of bytes the text already had there, its first element's.
+/// Declares each frame array a rewrite made, in place of the slots it covers.
+///
+/// The first slot's address is spelled as the array's name, and so is the
+/// first element's of an array of bytes the text already had there.
 ///
 /// # Arguments
 ///
@@ -729,9 +730,11 @@ fn frame_offset(place: Place<'_>, decls: &BTreeMap<&str, &str>) -> Option<i64> {
     local_offset(place.name, 0)?.checked_add_unsigned(into)
 }
 
-/// Reads the place a store writes or a load reads: a declared frame slot, a
-/// byte of an array in the frame, a typed access to an address in either, or
-/// a typed access through a pointer variable at a constant offset.
+/// Reads the place a store writes or a load reads.
+///
+/// That is a declared frame slot, a byte of an array in the frame, a typed
+/// access to an address in either, or a typed access through a pointer
+/// variable at a constant offset.
 ///
 /// # Arguments
 ///
