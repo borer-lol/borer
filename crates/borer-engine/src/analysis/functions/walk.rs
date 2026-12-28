@@ -15,10 +15,10 @@ use super::guess::{
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
 };
-use super::room::{Room, block_records, per_lane};
+use super::room::{Room, block_records, charge, per_lane};
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
-use super::tables::{ResolvedTable, resolve_jump_table};
+use super::tables::{ResolvedTable, TableRead, resolve_jump_table};
 use super::{
     ArgConst, ArgExt, Cursors, FINALLY_CALL_REACH, FINALLY_REACH, GAP_INSTRS_MIN, GUESS_WALK_MAX,
     HANDLER_REACH, InstrRec, Lanes, PARAM_VALUES_MAX, Recorded, Registration, SEEDS_MAX,
@@ -134,6 +134,12 @@ pub(super) struct Walked {
 }
 
 impl Walked {
+    /// Counts what keeping the walk holds ([`Room::keep`]).
+    fn records(&self) -> usize {
+        let cases: usize = self.tables.iter().map(|t| t.targets.len()).sum();
+        block_records(&self.func) + self.calls.sites.len() + self.data_refs.len() + cases
+    }
+
     /// Returns the walk without what it found, for one that is rejected
     /// whatever that is.
     fn emptied(self) -> Self {
@@ -1240,9 +1246,7 @@ impl WalkState<'_> {
             self.rejected.insert(entry);
             return;
         }
-        let records =
-            block_records(&walked.func) + walked.calls.sites.len() + walked.data_refs.len();
-        if !self.room.keep(entry, records) {
+        if !self.room.keep(entry, walked.records()) {
             self.worker.fuel = 0;
             return;
         }
@@ -1509,9 +1513,7 @@ fn spend(fuel: &mut u64) -> bool {
     if fuel.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised() {
         *fuel = 0;
     }
-    let left = fuel.checked_sub(1);
-    *fuel = left.unwrap_or(0);
-    left.is_some()
+    charge(fuel, 1)
 }
 
 /// How a pending address was reached.
@@ -1778,7 +1780,8 @@ fn past_bad(cursors: &mut Cursors<'_>, instr: &Instruction, pending: &mut Vec<(u
 ///
 /// * `worker` - The walk's decoders (they hold the image and its bitness),
 ///   its decoded-address set (empty on entry and on return) and its
-///   instruction budget, decremented per decoded instruction.
+///   instruction budget, decremented per decoded instruction and per case of
+///   a jump table.
 /// * `entry` - Address to start at.
 /// * `known` - What every walk reads: the starts (a jump into one other
 ///   than `entry` is a tail call, and one right after a call ends the path
@@ -2025,16 +2028,14 @@ pub(super) fn walk_function(
                     }
                     None => {
                         let within = entry..known.starts.next_after(addr).unwrap_or(u64::MAX);
-                        if let Some(table) =
-                            resolve_jump_table(program, bitness, addr, &recorded, &within)
-                        {
-                            pending.extend(table.targets.iter().map(|&t| (t, Via::Branch)));
-                            if table.picker.is_some() {
-                                indexed.insert(addr);
-                            }
+                        let table = resolve_jump_table(program, bitness, addr, &recorded, &within)
+                            .filter(|table| charge(fuel, table.targets.len()));
+                        if let Some(TableRead { targets, picker }) = table {
+                            pending.extend(targets.iter().map(|&t| (t, Via::Branch)));
+                            indexed.extend(picker.map(|_| addr));
                             tables.push(ResolvedTable {
                                 site: addr,
-                                targets: table.targets,
+                                targets,
                             });
                         } else {
                             terminated = true;
@@ -2175,6 +2176,7 @@ pub(super) fn walk_function(
     let leaders = section_leaders(program, &recs);
     let start = recs.first().map_or(entry, |(addr, _)| *addr);
     let end = recs.iter().map(|(_, r)| r.next).max().unwrap_or(entry);
+    tables.sort_unstable_by_key(|t| t.site);
     let body_hash = recs.iter().fold(0xcbf2_9ce4_8422_2325, |h, (addr, r)| {
         let h = mix(h, r.print);
         match r.target {

@@ -55,6 +55,7 @@ mod records;
 mod resolvers;
 mod rsrc;
 mod search;
+mod switches;
 mod syscalls;
 mod tables;
 mod text;

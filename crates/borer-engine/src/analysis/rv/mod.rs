@@ -38,7 +38,7 @@ use super::{
 use crate::isa::rv::{self, Alu, FOp, Flow, Insn, Op, RA, Reg, T0, Xlen, ZERO};
 use crate::program::{Program, SymbolKind};
 
-/// Most instructions one walk decodes.
+/// Most instructions and jump table cases one walk takes.
 const WALK_MAX: usize = 1 << 18;
 /// Where every fingerprint starts: the FNV-1a offset basis.
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
@@ -229,10 +229,20 @@ struct Walked {
     tables: BTreeMap<u64, switch::Table>,
     /// Its branches and jumps targeting each address.
     sources: BTreeMap<u64, Vec<u64>>,
-    /// The instructions decoded by every pass of the walk ([`walk`]).
+    /// The cases of the jump tables it reached.
+    cases: usize,
+    /// The instructions and cases taken by every pass of the walk ([`walk`]).
     spent: usize,
     /// Whether the walk stopped at [`WALK_MAX`] with paths left.
     capped: bool,
+}
+
+impl Walked {
+    /// Counts the instructions the walk holds and the cases of its jump
+    /// tables, which its cap and what it keeps are counted in.
+    fn cost(&self) -> usize {
+        self.seen.len().saturating_add(self.cases)
+    }
 }
 
 /// What every walk shares.
@@ -283,7 +293,7 @@ fn walk(cx: &Ctx<'_>, entry: u64) -> Walked {
     let mut first = true;
     loop {
         let mut w = walk_refusing(cx, entry, &refused);
-        spent += w.seen.len();
+        spent += w.cost();
         w.spent = spent;
         let stale: Vec<u64> = w
             .tables
@@ -327,6 +337,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         resolved: BTreeMap::new(),
         tables: BTreeMap::new(),
         sources: BTreeMap::new(),
+        cases: 0,
         spent: 0,
         capped: false,
     };
@@ -336,7 +347,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         if w.seen.contains_key(&va) {
             continue;
         }
-        if w.seen.len() >= WALK_MAX {
+        if w.cost() >= WALK_MAX {
             w.capped = true;
             break;
         }
@@ -381,10 +392,13 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
                             .any(|c| *c != entry && cx.starts.contains(c))
                     })
                 {
-                    for &case in &t.targets {
-                        w.followed.insert(case);
-                        pending.push((case, None));
+                    w.cases = w.cases.saturating_add(t.targets.len());
+                    if w.cost() >= WALK_MAX {
+                        w.capped = true;
+                        break;
                     }
+                    w.followed.extend(&t.targets);
+                    pending.extend(t.targets.iter().map(|&case| (case, None)));
                     w.tables.insert(va, t);
                 }
             }
@@ -706,7 +720,7 @@ impl Walks {
             let w = walk(cx, e);
             self.incomplete |= w.capped;
             self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
-            if !self.room.keep(e, w.seen.len()) {
+            if !self.room.keep(e, w.cost()) {
                 self.fuel = 0;
                 self.incomplete = true;
                 break;

@@ -29,7 +29,7 @@ const KEPT_PER_CODE_BYTE: u64 = 2;
 /// Records a kept function counts for beside its walk's, for the function
 /// and the rows other tables hold of it.
 const KEPT_PER_FUNCTION: usize = 8;
-/// Fewest records the walks may keep, some fifty megabytes, however little
+/// Fewest records the walks may keep, some ninety megabytes, however little
 /// code the sections marked executable hold: the entry's own section may
 /// not be marked.
 const KEPT_MIN: u64 = 1 << 20;
@@ -68,8 +68,9 @@ impl Room {
     ///
     /// * `entry` - The function's entry.
     /// * `records` - What the walk holds, one for each block, successor,
-    ///   call or reference, or for each instruction where those are kept.
-    ///   The function counts for [`KEPT_PER_FUNCTION`] more.
+    ///   call or reference, or for each instruction where those are kept,
+    ///   and one for each case of its jump tables. The function counts for
+    ///   [`KEPT_PER_FUNCTION`] more.
     ///
     /// # Returns
     ///
@@ -94,6 +95,26 @@ impl Room {
 /// * `func` - The function.
 pub(in crate::analysis) fn block_records(func: &Function) -> usize {
     func.blocks.iter().map(|b| 1 + b.successors.len()).sum()
+}
+
+/// Takes from what a walk may still cost, one for each instruction and each
+/// case of a jump table.
+///
+/// Any number of jumps may dispatch through one table, and each holds all of
+/// its cases.
+///
+/// # Arguments
+///
+/// * `left` - What is left. Nothing is once it is asked for more.
+/// * `cost` - What to take.
+///
+/// # Returns
+///
+/// Whether there was as much to take.
+pub(in crate::analysis) fn charge(left: &mut u64, cost: usize) -> bool {
+    let rest = left.checked_sub(from_usize(cost));
+    *left = rest.unwrap_or(0);
+    rest.is_some()
 }
 
 /// Returns how many instructions a batch of walks may hold before they are

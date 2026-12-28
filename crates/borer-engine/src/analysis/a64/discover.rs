@@ -40,7 +40,7 @@ use super::refs::{self, Tracker};
 use super::switch::{self, Shape, Table};
 use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
-use crate::analysis::functions::room::{Room, block_records, merged};
+use crate::analysis::functions::room::{Room, block_records, charge, merged};
 use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, build_callers_and_names, fuel_for,
     mix, push_site,
@@ -60,9 +60,9 @@ const STEP: u64 = 4;
 /// Most instructions read back from a call for the status it passes
 /// ([`Known::exits_with_status`]).
 const STATUS_RUN_MAX: usize = 32;
-/// Most instructions one walk from a fact decodes: a quarter of a million,
-/// past any function a compiler emits, so a walk through a sled of
-/// hostile words ends.
+/// Most instructions and jump table cases one walk from a fact takes: a
+/// quarter of a million, past any function a compiler emits, so a walk
+/// through a sled of hostile words ends.
 const WALK_MAX: u64 = 1 << 18;
 /// Most rounds of jump-table resolution one walk makes: each resolves the
 /// `br`s the code walked so far reaches, and walks their cases, which may
@@ -457,7 +457,8 @@ struct Walked {
     found_noreturn: Vec<u64>,
     /// The jump tables its `br`s dispatch through, resolved.
     tables: Vec<Table>,
-    /// Instructions decoded, charged to the fuel.
+    /// Instructions decoded and jump table cases followed, charged to the
+    /// fuel.
     spent: u64,
     /// A fall-through landed on a word that is not code.
     junk: bool,
@@ -537,7 +538,7 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
 ///
 /// * `known` - What the wave reads.
 /// * `entry` - Where to start.
-/// * `cap` - Most instructions to decode.
+/// * `cap` - Most instructions to decode and jump table cases to follow.
 /// * `guess` - Whether the entry is a guess, whose walk stops at code a
 ///   kept function covers ([`Walked::enters_covered`]).
 fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
@@ -562,16 +563,14 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut ends: Vec<(u64, Vec<u64>)> = Vec::new();
     let (mut junk, mut terminated, mut fell_into_start, mut bad_entry, mut overlong) =
         (false, false, false, false, false);
-    let mut enters_covered = false;
-    let mut dispatches: Vec<Shape> = Vec::new();
-    let mut tables: Vec<Table> = Vec::new();
-    let mut rounds = 0;
+    let (mut enters_covered, mut rounds, mut left) = (false, 0, cap);
+    let (mut dispatches, mut tables) = (Vec::new(), Vec::new());
     loop {
         while let Some((va, via)) = pending.pop().or_else(|| reopen(&mut ends, &followed)) {
             if seen.contains(&va) {
                 continue;
             }
-            if from_usize(insns.len()) >= cap {
+            if left == 0 {
                 overlong = true;
                 break;
             }
@@ -588,6 +587,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             };
             seen.insert(va);
             insns.push(insn);
+            left -= 1;
             let next = va.wrapping_add(STEP);
             if prologue::tears_down(insn.word) {
                 torn_down.insert(next);
@@ -678,7 +678,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         let tracker = Tracker::new(&insns, &graph);
         let before = tables.len();
         dispatches.retain(|d| {
-            let Some(table) = switch::resolve(known.program, known.text, &tracker, d) else {
+            let Some(table) = table_within(known, &tracker, d, &mut left) else {
+                overlong |= left == 0;
                 return true;
             };
             for &t in &table.targets {
@@ -702,7 +703,6 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         tables.sort_unstable_by_key(|t| t.site);
     }
     callees.extend(unless_reached.into_iter().filter(|t| !seen.contains(t)));
-    let spent = from_usize(insns.len());
     let (func, sites) = assemble(entry, insns, callees, &tables);
     Walked {
         func,
@@ -712,7 +712,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         after_calls: after_calls.into_iter().collect(),
         found_noreturn: found_noreturn.into_iter().collect(),
         tables,
-        spent,
+        spent: cap - left,
         junk,
         terminated,
         fell_into_start,
@@ -720,6 +720,32 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         bad_entry,
         overlong,
     }
+}
+
+/// Resolves the jump table of a dispatch when the walk has room for its
+/// cases ([`charge`]).
+///
+/// # Arguments
+///
+/// * `known` - What the wave reads.
+/// * `tracker` - The addresses the registers hold.
+/// * `dispatch` - The dispatch.
+/// * `left` - What the walk may still cost.
+///
+/// # Returns
+///
+/// The table, or `None` when it does not resolve or `left` is spent.
+fn table_within(
+    known: &Known<'_>,
+    tracker: &Tracker<'_>,
+    dispatch: &Shape,
+    left: &mut u64,
+) -> Option<Table> {
+    if *left == 0 {
+        return None;
+    }
+    let table = switch::resolve(known.program, known.text, tracker, dispatch)?;
+    charge(left, table.targets.len()).then_some(table)
 }
 
 /// Tells whether `va` lies in one of `extents`, sorted and disjoint.
@@ -1264,7 +1290,8 @@ impl Discovery<'_> {
             self.rejected.insert(entry);
             return;
         }
-        let records = block_records(&w.func) + w.sites.len();
+        let cases: usize = w.tables.iter().map(|t| t.targets.len()).sum();
+        let records = block_records(&w.func) + w.sites.len() + cases;
         if !self.room.keep(entry, records) {
             self.fuel = 0;
             return;
