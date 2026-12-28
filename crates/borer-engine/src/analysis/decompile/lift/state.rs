@@ -867,7 +867,7 @@ impl<'a> Exec<'_, 'a> {
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
         let timed = scalar && reads >= 2 && !v.partial_idiom() && Self::saved_time(&v);
         let reuse = scalar && v.size() > INLINE_MAX && reads >= 2 && !v.partial_idiom();
-        if v.size() > MAX_EXPR || reuse || timed {
+        if v.shows_more_than(MAX_EXPR) || reuse || timed {
             self.big_written.insert(key, v);
             match self.deferred.as_mut() {
                 Some(d) => d.push(key),
@@ -1135,7 +1135,7 @@ impl<'a> Exec<'_, 'a> {
         }
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
-        let written = v.size() > MAX_EXPR || self.ctx.handler_slots.contains(&k);
+        let written = v.shows_more_than(MAX_EXPR) || self.ctx.handler_slots.contains(&k);
         self.set(Key::Slot(k), v);
         if written {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);

@@ -304,6 +304,140 @@ const MASKED_SUMS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Masks of values that name nothing narrow, each line with the machine words
+/// it is read at and what it becomes.
+const MASKED_VALUES: &[(&[u8], &str, &str)] = &[
+    (
+        &[32, 64],
+        "return ((*(uint32_t*)a1 * *(uint32_t*)a2) & 0xffffffff) >> 0x18;",
+        "return (*(uint32_t*)a1 * *(uint32_t*)a2) >> 0x18;",
+    ),
+    (
+        &[32, 64],
+        "return (((*(uint32_t*)a1 * *(uint32_t*)a2) & 0xffffffff) >> 0x18) | ((mulhi32(*(uint32_t*)a1, *(uint32_t*)a2)) << 8);",
+        "return ((*(uint32_t*)a1 * *(uint32_t*)a2) >> 0x18) | ((mulhi32(*(uint32_t*)a1, *(uint32_t*)a2)) << 8);",
+    ),
+    (
+        &[32, 64],
+        "return ((*a3 * a3[1]) & 0xffffffff) >> 0x18;",
+        "return (*a3 * a3[1]) >> 0x18;",
+    ),
+    (
+        &[32, 64],
+        "*(uint64_t*)a2 = (g32_140002000 * 3) & 0xffffffff;",
+        "*(uint64_t*)a2 = g32_140002000 * 3;",
+    ),
+    (
+        &[32, 64],
+        "return f((a1->field_0x8 * 3) & 0xffffffff);",
+        "return f(a1->field_0x8 * 3);",
+    ),
+    (
+        &[32, 64],
+        "return ((mulhi32(a2, 5) + 1) & 0xffffffff) >> 3;",
+        "return (mulhi32(a2, 5) + 1) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return (uint64_t)((*(uint32_t*)a2 + 1) & 0xffffffff) * 2;",
+        "return (uint64_t)(*(uint32_t*)a2 + 1) * 2;",
+    ),
+    (
+        &[64],
+        "return ((*(uint32_t*)a1 * a2) & 0xffffffff) >> 3;",
+        "return ((*(uint32_t*)a1 * a2) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((*(uint32_t*)a2 + a1->field_0x10) & 0xffffffff) >> 3;",
+        "return ((*(uint32_t*)a2 + a1->field_0x10) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((((uint64_t)*(uint32_t*)a1 << 32) | *(uint32_t*)a2) & 0xffffffff) >> 3;",
+        "return ((((uint64_t)*(uint32_t*)a1 << 32) | *(uint32_t*)a2) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((*(int32_t*)a1 * *(int32_t*)a2) & 0xffffffff) >> 3;",
+        "return ((*(int32_t*)a1 * *(int32_t*)a2) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((((uint16_t*)a1)[3] * ((uint16_t*)a2)[5]) & 0xffffffff) >> 3;",
+        "return ((((uint16_t*)a1)[3] * ((uint16_t*)a2)[5]) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((a1->kind - 1) & 0xffffffff) >> 1;",
+        "return ((a1->kind - 1) & 0xffffffff) >> 1;",
+    ),
+    (
+        &[32, 64],
+        "return ((a2 != 0 ? *(uint32_t*)a1 : *(uint32_t*)a2) & 0xffffffff) >> 3;",
+        "return (a2 != 0 ? *(uint32_t*)a1 : *(uint32_t*)a2) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((a2 != 0 ? *(int32_t*)a1 : *(int32_t*)a2) & 0xffffffff) >> 3;",
+        "return ((a2 != 0 ? *(int32_t*)a1 : *(int32_t*)a2) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return (-(*(uint32_t*)a1 + 1) & 0xffffffff) >> 3;",
+        "return (-(*(uint32_t*)a1 + 1)) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return (-(*(int32_t*)a1 + 1) & 0xffffffff) >> 3;",
+        "return (-(*(int32_t*)a1 + 1) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return (~(*(uint32_t*)a1 + 1) & 0xffffffff) >> 3;",
+        "return (~(*(uint32_t*)a1 + 1)) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return (~(*(int32_t*)a1 + 1) & 0xffffffff) >> 3;",
+        "return (~(*(int32_t*)a1 + 1) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((a3 - (uint32_t*)a1) & 0xffffffff) >> 3;",
+        "return ((a3 - (uint32_t*)a1) & 0xffffffff) >> 3;",
+    ),
+    (
+        &[32, 64],
+        "return ((g32_140003000 - 1) & 0xffffffff) >> 1;",
+        "return ((g32_140003000 - 1) & 0xffffffff) >> 1;",
+    ),
+    (
+        &[32, 64],
+        "return ((f(a2)->field_0x8 + 1) & 0xffffffff) >> 3;",
+        "return ((f(a2)->field_0x8 + 1) & 0xffffffff) >> 3;",
+    ),
+];
+
+/// The mask of a value C computes in `unsigned int` goes though no name in it
+/// is narrow, and no cast takes its place.
+///
+/// The mask of one with a 64-bit term, of a signed one, of narrow terms C
+/// promotes to `int`, of a pointer difference, and of one with a field of
+/// unknown type stays.
+#[test]
+fn a_mask_over_32_bit_loads_goes() {
+    for (words, line, expected) in MASKED_VALUES {
+        for &word in *words {
+            let text = format!(
+                "// signature: uint64_t f(uint64_t *a1, uint64_t a2, uint32_t *a3)\n// layout a1: 0x8 u32, 0x10 u64\nint32_t g32_140003000;\n\n{line}\n"
+            );
+            let out = type_locals(&text, word);
+            assert!(out.contains(expected), "{line}, {word} bits: {out}");
+        }
+    }
+}
+
 /// A `uint32_t` sum loses its mask, and is cast to 64 bits where something
 /// takes a bit C drops: C would wrap a product of it at 32 bits.
 ///

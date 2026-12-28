@@ -55,6 +55,54 @@ impl Expr {
     pub(in crate::analysis::decompile) fn computes_uint32(&self, n: &Names<'_>) -> bool {
         typed(self, false, Some(n)).ty == UINT
     }
+
+    /// Tells whether the value is a 32-bit mask of one C computes in
+    /// `unsigned int` whatever type the text gives its names, so the text
+    /// drops the mask.
+    fn loses_mask(&self) -> bool {
+        matches!(self, Expr::Bin(Op::And, l, r)
+            if matches!(**r, Expr::Const(0xffff_ffff)) && typed(l, false, None).ty == UINT)
+    }
+
+    /// Tells whether the text of the value has more than `limit` nodes, a mask
+    /// it drops left out.
+    ///
+    /// A value of over three times as many is taken to, so the masks of a large
+    /// one are never typed.
+    ///
+    /// # Arguments
+    ///
+    /// * `limit` - The nodes.
+    pub(in crate::analysis::decompile) fn shows_more_than(&self, limit: usize) -> bool {
+        let size = self.size();
+        size > limit && (size > limit.saturating_mul(3) || self.shown_size() > limit)
+    }
+
+    /// Returns the node count of the text, a mask it drops
+    /// ([`Expr::loses_mask`]) left out.
+    ///
+    /// One in an argument or a condition still counts. Each mask types what is
+    /// under it, so [`Expr::shows_more_than`] bounds the size first.
+    fn shown_size(&self) -> usize {
+        match self {
+            Expr::Bin(_, l, _) if self.loses_mask() => l.shown_size(),
+            Expr::Bin(_, l, r) => 1 + l.shown_size() + r.shown_size(),
+            Expr::Ternary(c, a, b) => 1 + c.size() + a.shown_size() + b.shown_size(),
+            Expr::Un(_, e)
+            | Expr::Deref(e, _)
+            | Expr::Sext(e, _)
+            | Expr::Cast(e, ..)
+            | Expr::Bitcast(e, _) => 1 + e.shown_size(),
+            Expr::Const(_)
+            | Expr::Var(_)
+            | Expr::Str(_)
+            | Expr::Sp(_)
+            | Expr::FConst(..)
+            | Expr::Call(..)
+            | Expr::Helper(..)
+            | Expr::Cond(_) => self.size(),
+        }
+    }
 }
 
 /// Returns the type and the range of the text [`Expr::render_in`] prints.
