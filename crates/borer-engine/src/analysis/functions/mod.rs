@@ -669,7 +669,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         let parents: Vec<u64> = continuations
             .keys()
             .copied()
-            .filter(|&p| st.functions.iter().any(|f| f.entry == p))
+            .filter(|&p| st.done.contains(p))
             .collect();
         for (parent, labels) in continuations {
             Arc::make_mut(&mut st.extra_roots)
