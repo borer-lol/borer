@@ -150,8 +150,8 @@ struct Tally<'r> {
     shifts: usize,
     /// Why inputs went unchecked, with how many, most first.
     reasons: Vec<(&'r str, usize)>,
-    /// The first input that differs: its arguments, the line and what
-    /// differs.
+    /// The first input that differs in more than a shift C does not define,
+    /// else the first that differs: its arguments, the line and what differs.
     first: Option<(&'r str, usize, &'r str)>,
     /// The function's blocks.
     blocks: usize,
@@ -180,10 +180,11 @@ impl<'r> Tally<'r> {
                     *why.entry(reason.as_str()).or_default() += 1;
                 }
                 Verdict::Differs(line, what) => {
+                    if t.first.is_none() || !x.shift_alone && t.shifts == t.differ {
+                        t.first = Some((input.as_str(), *line, what.as_str()));
+                    }
                     t.differ += 1;
                     t.shifts += usize::from(x.shift_alone);
-                    t.first
-                        .get_or_insert((input.as_str(), *line, what.as_str()));
                 }
             }
         }
@@ -282,7 +283,7 @@ fn block_starts(a: &Analysis, entry: u64) -> Vec<u64> {
 /// address order, from `offset`, at most `limit` ([`PAGE_LIMIT`] unless
 /// the spec says, at most [`PAGE_MAX`]), each on [`PAGE_INPUTS`] inputs
 /// unless the spec says. A row's note is the first lifted statement the
-/// binary contradicts, then the first input that differs, else the
+/// binary contradicts, then the difference one function's lines show, else the
 /// commonest reason inputs went unchecked, else why the text check did not
 /// run. The two last columns say how far the inputs reached and what they
 /// rested on that nothing models ([`reach_columns`]).
@@ -444,21 +445,23 @@ mod tests {
     use crate::analysis::decompile::signature::{passing, printed};
 
     /// A text whose one fault is a shift C does not define is not called
-    /// contradicted by the binary, and one that differs otherwise, or whose
-    /// lift is wrong, is.
+    /// contradicted by the binary.
+    ///
+    /// One that differs otherwise, or whose lift is wrong, is. The difference
+    /// shown is the first that contradicts it, else the first shift.
     ///
     /// # Panics
     ///
     /// When a grade or its meaning is another.
     #[test]
     fn a_shift_alone_is_not_a_contradiction() {
-        let run = |shift_alone: bool| {
+        let run = |line: usize, shift_alone: bool| {
             let outcome = Outcome {
                 stop: "returned".to_owned(),
                 steps: 1,
                 value: Some(1),
                 writes: Vec::new(),
-                verdict: Verdict::Differs(4, "a difference".to_owned()),
+                verdict: Verdict::Differs(line, "a difference".to_owned()),
                 shift_alone,
                 text_steps: 1,
                 call_lines: Vec::new(),
@@ -469,14 +472,21 @@ mod tests {
         };
         let shift = "the text shifts further than C defines where the lines above say; the binary contradicts nothing that was checked";
         let wrong = "the binary contradicts the decompilation where the lines above say";
-        for (runs, lift_wrong, meaning) in [
-            (vec![run(true), run(true)], false, shift),
-            (vec![run(true), run(false)], false, wrong),
-            (vec![run(true)], true, wrong),
-            (Vec::new(), true, wrong),
+        for (runs, lift_wrong, meaning, shown) in [
+            (vec![run(4, true), run(5, true)], false, shift, Some(4)),
+            (
+                vec![run(4, true), run(5, false), run(6, false)],
+                false,
+                wrong,
+                Some(5),
+            ),
+            (vec![run(4, false), run(5, true)], false, wrong, Some(4)),
+            (vec![run(4, true)], true, wrong, Some(4)),
+            (Vec::new(), true, wrong, None),
         ] {
-            let grade = Tally::of(&runs, &[]).grade(lift_wrong);
-            assert_eq!(grade, ("differs", meaning.to_owned()));
+            let tally = Tally::of(&runs, &[]);
+            assert_eq!(tally.grade(lift_wrong), ("differs", meaning.to_owned()));
+            assert_eq!(tally.first.map(|(_, line, _)| line), shown);
         }
     }
 
