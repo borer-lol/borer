@@ -834,8 +834,9 @@ fn stated(
 /// before declaring it: each word that is not one of C's own types.
 ///
 /// One the user, the type library or the debug information defines is defined
-/// as they state it; any other, one of no certain meaning included, is declared incomplete, `#define BAR struct
-/// BAR`, which serves behind a pointer ([`library_items`]). An incomplete
+/// as they state it; any other, one of no certain meaning included, is
+/// declared incomplete, `#define BAR struct BAR`, which serves behind a
+/// pointer ([`library_items`]). An incomplete
 /// type passed or returned by value is legal in a declaration (C11
 /// 6.7.6.3p12), but no call can pass one, so it refuses the declaration,
 /// as does a C++ qualified name, which C cannot spell.

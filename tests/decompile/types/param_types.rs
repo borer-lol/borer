@@ -8,6 +8,7 @@
 
 use crate::decompiled;
 use borer_engine::analysis::decompile::{decompile, decompile_all, decompile_named};
+use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Parameter, Subprogram};
@@ -841,5 +842,33 @@ fn a_named_long_is_as_wide_as_its_system_makes_it() {
         assert!(text.contains(CAST), "{ty}: {text}");
         let text = shifted_parameter(BinaryFormat::Elf, ty);
         assert!(text.contains(MASKED), "{ty}: {text}");
+    }
+}
+
+/// A library's type name passed by value is declared while the debug
+/// information gives it one meaning, and the call goes undeclared once it
+/// gives it two.
+#[test]
+fn a_call_that_passes_a_name_of_two_meanings_is_not_declared() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp, 0x28
+    call_strlen(&mut code);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+        0xc3, // ASM: ret
+    ]);
+    let mut p = with_strlen(&code);
+    p.format = BinaryFormat::Elf;
+    "Foo".clone_into(&mut p.symbols[0].name);
+    let mut o = Overlay::default();
+    let proto = Proto::parse("int Foo(u_long n)").expect("a prototype");
+    o.prototypes.insert(0x1_4000_2000, proto);
+    for (meaning, declared) in [("unsigned long", true), ("unsigned int", false)] {
+        p.debug_typedefs.state("u_long", Some(meaning.to_owned()));
+        let text = decompile(&p, &Analysis::compute(&p), &o, super::ENTRY).expect("it decompiles");
+        assert!(text.contains("Foo("), "{text}");
+        let line = "\nextern int Foo(u_long n);\n";
+        assert_eq!(text.contains(line), declared, "{text}");
+        assert_eq!(text.contains("#define u_long "), declared, "{text}");
+        assert!(!text.contains("struct u_long"), "{text}");
     }
 }
