@@ -25,6 +25,7 @@ use crate::analysis::utypes::{
 use crate::isa::Isa;
 use crate::num::from_usize;
 use crate::program::{Arch, Section};
+use crate::text::OUTSIDE_MAX;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -62,6 +63,18 @@ const TEXT_MAX: usize = 1 << 28;
 /// walk's own still stands: at one function in 32 bytes of file the two take
 /// 6.3 together, when the maps are gone.
 const HEAP_PER_FILE_BYTE: usize = 6;
+
+/// Bytes the walk may read again per byte of the file, in abbreviations,
+/// names and strings.
+///
+/// An entry repeats its abbreviation, whose attributes may take no byte of the
+/// entry, and the name it refers to. Compilers' files repeat less than 2: a
+/// Clang unit reads 1.1 bytes of abbreviation and up to 1.2 of names for each
+/// of its own, and a unit is a part of its file.
+const WORK_PER_FILE_BYTE: usize = 8;
+
+/// Bytes the walk may read again however small the file.
+const WORK_MIN: usize = 1 << 16;
 
 /// Heap bytes one function costs the walk at its highest: 72 for the
 /// [`Walked`], 162 while the list grows by a quarter, and the shared copy of
@@ -449,9 +462,7 @@ fn take_parameter(f: &mut Walked, name: &str, text: &mut Text, floor: usize) -> 
     let named = !children.cut && text.takes(name.len(), floor);
     text.skipped = text.skipped.saturating_add(usize::from(!named));
     if !(named && text.holds(PARAMETER_HEAP)) {
-        text.unit_heap += parameters_heap(children);
-        children.parameters = Vec::new();
-        children.cut = true;
+        cut_parameters(children, text);
         return None;
     }
     children.parameters.push(Parameter {
@@ -459,6 +470,18 @@ fn take_parameter(f: &mut Walked, name: &str, text: &mut Text, floor: usize) -> 
         type_name: None,
     });
     Some(children.parameters.len() - 1)
+}
+
+/// Drops a function's parameters, since some of them are not read.
+///
+/// # Arguments
+///
+/// * `children` - What the function's children state.
+/// * `text` - The walk's budgets, which get their heap back at the unit's end.
+fn cut_parameters(children: &mut Children, text: &mut Text) {
+    text.unit_heap += parameters_heap(children);
+    children.parameters = Vec::new();
+    children.cut = true;
 }
 
 /// Returns the heap bytes charged for the parameters a function holds.
@@ -847,6 +870,8 @@ struct Text {
     intern_left: usize,
     /// Bytes the answer may still copy.
     copy_left: usize,
+    /// Bytes the walk may still read again ([`WORK_PER_FILE_BYTE`]).
+    work_left: usize,
     /// Whether the DIE walk has stopped taking further names.
     stopped: bool,
     /// Heap bytes the kept functions and the unit's maps may still take, from
@@ -875,6 +900,7 @@ impl Text {
                 .saturating_add(strings.lines.len())
                 .saturating_mul(2),
             copy_left: TEXT_MAX,
+            work_left: file_len.saturating_mul(WORK_PER_FILE_BYTE).max(WORK_MIN),
             stopped: false,
             heap_left: file_len.saturating_mul(HEAP_PER_FILE_BYTE).max(HEAP_MIN),
             unit_heap: 0,
@@ -976,6 +1002,22 @@ impl Text {
         }
     }
 
+    /// Takes `n` bytes of the work budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Bytes about to be read again.
+    ///
+    /// # Returns
+    ///
+    /// Whether they fit; the walk stops at the first that do not.
+    fn works(&mut self, n: usize) -> bool {
+        let left = self.work_left.checked_sub(n);
+        self.work_left = left.unwrap_or(0);
+        self.stopped |= left.is_none();
+        left.is_some()
+    }
+
     /// Takes `n` bytes when they fit above `floor`, and none otherwise.
     ///
     /// # Arguments
@@ -1012,7 +1054,8 @@ impl Text {
     ///
     /// # Returns
     ///
-    /// `true` once [`Text::copy`] or [`Text::copy_above`] refused.
+    /// `true` once [`Text::copy`], [`Text::copy_above`] or [`Text::works`]
+    /// refused.
     fn spent(&self) -> bool {
         self.stopped || self.copy_left == 0
     }
@@ -1345,6 +1388,42 @@ impl<'a> Entry<'a> {
             _ => {}
         }
     }
+}
+
+/// Reads one entry's attributes.
+///
+/// # Arguments
+///
+/// * `c` - The cursor, after the entry's abbreviation code.
+/// * `abbreviation` - The entry's shape.
+/// * `sizes` - How wide the unit's sized forms are.
+/// * `unit_base` - The section offset of the unit's header.
+/// * `strings` - The string sections.
+/// * `text` - The walk's budgets, charged for the abbreviation and the name.
+///
+/// # Returns
+///
+/// The attributes, or `None` when one does not read or the work budget is
+/// spent.
+fn read_entry<'a>(
+    c: &mut Cursor<'a>,
+    abbreviation: &Abbreviation<'_>,
+    sizes: Sizes,
+    unit_base: u64,
+    strings: &Strings<'_>,
+    text: &mut Text,
+) -> Option<Entry<'a>> {
+    if !text.works(abbreviation.attributes.len()) {
+        return None;
+    }
+    let mut entry = Entry::default();
+    let mut shape = Cursor::new(abbreviation.attributes, 0);
+    while let Some(a) = Attribute::read(&mut shape) {
+        let v = value(c, a.form, a.implicit, sizes, strings, text)?;
+        entry.take(&a, v, unit_base);
+    }
+    let name = entry.name.as_deref().map_or(0, str::len);
+    text.works(name.min(OUTSIDE_MAX)).then_some(entry)
 }
 
 /// Returns the section offset a reference names.
@@ -1735,8 +1814,10 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 /// A unit that does not parse is skipped and the rest of the file still
 /// reads, which matters on a rebuilt image where one section may be damaged.
 /// Nothing in a unit is read past its end, whatever length it states.
-/// The names and type text copied out are held to `text`'s copy budget: the
-/// walk stops at the unit that spends it.
+/// The names and type text copied out are held to `text`'s copy budget, and
+/// what is read again to its work budget: the walk stops at the entry that
+/// spends one, and a function whose children it had not finished lists no
+/// parameters.
 ///
 /// # Arguments
 ///
@@ -1808,19 +1889,10 @@ fn read_in(
             let Some(abbreviation) = table.get(&code) else {
                 break;
             };
-            let mut entry = Entry::default();
-            let mut read = true;
-            let mut shape = Cursor::new(abbreviation.attributes, 0);
-            while let Some(a) = Attribute::read(&mut shape) {
-                let Some(v) = value(&mut c, a.form, a.implicit, sizes, strings, text) else {
-                    read = false;
-                    break;
-                };
-                entry.take(&a, v, unit_base);
-            }
-            if !read {
+            let Some(entry) = read_entry(&mut c, abbreviation, sizes, unit_base, strings, text)
+            else {
                 break;
-            }
+            };
             record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
@@ -1950,6 +2022,13 @@ fn read_in(
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
+        if text.spent() || !c.done(end) {
+            for owner in open {
+                if let Some(f) = out.get_mut(owner) {
+                    cut_parameters(f.children.get_or_insert_default(), text);
+                }
+            }
+        }
         resolve_unit(&mut out[first..], &nodes, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         for (owner, slot, type_ref) in unresolved_params {
@@ -2021,6 +2100,7 @@ fn read_in(
         typedefs,
         globals,
         skipped: text.skipped,
+        unread: text.work_left == 0,
     }
 }
 
@@ -2164,23 +2244,32 @@ pub struct Debug {
     /// Entries left out because the file stated more than its size allows the
     /// walk to hold ([`HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
+    /// Whether the walk stopped before the end, as reading the rest costs more
+    /// than the file's size allows ([`WORK_PER_FILE_BYTE`]).
+    pub unread: bool,
 }
 
 impl Debug {
-    /// Returns the load warning for the entries a memory cap left out.
+    /// Returns the load warning for the entries a cap left out.
     ///
     /// # Returns
     ///
     /// The line for `Headers::lenient`, or `None` when nothing was left out.
     #[must_use]
     pub(crate) fn note(&self) -> Option<String> {
-        (self.skipped > 0).then(|| {
-            format!(
-                "{} debug info entr{} past the memory a file of this size may take left out, so some functions, parameters, types, array lengths and inlined names read as unknown",
-                self.skipped,
-                if self.skipped == 1 { "y" } else { "ies" }
-            )
-        })
+        let what = match (self.skipped, self.unread) {
+            (0, false) => return None,
+            (_, true) => "debug info past the work a file of this size may take".to_owned(),
+            (1, false) => {
+                "1 debug info entry past the memory a file of this size may take".to_owned()
+            }
+            (n, false) => {
+                format!("{n} debug info entries past the memory a file of this size may take")
+            }
+        };
+        Some(format!(
+            "{what} left out, so some functions, parameters, types, array lengths and inlined names read as unknown"
+        ))
     }
 }
 
