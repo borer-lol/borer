@@ -498,6 +498,9 @@ impl Text {
         if let Some(s) = self.interned.get(&(lines, at)) {
             return Some(Arc::clone(s));
         }
+        if self.spent() {
+            return None;
+        }
         let section = if lines { strings.lines } else { strings.text };
         let found = string_at(section, at);
         let unended = section.len().saturating_sub(at).min(STRING_MAX);
