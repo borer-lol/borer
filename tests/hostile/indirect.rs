@@ -640,14 +640,16 @@ fn an_arm64_function_whose_call_sites_were_not_read_may_return() {
     }
 }
 
-/// A function whose scope table there was no room left to read may still
-/// have an `__except`, so its callers go on after the call.
+/// Builds the image of [`throwing`] at 0x1040 whose `__except` resumes it, with
+/// functions before it that share one table of 4,096 scopes.
 ///
 /// The one scope guards the `ud2` and goes on eight bytes into the function.
-/// Sixteen functions before it with 4,096 scopes each fill the room.
-#[test]
-fn a_function_whose_scopes_were_not_read_may_return() {
-    let _held = serial();
+/// Sixteen functions before it fill the room there is to read tables.
+///
+/// # Arguments
+///
+/// * `before` - The functions before it.
+fn excepting(before: u64) -> Program {
     let mut scopes = 4_096u32.to_le_bytes().to_vec();
     for word in [0x1000u32, 0x1010, 0x2000, 0].repeat(4_096) {
         scopes.extend(word.to_le_bytes());
@@ -656,18 +658,40 @@ fn a_function_whose_scopes_were_not_read_may_return() {
     for word in [1u32, 0x1040, 0x1042, 1, 0x1048] {
         scopes.extend(word.to_le_bytes());
     }
+    let mut p = scoped(&scopes);
+    throwing(&mut p, 0x40);
+    let handler = |function, data: u32| ExceptionHandler {
+        function,
+        handler: 0x3000,
+        data: 0x10_0000 + u64::from(data),
+    };
+    p.headers.exception_handlers = (0..before)
+        .map(|k| handler(0x1100 + k, 0))
+        .chain([handler(0x1040, own)])
+        .collect();
+    p
+}
+
+/// A function whose scope table there was no room left to read may still
+/// have an `__except`, so its callers go on after the call.
+#[test]
+fn a_function_whose_scopes_were_not_read_may_return() {
+    let _held = serial();
     for (before, unread) in [(0, false), (16, true)] {
-        let mut p = scoped(&scopes);
-        throwing(&mut p, 0x40);
-        let handler = |function, data: u32| ExceptionHandler {
-            function,
-            handler: 0x3000,
-            data: 0x10_0000 + u64::from(data),
-        };
-        p.headers.exception_handlers = (0..before)
-            .map(|k| handler(0x1100 + k, 0))
-            .chain([handler(0x1040, own)])
-            .collect();
+        goes_on(&excepting(before), 0x40, unread);
+    }
+}
+
+/// A declared start after one call of a function whose scope table was not
+/// read ends that caller alone, not the function's other callers.
+#[test]
+fn a_start_after_a_call_does_not_end_the_callers_of_an_unread_function() {
+    let _held = serial();
+    for (before, unread) in [(0, false), (16, true)] {
+        let mut p = excepting(before);
+        p.bytes[0x60..0x65].copy_from_slice(&[0xe8, 0xdb, 0xff, 0xff, 0xff]); // ASM: call 0x1040
+        p.function_ranges = vec![(0x1060, 0x1065), (0x1065, 0x1066)];
+        assert!(Analysis::compute(&p).function(0x1060).is_some());
         goes_on(&p, 0x40, unread);
     }
 }
