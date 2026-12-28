@@ -383,7 +383,7 @@ fn a_name_past_the_longest_is_not_searched_for_each_parameter() {
     dies.push(0x01);
     dies.extend(vec![b'n'; NAME]);
     for end in [&[0][..], &[]] {
-        let info = unit(&[&dies[..], end].concat());
+        let info = unit(&[&*dies, end].concat());
         let p = load_counted(debug_elf(&abbrev, info, &[]));
         let read = p.debug_functions.iter().map(|f| f.parameters.len());
         assert_eq!(read.collect::<Vec<_>>(), [PARAMETERS[0], 0]);
