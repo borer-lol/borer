@@ -585,7 +585,8 @@ impl Names<'_> {
     /// parameter read narrower than the word is its low bytes, `(uint16_t)
     /// a1`, and an access to bytes past its first reaches them through its
     /// address, `*(uint16_t*)((uint8_t*)&a2 + 2)`. An integer read of a
-    /// float parameter reads its bits, `*(uint64_t*)&a5`, and a read of an
+    /// float parameter reads its bits, `*(uint64_t*)&a5`, as a float read of an
+    /// integer one or of a float of another width does, and a read of an
     /// integer wider than the word takes the words after it too,
     /// `*(uint64_t*)&a1` in 32-bit code.
     ///
@@ -613,10 +614,11 @@ impl Names<'_> {
         }
         let name = self.slot(off);
         if let Some(i) = self.stack_param(off) {
-            let floats = self.float_params.contains_key(&i) && !matches!(ty, Ty::F32 | Ty::F64);
+            let own = self.float_params.get(&i);
+            let converts = own.map_or(ty.is_float(), |own| *own != ty);
             let past_word =
                 matches!(ty, Ty::U64 | Ty::U128) && i64::from(ty.bits()) > self.word * 8;
-            return if floats || past_word {
+            return if converts || past_word {
                 (format!("*({}*)&{name}", ty.name()), UNARY)
             } else if matches!(ty, Ty::U8 | Ty::U16 | Ty::U32)
                 && i64::from(ty.bits()) < self.word * 8
