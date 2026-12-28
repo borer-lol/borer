@@ -142,7 +142,7 @@ fn dwarf_abbreviations_stay_within_the_heap_bar() {
     const TABLES: u32 = 20_000;
     let function = b"\x02f\0\x00\x10\0\0\0\0\0\0";
     let named = [0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00];
-    let flags = [0x3f, 0x19].repeat(ATTRIBUTES);
+    let flags: Vec<u8> = [0x3f, 0x19].repeat(ATTRIBUTES);
     let long = [&[0x01, 0x2e, 0x00][..], &flags, &[0, 0], &named, &[0]].concat();
     let p = load_measured(debug_elf(&long, unit(function), &[]));
     assert_eq!(p.debug_functions.len(), 1);
@@ -172,7 +172,7 @@ fn attributes_without_bytes_do_not_multiply_the_walk() {
     let _one = serial();
     /// Attributes of the abbreviation.
     const ATTRIBUTES: usize = 1 << 12;
-    let flags = [0x3a, 0x19].repeat(ATTRIBUTES);
+    let flags: Vec<u8> = [0x3a, 0x19].repeat(ATTRIBUTES);
     let named = [0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00];
     let abbrev = [&[0x01, 0x0b, 0x00][..], &flags, &[0, 0], &named, &[0]].concat();
     let before = b"\x02before\0\x00\x10\0\0\0\0\0\0";
@@ -239,4 +239,74 @@ fn a_string_without_an_end_does_not_multiply_the_walk() {
     let names: Vec<&str> = p.debug_functions.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["before"]);
     assert!(left_out(&p), "{:?}", p.headers.lenient);
+}
+
+/// Entries inside other entries are held to the bar as functions and types
+/// are, and the load says some were left out.
+///
+/// Each file is many small copies of one shape: a struct of one member, an
+/// enum of five values, a function with one local, and a declared variable
+/// whose type is 15 pointers deep. A map's first node alone takes 370 bytes or
+/// more, and one such struct or function takes 14 of the file.
+#[test]
+fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Links of the pointer chain, each an entry of two bytes.
+    const LINKS: u8 = 15;
+    let base = b"\x01i\0\x04\x07";
+    let first = 11u8;
+    let structs = (0..8000u32).flat_map(|k| {
+        let name = format!("\x02s{k:04x}\0\x04");
+        [name.as_bytes(), b"\x03m\0\0", &[first, 0]].concat()
+    });
+    let enums = (0..8000u32).flat_map(|k| {
+        let name = format!("\x04e{k:04x}\0\x04");
+        [
+            name.as_bytes(),
+            b"\x05a\0\0\x05b\0\x01\x05c\0\x02\x05d\0\x03\x05e\0\x04\0",
+        ]
+        .concat()
+    });
+    let functions = (1..20_000u16).flat_map(|k| {
+        let [low, high] = k.to_le_bytes();
+        [
+            &[0x06, b'f', 0, low, high, 1, 0x9c][..],
+            b"\x07l\0\x02\x91\x68\0",
+        ]
+        .concat()
+    });
+    let chain = first + 5;
+    let pointers = (0..LINKS).flat_map(|k| {
+        let to = if k == 0 { first } else { chain + 2 * (k - 1) };
+        [0x08, to]
+    });
+    let last = chain + 2 * (LINKS - 1);
+    let globals = pointers.chain([0x09, b'g', 0, last].repeat(30_000));
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x13, 0x01, 0x03,
+        0x08, 0x0b, 0x0b, 0x00, 0x00, 0x03, 0x0d, 0x00, 0x03, 0x08, 0x38, 0x0b, 0x49, 0x11, 0x00,
+        0x00, 0x04, 0x04, 0x01, 0x03, 0x08, 0x0b, 0x0b, 0x00, 0x00, 0x05, 0x28, 0x00, 0x03, 0x08,
+        0x1c, 0x0b, 0x00, 0x00, 0x06, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x05, 0x40, 0x18, 0x00, 0x00,
+        0x07, 0x34, 0x00, 0x03, 0x08, 0x02, 0x18, 0x00, 0x00, 0x08, 0x0f, 0x00, 0x49, 0x11, 0x00,
+        0x00, 0x09, 0x34, 0x00, 0x03, 0x08, 0x49, 0x11, 0x00, 0x00, 0x00,
+    ];
+    let shapes: [Vec<u8>; 4] = [
+        structs.collect(),
+        enums.collect(),
+        functions.collect(),
+        globals.collect(),
+    ];
+    let kept = shapes.map(|entries| {
+        let dies = [&base[..], &entries].concat();
+        let p = load_measured(debug_elf(&abbrev, unit(&dies), &[]));
+        assert!(left_out(&p), "{:?}", p.headers.lenient);
+        let locals = p.debug_functions.iter().filter(|f| !f.locals.is_empty());
+        [p.debug_types.len(), locals.count(), p.debug_globals.len()]
+    });
+    let [structs, enums, functions, globals] = kept;
+    assert!(structs[0] > 0 && enums[0] > 0, "{structs:?} {enums:?}");
+    assert!(
+        functions[1] > 0 && globals[2] > 0,
+        "{functions:?} {globals:?}"
+    );
 }
