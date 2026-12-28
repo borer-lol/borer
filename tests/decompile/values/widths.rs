@@ -146,9 +146,14 @@ fn a_term_of_an_address_past_its_type_is_computed_in_64_bits() {
 /// and an index.
 #[test]
 fn a_term_of_an_address_its_type_holds_takes_no_cast() {
-    let cases: [&[u8]; 6] = [
+    let cases: [&[u8]; 7] = [
         &[
             0x0f, 0xb6, 0x02, // ASM: movzx eax,byte [rdx]
+            0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+        ],
+        &[
+            0x8b, 0x02, // ASM: mov eax,[rdx]
+            0x25, 0xff, 0xff, 0xff, 0x1f, // ASM: and eax,0x1fffffff
             0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
         ],
         &[
