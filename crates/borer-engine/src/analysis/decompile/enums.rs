@@ -1380,8 +1380,9 @@ pub(super) fn user_enum_globals(
 /// table's carrier stated by the user instead of recovered from a call: the
 /// global's own variable, an enum-typed field's access (`v->state`), a
 /// `switch` over either, and a local it moves through (`v = g;`) all name
-/// their constants, until the local is assigned something else. No call
-/// arguments are renamed: a user enum types a value, not a parameter.
+/// their constants, until the local is assigned something else. A copy of a
+/// 32-bit field into a register keeps its cast (`v = (uint32_t)p->state;`). No
+/// call arguments are renamed: a user enum types a value, not a parameter.
 ///
 /// The user states the names, but a name is printed under the same rule as
 /// a recovered one ([`EnumTable::member`]): a stated `inline`, or a name the
@@ -1427,7 +1428,7 @@ pub(super) fn apply_user_enums(
         if let Some((lhs, rhs)) = t.strip_suffix(';').and_then(|s| s.split_once(" = "))
             && is_ident(lhs)
         {
-            match enums.get(rhs.trim()) {
+            match enums.get(rhs.trim().trim_start_matches("(uint32_t)")) {
                 Some(table) => {
                     carriers.insert(lhs.to_owned(), table);
                 }

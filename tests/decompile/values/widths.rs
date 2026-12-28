@@ -4,7 +4,9 @@
 use super::*;
 use crate::a32::thumb::agreed_in;
 use crate::a32_image::Code;
+use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::run_tsv;
+use borer_engine::analysis::utypes::{build_enum, build_struct, parse_type};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
 /// A global of 32 bits is read as the `uint32_t` it is declared, so a sum
@@ -1141,4 +1143,60 @@ fn a_pointer_difference_is_compared_unsigned_with_a_dword() {
         let text = runs_agree(&program64(&code), 0x1_4000_1000);
         assert!(text.contains("(uint64_t)a3"), "{text}");
     }
+}
+
+/// A field an unsigned load reads may be signed by its declaration, so the text
+/// keeps the load's type where the line shows the sign, and only there.
+#[test]
+fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
+    let mut o = Overlay::default();
+    let kinds = [(0, "None".to_owned()), (7, "Last".to_owned())];
+    let kinds = build_enum("Kind", 4, &kinds).unwrap();
+    o.types.insert("Kind".to_owned(), kinds);
+    let fields = [(4, "kind", "Kind"), (8, "tag", "char")]
+        .map(|(off, name, ty)| (off, name.to_owned(), parse_type(ty).unwrap()));
+    let item = build_struct("Item", None, &fields, &o.types, 8).unwrap();
+    o.types.insert("Item".to_owned(), item);
+    let cases: [(&[u8], &str); 4] = [
+        (
+            &[0x8b, 0x41, 0x04, 0xd1, 0xe8, 0xc3], // ASM: mov eax,[rcx+4]; shr eax,1; ret
+            "(uint32_t)a1->kind >> 1",
+        ),
+        (
+            &[0x0f, 0xb6, 0x41, 0x08, 0xd1, 0xe8, 0xc3], // ASM: movzx eax,byte [rcx+8]; shr eax,1; ret
+            "(uint8_t)a1->tag",
+        ),
+        (
+            &[0xc7, 0x41, 0x04, 0x05, 0, 0, 0, 0xc3], // ASM: mov dword [rcx+4],5; ret
+            "a1->kind = 5;",
+        ),
+        (
+            &[
+                0x33, 0xc0, 0x83, 0x79, 0x04, 0x01, // ASM: xor eax,eax; cmp dword [rcx+4],1
+                0x0f, 0x94, 0xc0, 0xc3, // ASM: sete al; ret
+            ],
+            "a1->kind == 1",
+        ),
+    ];
+    let named = |p: &Program, entry: u64| {
+        let mut o = o.clone();
+        let proto = Proto::parse("uint64_t f(Item *a1)").expect("a prototype");
+        o.prototypes.insert(entry, proto);
+        decompile(p, &Analysis::compute(p), &o, entry).unwrap_or_default()
+    };
+    for (code, want) in cases {
+        let text = named(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let word = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x8b, 0x40, 0x04, 0xd1, 0xe8, 0xc3, // ASM: mov eax,[eax+4]; shr eax,1; ret
+    ];
+    let p = program32(&word);
+    let a = Analysis::compute(&p);
+    let run = run_tsv(&p, &a, &Overlay::default(), "0x401000/hex:0000000000000080");
+    let run = run.expect("runs");
+    assert!(run.contains("\t0x40000000\treturned\t"), "{run}");
+    let text = named(&p, 0x40_1000);
+    assert!(text.contains("(uint32_t)a1->kind >> 1"), "{text}");
 }

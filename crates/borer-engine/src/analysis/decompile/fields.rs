@@ -6,8 +6,10 @@ use super::origin::LineMap;
 use super::*;
 
 mod lower;
+mod signs;
 
 pub(super) use lower::lower_layouts;
+use signs::{Naming, naming};
 
 /// Names the fields a function's own assertions name.
 ///
@@ -244,7 +246,16 @@ const fn width(c: &'static str, letter: &'static str, ty: CTy) -> Width {
 ///
 /// * `ty` - The C type name inside `*(T*)`.
 pub(super) fn layout_type(ty: &str) -> Option<&'static str> {
-    WIDTHS.iter().find(|w| w.c == ty).map(|w| w.letter)
+    c_width(ty).map(|w| w.letter)
+}
+
+/// Returns the width a layout header names for a C type.
+///
+/// # Arguments
+///
+/// * `ty` - The type's name.
+fn c_width(ty: &str) -> Option<&'static Width> {
+    WIDTHS.iter().find(|w| w.c == ty)
 }
 
 /// Field widths by base and offset, as a text's layout lines give them, a
@@ -571,14 +582,17 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
         headers.push(header);
         let above: TypedFields = fields
             .iter()
-            .filter_map(|(o, l)| Some((u64::try_from(*o).ok()?, (format!("field_{o:#x}"), *l))))
+            .filter_map(|(o, l)| {
+                let off = u64::try_from(*o).ok()?;
+                Some((off, (format!("field_{o:#x}"), FieldLoad::plain(*l))))
+            })
             .collect();
         let below: TypedFields = fields
             .iter()
             .filter(|(o, _)| **o < 0)
             .map(|(o, l)| {
                 let off = o.unsigned_abs();
-                (off, (format!("field_neg{off:#x}"), *l))
+                (off, (format!("field_neg{off:#x}"), FieldLoad::plain(*l)))
             })
             .collect();
         renames.push(((*base).to_owned(), format!(" + {base})"), above, below));
@@ -620,14 +634,14 @@ fn name_layout(
     below: &TypedFields,
 ) {
     if line.contains(swapped) {
-        for (off, (_, letter)) in names {
-            order_field(line, base, *off, letter);
+        for (off, (_, load)) in names {
+            order_field(line, base, *off, load.letter);
         }
     }
-    if let Some((name, letter)) = names.get(&0)
+    if let Some((name, load)) = names.get(&0)
         && line.contains("*)")
     {
-        *line = rename_zero_field(line, base, name, Some(letter));
+        *line = rename_zero_field(line, base, name, Some(load.letter));
     }
     if !names.is_empty() && line.contains(" + ") {
         *line = rename_typed_fields(line, base, names, " + ");
@@ -799,13 +813,36 @@ pub(super) fn deref_cast_start(head: &str) -> Option<usize> {
     is_ident(h.get(start + 2..)?).then_some(start)
 }
 
+/// The load a field with a stated type is read by.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FieldLoad {
+    /// The letter of the field's width, which a load must read for the name to
+    /// be true.
+    letter: &'static str,
+    /// The machine word in bits where the field may be signed though the load
+    /// is not: an enum, a `char` or a signed integer of an SDK structure.
+    signed_in: Option<u8>,
+}
+
+impl FieldLoad {
+    /// Returns the load of a field with the load's own type.
+    ///
+    /// # Arguments
+    ///
+    /// * `letter` - The letter of its width.
+    fn plain(letter: &'static str) -> Self {
+        Self {
+            letter,
+            signed_in: None,
+        }
+    }
+}
+
 /// The fields a user-typed pointer names.
 ///
-/// Offset to the field's name and the letter of its stated width, the
-/// width a load must read for the name to be true. A field of an enum
-/// type states the enum's width (4 or 8), since its members are that
-/// wide.
-pub(super) type TypedFields = BTreeMap<u64, (String, &'static str)>;
+/// Offset to the field's name and the load that reads it. A field of an enum
+/// type states the enum's width (4 or 8), since its members are that wide.
+pub(super) type TypedFields = BTreeMap<u64, (String, FieldLoad)>;
 
 /// The user-typed globals of a function: the variable each renders as, with
 /// the fields its applied type states and the letter of each field's width.
@@ -868,6 +905,8 @@ pub(super) fn struct_fields(
     s: &crate::analysis::utypes::UserStruct,
     word: u64,
 ) -> TypedFields {
+    use crate::analysis::utypes::TypeExpr;
+    let word_bits = u8::try_from(word * 8).unwrap_or(64);
     let mut fields: TypedFields = BTreeMap::new();
     for (off, f) in &s.fields {
         let letter =
@@ -885,7 +924,12 @@ pub(super) fn struct_fields(
         let Some(letter) = letter else {
             continue;
         };
-        fields.insert(*off, (f.name.clone(), letter));
+        let signed = matches!(f.ty, TypeExpr::Char | TypeExpr::Named(_));
+        let load = FieldLoad {
+            letter,
+            signed_in: signed.then_some(word_bits),
+        };
+        fields.insert(*off, (f.name.clone(), load));
     }
     fields
 }
@@ -901,12 +945,12 @@ pub(super) fn struct_fields(
 /// * `s` - The struct.
 pub(super) fn sixteen_byte_fields(
     s: &crate::analysis::utypes::UserStruct,
-) -> impl Iterator<Item = (u64, (String, &'static str))> + '_ {
+) -> impl Iterator<Item = (u64, (String, FieldLoad))> + '_ {
     use crate::analysis::utypes::TypeExpr;
     s.fields
         .iter()
         .filter(|(_, f)| matches!(&f.ty, TypeExpr::Array(e, 16) if **e == TypeExpr::U8))
-        .map(|(&off, f)| (off, (f.name.clone(), "u128")))
+        .map(|(&off, f)| (off, (f.name.clone(), FieldLoad::plain("u128"))))
 }
 
 /// Names the fields of user-typed globals through a whole text
@@ -945,18 +989,20 @@ pub(super) fn rename_typed(text: &str, typed: &[(String, TypedFields)]) -> Strin
 /// against the field's stated width first: `*(uint32_t*)(v + 0x18)` names
 /// `v->hp` only when `hp` is a `u32`, and a load the field cannot explain
 /// stays as it was, since reading it as the field would state a width the
-/// type does not. The address forms have no cast to check.
+/// type does not. The address forms have no cast to check. A field that may be
+/// signed keeps the load's type as a cast where the line shows the sign:
+/// `*(uint32_t*)(v + 4) >> 1` is `(uint32_t)v->kind >> 1`.
 ///
 /// # Arguments
 ///
 /// * `line` - The line.
 /// * `var` - The typed pointer.
 /// * `fields` - The field names by distance from `var`, with each field's
-///   width letter.
+///   load.
 /// * `op` - ` + ` for the fields above `var`, ` - ` for those below it.
 pub(super) fn rename_typed_fields(line: &str, var: &str, fields: &TypedFields, op: &str) -> String {
     rename_checked(line, var, op, |off| {
-        fields.get(&off).map(|(n, l)| (n.as_str(), Some(*l)))
+        fields.get(&off).map(|(n, load)| (n.as_str(), Some(*load)))
     })
 }
 
@@ -968,13 +1014,13 @@ pub(super) fn rename_typed_fields(line: &str, var: &str, fields: &TypedFields, o
 /// * `line` - The line.
 /// * `var` - The object variable.
 /// * `op` - ` + ` for the fields above `var`, ` - ` for those below it.
-/// * `field` - The name at a distance from `var`, with the width letter a
-///   load must spell to be the field; `None` takes a load of any width.
+/// * `field` - The name at a distance from `var`, with the load that is the
+///   field; `None` takes a load of any width.
 fn rename_checked<'n>(
     line: &str,
     var: &str,
     op: &str,
-    field: impl Fn(u64) -> Option<(&'n str, Option<&'static str>)>,
+    field: impl Fn(u64) -> Option<(&'n str, Option<FieldLoad>)>,
 ) -> String {
     let lea = line
         .strip_suffix(';')
@@ -1000,20 +1046,33 @@ fn rename_checked<'n>(
             break;
         };
         let closer = rest.as_bytes().get(end).copied();
-        let Some((name, letter)) = rest.get(..end).and_then(parse_const).and_then(&field) else {
+        let Some((name, read)) = rest.get(..end).and_then(parse_const).and_then(&field) else {
             from = inner;
             continue;
         };
         if closer == Some(b')')
             && let Some(cast) = s.get(..at).and_then(deref_cast_start)
         {
-            let stated = s.get(cast + 2..at.saturating_sub(2)).and_then(layout_type);
-            if letter.is_some_and(|l| stated != Some(l)) {
-                from = inner;
-                continue;
-            }
-            let replacement = format!("{var}->{name}");
-            s.replace_range(cast..inner + end + 1, &replacement);
+            let stated = s.get(cast + 2..at.saturating_sub(2)).and_then(c_width);
+            let load = cast..inner + end + 1;
+            let named = match (read, stated) {
+                (None, _) => Naming::Bare,
+                (Some(read), Some(stated)) if stated.letter == read.letter => {
+                    let bits = read.signed_in.and_then(|word| stated.ty.bits(word));
+                    (read.signed_in.zip(bits))
+                        .map_or(Naming::Bare, |(word, bits)| naming(&s, &load, bits, word))
+                }
+                (Some(_), _) => Naming::Kept,
+            };
+            let replacement = match (named, stated) {
+                (Naming::Kept, _) => {
+                    from = inner;
+                    continue;
+                }
+                (Naming::Cast, Some(stated)) => format!("({}){var}->{name}", stated.c),
+                (Naming::Cast, None) | (Naming::Bare, _) => format!("{var}->{name}"),
+            };
+            s.replace_range(load, &replacement);
             from = cast + replacement.len();
         } else {
             let replacement = format!("&{var}->{name}");
@@ -1227,6 +1286,7 @@ pub(super) fn api_typed(
     format: crate::program::BinaryFormat,
     word: u64,
 ) -> Vec<(String, TypedFields)> {
+    use crate::analysis::typelib::Pass;
     let bits = u8::try_from(word * 8).unwrap_or(64);
     api_pointee_tags(text, format)
         .into_iter()
@@ -1237,7 +1297,12 @@ pub(super) fn api_typed(
                 .into_iter()
                 .filter_map(|(off, f)| {
                     let pass = crate::analysis::typelib::pass_of(f.ty, bits, format)?;
-                    Some((off, (f.name.to_owned(), pass_letter(pass, bits)?)))
+                    let signed = matches!(pass, Pass::Int { signed: true, .. });
+                    let load = FieldLoad {
+                        letter: pass_letter(pass, bits)?,
+                        signed_in: signed.then_some(bits),
+                    };
+                    Some((off, (f.name.to_owned(), load)))
                 })
                 .collect();
             (!fields.is_empty()).then(|| (name.to_owned(), fields))
