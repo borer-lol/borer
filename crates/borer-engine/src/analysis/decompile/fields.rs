@@ -584,7 +584,7 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
             .iter()
             .filter_map(|(o, l)| {
                 let off = u64::try_from(*o).ok()?;
-                Some((off, (format!("field_{o:#x}"), FieldLoad::plain(*l))))
+                Some((off, (format!("field_{o:#x}"), FieldLoad::plain(l))))
             })
             .collect();
         let below: TypedFields = fields
@@ -592,7 +592,7 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
             .filter(|(o, _)| **o < 0)
             .map(|(o, l)| {
                 let off = o.unsigned_abs();
-                (off, (format!("field_neg{off:#x}"), FieldLoad::plain(*l)))
+                (off, (format!("field_neg{off:#x}"), FieldLoad::plain(l)))
             })
             .collect();
         renames.push(((*base).to_owned(), format!(" + {base})"), above, below));
