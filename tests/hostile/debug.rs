@@ -186,3 +186,57 @@ fn attributes_without_bytes_do_not_multiply_the_walk() {
         assert!(left_out(&p), "{:?}", p.headers.lenient);
     }
 }
+
+/// A typedef whose type no C text can state is charged for the spelling it is
+/// refused for.
+///
+/// The type is 15 `volatile` around a name of 4096 bytes that ends in `(`, so
+/// each typedef the walk's heap has room for built 60 KB, 200 MB out of this
+/// 86 KB file.
+/// Abbreviations: 1 a base type, 2 a `volatile`, 3 a typedef.
+#[test]
+fn a_refused_typedef_is_charged_for_its_spelling() {
+    let _one = serial();
+    /// Links between a typedef and the base type.
+    const LINKS: usize = 15;
+    /// Typedefs in the unit.
+    const TYPEDEFS: usize = 1 << 14;
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x35, 0x00, 0x49, 0x12, 0x00, 0x00, 0x03,
+        0x16, 0x00, 0x03, 0x08, 0x49, 0x12, 0x00, 0x00, 0x00,
+    ];
+    let mut dies = [&[0x01][..], &[b'n'; 4095], b"(\0"].concat();
+    let mut inner = 11u16;
+    for _ in 0..LINKS {
+        let here = u16::try_from(11 + dies.len()).expect("fits");
+        dies.push(0x02);
+        dies.extend(inner.to_le_bytes());
+        inner = here;
+    }
+    let [low, high] = inner.to_le_bytes();
+    dies.extend([0x03, b't', 0, low, high].repeat(TYPEDEFS));
+    let p = load_counted(debug_elf(&abbrev, unit(&dies), &[]));
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
+}
+
+/// A string that does not end is searched only as often as the file's size
+/// pays for.
+///
+/// The 131,072 entries between the two functions name one string of 4200 bytes
+/// without a NUL, half a gigabyte to search. Abbreviations: 1 a block with a
+/// name in `.debug_str`, 2 a function.
+#[test]
+fn a_string_without_an_end_does_not_multiply_the_walk() {
+    let _one = serial();
+    let abbrev = [
+        0x01, 0x0b, 0x00, 0x03, 0x0e, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00,
+        0x00, 0x00,
+    ];
+    let mut dies = b"\x02before\0\x00\x10\0\0\0\0\0\0".to_vec();
+    dies.extend([0x01, 0, 0, 0, 0].repeat(1 << 17));
+    dies.extend_from_slice(b"\x02after\0\x08\x10\0\0\0\0\0\0");
+    let p = load_counted(debug_elf(&abbrev, unit(&dies), &[b's'; 4200]));
+    let names: Vec<&str> = p.debug_functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["before"]);
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
+}

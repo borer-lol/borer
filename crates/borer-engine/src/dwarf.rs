@@ -26,6 +26,7 @@ use crate::isa::Isa;
 use crate::num::from_usize;
 use crate::program::{Arch, Section};
 use crate::text::OUTSIDE_MAX;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -65,7 +66,7 @@ const TEXT_MAX: usize = 1 << 28;
 const HEAP_PER_FILE_BYTE: usize = 6;
 
 /// Bytes the walk may read again per byte of the file, in abbreviations,
-/// names and strings.
+/// names, strings and the types it spells.
 ///
 /// An entry repeats its abbreviation, whose attributes may take no byte of the
 /// entry, and the name it refers to. Compilers' files repeat less than 2: a
@@ -163,6 +164,9 @@ const TAG_ENUMERATION: u64 = 0x04;
 const TAG_SUBROUTINE: u64 = 0x15;
 /// How far a type chain is followed before it is called circular.
 const TYPE_DEPTH: u32 = 16;
+/// Bytes one link of a type chain adds to the type's spelling at most
+/// (`volatile`, a space).
+const LINK_TEXT: usize = 16;
 /// `DW_TAG_variable`: a local or global variable's own entry.
 const TAG_VARIABLE: u64 = 0x34;
 /// `DW_TAG_member`: one field of a struct, class or union.
@@ -537,7 +541,7 @@ fn resolve_unit(
     for f in unit.iter_mut() {
         if let Returning::At(ty) = f.returns {
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
-            let spelled = stated.then(|| type_name(nodes, ty, TYPE_DEPTH)).flatten();
+            let spelled = stated.then(|| spell(nodes, ty, text)).flatten();
             f.returns = Returning::Is(spelled.filter(|t| t != "void" && text.copy(t.len())));
         }
     }
@@ -611,7 +615,7 @@ fn member_name_ok(name: &str, tag: u64) -> bool {
 /// Whether a local's name can stand as a variable in the decompiled text.
 ///
 /// The name renders verbatim where `local_N` otherwise would, so one that
-/// is not a bare identifier, that spells a word the text's own grammar
+/// is not a bare identifier ([`is_ident`]), that spells a word the text's own grammar
 /// reads ([`CONTROL_WORDS`], `sizeof`, `true`, `false`, `retaddr`), or
 /// that collides with a name the text synthesizes for a slot, a
 /// temporary, a parameter or a global (`local_8`, `tmp_1`, `a3`,
@@ -622,11 +626,8 @@ fn member_name_ok(name: &str, tag: u64) -> bool {
 ///
 /// * `name` - The name the debug information states.
 pub(crate) fn local_name_ok(name: &str) -> bool {
-    let mut chars = name.chars();
-    let first = chars.next().unwrap_or('0');
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    is_ident(name)
         && !reserved_word(name)
         && !name.starts_with("local_")
         && !name.starts_with("home_")
@@ -848,11 +849,11 @@ impl<'a> Cursor<'a> {
 ///
 /// The string, or `None` when the offset is outside the section or the
 /// string is longer than [`STRING_MAX`].
-fn string_at(section: &[u8], at: usize) -> Option<String> {
+fn string_at(section: &[u8], at: usize) -> Option<Cow<'_, str>> {
     let rest = section.get(at..)?;
     let rest = rest.get(..=STRING_MAX).unwrap_or(rest);
     let len = rest.iter().position(|b| *b == 0)?;
-    Some(String::from_utf8_lossy(rest.get(..len)?).into_owned())
+    Some(String::from_utf8_lossy(rest.get(..len)?))
 }
 
 /// The text one file's walk reads and copies, within its budgets.
@@ -963,18 +964,24 @@ impl Text {
     ///
     /// # Returns
     ///
-    /// The string, or `None` when [`string_at`] reads none or the interned
-    /// strings' budget is spent.
+    /// The string, or `None` when [`string_at`] reads none or a budget is
+    /// spent. The search for its end is work each time it is not shared.
     fn at(&mut self, strings: &Strings<'_>, lines: bool, at: usize) -> Option<Arc<str>> {
         if let Some(s) = self.interned.get(&(lines, at)) {
             return Some(Arc::clone(s));
         }
         let section = if lines { strings.lines } else { strings.text };
-        let s: Arc<str> = Arc::from(string_at(section, at)?);
-        self.intern_left = self.intern_left.checked_sub(s.len())?;
-        if !self.holds(STRING_HEAP.saturating_add(s.len())) {
+        let found = string_at(section, at);
+        let unended = section.len().saturating_sub(at).min(STRING_MAX);
+        if !self.works(found.as_deref().map_or(unended, str::len)) {
             return None;
         }
+        let found = found?;
+        self.intern_left = self.intern_left.checked_sub(found.len())?;
+        if !self.holds(STRING_HEAP.saturating_add(found.len())) {
+            return None;
+        }
+        let s: Arc<str> = Arc::from(found);
         self.interned.insert((lines, at), Arc::clone(&s));
         Some(s)
     }
@@ -1511,6 +1518,56 @@ fn record_type_node(
     }
 }
 
+/// Tells whether [`type_name`] spells a type around the one it is built from,
+/// whatever its own name.
+///
+/// # Arguments
+///
+/// * `tag` - `DW_TAG_*` of the type.
+fn wraps(tag: u64) -> bool {
+    matches!(
+        tag,
+        TAG_POINTER
+            | TAG_REFERENCE
+            | TAG_RVALUE_REFERENCE
+            | TAG_CONST
+            | TAG_VOLATILE
+            | TAG_ARRAY
+            | TAG_SUBROUTINE
+    )
+}
+
+/// Spells a type as C source ([`type_name`]) within the walk's work budget.
+///
+/// Every link of the chain copies the text after it once more, so the name the
+/// chain ends in is charged once for each before any of it is built.
+///
+/// # Arguments
+///
+/// * `nodes` - Every type entry of the unit, by section offset.
+/// * `at` - Where to start, or `None` for `void`.
+/// * `text` - The walk's budgets.
+///
+/// # Returns
+///
+/// The type, or `None` when the chain does not resolve or the budget is spent.
+fn spell(nodes: &BTreeMap<u64, TypeNode>, at: Option<u64>, text: &mut Text) -> Option<String> {
+    let mut end = at.and_then(|at| nodes.get(&at));
+    let mut links = 1;
+    for _ in 1..TYPE_DEPTH {
+        let Some(node) = end.filter(|n| n.name.is_none() || wraps(n.tag)) else {
+            break;
+        };
+        end = node.inner.and_then(|at| nodes.get(&at));
+        links += 1;
+    }
+    let name = end.and_then(|node| node.name.as_deref());
+    let bytes = links * (LINK_TEXT + name.map_or(0, str::len));
+    text.works(bytes)
+        .then(|| type_name(nodes, at, TYPE_DEPTH))
+        .flatten()
+}
+
 /// Renders a type as C source by following the chain from `at`.
 ///
 /// A type is a chain of entries: a parameter points at a `const`, which
@@ -2037,8 +2094,7 @@ fn read_in(
                 .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
                 && text.has_copy()
             {
-                p.type_name =
-                    type_name(&nodes, type_ref, TYPE_DEPTH).filter(|t| text.copy(t.len()));
+                p.type_name = spell(&nodes, type_ref, text).filter(|t| text.copy(t.len()));
             }
         }
         for (name, addr, type_ref) in unit_globals {
@@ -2057,7 +2113,7 @@ fn read_in(
             };
             let type_name = text
                 .has_copy()
-                .then(|| type_name(&nodes, type_ref, TYPE_DEPTH))
+                .then(|| spell(&nodes, type_ref, text))
                 .flatten()
                 .filter(|t| text.copy(t.len()));
             globals.push(Global {
@@ -2123,7 +2179,7 @@ fn collect_typedefs(
         if typedefs.len() >= TYPES_MAX || typedefs.contains_key(name) || !text.has_copy() {
             continue;
         }
-        let Some(to) = type_name(nodes, node.inner, TYPE_DEPTH) else {
+        let Some(to) = spell(nodes, node.inner, text) else {
             continue;
         };
         let to = match to.as_str() {
