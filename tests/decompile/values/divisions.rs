@@ -79,6 +79,38 @@ fn a_64_bit_shift_by_31_rounds_no_division() {
     }
 }
 
+/// A remainder of `x + 1` whose one is added last is one in 32 bits only.
+///
+/// In 64 bits `x + 1` does not wrap where the 32-bit dividend does: at
+/// `x = 0xffffffff` the machine returns `0x100000000`, the remainder 0.
+#[test]
+fn a_remainder_of_a_sum_is_read_at_its_own_width() {
+    let narrow = [
+        0x41, 0x89, 0xc8, // ASM: mov r8d,ecx
+        0x41, 0x8d, 0x48, 0x01, // ASM: lea ecx,[r8+1]
+        0xb8, 0x1f, 0x85, 0xeb, 0x51, // ASM: mov eax,0x51eb851f
+        0xf7, 0xe1, // ASM: mul ecx
+        0xc1, 0xea, 0x04, // ASM: shr edx,4
+        0x6b, 0xc2, 0x32, // ASM: imul eax,edx,50
+        0x29, 0xc1, // ASM: sub ecx,eax
+        0x89, 0xc8, 0xc3, // ASM: mov eax,ecx; ret
+    ];
+    let wide = [
+        0x41, 0x89, 0xc8, // ASM: mov r8d,ecx
+        0x44, 0x8d, 0x49, 0x01, // ASM: lea r9d,[rcx+1]
+        0xb8, 0x1f, 0x85, 0xeb, 0x51, // ASM: mov eax,0x51eb851f
+        0x41, 0xf7, 0xe1, // ASM: mul r9d
+        0xc1, 0xea, 0x04, // ASM: shr edx,4
+        0x6b, 0xd2, 0x32, // ASM: imul edx,edx,50
+        0x49, 0x29, 0xd0, // ASM: sub r8,rdx
+        0x49, 0x8d, 0x40, 0x01, 0xc3, // ASM: lea rax,[r8+1]; ret
+    ];
+    let narrow = runs_agree(&program64(&narrow), 0x1_4000_1000);
+    let wide = runs_agree(&program64(&wide), 0x1_4000_1000);
+    assert!(narrow.contains("(a1 + 1) % 50"), "{narrow}");
+    assert!(!wide.contains('%'), "{wide}");
+}
+
 /// A 32-bit shift by 31 is the sign, on a 64-bit register's low half and on
 /// a 32-bit register alike, and what it rounds is the division.
 #[test]
