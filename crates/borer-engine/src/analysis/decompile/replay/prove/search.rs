@@ -186,6 +186,8 @@ fn only_an_address_built_on_the_frame_reads_it() {
     assert_eq!(search(&claim(&pointers), 64, owned), None);
     let slot = term::add(64, &x, &term::Term::Const(0x100));
     assert!(search(&claim(&slot), 64, owned).is_some());
+    let widened = term::Term::Sext(std::rc::Rc::new(slot), 32);
+    assert!(search(&claim(&widened), 64, owned).is_some());
 }
 
 /// A state found after others were given up gives every variable a value of

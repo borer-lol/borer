@@ -1263,7 +1263,7 @@ impl Owned {
 
     /// Tells whether an address may be built on one in the function's own
     /// stack: the stack pointer is a constant of the terms, so such an
-    /// address is a constant there, or a sum with one.
+    /// address is a constant there, or an integer operation over one.
     ///
     /// # Arguments
     ///
@@ -1276,13 +1276,11 @@ impl Owned {
                 atoms => atoms.iter().any(|a| self.built_on(a)),
             }),
             Term::Logic(_, _, xs) => xs.iter().any(|x| self.built_on(x)),
-            Term::Ite(_, a, b) => self.built_on(a) || self.built_on(b),
+            Term::Ite(_, a, b) | Term::Bin(_, _, a, b) => self.built_on(a) || self.built_on(b),
+            Term::Un(_, _, x) | Term::Sext(x, _) => self.built_on(x),
             Term::In(..)
             | Term::Mem(..)
             | Term::Undef
-            | Term::Bin(..)
-            | Term::Un(..)
-            | Term::Sext(..)
             | Term::Truth(_)
             | Term::Float(..)
             | Term::FloatUn(..)
