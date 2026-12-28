@@ -20,11 +20,12 @@
 //! base-class and virtual hierarchies the type descriptors carry are left
 //! to a later reader: the name is what a clause shows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
 
 use crate::analysis::ThrowSite;
 use crate::eh_frame::Cursor;
 use crate::program::{Program, SymbolKind};
+use crate::unwind::Records;
 
 /// `DW_EH_PE_omit`: no value present.
 const OMIT: u8 = 0xff;
@@ -44,9 +45,10 @@ const NAME_MAX: usize = 512;
 /// A function whose FDE carries no LSDA pointer, one whose LSDA lies in no
 /// file-backed section, and one whose table does not hold together (an
 /// encoding this does not read, a table past its section, a site or landing
-/// pad outside code, more sites than [`SITES_MAX`]) all contribute nothing:
-/// the file is hostile by definition, and a lie is answered by the absence
-/// of facts, never by a guess.
+/// pad outside code, more sites than [`SITES_MAX`] or than all functions may
+/// hold together ([`Records`]) contribute nothing: the file is hostile by
+/// definition, and a lie is answered by the absence of facts, never by a
+/// guess.
 ///
 /// # Arguments
 ///
@@ -75,11 +77,13 @@ pub(crate) fn throw_sites(program: &Program) -> BTreeMap<u64, Vec<ThrowSite>> {
         return out;
     }
     let imports = first_imports(program);
+    let mut records = Records::of(program);
     for (func, at) in lsdas {
-        if let Some(sites) = sites_of(program, &imports, func, at)
+        if let btree_map::Entry::Vacant(free) = out.entry(func)
+            && let Some(sites) = sites_of(program, &imports, &mut records, func, at)
             && !sites.is_empty()
         {
-            out.entry(func).or_insert(sites);
+            free.insert(sites);
         }
     }
     out
@@ -178,16 +182,18 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
 /// * `program` - The loaded image, for the section bounds and the check
 ///   that sites hold together.
 /// * `imports` - The import at each slot ([`first_imports`]).
+/// * `records` - What the functions may still hold.
 /// * `func` - The function's entry, the base call-site offsets count from.
 /// * `at` - The LSDA's address.
 ///
 /// # Returns
 ///
-/// The call sites sorted by start, or `None` when the LSDA is malformed or
-/// lives in no file-backed section.
+/// The call sites sorted by start, or `None` when the LSDA is malformed,
+/// lives in no file-backed section or holds more than there is room for.
 fn sites_of(
     program: &Program,
     imports: &BTreeMap<u64, &str>,
+    records: &mut Records,
     func: u64,
     at: u64,
 ) -> Option<Vec<ThrowSite>> {
@@ -234,6 +240,7 @@ fn sites_of(
         if out.len() >= SITES_MAX {
             return None;
         }
+        records.take(1)?;
         let start = t.offset(cs_enc)?;
         let len = t.offset(cs_enc)?;
         let lp = t.offset(cs_enc)?;
@@ -257,6 +264,9 @@ fn sites_of(
         } else {
             chain(program, imports, sec, bytes, ttype, actions, action)
         };
+        for (_, name) in &clauses {
+            records.clause(name)?;
+        }
         let (filters, catches) = clauses.into_iter().unzip();
         out.push(ThrowSite {
             start: start_va,
