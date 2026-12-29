@@ -487,3 +487,19 @@ fn a_result_survives_a_check_of_the_default_cookie() {
         assert!(text.contains("return 5;"), "{text}");
     }
 }
+
+/// The kernel hands the result of `int 0x80` back in eax, so a function that
+/// makes one keeps nothing its caller had there.
+#[test]
+fn a_system_call_writes_the_result_register() {
+    let caller = [
+        0xb8, 0x14, 0x00, 0x00, 0x00, // ASM: mov eax,20
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x20
+        0xc3, // ASM: ret
+    ];
+    let calls_kernel = [0xcd, 0x80, 0xc3]; // ASM: int 0x80; ret
+    let p = program64(&laid_out(&[&caller, &calls_kernel]));
+    assert!(!keeps_rax(&p, CALLER));
+    let text = decompiled(&p, CALLER);
+    assert!(text.contains("return sub_140001020("), "{text}");
+}

@@ -35,6 +35,16 @@ pub(in crate::analysis::decompile) fn is_fast_fail(ctx: &Ctx<'_>, instr: &Instru
         && instr.immediate8() == FAST_FAIL_VECTOR
 }
 
+/// Tells whether an instruction is `int 0x80`, a call into the Linux i386
+/// kernel.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+pub(crate) fn is_linux_gate(instr: &Instruction) -> bool {
+    instr.code() == Code::Int_imm8 && instr.immediate8() == LINUX_GATE_VECTOR
+}
+
 impl Exec<'_, '_> {
     /// Lifts `int n`.
     ///
@@ -51,7 +61,7 @@ impl Exec<'_, '_> {
     /// * `instr` - The `int`.
     pub(super) fn interrupt(&mut self, instr: &Instruction) {
         let vector = instr.immediate8();
-        if vector == LINUX_GATE_VECTOR {
+        if is_linux_gate(instr) {
             self.kernel_call(KernelGate::Int80);
             return;
         }

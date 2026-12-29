@@ -34,7 +34,7 @@ use crate::isa::x86::{
     Register,
 };
 
-use super::decompile::lift::sets_without_reading;
+use super::decompile::lift::{is_linux_gate, sets_without_reading};
 use super::functions::decode_at;
 use super::functions::helpers::is_noreturn_name;
 use super::typelib;
@@ -291,6 +291,9 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
 /// The register an instruction writes rax through, when it writes it:
 /// `al`, `ah`, `ax`, `eax` or `rax`.
 ///
+/// `int 0x80` names no register, but the kernel hands its result back in
+/// `eax`.
+///
 /// The register facts name a 32-bit destination on a 64-bit target by its
 /// 64-bit register, since the write clears the upper half; a destination
 /// operand names the width the instruction itself writes.
@@ -300,6 +303,9 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
 /// * `factory` - Register-access facts.
 /// * `i` - The instruction.
 fn rax_write(factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<Register> {
+    if is_linux_gate(i) {
+        return Some(Register::EAX);
+    }
     let written = written_part(factory, i, Register::RAX)?;
     let operand = (i.op_count() > 0 && i.op0_kind() == OpKind::Register)
         .then(|| i.op0_register())
