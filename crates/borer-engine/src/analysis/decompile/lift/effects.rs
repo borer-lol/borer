@@ -1766,6 +1766,8 @@ pub(in crate::analysis::decompile) enum MachineRead {
     },
     /// `fnstsw ax`.
     Status,
+    /// An instruction without a model that writes the status word, as `fxam`.
+    StatusWrite,
     /// `lahf`.
     Flags,
     /// A call: it takes time, and what it runs compares values of its own.
@@ -1782,7 +1784,7 @@ impl MachineRead {
     fn makes(self, helper: Helper) -> bool {
         match self {
             Self::Time { .. } => matches!(helper, Helper::Rdtsc(..)),
-            Self::Status => matches!(helper, Helper::FpuStatus(_)),
+            Self::Status | Self::StatusWrite => matches!(helper, Helper::FpuStatus(_)),
             Self::Flags => matches!(helper, Helper::Lahf(_)),
             Self::Call => matches!(
                 helper,
@@ -2067,7 +2069,7 @@ impl Exec<'_, '_> {
             }
             MachineRead::Status => eax && drops(0xffff),
             MachineRead::Flags => eax && drops(0xff00),
-            MachineRead::Call => false,
+            MachineRead::StatusWrite | MachineRead::Call => false,
         }
     }
 
