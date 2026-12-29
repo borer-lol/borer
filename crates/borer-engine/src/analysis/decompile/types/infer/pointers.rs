@@ -50,13 +50,14 @@ const LOAD_TYPES: [(&str, usize); 11] = [
 ///
 /// # Arguments
 ///
-/// * `text` - The function, header lines included.
+/// * `casts` - The function's lines and declarations.
 /// * `param` - The parameter name.
 ///
 /// # Returns
 ///
 /// The pointer type, or `None` when nothing in the body shows one.
-pub(super) fn pointed_at(text: &IndexedLines<'_>, param: &str) -> Option<&'static str> {
+pub(super) fn pointed_at(casts: &Casts<'_>, param: &str) -> Option<&'static str> {
+    let text = &casts.text.indexed;
     if assigned_values(text.naming(param), param) > 0 {
         return None;
     }
@@ -64,13 +65,13 @@ pub(super) fn pointed_at(text: &IndexedLines<'_>, param: &str) -> Option<&'stati
     let mut offsets: BTreeSet<i64> = BTreeSet::new();
     let mut types: BTreeSet<&'static str> = BTreeSet::new();
     let mut walk =
-        accesses(text, param, &mut widths, &mut offsets, &mut types)?.then_some(Witness::Walk);
+        accesses(casts, param, &mut widths, &mut offsets, &mut types)?.then_some(Witness::Walk);
     let mut unshown = false;
     let copied = copies(text, param);
     let has_copy = !copied.is_empty();
     for copy in copied.into_iter().chain(for_init_copies(text, param)) {
         let (mut own, mut moved) = (BTreeSet::new(), BTreeSet::new());
-        let indexed = accesses(text, &copy, &mut own, &mut moved, &mut types)?;
+        let indexed = accesses(casts, &copy, &mut own, &mut moved, &mut types)?;
         widths.extend(own.iter().copied());
         if moved.is_empty() {
             continue;
@@ -135,7 +136,7 @@ const NARROW_CASTS: [&str; 6] = [
 ///
 /// # Arguments
 ///
-/// * `text` - The function, header lines included.
+/// * `casts` - The function's lines and declarations.
 /// * `name` - The name, an identifier.
 /// * `widths` - Access widths in bytes, added to.
 /// * `offsets` - Offsets from the name, added to.
@@ -147,13 +148,13 @@ const NARROW_CASTS: [&str; 6] = [
 /// constant offset ([`pointee_type`]), or `None` when a use casts the
 /// name to a narrow integer ([`NARROW_CASTS`]), which no pointer is.
 fn accesses(
-    text: &IndexedLines<'_>,
+    casts: &Casts<'_>,
     name: &str,
     widths: &mut BTreeSet<usize>,
     offsets: &mut BTreeSet<i64>,
     types: &mut BTreeSet<&'static str>,
 ) -> Option<bool> {
-    let lines = text.lines();
+    let text = &casts.text.indexed;
     let mut walked = false;
     for (_, line) in
         (text.naming_at(name)).filter(|&(k, l)| !l.starts_with("//") && !text.words().declares(k))
@@ -190,9 +191,9 @@ fn accesses(
                     types.insert(ty);
                     offsets.insert(k);
                 } else if (ends_with_cast(head, "((", ty, "") && tail.starts_with(")["))
-                    || (into_sum && indexed_by_int(lines, tail))
+                    || (into_sum && indexed_by_int(casts, tail))
                     || (ends_with_cast(head, "((", ty, "(") && indexed_cast(tail))
-                    || commuted_index(lines, head, tail, ty)
+                    || commuted_index(casts, head, tail, ty)
                 {
                     widths.insert(width);
                     types.insert(ty);
@@ -273,11 +274,11 @@ fn indexed_cast(tail: &str) -> bool {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, declarations included.
+/// * `casts` - The function's declarations and what it sets to zero.
 /// * `head` - The text before `base`.
 /// * `tail` - The text after `base`.
 /// * `ty` - The load's type name.
-fn commuted_index(lines: &[String], head: &str, tail: &str, ty: &str) -> bool {
+fn commuted_index(casts: &Casts<'_>, head: &str, tail: &str, ty: &str) -> bool {
     if !tail.starts_with(')') {
         return false;
     }
@@ -294,12 +295,8 @@ fn commuted_index(lines: &[String], head: &str, tail: &str, ty: &str) -> bool {
     let index = index.strip_prefix("(int64_t)(int32_t)").unwrap_or(index);
     is_ident(index)
         && !is_param_name(index)
-        && declared_scalar(lines, index).is_some()
-        && lines.iter().any(|l| {
-            let t = l.trim();
-            (t.ends_with(" = 0;") && t.split(" = ").any(|lhs| lhs == index))
-                || t.starts_with(&format!("for ({index} = 0;"))
-        })
+        && casts.words().scalars.contains_key(index)
+        && casts.words().zeroed.contains(index)
 }
 
 /// Tells whether the text after a name adds a narrow integer to it.
@@ -310,9 +307,9 @@ fn commuted_index(lines: &[String], head: &str, tail: &str, ty: &str) -> bool {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, declarations included.
+/// * `casts` - The function's declarations.
 /// * `tail` - The text after the name.
-fn indexed_by_int(lines: &[String], tail: &str) -> bool {
+fn indexed_by_int(casts: &Casts<'_>, tail: &str) -> bool {
     let Some(rest) = tail.strip_prefix(" + ") else {
         return false;
     };
@@ -320,7 +317,7 @@ fn indexed_by_int(lines: &[String], tail: &str) -> bool {
     rest.starts_with("(int64_t)")
         || (is_ident(index)
             && rest.get(index.len()..).is_some_and(|r| r.starts_with(')'))
-            && declared_scalar(lines, index).is_some())
+            && casts.words().scalars.contains_key(index))
 }
 
 /// The variables a parameter is copied into whole and that only step

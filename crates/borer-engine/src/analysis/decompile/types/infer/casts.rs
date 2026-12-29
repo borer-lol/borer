@@ -31,8 +31,11 @@ pub(super) struct CastWords<'a> {
     widened: BTreeSet<&'a str>,
     /// The word after each `(int32_t)` and `(uint32_t)`.
     narrowed: BTreeSet<&'a str>,
-    /// Each variable's first narrow declaration ([`declared_scalar`]).
+    /// Each variable's first narrow declaration ([`declaration`]).
     pub(super) scalars: BTreeMap<&'a str, &'static str>,
+    /// The names a line sets to zero, `a = b = 0;`, or a loop starts at it,
+    /// `for (i = 0;`, among other text that is no name.
+    pub(super) zeroed: BTreeSet<&'a str>,
 }
 
 impl<'a> CastWords<'a> {
@@ -73,6 +76,12 @@ impl<'a> CastWords<'a> {
                     casts.scalars.entry(n).or_insert(w);
                 }
             }
+            let t = line.trim();
+            if t.ends_with(" = 0;") {
+                casts.zeroed.extend(t.split(" = "));
+            }
+            let header = t.strip_prefix("for (").and_then(|h| h.split_once(" = 0;"));
+            casts.zeroed.extend(header.map(|(index, _)| index));
         }
         casts
     }
