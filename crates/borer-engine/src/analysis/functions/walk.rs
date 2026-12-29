@@ -277,8 +277,9 @@ pub(super) struct WalkState<'a> {
     pub(super) followed_calls: BTreeMap<u64, BTreeSet<u64>>,
     /// What the split rounds read to find the functions to walk again.
     pub(super) split: SplitWatch,
-    /// Entries of the walked functions with a `ret`, kept as functions are
-    /// committed and forgotten.
+    /// Entries of the walked functions with a `ret`, and of those cut short,
+    /// which may have one past the cut, kept as functions are committed and
+    /// forgotten.
     pub(super) returning: FxHashSet<u64>,
     /// The index of the walked functions' blocks, kept current as functions
     /// are committed, so a seed round does not index millions of blocks
@@ -766,7 +767,8 @@ impl WalkState<'_> {
     /// Whether the code a call reaches can be seen to return.
     ///
     /// It returns when the function walked from it, or from the end of the
-    /// thunk chain it opens with, has a `ret`, or when the chain ends in an
+    /// thunk chain it opens with, has a `ret` or was cut short before one could
+    /// be read ([`Self::returning`]), or when the chain ends in an
     /// indirect jump that is not through a no-return import's slot: a
     /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
     /// handed does. A function whose own `catch` or `__except` may resume it
@@ -1394,7 +1396,7 @@ impl WalkState<'_> {
     }
 
     /// Notes a function being committed where the later rounds look: what
-    /// its walk followed into, whether it has a `ret`, the starts its calls
+    /// its walk followed into, whether it may return, the starts its calls
     /// add, and its blocks in the covered index.
     ///
     /// # Arguments
@@ -1417,7 +1419,8 @@ impl WalkState<'_> {
             self.split.call_followers.entry(t).or_default().push(entry);
         }
         self.split.entries.insert(entry);
-        if func.blocks.iter().any(|b| b.term == BlockTerm::Ret) {
+        let returns = func.blocks.iter().any(|b| b.term == BlockTerm::Ret);
+        if returns || self.room.cut.contains(&entry) {
             self.returning.insert(entry);
         }
         for &c in &func.callees {

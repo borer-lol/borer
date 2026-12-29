@@ -978,6 +978,43 @@ fn a_function_that_just_fits_the_walk_cap_is_not_cut() {
     }
 }
 
+/// A function cut short may still return past the cut, though another function's
+/// start follows a call of it, so its other callers go on after theirs.
+///
+/// The function at 0x1000 ends in such a call. The one behind it calls, loads a 1
+/// and returns.
+#[test]
+fn a_call_of_a_cut_function_goes_on() {
+    let _held = serial();
+    let [mut x86, mut arm64, ..] = long_functions(1_100_000);
+    x86.bytes[..16].copy_from_slice(&[
+        0xe8, 0x0b, 0, 0, 0, // ASM: call 0x1010
+        0xe8, 0x06, 0, 0, 0, // ASM: call 0x1010
+        0xb8, 1, 0, 0, 0,    // ASM: mov eax, 1
+        0xc3, // ASM: ret
+    ]);
+    let words = [
+        0x9400_0004u32, // ASM: bl 0x1010
+        0x9400_0003,    // ASM: bl 0x1010
+        0x5280_0020,    // ASM: mov w0, #1
+        0xd65f_03c0,    // ASM: ret
+    ];
+    arm64.bytes[..16].copy_from_slice(&words.map(u32::to_le_bytes).concat());
+    x86.function_ranges = vec![(0x1000, 0x1005), (0x1005, LONG)];
+    for (mut p, caller) in [(x86, 0x1005), (arm64, 0x1004)] {
+        p.symbols.push(Symbol {
+            name: "caller".to_owned(),
+            addr: caller,
+            kind: SymbolKind::Export,
+        });
+        let a = Analysis::compute(&p);
+        assert!(a.cut_walks.contains(&LONG), "{:?}", p.arch);
+        assert!(!a.noreturn.contains(&LONG), "{:?}", p.arch);
+        let instructions = a.function(caller).map(|f| f.instr_count);
+        assert_eq!(instructions, Some(3), "{:?}", p.arch);
+    }
+}
+
 /// The summary, the detail and the control-flow graph of a function that was cut
 /// short say so in their own comments, and those of one that fits do not.
 ///

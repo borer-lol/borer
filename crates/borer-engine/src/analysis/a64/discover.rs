@@ -1265,7 +1265,7 @@ impl Discovery<'_> {
     /// own code shows a way back: a return, an indirect jump (a dispatcher,
     /// or a jump table not resolved) or a tail call, which returns as its
     /// callee does. One whose landing pads were not read may return through
-    /// them. A call followed by another function's start proves the call site
+    /// them, and one cut short past the cut. A call followed by another function's start proves the call site
     /// never returns, not always the callee.
     fn promote_noreturn(&mut self) {
         for t in std::mem::take(&mut self.claimed) {
@@ -1281,7 +1281,8 @@ impl Discovery<'_> {
                     }
                 })
             });
-            if !shown && !self.tables.unread.contains(&t) {
+            let cut = self.tables.unread.contains(&t) || self.room.cut.contains(&t);
+            if !shown && !cut {
                 self.noreturn.insert(t);
             }
         }

@@ -54,7 +54,7 @@ pub(in crate::analysis) struct Room {
     /// Records each function's last kept walk holds, by entry.
     kept: BTreeMap<u64, u64>,
     /// Entries of the functions whose last kept walk was cut short.
-    pub(super) cut: BTreeSet<u64>,
+    pub(in crate::analysis) cut: BTreeSet<u64>,
 }
 
 impl Room {
