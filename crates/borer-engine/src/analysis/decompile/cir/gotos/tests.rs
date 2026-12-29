@@ -338,7 +338,7 @@ fn chain(depth: usize, arms: &dyn Fn(&str, &str, &str) -> String) -> String {
 /// times a statement was ([`super::stops`]).
 fn read_chain(text: &str, depth: usize) -> (usize, usize) {
     let mut body = build(text);
-    assert_eq!(super::goto_count(&body), depth, "{text}");
+    assert_eq!(super::goto_count(&body.stmts), depth, "{text}");
     let ends = BTreeSet::new();
     let facts = super::Facts {
         refs: BTreeMap::new(),
@@ -713,11 +713,53 @@ fn drawn_run(draw: &mut crate::analysis::decompile::verify::Rng, depth: usize, o
     }
 }
 
+/// Returns a `switch` whose six cases jump to the first of `levels` tails,
+/// each such a `switch` to the next, the last one `f(a1); return 0;`.
+///
+/// # Arguments
+///
+/// * `levels` - How many tails there are.
+fn tail_chain(levels: usize) -> String {
+    let mut text = String::new();
+    for level in 1..=levels {
+        text.push_str("switch (a1) {\n");
+        for case in 1..=6 {
+            text.push_str(&format!("case {case}: goto L_{level}0;\n"));
+        }
+        text.push_str(&format!("}}\nreturn 0;\nL_{level}0:\n"));
+    }
+    text.push_str("f(a1);\nreturn 0;\n");
+    text
+}
+
+/// A chain of tails that jump on is copied where the copies fit the body's
+/// bound, and undone where they leave more jumps than there were.
+///
+/// Level `n` is copied to `6^n` places. Three levels are 18 jumps and 258
+/// copies, within the 544 the body may get, and all fold. Four levels are
+/// 24 jumps, and the last would bring 1,296 copies where 640 are the bound:
+/// the third level's 216 copies would leave 1,296 jumps. So the fold goes
+/// back to the 24 and copies only the last level, which does not jump on,
+/// to its 6 places, and 18 jumps stay.
+#[test]
+fn a_chain_of_tails_is_copied_within_a_bound() {
+    let three = folded(&tail_chain(3));
+    assert!(!three.contains("goto"), "{three}");
+    assert_eq!(three.matches("f(a1);").count(), 216);
+    let four = folded(&tail_chain(4));
+    let held = |what: &str| four.matches(what).count();
+    assert_eq!(
+        [held("goto"), held("f(a1);"), held("switch")],
+        [18, 6, 4],
+        "{four}"
+    );
+}
+
 /// Writing tails once from the tree the first copy forks at gives what
 /// folding the body again from its start gives.
 #[test]
 fn a_fork_folds_as_a_fold_from_the_start() {
-    use super::{ROUNDS, Tails, Valued, fold_jumps, fold_rounds, goto_count};
+    use super::{Copies, ROUNDS, Tails, Valued, fold_jumps, fold_rounds, goto_count};
     let ends = BTreeSet::new();
     let mut draw = crate::analysis::decompile::verify::Rng(0x666f_726b);
     let mut forks = 0;
@@ -731,12 +773,23 @@ fn a_fork_folds_as_a_fold_from_the_start() {
             text.push_str(draw.pick(&["return a2;\n", "return 0;\n", "return;\n", ""]));
         }
         let mut want = build(&text);
-        if fold_rounds(&mut want, &ends, Tails::Copied, ROUNDS, Valued::Watched).is_some() {
+        let bound = Copies::of(goto_count(&want.stmts));
+        let copied = Tails::Copied;
+        let mut left = bound.clone();
+        if fold_rounds(&mut want, &ends, copied, ROUNDS, &mut left, Valued::Watched).is_some() {
             forks += 1;
             let mut once = build(&text);
-            fold_rounds(&mut once, &ends, Tails::Once, ROUNDS, Valued::Ignored);
-            fold_rounds(&mut once, &ends, Tails::Copied, ROUNDS, Valued::Ignored);
-            if goto_count(&once) <= goto_count(&want) {
+            let mut left = bound.clone();
+            fold_rounds(
+                &mut once,
+                &ends,
+                Tails::Once,
+                ROUNDS,
+                &mut left,
+                Valued::Ignored,
+            );
+            fold_rounds(&mut once, &ends, copied, ROUNDS, &mut left, Valued::Ignored);
+            if goto_count(&once.stmts) <= goto_count(&want.stmts) {
                 want = once;
             }
         }
@@ -745,14 +798,24 @@ fn a_fork_folds_as_a_fold_from_the_start() {
         assert_eq!(got, want, "{text}");
         for rounds in 1..=4 {
             let mut body = build(&text);
-            let copied = Tails::Copied;
-            let Some(fork) = fold_rounds(&mut body, &ends, copied, rounds, Valued::Watched) else {
+            let mut left = bound.clone();
+            let fork = fold_rounds(&mut body, &ends, copied, rounds, &mut left, Valued::Watched);
+            let Some(mut fork) = fork else {
                 continue;
             };
             body.stmts = fork.stmts;
-            fold_rounds(&mut body, &ends, Tails::Once, fork.rounds, Valued::Ignored);
+            let once = Tails::Once;
+            fold_rounds(
+                &mut body,
+                &ends,
+                once,
+                fork.rounds,
+                &mut fork.copies,
+                Valued::Ignored,
+            );
             let mut start = build(&text);
-            fold_rounds(&mut start, &ends, Tails::Once, rounds, Valued::Ignored);
+            let mut left = bound.clone();
+            fold_rounds(&mut start, &ends, once, rounds, &mut left, Valued::Ignored);
             assert_eq!(body.stmts, start.stmts, "{rounds} rounds of {text}");
             spent += usize::from(rounds > 1 && fork.rounds < rounds);
         }

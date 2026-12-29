@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::wrap::{each, jumps, lists, weighs};
 use super::super::{ArmBody, Label, Stmt, StmtKind};
 use super::{
-    Facts, Kind, TAIL_MAX, Tails, Valued, closing, ends, idle, labelled, larger, loose, stops,
-    target, walk, word,
+    Copies, Facts, Kind, Onward, TAIL_MAX, Tails, Valued, closing, ends, idle, labelled, larger,
+    loose, stops, target, walk, word,
 };
 
 /// The frames around a place: each one's id and kind, innermost last.
@@ -33,6 +33,8 @@ struct Spot {
     /// call that never does), holds no label, does not break or continue,
     /// and holds at most [`TAIL_MAX`] statements.
     tail: bool,
+    /// How many jumps to a label the block holds.
+    onward: usize,
     /// The labels the block jumps to.
     jumps: BTreeSet<Label>,
 }
@@ -85,6 +87,7 @@ fn survey(list: &mut Vec<Stmt>, f: &Facts<'_>) -> Survey {
                     whole: !back && ends(block, f),
                     loose,
                     tail: returns && !loose && !labelled(block) && !larger(block, TAIL_MAX),
+                    onward: to.values().sum(),
                     jumps: to.into_keys().collect(),
                 };
                 spots.insert(l, spot);
@@ -133,7 +136,8 @@ fn same_guards(a: &[(usize, Kind)], b: &[(usize, Kind)]) -> bool {
 /// L;` an `if` around it. A block that returns (or ends in a call that
 /// never does) and holds at most [`TAIL_MAX`] statements is copied to every
 /// jump, unless it ends in `return <expr>` and `copy` says such a tail is
-/// written once; the original stays for whatever falls into it. Neither crosses the edge of a guarded region, and a block
+/// written once, or `copies` rules it out; the original stays for whatever
+/// falls into it. Neither crosses the edge of a guarded region, and a block
 /// that breaks or continues at its own level moves only within its loop.
 ///
 /// The blocks that may move all move in one call, the hundreds of arms of
@@ -152,6 +156,8 @@ fn same_guards(a: &[(usize, Kind)], b: &[(usize, Kind)]) -> bool {
 ///   <expr>` was first copied, when it watches for one.
 /// * `surveyed` - The body's survey, taken here when `None`: one round's
 ///   two calls share it, since the rules between them changed nothing.
+/// * `copies` - The copies of tails the body may still get, lowered by
+///   those made.
 ///
 /// # Returns
 ///
@@ -162,6 +168,7 @@ pub(super) fn relocate(
     copy: Option<Tails>,
     valued: &mut Valued,
     surveyed: &mut Option<Survey>,
+    copies: &mut Copies,
 ) -> bool {
     let Survey { spots, sites } = &*surveyed.get_or_insert_with(|| survey(list, f));
     let mut moved = BTreeSet::new();
@@ -184,6 +191,10 @@ pub(super) fn relocate(
         if !moved.is_empty() && (!moves || tangled()) {
             continue;
         }
+        let stays = spot.onward > 1 && matches!(copies.onward, Onward::Stays);
+        if !moves && (stays || at.len() > copies.left) {
+            continue;
+        }
         let Some(block) = block_of(list, *l, spot.len) else {
             continue;
         };
@@ -203,14 +214,15 @@ pub(super) fn relocate(
         if value && copy == Some(Tails::Once) {
             continue;
         }
-        let before = (value && matches!(valued, Valued::Watched)).then(|| list.clone());
-        let mut copied = false;
-        while place(list, *l, &block) {
-            copied = true;
+        let before =
+            (value && matches!(valued, Valued::Watched)).then(|| (list.clone(), copies.clone()));
+        if spot.onward > 1 && matches!(copies.onward, Onward::Watched) {
+            copies.onward = Onward::Copied(list.clone());
         }
-        if copied {
-            if let Some(stmts) = before {
-                *valued = Valued::Copied(stmts);
+        if place(list, *l, &block) {
+            copies.left = copies.left.saturating_sub(at.len());
+            if let Some((stmts, copies)) = before {
+                *valued = Valued::Copied(stmts, copies);
             }
             return true;
         }
@@ -269,7 +281,8 @@ fn take(list: &mut Vec<Stmt>, l: Label, len: usize) -> bool {
         .any(|s| lists(s).into_iter().any(|inner| take(inner, l, len)))
 }
 
-/// Puts a block in place of the first jump to a label.
+/// Puts a block in place of every jump to a label, in one walk: the block
+/// holds no jump to it.
 ///
 /// The block stands in place of a `goto`, as an `if` around it for a
 /// guarded one (as the guarded statement when the block is one jump), and
@@ -285,12 +298,16 @@ fn take(list: &mut Vec<Stmt>, l: Label, len: usize) -> bool {
 ///
 /// Whether a jump was found.
 fn place(list: &mut Vec<Stmt>, l: Label, block: &[Stmt]) -> bool {
-    for k in 0..list.len() {
-        let s = &mut list[k];
+    let mut placed = false;
+    let mut k = 0;
+    while let Some(s) = list.get_mut(k) {
         if s.kind == StmtKind::Goto(l) {
             list.splice(k..=k, block.iter().cloned());
-            return true;
+            k += block.len();
+            placed = true;
+            continue;
         }
+        k += 1;
         if let StmtKind::Guard { cond, then } = &mut s.kind
             && then.kind == StmtKind::Goto(l)
         {
@@ -305,25 +322,27 @@ fn place(list: &mut Vec<Stmt>, l: Label, block: &[Stmt]) -> bool {
                     other: None,
                 };
             }
-            return true;
+            placed = true;
+            continue;
         }
-        if let StmtKind::Switch { arms, .. } = &mut s.kind
-            && let Some(a) = arms
+        if let StmtKind::Switch { arms, .. } = &mut s.kind {
+            for a in arms
                 .iter_mut()
-                .find(|a| matches!(&a.body, ArmBody::Inline(x) if x.kind == StmtKind::Goto(l)))
-        {
-            a.body = if let [one] = block
-                && (word(one).is_some() || matches!(one.kind, StmtKind::Expr(_)))
+                .filter(|a| matches!(&a.body, ArmBody::Inline(x) if x.kind == StmtKind::Goto(l)))
             {
-                ArmBody::Inline(Box::new(one.clone()))
-            } else {
-                ArmBody::Block(block.to_vec())
-            };
-            return true;
+                a.body = if let [one] = block
+                    && (word(one).is_some() || matches!(one.kind, StmtKind::Expr(_)))
+                {
+                    ArmBody::Inline(Box::new(one.clone()))
+                } else {
+                    ArmBody::Block(block.to_vec())
+                };
+                placed = true;
+            }
         }
-        if lists(s).into_iter().any(|inner| place(inner, l, block)) {
-            return true;
+        for inner in lists(s) {
+            placed |= place(inner, l, block);
         }
     }
-    false
+    placed
 }
