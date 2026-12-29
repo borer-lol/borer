@@ -77,15 +77,16 @@ pub(super) fn status_use(instr: &Instruction) -> StatusUse {
     }
 }
 
-/// Tells whether an instruction writes the condition bits of the status word:
-/// a compare, `fxam` and `fprem` leave an outcome of their own there,
+/// Tells whether an instruction writes the condition bits of the status word.
+///
+/// A compare, `fxam` and `fprem` leave an outcome of their own there,
 /// `fsincos` clears `C2`, `fninit` and `fldenv` replace them all. The decoder
 /// lists no flag for the ones that load the whole x87 state.
 ///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
-pub(super) fn writes_status(instr: &Instruction) -> bool {
+fn writes_status(instr: &Instruction) -> bool {
     let written = instr.rflags_written() | instr.rflags_cleared();
     written & (RflagsBits::C0 | RflagsBits::C2 | RflagsBits::C3) != 0
         || matches!(
@@ -234,6 +235,18 @@ impl Exec<'_, '_> {
         self.reg_write(Register::AX, Expr::Helper(word, Vec::new()));
         let read = self.env.read_status();
         self.env.status_ah = read.map(|flags| Box::new((self.reg_read(Register::AH), flags)));
+    }
+
+    /// Writes out a status word still read before an instruction without a
+    /// model writes another over it.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(super) fn keep_status_word(&mut self, instr: &Instruction) {
+        if writes_status(instr) {
+            self.keep_earlier(MachineRead::StatusWrite);
+        }
     }
 
     /// Models `lahf`: `ah` holds the float compare in the flags. The byte of

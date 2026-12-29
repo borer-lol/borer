@@ -469,6 +469,29 @@ fn a_status_word_kept_over_a_call_is_read_before_it() {
     assert_eq!(text.matches("fpu_status()").count(), 1, "{text}");
 }
 
+/// A status word a register keeps is written out before an instruction left as
+/// assembly writes another over it.
+#[test]
+fn a_status_word_kept_over_an_fxam_is_read_before_it() {
+    let code = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x33, 0xc0, // ASM: xor eax,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x51, 0x08, // ASM: fcom qword [ecx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x8b, 0xc8, // ASM: mov ecx,eax
+        0xd9, 0xe5, // ASM: fxam
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0xdd, 0xd8, // ASM: fstp st0
+        0x8b, 0xc1, // ASM: mov eax,ecx
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program32(&code), ENTRY);
+    let read = text.find("fpu_status()").expect(&text);
+    let written = text.find("asm: fxam").expect(&text);
+    assert!(read < written, "{text}");
+}
+
 /// A store between `vcmp` and `vmrs` leaves the compare the single it
 /// read, and so does an operand written out there, in a register that
 /// carries no argument and so is read by its own name.
