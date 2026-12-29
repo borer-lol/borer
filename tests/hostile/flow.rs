@@ -334,13 +334,30 @@ fn one_value_stored_to_many_slots_decompiles_in_linear_time() {
 /// Eight times the calls held 27 times the heap.
 #[test]
 fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time_and_memory() {
+    stores_before_calls_scale(&[0x0f, 0x11, 0x84, 0x24]); // ASM: movups [rsp+disp32], xmm0
+}
+
+/// Stores of a `double`, each followed by a call, decompile in linear time and
+/// memory: the type last stored to a slot is dropped with the slot's value.
+#[test]
+fn doubles_each_stored_before_a_call_decompile_in_linear_time_and_memory() {
+    stores_before_calls_scale(&[0xf2, 0x0f, 0x11, 0x84, 0x24]); // ASM: movsd [rsp+disp32], xmm0
+}
+
+/// Checks that stores to fresh slots, each followed by a call that takes a slot's
+/// address, decompile in linear time and memory.
+///
+/// # Arguments
+///
+/// * `store` - The store's bytes before the four of its displacement.
+fn stores_before_calls_scale(store: &[u8]) {
     let _serial = super::serial();
     let decompile = decompiled(|rungs| {
         let rungs = wide(rungs);
         let (mut code, close) = frame_of(0x20 + 16 * rungs + 8);
-        let callee = 7 + 18 * rungs + 8;
+        let callee = 7 + (wide(store.len()) + 14) * rungs + 8;
         for k in 0..rungs {
-            code.extend([0x0f, 0x11, 0x84, 0x24]); // ASM: movups [rsp+0x20+16k], xmm0
+            code.extend(store);
             code.extend(le32(0x20 + 16 * k));
             code.extend([0x48, 0x8d, 0x4c, 0x24, 0x20]); // ASM: lea rcx, [rsp+0x20]
             code.push(0xe8); // ASM: call the callee

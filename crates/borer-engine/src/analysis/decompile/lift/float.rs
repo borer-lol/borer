@@ -117,6 +117,19 @@ impl Env {
         }
     }
 
+    /// Forgets the width and the type a slot was stored at.
+    ///
+    /// Every state a block starts or ends with is kept, so a type left behind for a
+    /// slot whose value is gone is held again at each block after it.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(in crate::analysis::decompile) fn forget_store(&mut self, o: i64) {
+        self.slot_bits.remove(&o);
+        self.float_stores.remove(&o);
+    }
+
     /// Meets the types last stored to the slots both sides hold: a float stays
     /// where the other side stored the same one, and is unknown otherwise.
     ///

@@ -877,7 +877,7 @@ impl Exec<'_, '_> {
     /// * `v` - The pushed value.
     pub(super) fn make_room(&mut self, o: i64, v: &Expr) {
         self.env.vals.remove(&Key::Slot(o));
-        self.env.slot_bits.remove(&o);
+        self.env.forget_store(o);
         self.env.fresh.insert(Key::Slot(o));
         if matches!(v, Expr::Var(k) if self.env.inherited.contains(k)) {
             self.env.rooms.remove(&o);
@@ -1831,7 +1831,7 @@ impl Exec<'_, '_> {
         if self.ctx.symbolic_only {
             for o in stores {
                 self.env.vals.remove(&Key::Slot(o));
-                self.env.slot_bits.remove(&o);
+                self.env.forget_store(o);
             }
             return;
         }
@@ -1846,7 +1846,7 @@ impl Exec<'_, '_> {
         for o in stores {
             self.env.vals.remove(&Key::Slot(o));
             self.env.forget_object(Key::Slot(o));
-            self.env.slot_bits.remove(&o);
+            self.env.forget_store(o);
         }
     }
 

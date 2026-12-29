@@ -1103,7 +1103,7 @@ impl<'a> Exec<'_, 'a> {
         if self.is_register_save(ty, &v) {
             self.ctx.frame.saved_on_top |= k.saturating_add(bytes) == 0;
             self.env.vals.remove(&Key::Slot(k));
-            self.env.slot_bits.remove(&k);
+            self.env.forget_store(k);
             return;
         }
         let access = Access::store(ty, &v);
@@ -1124,7 +1124,7 @@ impl<'a> Exec<'_, 'a> {
         self.settle_overwritten(k, bytes, &overlapping, Some((&mut v, ty)));
         for (o, _) in overlapping {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
-            self.env.slot_bits.remove(&o);
+            self.env.forget_store(o);
         }
         self.note_wide_store(k, bytes);
         if !self.mixes_cookie(&v) {
@@ -2527,7 +2527,7 @@ impl<'a> Exec<'_, 'a> {
         self.env.unset.remove(&key);
         self.big_written.remove(&key);
         if let Key::Slot(o) = key {
-            self.env.slot_bits.remove(&o);
+            self.env.forget_store(o);
         }
     }
 }
