@@ -198,8 +198,8 @@ pub(crate) fn call_sites(
 /// order recorded. A stack word takes the position after the register
 /// slots, counted from the first word above the return address (and the
 /// shadow space). A floating register on a convention that numbers its
-/// floats apart (System V) follows the position before it, since nothing
-/// at the site says where among the integers the source placed it.
+/// floats apart (System V) follows the position before it, and each one moves
+/// the integers and stack words recorded after it up by one.
 ///
 /// # Arguments
 ///
@@ -227,6 +227,7 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
         };
     let mut placed: Vec<Option<CallArg>> = Vec::new();
     let mut regs_seen = 0usize;
+    let mut floats_seen = 0usize;
     for (at, e) in &c.args {
         let next = placed.len();
         let pos = match *at {
@@ -235,16 +236,20 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
                 regs_seen - 1
             }
             ArgAt::Reg(r) if conv.args.contains(&r) || !conv.float_seq => {
-                conv.slot(r).unwrap_or(next)
+                conv.slot(r).map_or(next, |s| s + floats_seen)
             }
-            ArgAt::Reg(_) | ArgAt::Operand | ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => next,
+            ArgAt::Reg(_) => {
+                floats_seen += 1;
+                next
+            }
+            ArgAt::Operand | ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => next,
             ArgAt::Stack(off, _) | ArgAt::Room(off) => {
                 let first = if regs_a64 > 0 {
                     regs_a64
                 } else if bitness == 32 {
                     regs32
                 } else {
-                    conv.args.len()
+                    conv.args.len() + floats_seen
                 };
                 usize::try_from((off - base) / word)
                     .ok()
