@@ -1412,6 +1412,65 @@ fn a_raw_section_whose_extent_wraps_reads_without_overflow() {
     assert_eq!(top.offset_to_va(0x12), None);
 }
 
+/// Code that runs up to the last address there is has no block or function
+/// that ends below its start, in any instruction set.
+///
+/// Every reader of a block's jump table asks a map for the range from its
+/// start to its end, which panics on a reversed one. Bytes that go on past
+/// the section would make an end that wraps to a low address, so no walk may
+/// take them: each 64-bit section here ends at `u64::MAX`, the arm64 and
+/// RISC-V ones three bytes into the next instruction. The x86 one ends at
+/// `0x1_0000_0000`, one past the last address 32 bits hold.
+#[test]
+fn code_at_the_top_of_the_address_space_makes_no_reversed_block() {
+    use borer_engine::program::Arch;
+    let _serial = serial();
+    let x86 = vec![
+        0x85, 0xff, // ASM: test edi, edi
+        0x74, 0x01, // ASM: je +1
+        0xc3, // ASM: ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+    ];
+    let words = |code: [u32; 5]| code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let arm64 = words([
+        0x3400_0040, // ASM: cbz w0, #8
+        0xd65f_03c0, // ASM: ret
+        0x5280_0020, // ASM: mov w0, #1
+        0xd65f_03c0, // ASM: ret
+        0xd65f_03c0, // ASM: ret, its last byte past the top
+    ]);
+    let riscv = words([
+        0x0005_0463, // ASM: beqz a0, 8
+        0x0000_8067, // ASM: ret
+        0x0010_0513, // ASM: li a0, 1
+        0x0000_8067, // ASM: ret
+        0x0000_8067, // ASM: ret, its last byte past the top
+    ]);
+    let of_x86 = [(0, 4), (4, 5), (5, 11)];
+    let of_words = [(0, 4), (4, 8), (8, 16)];
+    let cases: [(Arch, Vec<u8>, u64, u64, [(u64, u64); 3]); 4] = [
+        (Arch::X86, x86.clone(), 11, 0x1_0000_0000, of_x86),
+        (Arch::X86_64, x86, 11, u64::MAX, of_x86),
+        (Arch::Arm64, arm64, 19, u64::MAX, of_words),
+        (Arch::RiscV64, riscv, 19, u64::MAX, of_words),
+    ];
+    for (arch, code, size, top, want) in cases {
+        let base = top - size;
+        let text = Section::mapped(".text", base, 0, size, false, true);
+        let p = Program::raw(code, arch, base, Some(base), vec![text]);
+        let a = Analysis::compute(&p);
+        let f = a.function(base).expect("the entry is a function");
+        let blocks: Vec<(u64, u64)> = f
+            .blocks
+            .iter()
+            .map(|b| (b.start - base, b.end - base))
+            .collect();
+        assert_eq!(blocks, want, "{arch:?}");
+        assert!(a.functions.iter().all(|f| f.start < f.end), "{arch:?}");
+    }
+}
+
 /// A read at the top of a minidump range as long as the address space is
 /// refused, where it added the bytes asked for past `u64::MAX`.
 ///

@@ -31,9 +31,9 @@ impl Analysis {
     /// The jump's site and its case targets in table order, the first
     /// inside the block; `None` when no resolved table's site lies in it.
     pub(crate) fn block_table(&self, b: &BasicBlock) -> Option<(u64, &[u64])> {
-        (b.start <= b.end)
-            .then(|| self.jump_tables.range(b.start..b.end).next())
-            .flatten()
+        self.jump_tables
+            .range(b.start..b.end)
+            .next()
             .map(|(&site, t)| (site, t.as_slice()))
     }
 }
