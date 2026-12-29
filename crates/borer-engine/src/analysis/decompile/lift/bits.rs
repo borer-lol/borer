@@ -403,14 +403,21 @@ impl Exec<'_, '_> {
     /// bit from before.
     ///
     /// SPEC: Intel SDM Vol. 2, BT: the zero flag is unaffected, so where only
-    /// that is read the flags from before stay.
+    /// that is read the flags from before stay. The overflow is undefined, so
+    /// where the block reads it nothing says what it is.
     ///
     /// # Arguments
     ///
     /// * `bit` - The bit, 0 or 1.
     pub(super) fn bit_flags(&mut self, bit: Expr) {
-        if self.flags_needed & !RflagsBits::ZF != 0 {
-            self.flags = Flags::Carry(bit);
+        let needed = self.flags_needed;
+        if needed & !RflagsBits::ZF != 0 {
+            let overflow = needed != u32::MAX && needed & RflagsBits::OF != 0;
+            self.flags = if overflow {
+                Flags::Unknown
+            } else {
+                Flags::Carry(bit)
+            };
         }
     }
 
