@@ -83,18 +83,23 @@ pub(in crate::analysis::decompile) fn copies_low_lane(instr: &Instruction) -> bo
 /// double too (`andpd`, `movapd`): no compiler picks one for singles. A
 /// packed single one names none, since compilers use `andps` and `movaps`
 /// on doubles as well, and an integer one names none. A move into another
-/// register reads the width it moves: `movd` 4 bytes, `movq` 8.
+/// register or to memory reads the width it moves: `movd` 4 bytes, `movq` and a
+/// `movlps` store 8.
 ///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
 pub(in crate::analysis::decompile) fn lane_read(instr: &Instruction) -> Option<LaneRead> {
-    let to_register = instr.op1_kind() == OpKind::Register
-        && instr.op1_register().is_vector_register()
-        && instr.op0_kind() == OpKind::Register;
+    let from_vector =
+        instr.op1_kind() == OpKind::Register && instr.op1_register().is_vector_register();
     match instr.mnemonic() {
-        Mnemonic::Movd | Mnemonic::Vmovd if to_register => return Some(LaneRead::Moved(4)),
-        Mnemonic::Movq | Mnemonic::Vmovq if to_register => return Some(LaneRead::Moved(8)),
+        Mnemonic::Movd | Mnemonic::Vmovd if from_vector => return Some(LaneRead::Moved(4)),
+        Mnemonic::Movq | Mnemonic::Vmovq if from_vector => return Some(LaneRead::Moved(8)),
+        Mnemonic::Movlps | Mnemonic::Vmovlps | Mnemonic::Movlpd | Mnemonic::Vmovlpd
+            if from_vector && instr.op0_kind() == OpKind::Memory =>
+        {
+            return Some(LaneRead::Moved(8));
+        }
         _ => {}
     }
     let name = format!("{:?}", instr.mnemonic()).to_ascii_lowercase();

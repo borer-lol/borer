@@ -1340,15 +1340,43 @@ fn an_integer_register_is_passed_as_the_double_its_bits_are() {
     );
 }
 
-/// A callee that stores its argument whole tells no width, and its header says
-/// `float`. The 64 bits passed to it are not cut to 32.
+/// A callee that stores the whole register its argument is in tells no width, and
+/// its header says `float`. The 64 bits passed to it are not cut to 32.
 #[test]
 fn an_integer_register_is_not_cut_to_a_float_of_unknown_width() {
     let moved = [0x66, 0x48, 0x0f, 0x6e, 0xca]; // ASM: movq xmm1,rdx
-    let stores = [0x0f, 0x13, 0x09, 0xc3]; // ASM: movlps [rcx],xmm1; ret
+    let stores = [0x0f, 0x29, 0x09, 0xc3]; // ASM: movaps [rcx],xmm1; ret
     let (caller, callee) = passed_a_float(&moved, &stores);
     assert!(callee.contains("float a2)"), "{callee}");
     assert!(caller.contains("sub_140001020(a1, a2)"), "{caller}");
+}
+
+/// A callee that stores 64 bits of its argument takes a `double`, the one scalar
+/// that holds them, stores it as one and is passed one.
+#[test]
+fn a_parameter_stored_as_a_quadword_is_a_double() {
+    let moved = [0x66, 0x48, 0x0f, 0x6e, 0xca]; // ASM: movq xmm1,rdx
+    let stores = [0x0f, 0x13, 0x09, 0xc3]; // ASM: movlps [rcx],xmm1; ret
+    let (caller, callee) = passed_a_float(&moved, &stores);
+    assert!(callee.contains("double a2)"), "{callee}");
+    assert!(
+        caller.contains("sub_140001020(a1, *(double*)&a2)"),
+        "{caller}"
+    );
+    let quadword: &[u8] = &[0x66, 0x0f, 0xd6, 0x07, 0xc3]; // ASM: movq [rdi],xmm0; ret
+    let low_half: &[u8] = &[0x0f, 0x13, 0x07, 0xc3]; // ASM: movlps [rdi],xmm0; ret
+    let both: &[u8] = &[
+        0x66, 0x0f, 0x7e, 0x07, // ASM: movd [rdi],xmm0
+        0x66, 0x0f, 0xd6, 0x47, 0x08, // ASM: movq [rdi+8],xmm0
+        0xc3, // ASM: ret
+    ];
+    for code in [quadword, low_half, both] {
+        let mut p = program64(code);
+        p.format = borer_engine::program::BinaryFormat::Elf;
+        let text = runs_agree(&p, 0x1_4000_1000);
+        assert!(text.contains("double a2)"), "{text}");
+        assert!(!text.contains("float"), "{text}");
+    }
 }
 
 /// An integer returned or added as a float is the float its bits are, not the

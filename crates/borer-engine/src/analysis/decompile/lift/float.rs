@@ -579,6 +579,8 @@ impl Exec<'_, '_> {
     pub(super) fn moved_dword(&self, instr: &Instruction, v: Expr) -> Expr {
         if instr.op0_kind() == OpKind::Memory && self.text_ty(&v, 32) == Some(Ty::F32) {
             v
+        } else if self.float_param(&v) {
+            bitcast(v, Ty::U32)
         } else {
             mask(self.param_bits(v), 0xffff_ffff)
         }
