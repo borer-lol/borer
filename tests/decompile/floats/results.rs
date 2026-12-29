@@ -1568,3 +1568,44 @@ fn a_result_stored_as_a_double_is_bound_before_a_ret_that_may_take_rax() {
     let converted = stored(&[0xf2, 0x0f, 0x2a, 0x43, 0x18]); // ASM: cvtsi2sd xmm0,dword [rbx+0x18]
     assert!(!converted.contains("double var1;"), "{converted}");
 }
+
+/// A function that sets `eax` after the call whose float it leaves in `xmm0`
+/// hands back `eax`: the bits of that float, or a constant.
+///
+/// Nothing calls it, so its body alone says which. The header said `float`, and
+/// the write of `eax` was lost.
+#[test]
+fn an_integer_set_after_a_float_call_is_the_result() {
+    let ends: [(&[u8], &str); 2] = [
+        (
+            &[0x66, 0x0f, 0x7e, 0xc0], // ASM: movd eax,xmm0
+            "uint32_t to; }){ .from = ",
+        ),
+        (
+            &[
+                0xf3, 0x0f, 0x11, 0x03, // ASM: movss [rbx],xmm0
+                0xb8, 0x07, 0x00, 0x00, 0x00, // ASM: mov eax,7
+            ],
+            "return 7;",
+        ),
+    ];
+    for (end, returned) in ends {
+        let mut code = vec![
+            0x53, // ASM: push rbx
+            0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+            0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+            0xe8, 0x33, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        ];
+        code.extend_from_slice(end);
+        code.extend([
+            0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+            0x5b, // ASM: pop rbx
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x40, 0xcc);
+        code.extend([0xf3, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2ss xmm0,ecx; ret
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        assert!(!text.contains("signature: float"), "{text}");
+        assert!(text.contains(returned), "{text}");
+    }
+}

@@ -104,6 +104,8 @@ struct Facts {
     body_write: u8,
     /// The writes nearest the exits leave a float in xmm0 ([`float_last`]).
     float_last: bool,
+    /// Every exit sets rax itself ([`Handed::own_result`]).
+    own_result: bool,
 }
 
 /// The register a function hands its result back in.
@@ -155,6 +157,12 @@ impl Handed {
         unknown: true,
         float_bits: Vec::new(),
     };
+
+    /// Tells whether every path's last write of the register is the function's
+    /// own instruction, and on some path no scratch.
+    fn own_result(&self) -> bool {
+        self.bare && !self.nothing && !self.unknown && self.calls.is_empty()
+    }
 }
 
 /// Fills the return facts of every function.
@@ -193,12 +201,13 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         |factory, f| {
             let factory = &mut *factory.borrow_mut();
             let body = Body::new(program, bitness, f);
+            let rax = handed_back(&body, shared, factory, &entries.rax_kept, ResultReg::Rax);
             let facts = Facts {
                 body_lane: body_lane(&body, factory),
                 body_write: body_write(&body, factory),
                 float_last: wide && float_last(&body, factory),
+                own_result: rax.own_result(),
             };
-            let rax = handed_back(&body, shared, factory, &entries.rax_kept, ResultReg::Rax);
             let xmm0 = if wide {
                 handed_back(&body, shared, factory, &entries.xmm0_kept, ResultReg::Xmm0)
             } else {
@@ -214,8 +223,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .map(|c| c.rax.iter().any(|site| matches!(site, Site::Used(_))))
         .collect();
     let floats = if wide {
-        let last: Vec<bool> = facts.iter().map(|f| f.float_last).collect();
-        float_results(program, analysis, &called, &handed_float, &read, &last)
+        float_results(program, analysis, &called, &handed_float, &read, &facts)
     } else {
         x87_results(program, shared, &x87_kept(program, shared))
     };
@@ -794,10 +802,12 @@ pub(crate) fn reads_vector(
 /// is a different result; packed vector work left there is not a float.
 /// And no caller reads rax instead. A function whose every exit hands back
 /// what a function so found leaves there forwards that float, whoever
-/// reads it. The chains run to a fixpoint, capped at [`PASS_ROUNDS_MAX`]
-/// rounds. The width is 32 bits when every write that names a precision
-/// names a single, 64 otherwise; a body whose writes name none (`movd
-/// xmm0, ecx`, a move of bits) takes the precision its callers read it at.
+/// reads it, unless every exit sets rax after it ([`Handed::own_result`]):
+/// `movd eax, xmm0` hands back the bits. The chains run to a fixpoint, capped
+/// at [`PASS_ROUNDS_MAX`] rounds. The width is 32 bits when every write that
+/// names a precision names a single, 64 otherwise; a body whose writes name
+/// none (`movd xmm0, ecx`, a move of bits) takes the precision its callers read
+/// it at.
 ///
 /// # Arguments
 ///
@@ -806,7 +816,7 @@ pub(crate) fn reads_vector(
 /// * `called` - What each one's call sites do with xmm0 ([`float_use`]).
 /// * `floats` - What their exits hand back in xmm0 ([`handed_back`]).
 /// * `read` - Whether some caller reads each one's rax.
-/// * `last` - Whether each one's exits write xmm0 after rax ([`float_last`]).
+/// * `facts` - What each one's body says of xmm0 and rax ([`Facts`]).
 ///
 /// # Returns
 ///
@@ -817,7 +827,7 @@ fn float_results(
     called: &[Called],
     floats: &[Handed],
     read: &[bool],
-    last: &[bool],
+    facts: &[Facts],
 ) -> Vec<Option<u8>> {
     let declared = typelib::declared_floats(program, &analysis.functions);
     let callee = |c: &u64, known: &[Option<u8>]| {
@@ -863,13 +873,13 @@ fn float_results(
     let mut taken: Vec<bool> = called
         .iter()
         .zip(floats)
-        .zip(last)
+        .zip(facts)
         .zip(&declared)
-        .map(|(((c, h), &last), d)| match d {
+        .map(|(((c, h), f), d)| match d {
             Some(d) => d.is_some(),
             None => {
                 c.xmm0.iter().any(|site| matches!(site, FloatUse::Read(_)))
-                    || (c.xmm0.is_empty() && last && h.own)
+                    || (c.xmm0.is_empty() && f.float_last && h.own)
             }
         })
         .collect();
@@ -908,13 +918,12 @@ fn float_results(
     for _ in 0..PASS_ROUNDS_MAX {
         let mut changed = false;
         for (i, h) in floats.iter().enumerate() {
+            let forwards = !h.own && !h.nothing && !h.unknown && !h.calls.is_empty();
             if found[i].is_some()
                 || declared[i].is_some()
                 || read[i]
-                || h.own
-                || h.nothing
-                || h.unknown
-                || h.calls.is_empty()
+                || !forwards
+                || facts[i].own_result
             {
                 continue;
             }

@@ -94,7 +94,7 @@ crates/borer-engine/src/analysis/render/summary.rs::summary_of#1	217
 crates/borer-engine/src/analysis/render/unpack.rs::devirtualize_tsv#1	169
 crates/borer-engine/src/analysis/render/unpack.rs::unpack_tsv#1	132
 crates/borer-engine/src/analysis/returns.rs::classify#1	106
-crates/borer-engine/src/analysis/returns.rs::float_results#1	116
+crates/borer-engine/src/analysis/returns.rs::float_results#1	115
 crates/borer-engine/src/analysis/returns.rs::infer#1	114
 crates/borer-engine/src/analysis/snapshot.rs::changes_tsv#1	107
 crates/borer-engine/src/analysis/switch_index.rs::step#1	129
