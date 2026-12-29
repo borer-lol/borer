@@ -80,13 +80,9 @@ impl Exec<'_, '_> {
             | Flags::Add(..)
             | Flags::Carry(_)
             | Flags::Shift(..)
-            | Flags::Step(Stepped { carry: Some(_), .. })
             | Flags::Truth(_, Cc(ConditionCode::b | ConditionCode::ae)) => {}
-            Flags::FCmp(..)
-            | Flags::Result(..)
-            | Flags::Step(_)
-            | Flags::Truth(..)
-            | Flags::Unknown => return None,
+            Flags::Step(stepped) => return stepped.carry.clone(),
+            Flags::FCmp(..) | Flags::Result(..) | Flags::Truth(..) | Flags::Unknown => return None,
         }
         let below = self.condition(Cc(ConditionCode::b));
         Some(below.simplify().unwrap_or(below).truth())
