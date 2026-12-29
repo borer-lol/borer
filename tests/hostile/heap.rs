@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use borer_engine::program::read_regular;
+use borer_engine::program::{Program, read_regular};
 
 use super::counting::{AS_MOVED, Counter, Counting, HEAP, counted};
+use super::load;
 
 /// One test at a time, since the counters are process-wide: every test in
 /// this binary holds it, or what it allocates on its own thread is charged
@@ -33,6 +34,27 @@ static GLOBAL: Counting<System> = Counting(System);
 pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let (out, counts) = counted(f);
     (out, counts.peak)
+}
+
+/// Loads `bytes` under [`measured`] and checks the load held at most eight
+/// bytes of heap per file byte beyond the file.
+///
+/// The count is the whole process's, and the test runner's own list of
+/// finished tests doubles on its thread now and then, 77 KB at the 257th,
+/// which is over the bar of a small file. A load holds the same each time and
+/// the list grows once, so a load over the bar is measured a second time.
+pub(crate) fn within_the_heap_bar(bytes: Vec<u8>) -> Program {
+    let len = bytes.len();
+    let again = bytes.clone();
+    let (mut p, mut extra) = measured(|| load(bytes));
+    if extra > 8 * len {
+        (p, extra) = measured(|| load(again));
+    }
+    assert!(
+        extra <= 8 * len,
+        "a {len}-byte file held {extra} bytes beyond it"
+    );
+    p
 }
 
 /// Runs `run` on two fresh inputs and reports the most heap the second run
