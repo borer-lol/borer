@@ -2285,7 +2285,9 @@ impl Exec<'_, '_> {
     /// The same decision the emission of the call binds by, callable
     /// before the call clears the environment: whether the instruction
     /// after it, the rest of its block, or the successors' liveness reads
-    /// `rax`, and whether the float register alone is read instead. A
+    /// `rax`, and whether the float register alone is read instead. Where a
+    /// `ret` alone reads `rax`, that is a guess and gives way to an instruction
+    /// that reads the float register ([`Exec::takes_float`]). A
     /// later call's read of the float register ([`VECTOR_ARG_LANE`]) is no
     /// read of a result here.
     ///
@@ -2313,9 +2315,13 @@ impl Exec<'_, '_> {
             match self.regs_needed.as_ref() {
                 Some(_) if next_float => (false, true),
                 Some(m) => {
-                    let r = m.contains_key(&rax);
+                    let read = m.contains_key(&rax);
                     let float = m.get(&xmm0).is_some_and(|lane| lane > VECTOR_ARG_LANE);
-                    (r, float && !r)
+                    let taken = read
+                        && !(float
+                            && !self.preserved.contains(&xmm0)
+                            && next.is_some_and(|n| self.takes_float(n.ip(), rax)));
+                    (taken, float && !taken)
                 }
                 None if next.is_some() => (next_rax, next_float),
                 None => (self.rax_live_out.unwrap_or(true), false),
@@ -2323,69 +2329,6 @@ impl Exec<'_, '_> {
         } else {
             self.result_use(rest, rax, xmm0)
         }
-    }
-
-    /// Decides whether the instructions after a call read its result.
-    ///
-    /// The block's remaining instructions are scanned in order: a read of
-    /// the register before a full write of it means the result is used, a
-    /// full write or another call before any read means it is not. A `ret`
-    /// ends the scan: it counts as a read of rax only when the function's
-    /// result is not known to be unused and no float result was found. When
-    /// the block ends undecided, rax follows the successors' liveness.
-    ///
-    /// # Arguments
-    ///
-    /// * `rest` - The instructions after the call in its block.
-    /// * `rax` - The integer return register.
-    /// * `xmm0` - The float return register.
-    ///
-    /// # Returns
-    ///
-    /// `(rax is used, the result is a float in xmm0)`.
-    pub(super) fn result_use(&mut self, rest: &[Instruction], rax: Key, xmm0: Key) -> (bool, bool) {
-        let mut rax_used: Option<bool> = None;
-        let mut xmm_used: Option<bool> = None;
-        let mut saw_ret = false;
-        for i in rest {
-            if matches!(i.flow_control(), FlowControl::Return) {
-                saw_ret = true;
-                break;
-            }
-            if rax_used.is_none() {
-                if self.reads_register(i, rax) {
-                    rax_used = Some(true);
-                } else if self.writes_register(i, rax) {
-                    rax_used = Some(false);
-                }
-            }
-            if xmm_used.is_none() {
-                if self.reads_register(i, xmm0) {
-                    xmm_used = Some(true);
-                } else if self.writes_register(i, xmm0) {
-                    xmm_used = Some(false);
-                }
-            }
-            if matches!(
-                i.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                rax_used.get_or_insert(false);
-                xmm_used.get_or_insert(false);
-            }
-            if rax_used.is_some() && xmm_used.is_some() {
-                break;
-            }
-        }
-        let xmm = xmm_used == Some(true);
-        let rax = rax_used.unwrap_or_else(|| {
-            if saw_ret {
-                !xmm && !self.ctx.unused_result
-            } else {
-                self.rax_live_out.unwrap_or(true)
-            }
-        });
-        (rax, xmm && !rax)
     }
 
     /// Tells whether the instructions after a call read the register a

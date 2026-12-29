@@ -1536,3 +1536,35 @@ fn an_integer_loaded_on_the_x87_stack_is_its_bits() {
     );
     assert!(text.contains("float to; }){ .from = "), "{text}");
 }
+
+/// A call's result that the code after the next instruction stores as a `double`
+/// is one, though nothing calls the function and its `ret` may hand on `rax`.
+///
+/// The text stored `xmm0` with nothing that set it. A conversion only keeps the
+/// bits above the lane it writes, which reads no result.
+#[test]
+fn a_result_stored_as_a_double_is_bound_before_a_ret_that_may_take_rax() {
+    let stored = |body: &[u8]| {
+        let mut code = vec![
+            0x53, // ASM: push rbx
+            0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+            0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+            0xff, 0x13, // ASM: call [rbx]
+        ];
+        code.extend_from_slice(body);
+        code.extend([
+            0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+            0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+            0x5b, // ASM: pop rbx
+            0xc3, // ASM: ret
+        ]);
+        decompiled(&program64(&code), 0x1_4000_1000)
+    };
+    let float = stored(&[
+        0xf3, 0x0f, 0x10, 0x4b, 0x20, // ASM: movss xmm1,[rbx+0x20]
+        0xf3, 0x0f, 0x11, 0x4b, 0x24, // ASM: movss [rbx+0x24],xmm1
+    ]);
+    assert!(float.contains("double var1;"), "{float}");
+    let converted = stored(&[0xf2, 0x0f, 0x2a, 0x43, 0x18]); // ASM: cvtsi2sd xmm0,dword [rbx+0x18]
+    assert!(!converted.contains("double var1;"), "{converted}");
+}

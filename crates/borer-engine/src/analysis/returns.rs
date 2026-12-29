@@ -653,7 +653,7 @@ fn stores_xmm0(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 ///
 /// * `factory` - Register-access facts.
 /// * `i` - The instruction.
-fn writes_xmm0(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
+pub(crate) fn writes_xmm0(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
     factory.info(i).used_registers().iter().any(|ur| {
         ur.register().full_register() == Register::ZMM0
             && matches!(
@@ -736,7 +736,11 @@ fn float_bits(i: &Instruction) -> Option<u8> {
 /// * `factory` - Register-access facts.
 /// * `i` - The instruction.
 /// * `full` - The register by its widest name (`zmm0` for `xmm0`).
-fn reads_vector(factory: &mut InstructionInfoFactory, i: &Instruction, full: Register) -> bool {
+pub(crate) fn reads_vector(
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+    full: Register,
+) -> bool {
     let xmm0 = |r: Register| r.full_register() == full;
     let independent = i.op0_register().is_xmm() && sets_without_reading(i);
     let replaces = matches!(

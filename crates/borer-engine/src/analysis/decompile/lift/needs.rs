@@ -6,12 +6,19 @@
 //! while the block is walked back from its exit, and the full table exists
 //! once, in the [`Walk`] of the block being run.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
 use super::super::expr::Key;
 use super::regs::code;
-use super::{Effects, Exec, Lanes, add_reads, transfer};
+use super::{Effects, Exec, Lanes, add_reads, near_target, transfer};
+use crate::analysis::returns::{reads_vector, writes_xmm0};
 use crate::fxmap::FxHashMap;
+use crate::isa::x86::{FlowControl, Instruction, Register};
+
+/// Most instructions read after a call to learn which register its result is in
+/// ([`Exec::takes_float`]).
+const RESULT_MAX: usize = 64;
 
 /// The lane width in bits each register is needed at, by its [`code`]:
 /// `None` where nothing reads it.
@@ -256,6 +263,122 @@ impl Exec<'_, '_> {
     pub(in crate::analysis::decompile) fn need_at(&mut self, idx: usize) {
         self.regs_needed = self.needs.as_mut().and_then(|walk| walk.at(idx)).copied();
     }
+
+    /// Decides whether the instructions after a call read its result.
+    ///
+    /// The block's remaining instructions are scanned in order: a read of
+    /// the register before a full write of it means the result is used, a
+    /// full write or another call before any read means it is not. A `ret`
+    /// ends the scan: it counts as a read of rax only when the function's
+    /// result is not known to be unused and no float result was found. When
+    /// the block ends undecided, rax follows the successors' liveness.
+    ///
+    /// # Arguments
+    ///
+    /// * `rest` - The instructions after the call in its block.
+    /// * `rax` - The integer return register.
+    /// * `xmm0` - The float return register.
+    ///
+    /// # Returns
+    ///
+    /// `(rax is used, the result is a float in xmm0)`.
+    pub(super) fn result_use(&mut self, rest: &[Instruction], rax: Key, xmm0: Key) -> (bool, bool) {
+        let mut rax_used: Option<bool> = None;
+        let mut xmm_used: Option<bool> = None;
+        let mut saw_ret = false;
+        for i in rest {
+            if matches!(i.flow_control(), FlowControl::Return) {
+                saw_ret = true;
+                break;
+            }
+            if rax_used.is_none() {
+                if self.reads_register(i, rax) {
+                    rax_used = Some(true);
+                } else if self.writes_register(i, rax) {
+                    rax_used = Some(false);
+                }
+            }
+            if xmm_used.is_none() {
+                if self.reads_register(i, xmm0) {
+                    xmm_used = Some(true);
+                } else if self.writes_register(i, xmm0) {
+                    xmm_used = Some(false);
+                }
+            }
+            if matches!(
+                i.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                rax_used.get_or_insert(false);
+                xmm_used.get_or_insert(false);
+            }
+            if rax_used.is_some() && xmm_used.is_some() {
+                break;
+            }
+        }
+        let xmm = xmm_used == Some(true);
+        let rax = rax_used.unwrap_or_else(|| {
+            if saw_ret {
+                !xmm && !self.ctx.unused_result
+            } else {
+                self.rax_live_out.unwrap_or(true)
+            }
+        });
+        (rax, xmm && !rax)
+    }
+
+    /// Tells whether what a call left is a float some instruction reads, where the
+    /// integer register is read by nothing but a `ret`.
+    ///
+    /// Every path from the return address is read up to where both registers are
+    /// written, another call, a `ret` or a jump out of the function.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The address the call returns to.
+    /// * `rax` - The integer return register.
+    ///
+    /// # Returns
+    ///
+    /// False too where a path is not followed, or they hold more than
+    /// [`RESULT_MAX`] instructions.
+    pub(super) fn takes_float(&mut self, from: u64, rax: Key) -> bool {
+        let (mut paths, mut seen) = (vec![(from, true, true)], BTreeSet::new());
+        let mut taken = false;
+        while let Some(at) = paths.pop() {
+            let (va, integer, float) = at;
+            if !(integer || float) || !seen.insert(at) {
+                continue;
+            }
+            let Some(i) = self.ctx.decode(va).filter(|_| seen.len() <= RESULT_MAX) else {
+                return false;
+            };
+            let flow = i.flow_control();
+            if flow == FlowControl::Return {
+                continue;
+            }
+            if integer && self.reads_register(&i, rax) {
+                return false;
+            }
+            taken |= float && reads_vector(&mut self.info, &i, Register::ZMM0);
+            let integer = integer && !self.writes_register(&i, rax);
+            let float = float && !writes_xmm0(&mut self.info, &i);
+            let inside = near_target(&i).filter(|t| self.ctx.block_starts.contains(t));
+            let falls = match flow {
+                FlowControl::Next | FlowControl::ConditionalBranch => Some(i.next_ip()),
+                FlowControl::UnconditionalBranch => None,
+                FlowControl::Call | FlowControl::IndirectCall => continue,
+                _ => return false,
+            };
+            paths.extend(
+                falls
+                    .into_iter()
+                    .chain(inside)
+                    .map(|to| (to, integer, float)),
+            );
+        }
+        taken
+    }
 }
 
 #[cfg(test)]
@@ -264,8 +387,7 @@ impl Exec<'_, '_> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Effects, FxHashMap, Key, Needed, Needs};
-    use crate::isa::x86::Register;
+    use super::{Effects, FxHashMap, Key, Needed, Needs, Register};
 
     impl Needed {
         /// Tells whether the registers needed are those of a row, each at
