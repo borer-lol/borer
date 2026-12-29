@@ -669,9 +669,33 @@ pub(super) fn goes_through_fs(program: &Program, bitness: u32, f: &Function) -> 
 /// The checker's name, or `None` when the code at `va` does not open like
 /// one.
 pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Option<&'static str> {
+    let third = decode_at(program, bitness, opens_cookie_check(program, bitness, va)?)?;
+    let then = if bitness == 64 {
+        third.mnemonic() == Mnemonic::Rol
+            && third.op0_kind() == OpKind::Register
+            && third.op0_register() == Register::RCX
+    } else {
+        third.flow_control() == FlowControl::Return
+    };
+    then.then_some("__security_check_cookie")
+}
+
+/// Returns where a function goes on past the opening of a `/GS` cookie
+/// check, `cmp rcx, [cookie]; jne fail`, `ecx` in 32-bit code.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - Decoder bitness.
+/// * `va` - The function's entry.
+///
+/// # Returns
+///
+/// The address past the jump, or `None` when the code at `va` opens
+/// otherwise.
+pub(crate) fn opens_cookie_check(program: &Program, bitness: u32, va: u64) -> Option<u64> {
     let first = decode_at(program, bitness, va)?;
     let second = decode_at(program, bitness, first.next_ip())?;
-    let third = decode_at(program, bitness, second.next_ip())?;
     let arg = if bitness == 64 {
         Register::RCX
     } else {
@@ -689,14 +713,7 @@ pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Opt
         && first.segment_prefix() == Register::None;
     let differs = second.flow_control() == FlowControl::ConditionalBranch
         && second.condition_code() == ConditionCode::ne;
-    let then = if bitness == 64 {
-        third.mnemonic() == Mnemonic::Rol
-            && third.op0_kind() == OpKind::Register
-            && third.op0_register() == Register::RCX
-    } else {
-        third.flow_control() == FlowControl::Return
-    };
-    (compares && differs && then).then_some("__security_check_cookie")
+    (compares && differs).then_some(second.next_ip())
 }
 
 /// Names a Rust panic entry at `va` by the message it formats.

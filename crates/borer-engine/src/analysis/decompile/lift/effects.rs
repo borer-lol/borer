@@ -1208,7 +1208,9 @@ pub(in crate::analysis::decompile) fn keeps_float(ctx: &Ctx<'_>, target: u64) ->
             ctx.analysis
                 .function(target)
                 .filter(|f| f.entry == target && f.thunk.is_none())
-                .is_some_and(|f| crate::analysis::returns::preserves_float(ctx.program, f))
+                .is_some_and(|f| {
+                    crate::analysis::returns::preserves_float(ctx.program, ctx.analysis, f)
+                })
         })
 }
 

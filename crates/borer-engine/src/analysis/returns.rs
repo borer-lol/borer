@@ -178,7 +178,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     };
     let shared: &Analysis = analysis;
     let wide = bitness == 64;
-    let entries = args::entry_facts(program, bitness, &shared.functions);
+    let entries = args::entry_facts(program, bitness, shared);
     let callers = Sites {
         program,
         analysis: shared,
@@ -1109,16 +1109,23 @@ fn produces_nothing(
 /// value survives it: a stack-cookie check compares `rcx` with the cookie
 /// and returns, jumping to a function that never returns on a mismatch,
 /// and the double a caller computed in xmm0 before checking is still
-/// there. Only functions of at most [`PRESERVE_MAX`] instructions are
-/// checked, and a lone `ret` is a stub that says nothing about its
-/// callers, as for its arity.
+/// there. A path that jumps to a function that may return comes back with
+/// what that one wrote ([`jumped_to`]). Only functions of at most
+/// [`PRESERVE_MAX`] instructions are checked, and a lone `ret` is a stub
+/// that says nothing about its callers, as for its arity.
 ///
 /// # Arguments
 ///
 /// * `body` - The function's body.
+/// * `analysis` - The functions known never to return.
 /// * `factory` - Register-access facts.
 /// * `reg` - The result register.
-fn preserves(body: &Body<'_>, factory: &mut InstructionInfoFactory, reg: ResultReg) -> bool {
+fn preserves(
+    body: &Body<'_>,
+    analysis: &Analysis,
+    factory: &mut InstructionInfoFactory,
+    reg: ResultReg,
+) -> bool {
     let floor = match reg {
         ResultReg::Rdx => 0,
         ResultReg::Rax | ResultReg::Xmm0 => 1,
@@ -1141,6 +1148,43 @@ fn preserves(body: &Body<'_>, factory: &mut InstructionInfoFactory, reg: ResultR
                 ResultReg::Xmm0 => !is_call(i) && !writes_xmm0(factory, i),
             })
         })
+        && jumped_to(body, analysis).is_some_and(|to| to.is_empty())
+}
+
+/// Returns the functions a function jumps out to, but for those that never
+/// return.
+///
+/// One that opens as a stack-cookie check does jumps out to its failure
+/// report, which never returns whether discovery saw that or not.
+///
+/// # Arguments
+///
+/// * `body` - The function's body.
+/// * `analysis` - The functions known never to return.
+///
+/// # Returns
+///
+/// The addresses jumped to; `None` when a jump through a register or
+/// memory leaves for where nothing says.
+fn jumped_to(body: &Body<'_>, analysis: &Analysis) -> Option<Vec<u64>> {
+    let mut to = Vec::new();
+    let mut known = true;
+    for block in &body.f.blocks {
+        match block.term {
+            BlockTerm::Jmp | BlockTerm::Cond | BlockTerm::Fall => to.extend(
+                block
+                    .successors
+                    .iter()
+                    .filter(|&s| !body.index().contains_key(s) && !analysis.noreturn.contains(s)),
+            ),
+            BlockTerm::Indirect => known &= !block.successors.is_empty(),
+            BlockTerm::Ret | BlockTerm::Call | BlockTerm::Invalid => {}
+        }
+    }
+    if (known && to.is_empty()) || body.checks_cookie() {
+        return Some(Vec::new());
+    }
+    known.then_some(to)
 }
 
 /// Tells whether a function hands xmm0 back untouched ([`preserves`]).
@@ -1148,14 +1192,16 @@ fn preserves(body: &Body<'_>, factory: &mut InstructionInfoFactory, reg: ResultR
 /// # Arguments
 ///
 /// * `program` - The image the function is decoded from.
+/// * `analysis` - The functions known never to return.
 /// * `f` - The function.
-pub(crate) fn preserves_float(program: &Program, f: &Function) -> bool {
+pub(crate) fn preserves_float(program: &Program, analysis: &Analysis, f: &Function) -> bool {
     let Some(bitness) = program.arch.bitness() else {
         return false;
     };
     let mut factory = InstructionInfoFactory::new();
     preserves(
         &Body::new(program, bitness, f),
+        analysis,
         &mut factory,
         ResultReg::Xmm0,
     )
@@ -1196,25 +1242,31 @@ fn ret_reaching(body: &Body<'_>) -> Option<Vec<bool>> {
     Some(reaching)
 }
 
-/// The direct calls a function makes on its way to a `ret`, when nothing
-/// there touches the x87 stack.
+/// The direct calls a function makes on its way to a `ret`, and the
+/// functions it jumps out to ([`jumped_to`]), when nothing there touches the
+/// x87 stack.
 ///
 /// # Arguments
 ///
 /// * `body` - The function's body.
+/// * `analysis` - The functions known never to return.
 /// * `factory` - Register-access facts.
 ///
 /// # Returns
 ///
 /// The callees, or `None` when an x87 instruction or a call through a
-/// pointer lies on a path to a `ret`, the function never returns, or it is
-/// an import's thunk.
-fn x87_free_calls(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> Option<Vec<u64>> {
+/// pointer lies on a path to a `ret`, a jump through one leaves, the
+/// function never returns, or it is an import's thunk.
+fn x87_free_calls(
+    body: &Body<'_>,
+    analysis: &Analysis,
+    factory: &mut InstructionInfoFactory,
+) -> Option<Vec<u64>> {
     if body.f.thunk.is_some() {
         return None;
     }
     let reaching = ret_reaching(body)?;
-    let mut calls = Vec::new();
+    let mut calls = jumped_to(body, analysis)?;
     for (b, _) in reaching.iter().enumerate().filter(|(_, r)| **r) {
         for i in body.code(b) {
             if x87::touches(factory, i) {
@@ -1240,12 +1292,12 @@ fn x87_free_calls(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> Opti
 /// The functions that leave the x87 stack as their caller left it.
 ///
 /// Such a function runs no x87 instruction on its way to a `ret`, and
-/// every call it makes there goes straight to a function that leaves the
-/// stack alone too, so a value a caller keeps on the stack across a call
-/// to it is still there afterwards: a compiler that sees the whole program
-/// keeps a `0.0` on the stack across a call to a string compare. Chains of
-/// such calls run to a fixpoint, capped at [`PASS_ROUNDS_MAX`] rounds.
-/// Built once per analysis.
+/// every call it makes there, and every jump out of it, goes straight to a
+/// function that leaves the stack alone too, so a value a caller keeps on
+/// the stack across a call to it is still there afterwards: a compiler that
+/// sees the whole program keeps a `0.0` on the stack across a call to a
+/// string compare. Chains of such calls run to a fixpoint, capped at
+/// [`PASS_ROUNDS_MAX`] rounds. Built once per analysis.
 ///
 /// # Arguments
 ///
@@ -1265,8 +1317,12 @@ pub(crate) fn x87_kept(program: &Program, analysis: &Analysis) -> Arc<BTreeSet<u
             CLASSIFY_MIN,
             || RefCell::new(InstructionInfoFactory::new()),
             |factory, f| {
-                x87_free_calls(&Body::new(program, bitness, f), &mut factory.borrow_mut())
-                    .map(|calls| (f.entry, calls))
+                x87_free_calls(
+                    &Body::new(program, bitness, f),
+                    analysis,
+                    &mut factory.borrow_mut(),
+                )
+                .map(|calls| (f.entry, calls))
             },
         )
         .into_iter()

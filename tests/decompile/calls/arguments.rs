@@ -623,3 +623,60 @@ fn a_register_written_past_a_conditional_jump_out_is_lost_at_the_call() {
     assert!(text.contains("r10"), "{text}");
     assert!(!text.contains("return a1;"), "{text}");
 }
+
+/// A result register the function a callee jumps out to writes holds that
+/// function's value after the call, not the one the caller set before it.
+///
+/// The caller loads a value and calls a function that returns at once for a
+/// zero argument and else leaves for one that sets the register, by its
+/// `jne` or by a `jmp` the `jne` leads to.
+#[test]
+fn a_result_register_written_past_a_jump_out_is_lost_at_the_call() {
+    let branches = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x75, 0x0c, // ASM: jne 0x140001030
+        0xc3, // ASM: ret
+    ];
+    let jumps = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x75, 0x01, // ASM: jne 0x140001025
+        0xc3, // ASM: ret
+        0xe9, 0x06, 0x00, 0x00, 0x00, // ASM: jmp 0x140001030
+    ];
+    let integer = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0xc3, // ASM: ret
+    ];
+    let float = [
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0xe8, 0x17, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0xc3, // ASM: ret
+    ];
+    let five = [0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3]; // ASM: mov eax,5; ret
+    let zero = [0x0f, 0x57, 0xc0, 0xc3]; // ASM: xorps xmm0,xmm0; ret
+    for callee in [&branches[..], &jumps[..]] {
+        for (caller, target) in [(&integer[..], &five[..]), (&float[..], &zero[..])] {
+            let mut code = caller.to_vec();
+            code.resize(0x20, 0xcc);
+            code.extend(callee);
+            code.resize(0x30, 0xcc);
+            code.extend(target);
+            let mut p = crate::decompiled::program64(&code);
+            p.symbols = vec![Symbol {
+                name: "set".to_owned(),
+                addr: 0x1_4000_1030,
+                kind: SymbolKind::Local,
+            }];
+            let a = Analysis::compute(&p);
+            assert!(a.function(0x1_4000_1020).is_some_and(|f| !f.preserves_rax));
+            let text = crate::decompiled::decompiled(&p, 0x1_4000_1000);
+            let returned = text
+                .lines()
+                .filter_map(|l| l.trim_start().strip_prefix("return "))
+                .all(|value| value.starts_with("sub_140001020("));
+            assert!(text.contains("sub_140001020("), "{text}");
+            assert!(returned, "{text}");
+        }
+    }
+}

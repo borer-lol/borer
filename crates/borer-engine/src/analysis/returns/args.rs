@@ -41,10 +41,10 @@ pub(super) struct EntryFacts {
 ///
 /// * `program` - The loaded image.
 /// * `bitness` - Decoder bitness.
-/// * `functions` - Bodies to inspect.
-pub(super) fn entry_facts(program: &Program, bitness: u32, functions: &[Function]) -> EntryFacts {
+/// * `analysis` - The functions to inspect.
+pub(super) fn entry_facts(program: &Program, bitness: u32, analysis: &Analysis) -> EntryFacts {
     let facts: Vec<EntryFact> = striped_with(
-        functions,
+        &analysis.functions,
         CLASSIFY_MIN,
         || RefCell::new(InstructionInfoFactory::new()),
         |factory, f| {
@@ -54,9 +54,9 @@ pub(super) fn entry_facts(program: &Program, bitness: u32, functions: &[Function
             EntryFact {
                 rdx_arg: bitness == 64 && reads_rdx_arg(program, factory, bitness, f, ordered),
                 ordered,
-                rax_kept: preserves(&body, factory, ResultReg::Rax),
-                rdx_kept: preserves(&body, factory, ResultReg::Rdx),
-                xmm0_kept: preserves(&body, factory, ResultReg::Xmm0),
+                rax_kept: preserves(&body, analysis, factory, ResultReg::Rax),
+                rdx_kept: preserves(&body, analysis, factory, ResultReg::Rdx),
+                xmm0_kept: preserves(&body, analysis, factory, ResultReg::Xmm0),
             }
         },
     );
@@ -163,9 +163,8 @@ fn the_rdx_call_site_check_is_specific_to_x64() {
     // ASM: mov eax,edx; ret
     let p = Program::raw_x64(&[0x89, 0xd0, 0xc3]);
     let a = Analysis::compute(&p);
-    let f = std::slice::from_ref(a.function(0x1000).expect("entry"));
-    assert_eq!(entry_facts(&p, 32, f).rdx_args, [false]);
-    assert_eq!(entry_facts(&p, 64, f).rdx_args, [true]);
+    assert_eq!(entry_facts(&p, 32, &a).rdx_args, [false]);
+    assert_eq!(entry_facts(&p, 64, &a).rdx_args, [true]);
 }
 
 /// Checks that overwriting `rdx` on one path leaves it live on the other.

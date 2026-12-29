@@ -51,6 +51,17 @@ impl<'a> Body<'a> {
         self.index.get_or_init(|| block_index(self.f))
     }
 
+    /// Tells whether the function opens as a stack-cookie check does
+    /// ([`functions::opens_cookie_check`](crate::analysis::functions::helpers::opens_cookie_check)).
+    pub(super) fn checks_cookie(&self) -> bool {
+        crate::analysis::functions::helpers::opens_cookie_check(
+            self.program,
+            self.bitness,
+            self.f.entry,
+        )
+        .is_some()
+    }
+
     /// Returns the predecessor indices of every block, in the order the
     /// successor lists name them.
     pub(super) fn preds(&self) -> &[Vec<usize>] {

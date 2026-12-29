@@ -156,7 +156,7 @@ fn a_busy_function_keeps_every_site_in_order() {
         },
     );
     let analysis = Analysis::compute(&program);
-    let entries = super::args::entry_facts(&program, 64, &analysis.functions);
+    let entries = super::args::entry_facts(&program, 64, &analysis);
     let callers = Sites {
         ordered: &entries.ordered,
         ..Sites::unordered(&program, &analysis, 64)
