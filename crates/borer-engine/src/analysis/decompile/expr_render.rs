@@ -30,6 +30,7 @@ use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
 pub(super) use cleared::{kept_bits, register_mask};
 use cleared::{low_clear, operand_mask};
+pub(crate) use symbols::told_symbol;
 pub(super) use symbols::{symbol_spelling, told_apart};
 use typed::Place;
 pub(super) use typed::{extended, typed};

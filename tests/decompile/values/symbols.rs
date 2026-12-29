@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 
+use borer_engine::analysis::{Analysis, Overlay, resolve};
+
 use crate::decompiled::{decompiled, runs_agree};
 use crate::program64_with_globals;
 
@@ -104,4 +106,29 @@ fn symbols_of_one_spelling_read_apart_keep_it() {
         let text = decompiled(&p, entry);
         assert!(text.contains("return foo_0;"), "{text}");
     }
+}
+
+/// The name with an address in it finds its symbol, and is ambiguous where a
+/// symbol no code refers to has it in the file.
+#[test]
+fn a_symbol_told_apart_is_found_by_its_printed_name() {
+    let code = [
+        0x8b, 0x05, 0xfa, 0x1f, 0x00, 0x00, // ASM: mov eax,[rip+0x1ffa] = 0x140003000
+        0x2b, 0x05, 0xf8, 0x1f, 0x00, 0x00, // ASM: sub eax,[rip+0x1ff8] = 0x140003004
+        0xc3, // ASM: ret
+    ];
+    let found = |symbols: &[(&str, u64)], text: &str| {
+        let p = program64_with_globals(&code, false, symbols);
+        resolve(&p, &Analysis::compute(&p), &Overlay::default(), text).ok()
+    };
+    let spelled_alike = [("foo.0", FIRST), ("foo_0", SECOND)];
+    for text in ["foo_0_at_140003000", "FOO_0_AT_140003000"] {
+        assert_eq!(found(&spelled_alike, text), Some(FIRST), "{text}");
+    }
+    assert_eq!(found(&spelled_alike, "foo_0_at_140003004"), None);
+    let named_alike = [("tmp", FIRST), ("tmp", SECOND)];
+    let told = "data_tmp_at_140003004";
+    assert_eq!(found(&named_alike, told), Some(SECOND));
+    let with_a_third = [("tmp", FIRST), ("tmp", SECOND), (told, SECOND + 4)];
+    assert_eq!(found(&with_a_third, told), None);
 }

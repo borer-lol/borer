@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use super::decompile::expr_render::bare as bare_spelling;
+use super::decompile::expr_render::{bare as bare_spelling, told_symbol};
 use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
 use super::*;
 use crate::cancel::Cancel;
@@ -970,7 +970,8 @@ fn resolve_noting(
 /// A name also answers to the form the pseudo-C prints it in. What is
 /// printed so and what is stored so are narrowed each on its own, so of two
 /// symbols `a1` and `a1_` the text `a1_`, which is `a1` printed, is
-/// ambiguous.
+/// ambiguous. A data symbol told apart by its address answers to that name
+/// too ([`told_symbol`]).
 ///
 /// # Arguments
 ///
@@ -1040,6 +1041,10 @@ pub fn resolve_name(
                 into.push((s.addr, format!("{} {}", s.kind.name(), s.name)));
             }
         }
+    }
+    if let Some(s) = told_symbol(program, analysis, &want) {
+        printed.push((s.addr, format!("{} {}", s.kind.name(), s.name)));
+        own.insert(s.addr);
     }
     if let Some(class) = want.strip_suffix("::instance") {
         for (addr, c) in &analysis.classes.global_hints {

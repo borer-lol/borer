@@ -9,6 +9,9 @@ use crate::analysis::Analysis;
 use crate::dwarf::opens_as_slot;
 use crate::program::{Arch, Program, Symbol, SymbolKind};
 
+/// What stands between a symbol's name and the address that tells it apart.
+const AT: &str = "_at_";
+
 /// The names of the data symbols that need another than their own.
 #[derive(Debug, Default)]
 pub(in crate::analysis::decompile) struct Told(
@@ -53,6 +56,33 @@ pub(in crate::analysis::decompile) fn symbol_spelling(
     symbol: &Symbol,
 ) -> String {
     told_apart(program, analysis).spelling(program.arch, symbol)
+}
+
+/// Returns the data symbol the text prints by a name with its address in it,
+/// `foo_0_at_402010` ([`Told::spelling`]).
+///
+/// The names are worked out only for a text that ends in the address of a
+/// symbol, so a lookup of any other name costs no more.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis, for what refers to the symbols.
+/// * `lower` - The name, lowercased.
+///
+/// # Returns
+///
+/// The symbol, or `None` when the text prints no symbol so.
+pub(crate) fn told_symbol<'p>(
+    program: &'p Program,
+    analysis: &Analysis,
+    lower: &str,
+) -> Option<&'p Symbol> {
+    let (_, at) = lower.rsplit_once(AT)?;
+    let at = u64::from_str_radix(at.trim_end_matches('_'), 16).ok()?;
+    let symbol = analysis.symbol_at(program, at)?;
+    let printed = symbol_spelling(program, analysis, symbol);
+    (printed.to_lowercase() == lower).then_some(symbol)
 }
 
 /// Returns the names of the data symbols that need another than their own,
@@ -126,7 +156,7 @@ pub(in crate::analysis::decompile) fn told_apart(
 /// * `at` - The symbol's address.
 /// * `taken` - Every spelling a symbol the code refers to has.
 fn with_address(name: &str, at: u64, taken: &BTreeMap<String, Vec<u64>>) -> String {
-    let lead = format!("{name}_at_{at:x}");
+    let lead = format!("{name}{AT}{at:x}");
     let mut told = if opens_as_slot(&lead) {
         format!("data_{lead}")
     } else {
