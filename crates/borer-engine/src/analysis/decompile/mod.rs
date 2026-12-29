@@ -1332,8 +1332,8 @@ fn decompile_in_run(
 /// * `cleanup` - Run [`cleanup_text`] on the body.
 /// * `assume` - Parameter slots a scenario fixes, and their values.
 /// * `kept` - What to keep beside the text ([`Kept`]).
-/// * `missed` - The edges the run before found missing, by block index;
-///   empty for the first.
+/// * `missed` - The edges the run before found missing, each a block's index
+///   and the address it jumps to; empty for the first.
 ///
 /// # Returns
 ///
@@ -1347,7 +1347,7 @@ fn decompile_in<L: Lifter>(
     cleanup: bool,
     assume: &[(u8, u64)],
     kept: Kept,
-    missed: &[(usize, usize)],
+    missed: &[(usize, u64)],
 ) -> Option<Decompiled> {
     let (program, analysis, overlay, entry) = run;
     let mut lap = crate::timing::Lap::new();
@@ -1356,8 +1356,8 @@ fn decompile_in<L: Lifter>(
 
     let idx = lift::block_starts(f);
     let mut succs = lift::successors(f, &idx);
-    for &(b, to) in missed {
-        succs[b].push(to);
+    for (b, target) in missed {
+        succs[*b].extend(idx.get(target));
     }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, ss) in succs.iter().enumerate() {

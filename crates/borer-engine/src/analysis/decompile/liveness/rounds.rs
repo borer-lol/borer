@@ -44,7 +44,8 @@ pub(in crate::analysis::decompile) struct Lifts {
 
 impl Round {
     /// Returns the edges the graph lacks: each block whose table jump lands
-    /// on a block that is none of its successors, with that block.
+    /// on a block that is none of its successors, with where that block
+    /// starts.
     ///
     /// Discovery ends a table no check bounds at its first entry that is no
     /// code, and an index folded to a constant can pick one past it.
@@ -61,14 +62,15 @@ impl Round {
         blocks: &[BasicBlock],
         succs: &[Vec<usize>],
         at: impl Fn(&u64) -> Option<usize>,
-    ) -> Vec<(usize, usize)> {
+    ) -> Vec<(usize, u64)> {
         self.recorded
             .iter()
             .zip(blocks.iter().zip(succs))
             .enumerate()
             .filter_map(|(b, (rec, (block, known)))| {
-                let to = rec.lands(analysis, block, &at)?;
-                (!known.contains(&to)).then_some((b, to))
+                let target = rec.lands(analysis, block, &at)?;
+                let to = at(&target)?;
+                (!known.contains(&to)).then_some((b, target))
             })
             .collect()
     }
@@ -267,8 +269,8 @@ impl<L: Lifter> Start<'_, L> {
 }
 
 impl SlotRec {
-    /// Returns the block the block's table jump lands on, when its target
-    /// folds to one of the function.
+    /// Returns where the block's table jump lands, when its target folds to
+    /// the start of a block of the function.
     ///
     /// # Arguments
     ///
@@ -280,9 +282,10 @@ impl SlotRec {
         analysis: &Analysis,
         block: &BasicBlock,
         at: impl Fn(&u64) -> Option<usize>,
-    ) -> Option<usize> {
-        let listed = || at(&table_target(analysis, block, self.switch_const?)?);
-        self.switch_dest.as_ref().and_then(&at).or_else(listed)
+    ) -> Option<u64> {
+        let starts = |t: &u64| at(t).is_some();
+        let listed = || table_target(analysis, block, self.switch_const?).filter(starts);
+        self.switch_dest.filter(starts).or_else(listed)
     }
 
     /// Tells whether two runs of a block recorded the same.

@@ -2344,7 +2344,7 @@ pub(super) fn live_edges(
         preds[d].retain(|p| *p != b);
     }
     for (b, (rec, block)) in recorded.iter().zip(blocks).enumerate() {
-        let Some(live) = rec.lands(analysis, block, &at) else {
+        let Some(live) = rec.lands(analysis, block, &at).and_then(|t| at(&t)) else {
             continue;
         };
         for d in std::mem::replace(&mut succs[b], vec![live]) {
