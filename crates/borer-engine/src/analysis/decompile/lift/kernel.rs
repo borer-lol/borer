@@ -5,7 +5,7 @@
 use super::*;
 use crate::analysis::Function;
 use crate::analysis::decompile::params::declared_arity;
-use crate::analysis::syscalls::{self, Rest, VariadicCall};
+use crate::analysis::syscalls::{self, Rest, SyscallSite, VariadicCall};
 use crate::analysis::utypes::FAST_FAIL;
 
 /// The vector of `int` that enters the Linux i386 kernel.
@@ -278,7 +278,8 @@ impl Exec<'_, '_> {
             Some(Expr::Const(n)) => Some(*n),
             _ => None,
         };
-        let KernelEntry { regs, name, arity } = KernelEntry::of(self.ctx, instr, gate, nr);
+        let KernelEntry { regs, name, arity } =
+            KernelEntry::of(self.ctx, &self.ctx.system_calls, instr, gate, nr);
         let keys: Vec<Key> = regs.iter().map(|r| self.canon(*r)).collect();
         let count = self.kernel_arguments(arity, &keys);
         let number = name.is_none().then(|| self.rax());
@@ -409,6 +410,49 @@ fn keeps_stack(i: &Instruction) -> bool {
         && !(i.op0_kind() == OpKind::Register && i.op0_register().full_register() == Register::RSP)
 }
 
+/// The names of the system calls a function makes, each read in the
+/// function's own blocks: another function that shares the instruction may
+/// set another number for it.
+#[derive(Clone)]
+pub(in crate::analysis::decompile) struct SystemCalls {
+    /// The function's entry.
+    entry: u64,
+    /// Its calls ([`syscalls::sites_of`]), once one is asked for.
+    sites: std::cell::OnceCell<std::sync::Arc<Vec<SyscallSite>>>,
+}
+
+impl SystemCalls {
+    /// Returns the calls of a function, none read yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    pub(in crate::analysis::decompile) fn of(entry: u64) -> Self {
+        Self {
+            entry,
+            sites: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Returns the name of the call at an address, `None` when the block it is
+    /// in sets no number a table names.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - The program and its analysis.
+    /// * `at` - The `syscall` or `int 0x80`.
+    fn name(&self, ctx: &Ctx<'_>, at: u64) -> Option<&'static str> {
+        let sites = self.sites.get_or_init(|| {
+            let own = ctx.analysis.function(self.entry);
+            own.map_or_else(Default::default, |f| {
+                syscalls::sites_of(ctx.program, ctx.analysis, f)
+            })
+        });
+        let at = sites.binary_search_by_key(&at, |s| s.at).ok()?;
+        sites.get(at)?.name
+    }
+}
+
 /// One entry into the kernel: the registers it passes and the call it
 /// makes, which the text shows and the liveness reads alike.
 struct KernelEntry {
@@ -424,19 +468,25 @@ struct KernelEntry {
 impl KernelEntry {
     /// Reads the entry an instruction makes.
     ///
-    /// Its name is the one its block's number gives
-    /// ([`syscalls::syscall_sites`]), else that of `held`; only a program
-    /// that calls Linux has one, so no other looks its sites up. In a
-    /// Windows native API's stub it takes as many arguments as the API
+    /// Its name is the one `held` gives, else that of the number its block
+    /// sets ([`SystemCalls`]). Only a program that calls Linux has one, so no
+    /// other looks its sites up. In a Windows native API's stub it takes as many arguments as the API
     /// ([`native_service`]).
     ///
     /// # Arguments
     ///
     /// * `ctx` - The program, its analysis and the function's name.
+    /// * `calls` - The calls of the function the instruction is read in.
     /// * `instr` - The `syscall` or `int 0x80`.
     /// * `gate` - How the kernel is entered.
     /// * `held` - The number `eax` is known to hold there, if any.
-    fn of(ctx: &Ctx<'_>, instr: &Instruction, gate: KernelGate, held: Option<u64>) -> Self {
+    fn of(
+        ctx: &Ctx<'_>,
+        calls: &SystemCalls,
+        instr: &Instruction,
+        gate: KernelGate,
+        held: Option<u64>,
+    ) -> Self {
         let windows = ctx.program.format == BinaryFormat::Pe;
         let regs: &'static [Register] = match gate {
             KernelGate::Syscall if windows => &NT_ARGS,
@@ -444,17 +494,14 @@ impl KernelEntry {
             KernelGate::Int80 if ctx.program.runs_as_linux() => &INT80_ARGS,
             KernelGate::Int80 => &[],
         };
-        let set = || {
-            let sites = syscalls::syscall_sites(ctx.program, ctx.analysis);
-            let at = sites.binary_search_by_key(&instr.ip(), |s| s.at).ok()?;
-            sites.get(at)?.name
-        };
         let known = || match gate {
             KernelGate::Syscall => syscalls::linux_syscall_name(held?),
             KernelGate::Int80 => syscalls::i386_syscall_name(held?),
         };
         let linux = ctx.program.calls_linux();
-        let name = linux.then(|| set().or_else(known)).flatten();
+        let name = linux
+            .then(|| known().or_else(|| calls.name(ctx, instr.ip())))
+            .flatten();
         let arity = if windows {
             native_service(&ctx.own_name).map(KernelArity::Exactly)
         } else {
@@ -489,9 +536,9 @@ impl KernelEntry {
 /// * `instr` - The instruction.
 pub(super) fn possible_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
     let Some(gate) = KernelGate::of(instr) else {
-        return implicit_reads(ctx, instr).to_vec();
+        return implicit_reads(ctx, &ctx.system_calls, instr).to_vec();
     };
-    let entry = KernelEntry::of(ctx, instr, gate, None);
+    let entry = KernelEntry::of(ctx, &ctx.system_calls, instr, gate, None);
     let most = entry.arity.map_or(entry.regs.len(), KernelArity::most);
     let number = entry.name.is_none().then_some(Register::EAX);
     number
@@ -520,6 +567,7 @@ pub(super) fn possible_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register
 /// # Arguments
 ///
 /// * `ctx` - The program, its analysis and the function's name.
+/// * `calls` - The calls of the function the instruction is read in.
 /// * `instr` - The instruction.
 ///
 /// # Returns
@@ -528,10 +576,11 @@ pub(super) fn possible_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register
 /// for any other instruction.
 pub(in crate::analysis::decompile) fn implicit_reads(
     ctx: &Ctx<'_>,
+    calls: &SystemCalls,
     instr: &Instruction,
 ) -> &'static [Register] {
     if let Some(gate) = KernelGate::of(instr) {
-        let entry = KernelEntry::of(ctx, instr, gate, None);
+        let entry = KernelEntry::of(ctx, calls, instr, gate, None);
         entry.first(entry.arity.map_or(0, KernelArity::fixed))
     } else if is_fast_fail(ctx, instr) {
         &[FAST_FAIL_CODE]
@@ -580,7 +629,7 @@ pub(in crate::analysis::decompile) fn passed_reads(
             return;
         };
         let number = held.get(&Register::RAX).copied().flatten();
-        let kernel = KernelEntry::of(ctx, i, gate, number);
+        let kernel = KernelEntry::of(ctx, &ctx.system_calls, i, gate, number);
         let count = kernel.arity.map_or(0, |arity| {
             let last = arity
                 .fixed()

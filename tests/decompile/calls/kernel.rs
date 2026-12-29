@@ -1,10 +1,47 @@
 //! Calls into the kernel: how many arguments one is shown with, and that
 //! each is given a value first.
 
-use borer_engine::program::Arch;
+use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
 
 use super::escapes::{code_of, lifted_linux};
-use crate::values::overlaps::ordered;
+use crate::raw;
+use crate::values::overlaps::{lifted, ordered};
+
+/// A system call several functions jump to is the call of the number the one
+/// read sets, not of the number another sets for it.
+#[test]
+fn a_shared_system_call_is_named_by_the_function_read() {
+    let after = [
+        0xe9, 0x14, 0x00, 0x00, 0x00, // ASM: jmp 0x40101b
+        0x31, 0xf6, // ASM: xor esi,esi
+        0xe9, 0x08, 0x00, 0x00, 0x00, // ASM: jmp 0x401016
+        0x31, 0xd2, // ASM: xor edx,edx
+        0xe9, 0x01, 0x00, 0x00, 0x00, // ASM: jmp 0x401016
+        0xcc, // ASM: int3
+        0xb8, 0x3b, 0x00, 0x00, 0x00, // ASM: mov eax,59
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let numbers = [
+        ([0x31, 0xc0], "read(a1, a2, a3)"), // ASM: xor eax,eax
+        ([0x89, 0xf8], "syscall("),         // ASM: mov eax,edi
+    ];
+    for (number, call) in numbers {
+        let mut p = raw::image(Arch::X86_64, &[&number[..], &after].concat(), &[]);
+        p.format = BinaryFormat::Elf;
+        p.symbols
+            .extend([0x40_1000, 0x40_1007, 0x40_100e].map(|addr| Symbol {
+                name: format!("at_{addr:x}"),
+                addr,
+                kind: SymbolKind::Local,
+            }));
+        let own = lifted(&p, 0x40_1000);
+        assert!(own.contains(call), "{own}");
+        assert!(!own.contains("execve"), "{own}");
+        let other = lifted(&p, 0x40_1007);
+        assert!(other.contains("execve("), "{other}");
+    }
+}
 
 /// A system call with a variable argument list is shown with no more
 /// arguments than the kernel's own function takes, however many registers
