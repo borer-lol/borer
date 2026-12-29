@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use super::super::abi;
 use super::super::expr::{Expr, Key, Ty};
+use super::super::header::PassedTypes;
 use super::super::lift::{self, Env};
 use super::super::{
     Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
@@ -570,7 +571,7 @@ pub(in crate::analysis::decompile) fn shape(
         placement,
         stated_short: None,
         low_only: 0,
-        stack_types: BTreeMap::new(),
+        passed_types: PassedTypes::default(),
         float_mask: Some(floats),
     }
 }

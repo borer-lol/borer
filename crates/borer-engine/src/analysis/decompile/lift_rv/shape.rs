@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use super::super::abi::{self, rv as rv_abi};
 use super::super::expr::{Expr, Key};
+use super::super::header::PassedTypes;
 use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
 use super::{decode_blocks, live};
@@ -358,7 +359,7 @@ pub(in crate::analysis::decompile) fn shape(
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
         low_only: 0,
-        stack_types: BTreeMap::new(),
+        passed_types: PassedTypes::default(),
         float_mask: Some(float_mask(&regs)),
     }
 }

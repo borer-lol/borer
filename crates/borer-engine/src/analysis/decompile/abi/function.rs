@@ -495,7 +495,7 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
         params.push(Value {
             class: if float { Class::Float } else { Class::Int },
             locs: vec![loc(seq, float)],
-            bits: None,
+            bits: s.passed_types.float_bits(i).filter(|_| float),
         });
         seq += 1;
     }
@@ -668,6 +668,26 @@ mod tests {
             declared(&prototype(&p, &a, &o, 0x1000).unwrap()),
             "extern uint64_t f(uint64_t, uint64_t);\n"
         );
+    }
+
+    /// A prototype states a float parameter at the width the code reads it, and
+    /// as a `double` where the code moves the whole register, which tells none.
+    ///
+    /// # Panics
+    ///
+    /// When a parameter has another type.
+    #[test]
+    fn a_float_parameter_has_the_width_the_code_reads() {
+        let single = [0xf3, 0x0f, 0x11, 0x09, 0xc3]; // ASM: movss [rcx],xmm1; ret
+        let double = [0xf2, 0x0f, 0x11, 0x09, 0xc3]; // ASM: movsd [rcx],xmm1; ret
+        let whole = [0x90, 0x0f, 0x29, 0x09, 0xc3]; // ASM: nop; movaps [rcx],xmm1; ret
+        for (code, ty) in [(single, "float"), (double, "double"), (whole, "double")] {
+            let mut p = image(Arch::X86_64, &code);
+            p.format = BinaryFormat::Pe;
+            let a = Analysis::compute(&p);
+            let proto = prototype(&p, &a, &Overlay::default(), 0x1000).unwrap();
+            assert_eq!(proto.params, ["uint64_t", ty]);
+        }
     }
 
     /// A RISC-V function declared with nine integer arguments takes the

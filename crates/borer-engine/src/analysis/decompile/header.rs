@@ -98,7 +98,7 @@ pub(super) fn params<L: Lifter>(
     succs: &[Vec<usize>],
 ) -> Params {
     let typed = L::param_types(ctx, code, succs, ctx.entry_block);
-    let (list, floats) = param_list(ctx, f, shape, &typed);
+    let (list, floats, _) = param_list(ctx, f, shape, &typed);
     let floats = if ctx.overlay.passes.runs(Pass::FloatParamBits) {
         floats
     } else {
@@ -112,7 +112,8 @@ pub(super) fn params<L: Lifter>(
 }
 
 /// Returns each parameter's declaration in position order, as [`head`]
-/// types it, and the type of each one declared `float` or `double`.
+/// types it, the type of each one declared `float` or `double`, and a bit per
+/// position declared `float` only because nothing tells its width.
 ///
 /// # Arguments
 ///
@@ -125,7 +126,7 @@ fn param_list(
     f: &Function,
     shape: &Shape,
     typed: &BTreeMap<usize, String>,
-) -> (Vec<String>, BTreeMap<u8, Ty>) {
+) -> (Vec<String>, BTreeMap<u8, Ty>, u16) {
     let names = ctx.names();
     let name = name_of(ctx.analysis, ctx.overlay, f.entry);
     let declared = declared(ctx, f, shape);
@@ -144,6 +145,7 @@ fn param_list(
     let result_at = ctx.result_param.map(usize::from);
     let lead = lead(ctx);
     let floats = shape.header_floats();
+    let mut guessed = 0u16;
     let (params, floated): (Vec<String>, Vec<Option<(u8, Ty)>>) = (0..shape.count)
         .map(|i| {
             let key = names.param(i);
@@ -183,21 +185,48 @@ fn param_list(
                 (Some(ty), _, _) => ty.clone(),
                 (None, Some(c), _) => format!("{c} *"),
                 (None, None, Some(ty)) => ty,
-                (None, None, None) => plain.to_owned(),
+                (None, None, None) => {
+                    if float_only {
+                        guessed |= 1 << i;
+                    }
+                    plain.to_owned()
+                }
             };
             let float = float_named(ctx, &ty);
             let sep = if ty.ends_with(['*', '&']) { "" } else { " " };
             (format!("{ty}{sep}{key}"), u8::try_from(i).ok().zip(float))
         })
         .unzip();
-    (params, floated.into_iter().flatten().collect())
+    (params, floated.into_iter().flatten().collect(), guessed)
 }
 
-/// Returns the type an x86 function's header prints for each word it is passed
-/// on the stack: C converts a call's argument to it.
+/// The types a function's header prints for what it is passed.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PassedTypes {
+    /// The type at each position where one is known.
+    pub(super) by_position: BTreeMap<usize, Ty>,
+    /// A bit per position printed `float` though nothing tells its width.
+    guessed: u16,
+}
+
+impl PassedTypes {
+    /// Returns the width in bits of the float at a position, or `None` where
+    /// there is none and where the header only guesses the width.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The position.
+    pub(super) fn float_bits(&self, at: usize) -> Option<u8> {
+        let ty = self.by_position.get(&at).filter(|ty| ty.is_float())?;
+        (!float_at(self.guessed, at)).then(|| ty.bits())
+    }
+}
+
+/// Returns the type an x86 function's header prints for each float it is passed
+/// in a register and each word on the stack: C converts a call's argument to it.
 ///
 /// Only the Microsoft x64 convention places a declared parameter by its
-/// position alone, so any other one's words are known only where nothing
+/// position alone, so any other one's types are known only where nothing
 /// declares the function.
 ///
 /// # Arguments
@@ -211,19 +240,19 @@ fn param_list(
 ///
 /// # Returns
 ///
-/// The float each word is declared, or the integer of its width, by the word's
-/// index. A word past the parameters is left out, and so are the two of a
-/// `double` on a 32-bit stack and a word whose position System V also gives a
-/// vector register.
-pub(super) fn stack_types(
+/// The float each position is declared, or the integer of a stack word's width. An
+/// integer register is left out, and so are the two words of a `double` on a
+/// 32-bit stack. Where System V gives a stack word and a vector register one
+/// position, the type is the register's.
+pub(super) fn passed_types(
     ctx: &mut Ctx<'_>,
     f: &Function,
     shape: &Shape,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
-) -> BTreeMap<i64, Ty> {
-    if shape.stack == 0 {
-        return BTreeMap::new();
+) -> PassedTypes {
+    if shape.stack == 0 && shape.header_floats() == 0 {
+        return PassedTypes::default();
     }
     ctx.take_shape(shape);
     ctx.library = library(ctx, f, shape);
@@ -233,23 +262,29 @@ pub(super) fn stack_types(
             && ctx.library.is_none()
             && ctx.program.debug_function(f.entry).is_none();
     if !placed {
-        return BTreeMap::new();
+        return PassedTypes::default();
     }
-    let floats = declared_floats(ctx, f, shape, code, succs);
+    let (floats, guessed) = declared_floats(ctx, f, shape, code, succs);
     let word = if ctx.conv.word == 4 { Ty::U32 } else { Ty::U64 };
     let float = |p: usize| floats.get(&u8::try_from(p).ok()?).copied();
     let wide = |p: usize| float(p).is_some_and(|ty| ty.bits() > word.bits());
-    (0..shape.stack)
-        .filter_map(|n| {
-            let p = ctx.conv.args.len() + usize::try_from(n).ok()?;
-            let split = wide(p) || p.checked_sub(1).is_some_and(wide);
-            let shared = float_at(shape.header_floats(), p);
-            (p < shape.count && !split && !shared).then(|| (i64::from(n), float(p).unwrap_or(word)))
+    let registers = ctx.conv.args.len();
+    let words = usize::try_from(shape.stack).unwrap_or(usize::MAX);
+    let by_position = (0..shape.count.min(registers.saturating_add(words)))
+        .filter(|&p| !wide(p) && !p.checked_sub(1).is_some_and(wide))
+        .filter_map(|p| {
+            let ty = float(p).or_else(|| (p >= registers).then_some(word))?;
+            Some((p, ty))
         })
-        .collect()
+        .collect();
+    PassedTypes {
+        by_position,
+        guessed,
+    }
 }
 
-/// Returns the type of each parameter [`param_list`] declares `float` or `double`.
+/// Returns the type of each parameter [`param_list`] declares `float` or `double`,
+/// and the positions whose width it guesses.
 ///
 /// The body is walked for its parameters' types only where it handles a float,
 /// and the list is made only where a type may come out one: most functions with
@@ -273,8 +308,11 @@ fn declared_floats(
     shape: &Shape,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
-) -> BTreeMap<u8, Ty> {
-    let listed = |typed: &BTreeMap<usize, String>| param_list(ctx, f, shape, typed).1;
+) -> (BTreeMap<u8, Ty>, u16) {
+    let listed = |typed: &BTreeMap<usize, String>| {
+        let (_, floats, guessed) = param_list(ctx, f, shape, typed);
+        (floats, guessed)
+    };
     let walked = || param_types(ctx, code, succs, ctx.entry_block);
     let shown = shape.header_floats() != 0
         || may_type_a_float(ctx, code)
@@ -287,7 +325,7 @@ fn declared_floats(
     let floats = match (shown, stated) {
         (true, _) => listed(&walked()),
         (false, true) => listed(&BTreeMap::new()),
-        (false, false) => BTreeMap::new(),
+        (false, false) => (BTreeMap::new(), 0),
     };
     debug_assert_eq!(
         floats,
@@ -693,7 +731,7 @@ fn by_class(
 }
 
 /// Whether the header's floating register mask covers this position.
-fn float_at(mask: u16, i: usize) -> bool {
+pub(super) fn float_at(mask: u16, i: usize) -> bool {
     i < 16 && mask & (1 << i) != 0
 }
 
