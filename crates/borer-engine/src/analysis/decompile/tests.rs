@@ -1515,6 +1515,80 @@ fn a_cycle_search_under_a_loops_table_finds_what_the_whole_search_found() {
     );
 }
 
+/// A branch whose arms are not walked heads nothing when they are: no
+/// `while`, and no `if`, its written target being no copy under any rule.
+///
+/// The graphs are drawn and written block by block, a block at times folded
+/// into the branch before it.
+#[test]
+fn a_branch_left_unwalked_heads_no_structure() {
+    use super::emit::{heads_nothing, try_while};
+    use super::structure::{Journal, consume};
+    let mut draw = Rng(0x6172_6d73);
+    let mut unwalked = 0;
+    for _ in 0..4000 {
+        let n = 3 + draw.below(8);
+        let succs = drawn_graph(&mut draw, n);
+        let preds = preds_per_edge(&succs);
+        on_bare_emit(succs, preds, |st| {
+            for i in 0..n {
+                if std::mem::replace(&mut st.emitted[i], true) {
+                    continue;
+                }
+                if let &[b, ..] = st.succs[i].as_slice()
+                    && !st.emitted[b]
+                    && draw.below(4) == 0
+                {
+                    consume(st, i, b, &mut Journal::default());
+                }
+                let &[t, f] = st.succs[i].as_slice() else {
+                    continue;
+                };
+                if t == f || !heads_nothing(st, i, t, f) {
+                    continue;
+                }
+                unwalked += 1;
+                assert!(try_while(st, i, t, f).is_none(), "{i} of {:?}", st.succs);
+                for copy_calls in [true, false] {
+                    st.copy_calls = copy_calls;
+                    let then = super::closed_run_from(st, t, &[i].into(), Some(f));
+                    assert!(!then.dups.contains(&t), "{i} of {:?}", st.succs);
+                }
+            }
+        });
+    }
+    assert!(unwalked > 50, "{unwalked} branches: too few to tell");
+}
+
+/// Structuring a loop of tests that each go round again walks each test's
+/// arms a few times, however many the loop has.
+#[test]
+fn a_loop_of_tests_that_go_round_is_walked_in_line() {
+    use super::structure::WALKED;
+    let walked = |tests: u32| {
+        let mut code = Vec::new();
+        for i in 0..tests {
+            code.extend([0x89, 0x91]); // ASM: mov [rcx+4*i], edx
+            code.extend((4 * i).to_le_bytes());
+            code.extend([0xf7, 0xc1]); // ASM: test ecx, 1 << i % 31
+            code.extend((1u32 << (i % 31)).to_le_bytes());
+            code.extend([0x0f, 0x85]); // ASM: jne 0x1000
+            code.extend((18 * (i + 1)).wrapping_neg().to_le_bytes());
+        }
+        code.push(0xc3); // ASM: ret
+        let p = crate::program::Program::raw_x64(&code);
+        let a = crate::analysis::Analysis::compute(&p);
+        super::verify_testing::on_a_worker(|| {
+            WALKED.set(0);
+            let overlay = crate::analysis::Overlay::default();
+            super::decompile(&p, &a, &overlay, 0x1000).expect("decompiles");
+            WALKED.get()
+        })
+    };
+    let (small, large) = (walked(64), walked(128));
+    assert!(small > 0 && large < 3 * small, "{small}, then {large}");
+}
+
 /// A journal of the predecessor entries each change replaced gives back
 /// what a copy of each changed list gave back, on seeded tables, changes,
 /// marks and restores.

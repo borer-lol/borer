@@ -43,6 +43,35 @@ fn forbid_borrowed<L: Lifter>(st: &mut Emit<'_, L>, i: usize, then: &Region, els
     st.no_dup.len() > before
 }
 
+/// Tells whether no structure starts at branch `i`, from the blocks around
+/// it alone: `false` says only that its arms have to be walked.
+///
+/// Every `if` needs its target arm still to write, or a copy of it, and a
+/// block with two ways on is never copied ([`closed_run_with`]). A `while`
+/// over the target arm needs every other way into that arm to come out of
+/// it, and a written block is in no arm it does not start. A `while` over
+/// the fall-through arm needs a way from it back to `i`, so a predecessor
+/// of `i` not written yet.
+///
+/// PERF: each of a loop's tests that goes round again has the rest of the
+/// loop as its fall-through arm, and `n` of them walked it `n` times over.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `i` - The branch, written already.
+/// * `t` - Its branch target block.
+/// * `f` - Its fall-through block.
+pub(super) fn heads_nothing<L: Lifter>(st: &Emit<'_, L>, i: usize, t: usize, f: usize) -> bool {
+    let copied = st.succs[t].is_empty() || onward(st, t).is_some();
+    let entered = |&p: &usize| st.emitted[p] && p != i && p != t;
+    st.emitted[t]
+        && !st.emitted[f]
+        && !copied
+        && st.preds[t].iter().any(entered)
+        && st.preds[i].iter().all(|&p| st.emitted[p])
+}
+
 /// Emits block `i` and any structured region it heads.
 ///
 /// A block on a cycle entered elsewhere is handed to that entry first, since
@@ -228,9 +257,9 @@ pub(super) fn emit_block<L: Lifter>(
         return i + 1;
     }
 
-    let inside = !st.outside(t) && !st.outside(f);
+    let walked = !st.outside(t) && !st.outside(f) && !heads_nothing(st, i, t, f);
     let headers: BTreeSet<usize> = [i].into_iter().collect();
-    let bases = (depth < MAX_DEPTH && inside).then(|| {
+    let bases = (depth < MAX_DEPTH && walked).then(|| {
         (
             base_of(st, t, &headers, Some(f)),
             base_of(st, f, &headers, Some(t)),
