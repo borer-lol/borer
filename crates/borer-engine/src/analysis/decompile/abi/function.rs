@@ -134,7 +134,8 @@ pub(crate) struct Value {
     pub(crate) class: Class,
     /// Its pieces' locations, the low piece first.
     pub(crate) locs: Vec<Loc>,
-    /// Its width in bits, when the function's code states it.
+    /// Its width in bits, when the function's code states it, a float
+    /// parameter's when its header's type is known.
     pub(crate) bits: Option<u8>,
 }
 
@@ -488,14 +489,12 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
             }
             continue;
         }
-        let float = u32::try_from(i)
-            .ok()
-            .and_then(|s| 1u8.checked_shl(s))
-            .is_some_and(|bit| floats & bit != 0);
+        let float = header::float_at(u16::from(floats), i);
+        let printed = s.passed_types.get(&i).filter(|ty| float && ty.is_float());
         params.push(Value {
             class: if float { Class::Float } else { Class::Int },
             locs: vec![loc(seq, float)],
-            bits: None,
+            bits: printed.map(|ty| ty.bits()),
         });
         seq += 1;
     }
@@ -522,9 +521,11 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
     }
 }
 
-/// A callee's prototype as the ABI types it: each parameter by its class
-/// and the target's word, a floating one as `double` unless its width is
-/// known, before any type the decompiled body may refine.
+/// A callee's prototype as the ABI types it: each parameter by its class and the
+/// target's word, before any type the decompiled body may refine.
+///
+/// A floating parameter has the type its header prints, or `double` where that is
+/// not known.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Prototype {
     /// The function's name.
@@ -610,6 +611,7 @@ pub(crate) fn prototype(
 #[cfg(test)]
 mod tests {
     use super::{Class, Loc, Target, cir, of, prototype};
+    use crate::analysis::decompile::decompile;
     use crate::analysis::naming::parse_signature;
     use crate::analysis::protos::Proto;
     use crate::analysis::{Analysis, Overlay};
@@ -668,6 +670,29 @@ mod tests {
             declared(&prototype(&p, &a, &o, 0x1000).unwrap()),
             "extern uint64_t f(uint64_t, uint64_t);\n"
         );
+    }
+
+    /// A prototype states a float parameter at the type the function's header
+    /// prints: the width the code reads, and `float` where the code moves the whole
+    /// register, which tells none.
+    ///
+    /// # Panics
+    ///
+    /// When the prototype or the header has another type.
+    #[test]
+    fn a_float_parameter_has_the_type_its_header_prints() {
+        let single = [0xf3, 0x0f, 0x11, 0x09, 0xc3]; // ASM: movss [rcx],xmm1; ret
+        let double = [0xf2, 0x0f, 0x11, 0x09, 0xc3]; // ASM: movsd [rcx],xmm1; ret
+        let whole = [0x90, 0x0f, 0x29, 0x09, 0xc3]; // ASM: nop; movaps [rcx],xmm1; ret
+        for (code, ty) in [(single, "float"), (double, "double"), (whole, "float")] {
+            let mut p = image(Arch::X86_64, &code);
+            p.format = BinaryFormat::Pe;
+            let a = Analysis::compute(&p);
+            let proto = prototype(&p, &a, &Overlay::default(), 0x1000).unwrap();
+            assert_eq!(proto.params, ["uint64_t", ty]);
+            let text = decompile(&p, &a, &Overlay::default(), 0x1000).unwrap();
+            assert!(text.contains(&format!("{ty} a2)")), "{text}");
+        }
     }
 
     /// A RISC-V function declared with nine integer arguments takes the

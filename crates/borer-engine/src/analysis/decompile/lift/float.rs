@@ -2,6 +2,7 @@
 //! masks.
 
 use super::*;
+use crate::analysis::decompile::header::float_at;
 use crate::analysis::decompile::params::Shape;
 use crate::analysis::prototypes::Prototype;
 
@@ -587,13 +588,15 @@ impl Exec<'_, '_> {
 
     /// The type a callee takes a stack word at, which C converts the argument to:
     /// what the header of a function of the program prints
-    /// ([`Shape::stack_types`]), else what the import's prototype states
+    /// ([`Shape::passed_types`]), else what the import's prototype states
     /// ([`Exec::declared_word`]).
     ///
     /// Only the Microsoft x64 convention gives a parameter the same position in
     /// the prototype and among the words. A structure returned by value moves
     /// them by one only when it is too large for `rax`, which the prototype does
     /// not say, so a word then has a type only where both positions agree on it.
+    ///
+    /// [`Shape::passed_types`]: crate::analysis::decompile::params::Shape::passed_types
     ///
     /// # Arguments
     ///
@@ -611,7 +614,11 @@ impl Exec<'_, '_> {
         prototype: Option<Prototype>,
         (word, o): (i64, i64),
     ) -> Option<Ty> {
-        let printed = callee.and_then(|shape| shape.stack_types.get(&word).copied());
+        let printed = callee.and_then(|shape| {
+            let at = shape.conv.args.len() + usize::try_from(word).ok()?;
+            let ty = shape.passed_types.get(&at).copied()?;
+            (!float_at(shape.header_floats(), at)).then_some(ty)
+        });
         printed.or_else(|| {
             let p = prototype.filter(|_| self.ctx.conv.lone_params)?;
             let at = self.ctx.conv.reg_args() + usize::try_from(word).ok()?;
@@ -622,7 +629,7 @@ impl Exec<'_, '_> {
     }
 
     /// The shape of the function a call reaches, where its header prints a type
-    /// C converts an argument to ([`Shape::stack_types`]).
+    /// C converts an argument to ([`Shape::passed_types`]).
     ///
     /// # Arguments
     ///
@@ -633,7 +640,7 @@ impl Exec<'_, '_> {
     /// The shape, or `None` where it tells no type.
     pub(super) fn printing_shape(&self, target: Option<u64>) -> Option<std::sync::Arc<Shape>> {
         callee_shape(self.ctx, abi::reached(self.ctx.analysis, target?))
-            .filter(|shape| !shape.stack_types.is_empty())
+            .filter(|shape| !shape.passed_types.is_empty())
     }
 
     /// The type a prototype states at a position: the integer word, or a float,

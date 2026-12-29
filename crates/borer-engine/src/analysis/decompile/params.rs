@@ -683,9 +683,9 @@ pub(super) struct Shape {
     /// A bit per integer argument register whose upper half its body never
     /// reads ([`low_reads::low_only`]); none where nothing proves it.
     pub(super) low_only: u8,
-    /// The type its header prints for each word passed on the stack, by the
-    /// word's index, where one is known ([`header::stack_types`]).
-    pub(super) stack_types: BTreeMap<i64, Ty>,
+    /// The type its header prints at each position, where one is known
+    /// ([`header::passed_types`]).
+    pub(super) passed_types: BTreeMap<usize, Ty>,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -945,7 +945,7 @@ pub(super) fn shape_of(
         passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
         low_only: 0,
-        stack_types: BTreeMap::new(),
+        passed_types: BTreeMap::new(),
         float_mask,
     }
 }
@@ -1518,7 +1518,7 @@ pub(super) fn shape_built(
     let entry = idx.get(&f.entry).copied().unwrap_or(0);
     let mut shape = shape_of(&mut ctx, f, &code, &succs, entry);
     shape.low_only = low_reads::low_only(&ctx, f, &code, &succs);
-    shape.stack_types = header::stack_types(&mut ctx, f, &shape, &code, &succs);
+    shape.passed_types = header::passed_types(&mut ctx, f, &shape, &code, &succs);
     shape
 }
 
