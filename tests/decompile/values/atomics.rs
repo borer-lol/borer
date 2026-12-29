@@ -544,6 +544,33 @@ fn a_locked_bit_set_by_index_reaches_past_its_operand() {
     assert_eq!(text.matches("*(uint32_t*)a2").count(), 1, "{text}");
 }
 
+/// A bit test or change leaves the zero flag as it was, so a `je` after it
+/// reads the compare before it, and a locked one hands back no old value.
+#[test]
+fn a_bit_change_leaves_the_zero_flag_to_the_compare_before_it() {
+    let locked = [0xf0, 0x0f, 0xba, 0x29, 0x03]; // ASM: lock bts dword [rcx],3
+    let test = [0x0f, 0xba, 0x21, 0x03]; // ASM: bt dword [rcx],3
+    for change in [&locked[..], &locked[1..], &test] {
+        let code = [
+            &[0x85, 0xd2][..],                     // ASM: test edx,edx
+            change,                                // ASM: the change
+            &[0x74, 0x03],                         // ASM: je past the ret
+            &[0x31, 0xc0, 0xc3],                   // ASM: xor eax,eax; ret
+            &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3], // ASM: mov eax,1; ret
+        ]
+        .concat();
+        let text = lifted(&program64(&code), 0x1_4000_1000);
+        assert!(!text.contains("flags_"), "{text}");
+        assert!(
+            text.contains("a2 == 0") || text.contains("a2 != 0"),
+            "{text}"
+        );
+        let atomic = text.contains("atomic_or32(*(uint32_t*)a1, 8);");
+        assert_eq!(atomic, change == locked, "{text}");
+        assert!(!text.contains("tmp_"), "{text}");
+    }
+}
+
 /// A locked `not` is an atomic exclusive or with every bit set, and the
 /// branch after it reads the flags from before.
 #[test]

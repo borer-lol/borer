@@ -391,11 +391,32 @@ impl Exec<'_, '_> {
             Some(addr) => self.read_at(addr.clone(), Self::mem_ty(instr)),
             None => self.val(instr, 0),
         };
-        self.flags = self.bit_test_flags(bit_at(v.clone(), n, bits));
+        self.bit_flags(bit_at(v.clone(), n, bits));
         let result = fold(op, v, operand, bits);
         match addr {
             Some(addr) => self.store_at(addr, Self::mem_ty(instr), result),
             None => self.write_op0(instr, result),
+        }
+    }
+
+    /// Sets the flags `bt`, `bts`, `btr` and `btc` leave: the carry is the
+    /// bit from before.
+    ///
+    /// SPEC: Intel SDM Vol. 2, BT/BTC/BTR/BTS: the zero flag is unaffected, so
+    /// where only that is read the flags from before stay. The overflow is
+    /// undefined, so where it may be read the record answers the carry alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `bit` - The bit, 0 or 1.
+    pub(super) fn bit_flags(&mut self, bit: Expr) {
+        let needed = self.flags_needed;
+        if needed & !RflagsBits::ZF != 0 {
+            self.flags = if needed & RflagsBits::OF == 0 {
+                Flags::Carry(bit)
+            } else {
+                Flags::Truth(bit, Cc(ConditionCode::b))
+            };
         }
     }
 
@@ -475,23 +496,6 @@ impl Exec<'_, '_> {
             Flags::Truth(carry, Cc(ConditionCode::b))
         };
         self.write_op0(instr, v);
-    }
-
-    /// Returns the flags `bt`, `bts`, `btr` or `btc` leaves.
-    ///
-    /// SPEC: Intel SDM Vol. 2, BT/BTC/BTR/BTS: CF is the bit and OF is
-    /// undefined, so where the overflow may be read the record answers the
-    /// carry alone.
-    ///
-    /// # Arguments
-    ///
-    /// * `bit` - The bit tested, 0 or 1.
-    pub(super) fn bit_test_flags(&self, bit: Expr) -> Flags {
-        if self.flags_needed & RflagsBits::OF == 0 {
-            Flags::Carry(bit)
-        } else {
-            Flags::Truth(bit, Cc(ConditionCode::b))
-        }
     }
 
     /// Returns the flags a BMI1 instruction leaves for the readers after it.
