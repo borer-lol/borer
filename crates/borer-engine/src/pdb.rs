@@ -462,7 +462,7 @@ pub(crate) fn apply(
         }
     }
     phases.mark("pdb insert");
-    let sigs = signatures(&mut db, &gathered.types);
+    let sigs = signatures(&mut db, &gathered);
     phases.mark("pdb signatures");
     for (rva, name) in &gathered.found {
         let (Some(sig), Some(low_pc)) = (sigs.get(rva), rva_to_va(image_base, *rva)) else {
@@ -480,7 +480,7 @@ pub(crate) fn apply(
                     type_name: Some(crate::text::one_line(t)),
                 })
                 .collect(),
-            return_type: sig.ret.as_deref().map(crate::text::one_line),
+            return_type: sig.value().map(crate::text::one_line),
             locals: gathered.locals.get(rva).cloned().unwrap_or_default(),
         });
     }
@@ -641,6 +641,9 @@ struct Gathered {
     /// RVA to the type index a named procedure names, for the signature
     /// walk; only a named procedure has a header to render one in.
     types: BTreeMap<u32, pdb::TypeIndex>,
+    /// The other type indexes procedures at an address in [`Gathered::types`]
+    /// name: a linker folds functions of equal code into one.
+    folded: BTreeSet<(u32, pdb::TypeIndex)>,
     /// RVA to the winning line row so far, as its offset in the image, the
     /// file's reference into the string table and its line; the names
     /// resolve once the modules are walked. Only a procedure the gather
@@ -684,7 +687,13 @@ impl Gathered {
         let Some(rva) = rva.filter(|r| *r != 0) else {
             return;
         };
+        let ty = ty.filter(|t| t.0 >= 0x1000);
         if self.found.contains_key(&rva) {
+            if let Some(other) = ty
+                && self.types.get(&rva).is_some_and(|first| *first != other)
+            {
+                self.folded.insert((rva, other));
+            }
             return;
         }
         if self.found.len() >= self.max {
@@ -700,7 +709,7 @@ impl Gathered {
         if name.is_empty() {
             return;
         }
-        if let Some(t) = ty.filter(|t| t.0 >= 0x1000) {
+        if let Some(t) = ty {
             self.types.insert(rva, t);
         }
         self.found.insert(rva, name.into_owned());
@@ -968,6 +977,9 @@ const PARAMS_MAX: usize = 16;
 /// depth the DWARF chains get.
 const TYPE_DEPTH: u32 = 16;
 
+/// How a type record spells the return type of a function that returns nothing.
+const VOID: &str = "void";
+
 /// The signature one procedure's type states.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Signature {
@@ -987,6 +999,25 @@ impl Signature {
             crate::dwarf::Extent::Whole
         } else {
             crate::dwarf::Extent::ReturnUnread
+        }
+    }
+
+    /// Returns the type of the value the procedure returns, `None` for `void`
+    /// and for one that is not read.
+    fn value(&self) -> Option<&str> {
+        self.ret.as_deref().filter(|ret| *ret != VOID)
+    }
+
+    /// Leaves open what a `void` procedure returns when another one folded into
+    /// its code does not state `void`: callers of that one may read a result.
+    ///
+    /// # Arguments
+    ///
+    /// * `others` - The signatures of the other procedures at the address.
+    fn absorb(&mut self, mut others: impl Iterator<Item = Self>) {
+        let void = |s: &Self| s.ret.as_deref() == Some(VOID);
+        if void(self) && others.any(|s| !void(&s)) {
+            self.ret = None;
         }
     }
 }
@@ -1009,11 +1040,11 @@ impl Signature {
 /// RVA to signature, for the procedures whose types resolved.
 fn signatures<'s>(
     db: &mut pdb::PDB<'s, Cursor<&'s [u8]>>,
-    types: &BTreeMap<u32, pdb::TypeIndex>,
+    gathered: &Gathered,
 ) -> BTreeMap<u32, Signature> {
     use pdb::FallibleIterator as _;
     let mut out = BTreeMap::new();
-    if types.is_empty() {
+    if gathered.types.is_empty() {
         return out;
     }
     let Some(tpi) = streams::TpiGuard::open(db) else {
@@ -1027,9 +1058,12 @@ fn signatures<'s>(
     while let Ok(Some(_)) = iter.next() {
         finder.update(&iter);
     }
-    for (&rva, &index) in types {
-        let sig = resolve(&finder, &tpi, index);
+    for (&rva, &index) in &gathered.types {
+        let mut sig = resolve(&finder, &tpi, index);
         if sig.ret.is_some() || !sig.params.is_empty() {
+            let at = (rva, pdb::TypeIndex(0))..=(rva, pdb::TypeIndex(u32::MAX));
+            let others = gathered.folded.range(at);
+            sig.absorb(others.map(|&(_, other)| resolve(&finder, &tpi, other)));
             out.insert(rva, sig);
         }
     }
@@ -1048,7 +1082,8 @@ fn signatures<'s>(
 ///
 /// The signature, empty when the index names no procedure or member type
 /// the stream holds: a record that is missing, damaged or of another kind
-/// states no signature.
+/// states no signature. A constructor's return type is not read: the record
+/// says `void`, and the code returns `this` to callers that use it.
 fn resolve(
     finder: &pdb::TypeFinder<'_>,
     tpi: &streams::TpiGuard,
@@ -1073,8 +1108,10 @@ fn resolve(
             if let Some(this) = this {
                 params.insert(0, this);
             }
+            let built =
+                m.attributes.is_constructor() || m.attributes.is_constructor_with_virtual_bases();
             Signature {
-                ret: (!matches!(m.return_type.0, 0 | 0xffff))
+                ret: (!built && !matches!(m.return_type.0, 0 | 0xffff))
                     .then(|| type_text(finder, tpi, m.return_type, TYPE_DEPTH))
                     .flatten(),
                 params,
@@ -1213,9 +1250,7 @@ fn type_text(
         pdb::TypeData::Array(a) => format!("{}[]", inner(a.element_type)?),
         pdb::TypeData::Procedure(p) => format!(
             "{} ()",
-            p.return_type
-                .and_then(inner)
-                .unwrap_or_else(|| "void".into())
+            p.return_type.and_then(inner).unwrap_or_else(|| VOID.into())
         ),
         pdb::TypeData::Bitfield(b) => inner(b.underlying_type)?,
         _ => return None,
@@ -1256,7 +1291,7 @@ fn primitive_text(kind: pdb::PrimitiveKind) -> Option<String> {
     use pdb::PrimitiveKind as P;
     Some(
         match kind {
-            P::Void => "void",
+            P::Void => VOID,
             P::Char | P::RChar => "char",
             P::UChar => "unsigned char",
             P::WChar => "wchar_t",
@@ -1565,6 +1600,7 @@ mod tests {
         ] {
             g.take(Some(rva), raw(name), len, ty(0x1004));
         }
+        g.take(Some(1), raw("folded"), Some(0x10), ty(0x1005));
         g.take(None, raw("unmapped"), Some(8), ty(0x1004));
         g.take(Some(0), raw("the image base"), Some(8), ty(0x1004));
         let names: Vec<&str> = g.found.values().map(String::as_str).collect();
@@ -1582,6 +1618,8 @@ mod tests {
             "the name that took an unnamed address takes its type too: {g:?}"
         );
         assert_eq!(g.dropped, 2);
+        let folded: Vec<_> = g.folded.iter().copied().collect();
+        assert_eq!(folded, [(1, pdb::TypeIndex(0x1005))], "only another type");
     }
 
     /// A primitive kind takes the spelling the decompiler's own inferred
@@ -1831,6 +1869,36 @@ mod tests {
     #[inline(never)]
     fn gap022_probe(x: u32, y: f64) -> u64 {
         u64::from(x).wrapping_add(y.to_bits())
+    }
+
+    /// A function the running binary's PDB records as `void`.
+    #[inline(never)]
+    fn void_probe(out: &std::sync::atomic::AtomicU32) {
+        out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The running test binary's own PDB says which of its functions return
+    /// nothing. A build without a PDB on disk asserts nothing.
+    ///
+    /// # Panics
+    ///
+    /// When an assertion fails.
+    #[test]
+    fn the_test_binaries_own_pdb_states_a_void_function() {
+        let out = std::sync::atomic::AtomicU32::new(0);
+        void_probe(std::hint::black_box(&out));
+        let Some((exe, _, Some(_))) = own_record() else {
+            return;
+        };
+        let program = Program::load(&exe).expect("the test binary loads");
+        let nothing = |name: &str| {
+            let mut found = program.debug_functions.iter();
+            found
+                .find(|d| d.name.contains(name))
+                .map(|d| d.returns_nothing())
+        };
+        assert_eq!(nothing("void_probe"), Some(true));
+        assert_ne!(nothing("gap022_data_probe"), Some(true));
     }
 
     /// The running test binary's own PDB states a known signature.
@@ -2114,6 +2182,31 @@ mod tests {
                 params: vec!["int".to_owned()],
             };
             assert_eq!(sig.extent(), extent, "{ret:?}");
+            assert_eq!(sig.value(), None, "{ret:?}");
+        }
+    }
+
+    /// Code two functions share returns nothing only where both state `void`,
+    /// and one that states a type keeps it.
+    ///
+    /// # Panics
+    ///
+    /// When the assertion fails.
+    #[test]
+    fn a_void_function_folded_with_another_leaves_its_return_open() {
+        let sig = |ret: Option<&str>| Signature {
+            ret: ret.map(str::to_owned),
+            params: Vec::new(),
+        };
+        for (first, others, kept) in [
+            (Some("void"), vec![Some("void")], Some("void")),
+            (Some("void"), vec![Some("void"), Some("int")], None),
+            (Some("void"), vec![None], None),
+            (Some("int"), vec![Some("void")], Some("int")),
+        ] {
+            let mut it = sig(first);
+            it.absorb(others.iter().map(|&ret| sig(ret)));
+            assert_eq!(it.ret.as_deref(), kept, "{first:?} with {others:?}");
         }
     }
 }

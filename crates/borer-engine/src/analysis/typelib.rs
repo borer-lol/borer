@@ -373,7 +373,10 @@ pub(crate) fn declared_floats(
     let debug: BTreeMap<u64, &str> = program
         .debug_functions
         .iter()
-        .filter_map(|d| Some((d.low_pc, d.return_type.as_deref()?)))
+        .filter_map(|d| {
+            let nothing = d.returns_nothing().then_some("void");
+            Some((d.low_pc, d.return_type.as_deref().or(nothing)?))
+        })
         .collect();
     functions
         .iter()
