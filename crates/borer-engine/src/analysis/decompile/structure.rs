@@ -1934,6 +1934,13 @@ pub(super) fn closed_run_from<L: Lifter>(
     closed_run_with(st, start, headers, stop_at, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The blocks of the arms [`base_of`] walked on this thread: a test's
+    /// evidence of what structuring a function costs.
+    pub(super) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a region's start reaches before any shared tail is copied in: the
 /// part of [`closed_run_from`] that depends on the graph alone.
 ///
@@ -2017,6 +2024,8 @@ pub(super) fn base_of<L: Lifter>(
             }
         }
     }
+    #[cfg(test)]
+    WALKED.set(WALKED.get() + members.len());
     members.sort_unstable();
     let closed = members.iter().all(|&b| inside(&reached, b));
     Base { members, closed }
