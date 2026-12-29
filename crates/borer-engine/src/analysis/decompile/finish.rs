@@ -164,9 +164,8 @@ pub(super) fn polish_skipping(
     });
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
-    let text = skip.apply(Pass::WireFormat, text, |t| {
-        wire_format(t, &streams, &shown.parts)
-    });
+    let wire = |t: &str| wire_format(t, &streams, &shown.parts);
+    let text = skip.apply(Pass::WireFormat, text, wire);
     let text = skip.apply(Pass::SplitWebs, text, vars::split_webs);
     let text = skip.apply(Pass::DecidedLoops, text, |t| {
         loops::decided_loops(t.to_owned(), word_bits)

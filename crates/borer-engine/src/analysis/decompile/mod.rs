@@ -1954,7 +1954,6 @@ fn decompile_in<L: Lifter>(
             .push(name);
     }
     notes.extend(objects.stated(&names.vars.locals, &slot_stated));
-    let parts = objects.parts(|o| slot_stated.get(&o).or_else(|| ctx.frame.held(o)));
     let declared_names: BTreeSet<&str> = by_type
         .values()
         .flatten()
@@ -2059,7 +2058,7 @@ fn decompile_in<L: Lifter>(
             wide,
             seen,
             fields,
-            parts,
+            parts: objects.parts(|o| slot_stated.get(&o).or_else(|| ctx.frame.held(o))),
         },
     })
 }
