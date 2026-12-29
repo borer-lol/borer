@@ -1789,15 +1789,7 @@ impl<'a> Exec<'_, 'a> {
         if matches!(op, Mnemonic::Add | Mnemonic::Sub) && !self.zero_or_sign_only() {
             v = self.tmp_if(v, &Expr::mem_dependent);
         }
-        let id = if self.emit {
-            self.ctx.tmp_count += 1;
-            self.ctx.tmp_count
-        } else {
-            self.tmp_local += 1;
-            self.tmp_local
-        };
-        let key = Key::Tmp(id);
-        self.declare(key, Self::mem_ty(instr));
+        let key = self.fresh_tmp(Self::mem_ty(instr));
         self.atomic_line(key, format_args!("atomic_{name}{bits}"), &[&loc, &v]);
         let new = Expr::Var(key);
         self.flags = match op {
