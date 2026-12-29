@@ -86,7 +86,7 @@ impl Homes {
     pub(in crate::analysis::decompile) fn new(bitness: u32, conv: &Conv) -> Homes {
         Homes {
             active: bitness == 64 && conv.shadow > 0,
-            save_area: bitness == 64 && conv.float_seq,
+            save_area: *conv == abi::SYSV_X64,
             saved: BTreeMap::new(),
             saved_vectors: BTreeMap::new(),
             vectors: conv.float_args.to_vec(),

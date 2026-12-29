@@ -602,6 +602,17 @@ fn go_program(text: &mut [u8], code: &[(usize, &[u8])], entry: u64, table: Vec<u
     Program::from_bytes(std::path::PathBuf::from("go.elf"), bytes).expect("the image loads")
 }
 
+/// Loads a Go executable of one function, `main.main` at [`MAIN`].
+///
+/// # Arguments
+///
+/// * `code` - The function's bytes.
+fn go_main(code: &[u8]) -> Program {
+    let end = u32::try_from(code.len()).expect("fits");
+    let table = pclntab(&[(0x00, "main.main")], end);
+    go_program(&mut code.to_vec(), &[], MAIN, table)
+}
+
 /// A call clobbers what its caller's own convention lets it, less what the
 /// callee keeps, whichever of the callee's callers was read first.
 ///
@@ -673,6 +684,38 @@ fn a_go_call_lists_its_arguments_in_the_order_of_its_registers() {
     let a = Analysis::compute(&p);
     let rows = calls_tsv(&p, &a, &Overlay::default(), "main.sum").expect("calls");
     assert!(rows.contains("(1, 2, 3, 4)"), "{rows}");
+}
+
+/// A Go function that spills its argument registers is not variadic.
+///
+/// Go keeps its arguments above the return address across a call, eight
+/// bytes apart in the order of its registers. That is the row a System V
+/// variadic function stores its own in, and the test of a `bool` first
+/// argument looks like its test of `al`: the signature read `(a1, ...)`.
+#[test]
+fn a_go_function_that_spills_its_arguments_is_not_variadic() {
+    let p = go_main(&[
+        0x55, // ASM: push rbp
+        0x48, 0x89, 0xe5, // ASM: mov rbp,rsp
+        0x48, 0x83, 0xec, 0x10, // ASM: sub rsp,0x10
+        0x48, 0x89, 0x5c, 0x24, 0x28, // ASM: mov [rsp+0x28],rbx
+        0x48, 0x89, 0x4c, 0x24, 0x30, // ASM: mov [rsp+0x30],rcx
+        0x48, 0x89, 0x7c, 0x24, 0x38, // ASM: mov [rsp+0x38],rdi
+        0x48, 0x89, 0x74, 0x24, 0x40, // ASM: mov [rsp+0x40],rsi
+        0x4c, 0x89, 0x44, 0x24, 0x48, // ASM: mov [rsp+0x48],r8
+        0x4c, 0x89, 0x4c, 0x24, 0x50, // ASM: mov [rsp+0x50],r9
+        0x4c, 0x89, 0x54, 0x24, 0x58, // ASM: mov [rsp+0x58],r10
+        0x4c, 0x89, 0x5c, 0x24, 0x60, // ASM: mov [rsp+0x60],r11
+        0x84, 0xc0, // ASM: test al,al
+        0x49, 0x0f, 0x44, 0xdb, // ASM: cmove rbx,r11
+        0x48, 0x8d, 0x04, 0x0b, // ASM: lea rax,[rbx+rcx]
+        0x48, 0x83, 0xc4, 0x10, // ASM: add rsp,0x10
+        0x5d, 0xc3, // ASM: pop rbp; ret
+    ]);
+    let shown = decompile(&p, &Analysis::compute(&p), &Overlay::default(), MAIN);
+    let shown = shown.expect("main.main decompiles");
+    assert!(shown.contains(" a9"), "{shown}");
+    assert!(!shown.contains("..."), "{shown}");
 }
 
 /// Go's build information reads high only with a pclntab or Go symbols.
