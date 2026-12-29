@@ -517,8 +517,8 @@ pub(crate) fn conv(program: &Program, bitness: u32) -> &'static Conv {
 ///
 /// A function the Go function table lists takes Go's register ABI
 /// ([`GO_X64`]) on x86-64, when the table's layout says the releases that
-/// wrote it pass arguments in registers; every other function takes the
-/// program's ([`conv()`]).
+/// wrote it pass arguments in registers; every other function, C code the
+/// table lists included, takes the program's ([`conv()`]).
 ///
 /// # Arguments
 ///
@@ -534,7 +534,8 @@ pub(crate) fn conv_at(program: &Program, entry: u64, bitness: u32) -> &'static C
 }
 
 /// Whether a function takes Go's register ABI: x86-64 code the Go function
-/// table lists, written by releases that pass arguments in registers.
+/// table lists as Go's own ([`crate::go::Pclntab::wrote`]), written by
+/// releases that pass arguments in registers.
 ///
 /// # Arguments
 ///
@@ -545,7 +546,7 @@ pub(crate) fn takes_go_registers(program: &Program, entry: u64) -> bool {
         && program
             .go
             .as_ref()
-            .is_some_and(|g| g.version.register_abi() && g.lists(entry))
+            .is_some_and(|g| g.version.register_abi() && g.wrote(entry))
 }
 
 #[cfg(test)]

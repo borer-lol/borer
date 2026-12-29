@@ -15,10 +15,11 @@
 //! DWARF names do, and [`Pclntab`] stays on the program as their
 //! provenance and as the mark of which functions are Go: from Go 1.17 on
 //! (`pclntab` 1.18 and later here) those take their arguments in
-//! registers, which the decompiler reads them by. From Go 1.16 on the
-//! same header also names the file and line runs each function's record
-//! points at, so a listed function says the source it starts at
-//! ([`Pclntab::source_of`]).
+//! registers, which the decompiler reads them by. C code linked into the
+//! binary is listed too, and is told apart ([`Pclntab::wrote`]). From Go
+//! 1.16 on the same header also names the file and line runs each
+//! function's record points at, so a listed function says the source it
+//! starts at ([`Pclntab::source_of`]).
 
 use crate::num::{from_usize, saturating_usize, u32_le, word_le};
 use crate::program::{Section, Symbol, SymbolKind};
@@ -96,6 +97,11 @@ pub struct Pclntab {
     pub at: u64,
     /// Every function's entry, sorted and unique.
     pub entries: Vec<u64>,
+    /// The entries, sorted, of what neither Go's compiler nor its assembler
+    /// wrote: C code the linker copied in from an object file, or a symbol
+    /// of its own. It lists them beside Go's functions, in no compilation
+    /// unit and with no file or line run.
+    pub(crate) foreign: Vec<u64>,
     /// The file and line sub-tables a 1.16-or-later header named;
     /// `None` for the 1.2 layout, which carries none.
     pub(crate) lines: Option<Lines>,
@@ -110,6 +116,16 @@ impl Pclntab {
     #[must_use]
     pub fn lists(&self, entry: u64) -> bool {
         self.entries.binary_search(&entry).is_ok()
+    }
+
+    /// Whether the table lists a function starting at `entry` that Go's
+    /// compiler or assembler wrote, not the C code beside it.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - A function's entry.
+    pub(crate) fn wrote(&self, entry: u64) -> bool {
+        self.lists(entry) && self.foreign.binary_search(&entry).is_err()
     }
 
     /// Reads the file and line the table states a listed function starts
@@ -402,6 +418,8 @@ struct Parsed<'a> {
     lines: Option<Lines>,
     /// Every function's entry in table order, without the end sentinel.
     entries: Vec<u64>,
+    /// The entries Go did not write ([`Pclntab::foreign`]), in table order.
+    foreign: Vec<u64>,
     /// One name per entry, borrowed until the loader makes symbols.
     funcs: Vec<&'a str>,
 }
@@ -511,6 +529,7 @@ fn parse<'a>(
     };
     let mut entries = Vec::with_capacity(nfunc);
     let mut funcs = Vec::with_capacity(nfunc);
+    let mut foreign = Vec::new();
     for k in 0..nfunc {
         let row = table.checked_add(k.checked_mul(stride)?)?;
         let entry = entry_at(row)?;
@@ -528,12 +547,19 @@ fn parse<'a>(
         let name_off = saturating_usize(u64::from(v.u32(record.checked_add(half)?)?));
         entries.push(entry);
         funcs.push(v.name(names.checked_add(name_off)?)?);
+        let states = |at: usize, n: u32| record.checked_add(at).and_then(|r| v.u32(r)) == Some(n);
+        if lines.is_some_and(|l| {
+            states(l.cu_at, u32::MAX) && states(l.pcfile_at, 0) && states(l.pcline_at, 0)
+        }) {
+            foreign.push(entry);
+        }
     }
     let end = entry_at(table.checked_add(nfunc.checked_mul(stride)?)?)?;
     (*entries.last()? <= end && entries.iter().copied().all(code)).then_some(Parsed {
         version,
         lines,
         entries,
+        foreign,
         funcs,
     })
 }
@@ -702,6 +728,7 @@ pub(crate) fn find<'a>(
             version: parsed.version,
             at,
             entries: parsed.entries,
+            foreign: parsed.foreign,
             lines: parsed.lines,
         };
         Some((table, parsed.funcs))

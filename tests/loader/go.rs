@@ -533,6 +533,34 @@ fn a_go_function_takes_rbx_as_its_second_argument() {
     assert!(run.contains("rax=0x5 "), "{run}");
 }
 
+/// C code linked into a Go binary takes the platform's registers.
+///
+/// Go's linker lists a C object's functions beside its own, in no
+/// compilation unit and with no file or line run. `c_add` reads `rdi` and
+/// `rsi`, its first two by System V. By Go's order they were the fourth and
+/// the fifth, and the signature had five.
+#[test]
+fn c_code_in_a_go_table_takes_the_platform_s_registers() {
+    let mut table = pclntab(&[(0x00, "main.add"), (0x10, "c_add")], 0x15);
+    let unit = table.len() - RECORD + 32;
+    table[unit..unit + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let code: [(usize, &[u8]); 2] = [
+        (0x00, &[0x48, 0x8d, 0x04, 0x18, 0xc3]), // ASM: lea rax,[rax+rbx]; ret
+        (0x10, &[0x48, 0x8d, 0x04, 0x37, 0xc3]), // ASM: lea rax,[rdi+rsi]; ret
+    ];
+    let p = go_program(&mut [0xcc; 0x15], &code, MAIN, table);
+    assert_eq!(locals(&p), [(MAIN, "main.add"), (0x1010, "c_add")]);
+    let a = Analysis::compute(&p);
+    for entry in [MAIN, 0x1010] {
+        let shown = decompile(&p, &a, &Overlay::default(), entry).expect("it decompiles");
+        assert!(
+            shown.contains("a1 + a2") || shown.contains("a2 + a1"),
+            "{shown}"
+        );
+        assert!(!shown.contains("a3"), "{shown}");
+    }
+}
+
 /// The stack-growth prologue, `cmp rsp,[r14+0x10]; jbe` to a block that
 /// calls `runtime.morestack_noctxt`, folds into one comment: the body is
 /// what runs once the stack is big enough.
