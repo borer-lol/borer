@@ -531,6 +531,23 @@ fn a_saved_parameter_is_no_stack_argument_of_a_windows_system_call() {
     assert!(!text.contains("= a1;"), "{text}");
 }
 
+/// A function that moved the stack pointer by less than the home space and
+/// the return address take has the first stack argument in one of its homes.
+#[test]
+fn a_stack_argument_in_a_home_is_stored_before_a_windows_system_call() {
+    let p = program64(&[
+        0x53, // ASM: push rbx
+        0x48, 0xc7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x28],1
+        0x4c, 0x8b, 0xd1, // ASM: mov r10,rcx
+        0xb8, 0x55, 0x00, 0x00, 0x00, // ASM: mov eax,0x55
+        0x0f, 0x05, // ASM: syscall
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "home_18 = 1;", "syscall(85, a1);");
+}
+
 /// A BSD reads every argument of `int 0x80` from the stack, past the word a
 /// call would leave its return address in. Linux reads none there.
 #[test]

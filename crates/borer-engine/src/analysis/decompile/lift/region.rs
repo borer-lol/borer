@@ -1411,9 +1411,11 @@ impl Exec<'_, '_> {
     /// from the first a callee would find past its return address and its
     /// home space (Windows' fifth, all of a BSD's `int 0x80`) up, elsewhere
     /// any slot. A function with home space above its return address passes
-    /// them below that address once it moved the stack pointer down, since
-    /// what it saves to its homes is no argument. A stub that did not move it
-    /// passes on those its caller stored.
+    /// them below that address where the first lies below it, since what it
+    /// saves to its homes is no argument. One that moved the stack pointer
+    /// down by less passes the first among its homes (`push rbx; mov qword
+    /// [rsp+0x28], 1`), and a stub that did not move it passes on those its
+    /// caller stored.
     pub(super) fn store_kernel_stack(&mut self) {
         let program = self.ctx.program;
         if program.calls_linux() {
@@ -1425,7 +1427,7 @@ impl Exec<'_, '_> {
             None => Region::Any(i64::MIN),
             Some(sp) => {
                 let first = sp.saturating_add(conv.shadow + conv.word);
-                if conv.shadow == 0 || sp >= 0 {
+                if conv.shadow == 0 || first > 0 {
                     Region::From(first)
                 } else if first < 0 {
                     Region::Span(first, 0)
