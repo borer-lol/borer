@@ -17,19 +17,19 @@ impl Exec<'_, '_> {
         instr.has_lock_prefix() && !self.ctx.symbolic_only
     }
 
-    /// Builds the location expression of a memory operand for intrinsics that
-    /// update memory in place.
+    /// Builds the location expression of the memory an intrinsic updates in
+    /// place.
     ///
     /// # Arguments
     ///
-    /// * `instr` - The instruction (operand 0 is the memory operand).
+    /// * `addr` - Its address.
+    /// * `ty` - The access type.
     ///
     /// # Returns
     ///
     /// A slot name, a named global, or a typed dereference.
-    fn location(&mut self, instr: &Instruction) -> Expr {
-        let ty = Self::mem_ty(instr);
-        match self.addr(instr, 0) {
+    fn location(&mut self, addr: Expr, ty: Ty) -> Expr {
+        match addr {
             Expr::Sp(k) => {
                 self.note_slot(k, ty);
                 Expr::deref(Expr::Sp(k), ty)
@@ -93,9 +93,14 @@ impl Exec<'_, '_> {
             new = new.subst(&read, &expected);
         }
         let replaced = replaces_register(bits).then_some(rax_key);
-        let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], replaced);
+        let (addr, ty) = (self.addr(instr, 0), Self::mem_ty(instr));
+        let mut loc = self.atomic_location(addr, ty, &mut [&mut expected, &mut new], replaced);
         let old = self.old_value(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
-        self.atomic_line(old, format_args!("cmpxchg{bits}"), &[&loc, &expected, &new]);
+        self.atomic_line(
+            Some(old),
+            format_args!("cmpxchg{bits}"),
+            &[&loc, &expected, &new],
+        );
         self.flags = if self.flags_needed & !RflagsBits::ZF == 0 {
             Flags::Cmp(Expr::Var(old), expected, bits)
         } else {
@@ -113,8 +118,9 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `instr` - The instruction.
-    /// * `flight` - Its other operands, rewritten in place where the writes
+    /// * `addr` - The memory's address.
+    /// * `ty` - The access type.
+    /// * `flight` - The other operands, rewritten in place where the writes
     ///   that come before it change what they read.
     /// * `replaced` - The register it replaces whole, if any. Once the
     ///   operands are read nothing reads its pending value, which is dropped
@@ -122,15 +128,16 @@ impl Exec<'_, '_> {
     ///   register's name into an operand those flags read.
     fn atomic_location(
         &mut self,
-        instr: &Instruction,
+        addr: Expr,
+        ty: Ty,
         flight: &mut [&mut Expr],
         replaced: Option<Key>,
     ) -> Expr {
-        let mut loc = self.location(instr);
+        let mut loc = self.location(addr, ty);
         if let Some(key) = replaced.filter(|_| self.flags_needed != 0) {
             self.env.vals.remove(&key);
         }
-        let (ty, word) = (Self::mem_ty(instr), self.word_ty());
+        let word = self.word_ty();
         let mut all: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
         if let Expr::Deref(addr, _) = &mut loc {
             all.push((&mut **addr, word));
@@ -142,18 +149,25 @@ impl Exec<'_, '_> {
         loc
     }
 
-    /// Writes an atomic as the line `result = name(operands);`.
+    /// Writes an atomic as the line `result = name(operands);`, or as
+    /// `name(operands);`.
     ///
     /// # Arguments
     ///
-    /// * `result` - The variable it assigns.
+    /// * `result` - The variable it assigns, if anything reads one.
     /// * `name` - The intrinsic's name.
     /// * `operands` - Its operands, the memory first.
-    fn atomic_line(&mut self, result: Key, name: std::fmt::Arguments<'_>, operands: &[&Expr]) {
+    fn atomic_line(
+        &mut self,
+        result: Option<Key>,
+        name: std::fmt::Arguments<'_>,
+        operands: &[&Expr],
+    ) {
         emit_line!(self, {
             let n = self.names();
             let shown: Vec<String> = operands.iter().map(|e| e.render(&n)).collect();
-            format!("{} = {name}({});", n.key(result), shown.join(", "))
+            let assigned = result.map_or_default(|key| format!("{} = ", n.key(key)));
+            format!("{assigned}{name}({});", shown.join(", "))
         });
         self.record(EffectKind::Unmodeled);
     }
@@ -263,9 +277,10 @@ impl Exec<'_, '_> {
         let mut flight = vec![&mut add];
         flight.extend(known.as_mut());
         let replaced = replaces_register(bits).then_some(key);
-        let mut loc = self.atomic_location(instr, &mut flight, replaced);
+        let (addr, ty) = (self.addr(instr, 0), Self::mem_ty(instr));
+        let mut loc = self.atomic_location(addr, ty, &mut flight, replaced);
         let result = self.old_value(key, &mut loc, &mut flight, bits);
-        self.atomic_line(result, format_args!("xadd{bits}"), &[&loc, &add]);
+        self.atomic_line(Some(result), format_args!("xadd{bits}"), &[&loc, &add]);
         let loaded = (!replaces_register(bits)).then_some(Expr::Var(result));
         (known.unwrap_or(Expr::Var(result)), add, loaded)
     }
@@ -302,29 +317,18 @@ impl Exec<'_, '_> {
             _ => "xor",
         };
         let mut v = v.clone();
-        let loc = self.atomic_location(instr, &mut [&mut v], None);
+        let (addr, ty) = (self.addr(instr, 0), Self::mem_ty(instr));
+        let loc = self.atomic_location(addr, ty, &mut [&mut v], None);
         if self.flags_needed == 0 {
-            emit_line!(self, {
-                let n = self.names();
-                format!("atomic_{name}{bits}({}, {});", loc.render(&n), v.render(&n))
-            });
-            self.record(EffectKind::Unmodeled);
+            self.atomic_line(None, format_args!("atomic_{name}{bits}"), &[&loc, &v]);
             self.flags = Flags::Unknown;
             return;
         }
         if matches!(op, Mnemonic::Add | Mnemonic::Sub) && !self.zero_or_sign_only() {
             v = self.tmp_if(v, &Expr::mem_dependent);
         }
-        let id = if self.emit {
-            self.ctx.tmp_count += 1;
-            self.ctx.tmp_count
-        } else {
-            self.tmp_local += 1;
-            self.tmp_local
-        };
-        let key = Key::Tmp(id);
-        self.declare(key, Self::mem_ty(instr));
-        self.atomic_line(key, format_args!("atomic_{name}{bits}"), &[&loc, &v]);
+        let key = self.fresh_tmp(ty);
+        self.atomic_line(Some(key), format_args!("atomic_{name}{bits}"), &[&loc, &v]);
         let new = Expr::Var(key);
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
