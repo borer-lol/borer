@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use borer_engine::analysis::edit::{self, Edit, Force, Plan};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::answer::Need;
+use borer_engine::cancel::Cancel;
 use borer_engine::pack::{Pack, Packs};
 use borer_engine::program::{Feature, Program};
 use borer_front::tools::{Apply, Cause, Edited, Failure, Held, Outcome, Snapshot, View};
@@ -30,7 +31,14 @@ pub(crate) struct ColdProbe {
 }
 
 /// Links cold readers of one program without retaining a second cache after recovery.
-pub(crate) type PendingAnalysis = std::sync::Weak<std::sync::OnceLock<Arc<Analysis>>>;
+///
+/// The cell holds `None` once the request that computed was stopped in the
+/// pack scripts: the next reader starts over in a fresh one.
+pub(crate) type PendingAnalysis = std::sync::Weak<std::sync::OnceLock<Option<Arc<Analysis>>>>;
+
+/// The refusal of a request stopped while it ran the pack scripts
+/// ([`Analysis::try_compute_with`]).
+const SCRIPTS_CUT: &str = "the request stopped before the analysis and the scripts of its packs ended, so nothing was kept; load the binary without the pack whose script runs long, or raise BORER_DEADLINE_SECS";
 
 /// The raw layout `load_binary` was asked to map a file by (its `arch`,
 /// `base`, `entry` and `regions`, as given); all `None` when the file's
@@ -186,12 +194,38 @@ impl BorerServer {
     /// every later request, so the deadline of the request that happened
     /// to compute it must not cut it short.
     ///
+    /// A pack's script may run without end, so an analysis that runs one
+    /// stops with the request that computes it. Nothing of it is kept, since
+    /// the clock must not decide what an analysis says, and a request that
+    /// waited for it starts over.
+    ///
+    /// # Errors
+    ///
+    /// When no binary is loaded, its architecture has no code analysis, or
+    /// the request stopped while pack scripts ran.
+    pub(crate) fn ensure_analysis(&self) -> Result<Arc<Analysis>, String> {
+        loop {
+            match self.shared_analysis()? {
+                Some(a) => return Ok(a),
+                None if Cancel::raised() => return Err(SCRIPTS_CUT.to_owned()),
+                None => {}
+            }
+        }
+    }
+
+    /// Returns the analysis held, or the one this request or another at the
+    /// same moment computes ([`Self::ensure_analysis`]).
+    ///
+    /// # Returns
+    ///
+    /// The analysis, or `None` when the request that computed it stopped.
+    ///
     /// # Errors
     ///
     /// When no binary is loaded or its architecture has no code analysis.
-    pub(crate) fn ensure_analysis(&self) -> Result<Arc<Analysis>, String> {
+    fn shared_analysis(&self) -> Result<Option<Arc<Analysis>>, String> {
         if let Some(a) = read_lock(&self.analysis).clone() {
-            return Ok(a);
+            return Ok(Some(a));
         }
         let (program, packs, shared) = {
             let loaded = read_lock(&self.program);
@@ -201,9 +235,12 @@ impl BorerServer {
             }
             let mut pending = lock(&self.pending_analysis);
             if let Some(a) = read_lock(&self.analysis).clone() {
-                return Ok(a);
+                return Ok(Some(a));
             }
-            let shared = pending.upgrade().unwrap_or_else(|| {
+            let live = pending
+                .upgrade()
+                .filter(|cell| cell.get().is_none_or(Option::is_some));
+            let shared = live.unwrap_or_else(|| {
                 let fresh = Arc::default();
                 *pending = Arc::downgrade(&fresh);
                 fresh
@@ -218,18 +255,19 @@ impl BorerServer {
         if let Some(probe) = &self.cold_probe {
             probe.ready.wait();
         }
-        let a = Arc::clone(shared.get_or_init(|| {
+        let computed = shared.get_or_init(|| {
             #[cfg(test)]
             if let Some(probe) = &self.cold_probe {
                 probe
                     .starts
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            Arc::new(
-                borer_engine::cancel::Cancel::new()
-                    .within(|| Analysis::compute_with(&program, packs)),
-            )
-        }));
+            if packs.packs.iter().all(|p| p.scripts.is_empty()) {
+                return Some(Arc::new(Analysis::compute_with(&program, packs)));
+            }
+            Analysis::try_compute_with(&program, packs).map(Arc::new)
+        });
+        let Some(a) = computed else { return Ok(None) };
         let loaded = read_lock(&self.program);
         if loaded
             .as_ref()
@@ -238,11 +276,11 @@ impl BorerServer {
         {
             let mut slot = write_lock(&self.analysis);
             if let Some(kept) = slot.as_ref() {
-                return Ok(Arc::clone(kept));
+                return Ok(Some(Arc::clone(kept)));
             }
-            *slot = Some(a.clone());
+            *slot = Some(Arc::clone(a));
         }
-        Ok(a)
+        Ok(Some(Arc::clone(a)))
     }
 
     /// The derived analysis, or an empty one when the architecture has none.
@@ -259,7 +297,9 @@ impl BorerServer {
     /// because an empty answer from those would read as "nothing found"
     /// rather than "not supported here". A tool body runs under
     /// [`Self::with_program`], so a binary is loaded and the architecture is
-    /// the one way the analysis can be missing. The empty analysis is held
+    /// the one way the analysis can be missing, but for a request stopped in
+    /// the pack scripts, whose answer says it was cut
+    /// ([`crate::requests::Gate::note`]). The empty analysis is held
     /// until the next load, so what its memo keeps (the string walk) is
     /// worked out once per program, as an analysis's is.
     pub(crate) fn analysis_or_empty(&self) -> Arc<Analysis> {
@@ -895,7 +935,7 @@ mod tests {
         let server = crate::testing::code_server(Arch::X86_64, &[0xc3]);
         let program = server.loaded().expect("loaded");
         let computed = Arc::new(Analysis::compute(&program));
-        let shared = Arc::new(OnceLock::from(Arc::clone(&computed)));
+        let shared = Arc::new(OnceLock::from(Some(Arc::clone(&computed))));
         *super::lock(&server.pending_analysis) = Arc::downgrade(&shared);
         let first = server.ensure_analysis().expect("cold reader");
         assert!(Arc::ptr_eq(&computed, &first));
@@ -906,6 +946,37 @@ mod tests {
         );
         let second = server.ensure_analysis().expect("fresh load");
         assert!(!Arc::ptr_eq(&computed, &second));
+    }
+
+    /// An analysis whose pack runs a script stops with the request that
+    /// computes it and is not kept, and a reader that waited for it computes
+    /// it whole.
+    ///
+    /// # Panics
+    ///
+    /// When the stopped request is answered, or the reader after it is not.
+    #[test]
+    fn an_analysis_with_pack_scripts_stops_with_its_request() {
+        use std::sync::{Arc, OnceLock};
+
+        use borer_engine::cancel::Cancel;
+        use borer_engine::pack::{Pack, Packs};
+        use borer_engine::program::Arch;
+        let server = crate::testing::code_server(Arch::X86_64, &[0xc3]);
+        let text = "pack slow 1\n[scripts]\nrun a.rhai\n";
+        let (mut pack, _) = Pack::parse(text, "slow.borer").expect("reads");
+        pack.scripts = vec![("a.rhai".to_owned(), "print(\"ran\");".to_owned())];
+        *super::write_lock(&server.program_packs) = Arc::new(Packs { packs: vec![pack] });
+        let flag = Cancel::new();
+        flag.raise();
+        let cut = flag.within(|| server.ensure_analysis());
+        assert_eq!(cut.err().as_deref(), Some(super::SCRIPTS_CUT));
+        assert!(super::read_lock(&server.analysis).is_none());
+        let stopped = Arc::new(OnceLock::from(None));
+        *super::lock(&server.pending_analysis) = Arc::downgrade(&stopped);
+        let whole = server.ensure_analysis().expect("computes it");
+        assert_eq!(whole.pack_scripts[0].output, ["ran"]);
+        assert!(Arc::ptr_eq(&whole, &server.ensure_analysis().expect("kept")));
     }
 
     /// A program whose architecture has no analysis is answered from one
