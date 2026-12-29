@@ -692,24 +692,28 @@ impl Exec<'_, '_> {
         self.stack_word(taken, self.env.slot_bits.get(&at.1).copied(), e)
     }
 
-    /// The `float` in the low half of a value stored in 64 bits, where C would
-    /// convert the number.
+    /// The low bytes of a value stored wider than the word its callee takes, where C
+    /// would convert the number.
     ///
-    /// Of a value stored in 32 bits nothing is cut: a `double` variable that holds
-    /// a single has it as the number, which C converts back.
+    /// Of a value stored no wider nothing is cut: a `double` variable that holds a
+    /// single has it as the number, which C converts back.
     ///
     /// # Arguments
     ///
     /// * `e` - The value.
-    fn low_float(&self, e: Expr) -> Expr {
-        let bits = match (self.text_ty(&e, 64), e) {
-            (_, Expr::Deref(at, Ty::F64)) => return Expr::deref(*at, Ty::F32),
+    /// * `ty` - The type taken.
+    /// * `stored` - The width the value was stored at, above that of `ty`.
+    fn low_word(&self, e: Expr, ty: Ty, stored: u8) -> Expr {
+        let bits = match (self.text_ty(&e, stored), e) {
+            (_, Expr::Deref(at, from)) if from.bits() > ty.bits() => return Expr::deref(*at, ty),
             (_, e @ Expr::Var(Key::Global(_, 64))) => bitcast(e, Ty::U64),
-            (Some(ty), e) if ty.is_float() => bitcast(e, Ty::U64),
-            (Some(_), e) => e,
-            (None, e) => return self.word_as(e, Ty::F32),
+            (Some(own), e) if own.is_float() => bitcast(e, Ty::U64),
+            (Some(_), e) if ty.is_float() => e,
+            (Some(_), e) => return e,
+            (None, e) => return self.word_as(e, ty),
         };
-        bitcast(mask(bits, mask_bits(32)), Ty::F32)
+        let low = mask(bits, mask_bits(ty.bits()));
+        if ty.is_float() { bitcast(low, ty) } else { low }
     }
 
     /// Spells a word a call passes on the stack so that C hands on its bits.
@@ -738,10 +742,12 @@ impl Exec<'_, '_> {
             _ => None,
         };
         let Some((o, bits)) = slot else {
-            return match taken {
-                Some(Ty::F32) if stored == Some(64) => self.low_float(e),
-                Some(ty) => self.word_as(e, ty),
-                None => e,
+            let Some(ty) = taken else {
+                return e;
+            };
+            return match stored.filter(|&bits| bits > ty.bits()) {
+                Some(stored) => self.low_word(e, ty, stored),
+                None => self.word_as(e, ty),
             };
         };
         let own = self.declared_ty(Key::Slot(o));

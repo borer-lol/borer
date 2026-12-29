@@ -1078,6 +1078,70 @@ fn a_single_the_x87_stores_as_a_quadword_is_widened() {
     assert!(text.contains("(double)*(float*)a1"), "{text}");
 }
 
+/// A 32-bit callee takes the low half of the `double` on the stack, as `_isnan`
+/// reads its argument by halves: of a single the x87 widened, and of a loaded
+/// `double`, as an integer and as a `float`.
+#[test]
+fn a_32_bit_callee_takes_the_low_half_of_a_double() {
+    let halves = [
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[esp+8]
+        0x0b, 0x44, 0x24, 0x04, // ASM: or eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    let float = [
+        0xd9, 0x44, 0x24, 0x04, // ASM: fld dword [esp+4]
+        0xd8, 0xc0, // ASM: fadd st0,st0
+        0xc3, // ASM: ret
+    ];
+    let single = [0xd9, 0x00]; // ASM: fld dword [eax]
+    let double = [0xdd, 0x00]; // ASM: fld qword [eax]
+    let widened = ".from = (double)*(float*)a1 }).to";
+    for (load, callee, passed) in [
+        (single, &halves[..], widened),
+        (single, &float, widened),
+        (double, &halves, "(*(uint32_t*)a1"),
+        (double, &float, "(*(float*)a1"),
+    ] {
+        let mut code = vec![0x8b, 0x44, 0x24, 0x04]; // ASM: mov eax,[esp+4]
+        code.extend(load);
+        code.extend([
+            0x83, 0xec, 0x08, // ASM: sub esp,8
+            0xdd, 0x1c, 0x24, // ASM: fstp qword [esp]
+            0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x401020
+            0x83, 0xc4, 0x08, // ASM: add esp,8
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x20, 0xcc);
+        code.extend_from_slice(callee);
+        let text = decompiled(&crate::program32(&code), 0x40_1000);
+        assert!(text.contains(passed), "{text}");
+    }
+}
+
+/// A System V callee that reads a `float` takes the low four bytes of the sixteen
+/// stored for it.
+#[test]
+fn sixteen_bytes_on_the_stack_of_a_callee_that_reads_a_float_are_cut() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x0f, 0x10, 0x07, // ASM: movups xmm0,[rdi]
+        0x0f, 0x11, 0x04, 0x24, // ASM: movups [rsp],xmm0
+        0xe8, 0x10, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0xf3, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movss xmm0,[rsp+8]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let mut p = program64(&code);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("*(float*)a1)"), "{text}");
+}
+
 /// A constant is passed as the `double` its bits are to a callee that reads its
 /// word both as a `double` and as an integer, since its header says `double`.
 #[test]
