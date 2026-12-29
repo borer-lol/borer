@@ -27,15 +27,6 @@ env:
 
 jobs:
   suite:
-    name: ${{ matrix.check }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - check: clippy
-            run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
-          - check: test
-            run: cargo test --workspace --lib --bins --tests --no-fail-fast
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -51,5 +42,9 @@ jobs:
         with:
           save-if: false
 
-      - name: ${{ matrix.check }}
-        run: ${{ matrix.run }}
+      - name: test
+        run: cargo test --workspace --lib --bins --tests --no-fail-fast
+
+      - name: clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
