@@ -209,10 +209,10 @@ fn run_sites(
 /// runs are spent no further candidate's callers are decompiled, since no
 /// site of theirs could run. The callers of every candidate together stay
 /// within [`super::calls::GATHERED_TOTAL`], and one that calls several is
-/// decompiled once, for all of them ([`Spent`]). What each bound left is counted
-/// under it ([`Coverage`]), the callers and sites of every candidate examined,
-/// since a caller not read may pass the data pointer that makes one a
-/// decoder; a caller of several candidates counts once, read only when each
+/// decompiled once, for all of them ([`Spent`]). What each bound left is
+/// counted under it ([`Coverage`]), the callers and sites of every candidate
+/// examined, since a caller not read may pass the data pointer that makes
+/// one a decoder; a caller of several candidates counts once, read only when each
 /// read it ([`distinct_callers`]). A raised cancel flag
 /// ([`Cancel`]) examines no further candidate; the request's answer then
 /// says it stopped, and the memo does not keep what was found.

@@ -304,6 +304,11 @@ impl Reach {
         self.thunk_slot(a, target)
     }
 
+    /// Returns the reading of an answer that gathers for this callee alone.
+    pub(super) fn alone(&self) -> Spent<'_> {
+        Spent::on(std::slice::from_ref(self))
+    }
+
     /// Tells whether a call reaching `target` reaches the callee.
     ///
     /// # Arguments
@@ -964,8 +969,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
-    let mut spent = Spent::on(std::slice::from_ref(&reach));
-    let gathered = gather(p, a, o, &reach, CALLERS_MAX, &mut spent, |_| 0);
+    let gathered = gather(p, a, o, &reach, CALLERS_MAX, &mut reach.alone(), |_| 0);
     let imports = (import_tables(p, a), ImportsStated::default());
     let named = reach.import.is_some();
     let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;
