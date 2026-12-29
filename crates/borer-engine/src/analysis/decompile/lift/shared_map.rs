@@ -15,10 +15,17 @@ type Run<K, V> = Vec<(K, V)>;
 /// of the state it starts from. PERF: a copy costs no entry, and a write
 /// copies the one run it lands in and the list of runs, so the states of a
 /// function hold what its blocks write, not every slot known at each block.
-#[derive(Debug, Clone)]
-pub(in crate::analysis::decompile) struct SharedMap<K, V> {
+/// Most maps are short: an empty one allocates nothing, and one run needs
+/// no list.
+#[derive(Debug, Clone, Default)]
+pub(in crate::analysis::decompile) enum SharedMap<K, V> {
+    /// No entry.
+    #[default]
+    Empty,
+    /// One run.
+    One(Arc<Run<K, V>>),
     /// The runs, none empty, each below the next.
-    runs: Arc<Vec<Arc<Run<K, V>>>>,
+    Many(Arc<Vec<Arc<Run<K, V>>>>),
 }
 
 /// The entries of a [`SharedMap`], in key order.
@@ -52,35 +59,35 @@ impl<'m, K, V> IntoIterator for &'m SharedMap<K, V> {
     }
 }
 
-impl<K, V> Default for SharedMap<K, V> {
-    /// Returns a map with no entry.
-    fn default() -> Self {
-        Self {
-            runs: Arc::default(),
-        }
-    }
-}
-
 impl<K: PartialEq, V: PartialEq> PartialEq for SharedMap<K, V> {
     /// Compares the entries, and reads none where the maps share every run.
     fn eq(&self, other: &Self) -> bool {
-        let ours = self.runs.iter().map(Arc::as_ptr);
-        ours.eq(other.runs.iter().map(Arc::as_ptr)) || self.iter().eq(other.iter())
+        let ours = self.runs().iter().map(Arc::as_ptr);
+        ours.eq(other.runs().iter().map(Arc::as_ptr)) || self.iter().eq(other.iter())
     }
 }
 
 impl<K: Eq, V: Eq> Eq for SharedMap<K, V> {}
 
 impl<K, V> SharedMap<K, V> {
+    /// Returns the runs in key order.
+    fn runs(&self) -> &[Arc<Run<K, V>>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(run) => std::slice::from_ref(run),
+            Self::Many(runs) => runs,
+        }
+    }
+
     /// Tells whether the map has no entry.
     pub(in crate::analysis::decompile) fn is_empty(&self) -> bool {
-        self.runs.is_empty()
+        self.runs().is_empty()
     }
 
     /// Returns the entries in key order.
     pub(in crate::analysis::decompile) fn iter(&self) -> Iter<'_, K, V> {
         Iter {
-            runs: self.runs.iter(),
+            runs: self.runs().iter(),
             run: std::slice::Iter::default(),
         }
     }
@@ -103,9 +110,23 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
     ///
     /// * `key` - The key.
     fn run_of(&self, key: &K) -> usize {
-        self.runs
+        self.runs()
             .partition_point(|run| run.first().is_some_and(|(k, _)| k <= key))
             .saturating_sub(1)
+    }
+
+    /// Returns a run to write, copied first where another map shares it.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The run's index.
+    fn run_mut(&mut self, at: usize) -> Option<&mut Run<K, V>> {
+        let run = match self {
+            Self::Empty => return None,
+            Self::One(run) => run,
+            Self::Many(runs) => Arc::make_mut(runs).get_mut(at)?,
+        };
+        Some(Arc::make_mut(run))
     }
 
     /// Returns where the entry of a key is: its run and its place there.
@@ -115,7 +136,7 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
     /// * `key` - The key.
     fn find(&self, key: &K) -> Option<(usize, usize)> {
         let at = self.run_of(key);
-        let i = self.runs.get(at)?.binary_search_by_key(key, |(k, _)| *k);
+        let i = self.runs().get(at)?.binary_search_by_key(key, |(k, _)| *k);
         Some((at, i.ok()?))
     }
 
@@ -126,7 +147,7 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
     /// * `key` - The key.
     pub(in crate::analysis::decompile) fn get(&self, key: &K) -> Option<&V> {
         let (at, i) = self.find(key)?;
-        Some(&self.runs[at][i].1)
+        Some(&self.runs()[at][i].1)
     }
 
     /// Tells whether a key has a value.
@@ -146,9 +167,8 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
     /// * `value` - Its value.
     pub(in crate::analysis::decompile) fn insert(&mut self, key: K, value: V) {
         let at = self.run_of(&key);
-        let runs = Arc::make_mut(&mut self.runs);
-        let Some(run) = runs.get_mut(at).map(Arc::make_mut) else {
-            runs.push(Arc::new(vec![(key, value)]));
+        let Some(run) = self.run_mut(at) else {
+            *self = Self::One(Arc::new(vec![(key, value)]));
             return;
         };
         match run.binary_search_by_key(&key, |(k, _)| *k) {
@@ -156,8 +176,14 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
             Err(i) => run.insert(i, (key, value)),
         }
         if run.len() > RUN_MAX {
-            let upper = run.split_off(RUN_MAX / 2);
-            runs.insert(at + 1, Arc::new(upper));
+            let upper = Arc::new(run.split_off(RUN_MAX / 2));
+            match self {
+                Self::Many(runs) => Arc::make_mut(runs).insert(at + 1, upper),
+                Self::Empty | Self::One(_) => {
+                    let runs = self.runs().iter().cloned().chain([upper]).collect();
+                    *self = Self::Many(Arc::new(runs));
+                }
+            }
         }
     }
 
@@ -172,11 +198,15 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
     /// The value it had.
     pub(in crate::analysis::decompile) fn remove(&mut self, key: &K) -> Option<V> {
         let (at, i) = self.find(key)?;
-        let runs = Arc::make_mut(&mut self.runs);
-        let run = Arc::make_mut(&mut runs[at]);
+        let run = self.run_mut(at)?;
         let (_, value) = run.remove(i);
         if run.is_empty() {
-            runs.remove(at);
+            match self {
+                Self::Many(runs) => {
+                    Arc::make_mut(runs).remove(at);
+                }
+                Self::Empty | Self::One(_) => *self = Self::Empty,
+            }
         }
         Some(value)
     }
@@ -211,15 +241,11 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
             Bound::Excluded(start) => k <= start,
             Bound::Unbounded => false,
         };
-        let at = self
-            .runs
-            .partition_point(|run| run.last().is_some_and(below));
-        let before = self
-            .runs
-            .get(at)
-            .map_or(0, |run| run.partition_point(below));
+        let runs = self.runs();
+        let at = runs.partition_point(|run| run.last().is_some_and(below));
+        let before = runs.get(at).map_or(0, |run| run.partition_point(below));
         Iter {
-            runs: self.runs[at..].iter(),
+            runs: runs[at..].iter(),
             run: std::slice::Iter::default(),
         }
         .skip(before)
@@ -239,11 +265,11 @@ impl<K: Copy + Ord, V: Clone + PartialEq> SharedMap<K, V> {
         &'m self,
         other: &'m Self,
     ) -> impl Iterator<Item = (&'m K, &'m V)> {
-        self.runs
+        self.runs()
             .iter()
             .filter(move |run| {
                 let at = run.first().map(|(k, _)| other.run_of(k));
-                let held = at.and_then(|at| other.runs.get(at));
+                let held = at.and_then(|at| other.runs().get(at));
                 held.is_none_or(|held| !Arc::ptr_eq(held, run))
             })
             .flat_map(|run| run.iter())
@@ -274,7 +300,7 @@ mod tests {
     use std::ops::Bound;
     use std::sync::Arc;
 
-    use super::SharedMap;
+    use super::{RUN_MAX, SharedMap};
     use crate::analysis::decompile::verify::Rng;
 
     /// Drawn writes to maps copied from one another leave each with what an
@@ -307,7 +333,7 @@ mod tests {
                 assert!(map.range(low..high).eq(plain.range(low..high)));
                 let above = (Bound::Excluded(low), Bound::Unbounded);
                 assert!(map.range(above).eq(plain.range(above)));
-                longest = longest.max(map.runs.len());
+                longest = longest.max(map.runs().len());
             }
             assert_eq!(maps[at] == maps[from], plain[at] == plain[from]);
             let apart = plain[at]
@@ -324,6 +350,29 @@ mod tests {
         assert!(longest > 4, "the maps held {longest} runs at most");
     }
 
+    /// A map up to the longest run holds it alone, one that lost its last
+    /// entry is empty again, and either takes the next.
+    #[test]
+    fn a_short_map_has_no_list_of_runs() {
+        let last = RUN_MAX - 1;
+        let mut map = SharedMap::default();
+        for k in 0..RUN_MAX {
+            map.insert(k, k + 7);
+        }
+        assert!(matches!(&map, SharedMap::One(run) if run.len() == RUN_MAX));
+        let mut copy = map.clone();
+        copy.insert(RUN_MAX, 1);
+        assert!(matches!(&copy, SharedMap::Many(runs) if runs.len() == 2));
+        assert_eq!((copy.get(&last), copy.get(&RUN_MAX)), (Some(&38), Some(&1)));
+        assert_eq!((map.get(&last), map.get(&RUN_MAX)), (Some(&38), None));
+        for mut emptied in [map, copy] {
+            emptied.retain(|_, _| false);
+            assert_eq!(emptied, SharedMap::Empty);
+            emptied.insert(5, 6);
+            assert!(emptied.iter().eq([(&5, &6)]));
+        }
+    }
+
     /// A write to a copy copies the one run it lands in, and a call that
     /// changes nothing copies none.
     #[test]
@@ -335,12 +384,12 @@ mod tests {
         let mut copy = map.clone();
         assert_eq!(copy.remove(&501), None);
         copy.retain(|k, v| k == v);
-        assert!(Arc::ptr_eq(&copy.runs, &map.runs));
+        assert!(std::ptr::eq(copy.runs(), map.runs()));
         copy.insert(500, 7);
         let own = copy
-            .runs
+            .runs()
             .iter()
-            .filter(|run| !map.runs.iter().any(|r| Arc::ptr_eq(r, run)));
+            .filter(|run| !map.runs().iter().any(|r| Arc::ptr_eq(r, run)));
         assert_eq!(own.count(), 1);
         assert_eq!((map.get(&500), copy.get(&500)), (Some(&500), Some(&7)));
         assert_ne!(copy, map);
