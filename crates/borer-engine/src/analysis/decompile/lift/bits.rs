@@ -337,6 +337,52 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Lifts `bts`, `btr` and `btc`: one bit set, cleared or flipped, the
+    /// carry what it was before.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `bits` - Operand width, 16, 32 or 64.
+    pub(super) fn bit_change(&mut self, instr: &Instruction, bits: u8) {
+        let atomic = self.is_atomic(instr);
+        if atomic && instr.op1_kind() == OpKind::Register {
+            let index = self.canon(instr.op1_register());
+            if self.env.vals.get(&index).is_some_and(Expr::mem_dependent) {
+                self.park(index);
+            }
+        }
+        let (addr, n) = match self.bit_string(instr, bits) {
+            Some((addr, n)) => (Some(addr), n),
+            None => {
+                let last = Expr::Const(u64::from(bits - 1));
+                (None, fold(Op::And, self.val(instr, 1), last, bits))
+            }
+        };
+        let bit = fold(Op::Shl, Expr::Const(1), n.clone(), bits);
+        let (op, name, operand) = match instr.mnemonic() {
+            Mnemonic::Bts => (Op::Or, "or", bit),
+            Mnemonic::Btr => (Op::And, "and", unary(UnOp::Not, bit, bits)),
+            _ => (Op::Xor, "xor", bit),
+        };
+        if atomic {
+            let addr = addr.unwrap_or_else(|| self.addr(instr, 0));
+            let place = (addr, Self::mem_ty(instr));
+            self.locked_bit(name, place, operand, n);
+            return;
+        }
+        let v = match &addr {
+            Some(addr) => self.read_at(addr.clone(), Self::mem_ty(instr)),
+            None => self.val(instr, 0),
+        };
+        self.flags = Flags::Carry(bit_at(v.clone(), n, bits));
+        let result = fold(op, v, operand, bits);
+        match addr {
+            Some(addr) => self.store_at(addr, Self::mem_ty(instr), result),
+            None => self.write_op0(instr, result),
+        }
+    }
+
     /// Marks an EVEX instruction with an opmask, zeroing or an embedded
     /// broadcast unmodeled: no model here reads them.
     ///

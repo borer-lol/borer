@@ -285,6 +285,42 @@ impl Exec<'_, '_> {
         (known.unwrap_or(Expr::Var(result)), add, loaded)
     }
 
+    /// Writes a locked `bts`, `btr` or `btc` as an atomic of its bit.
+    ///
+    /// A reader of the carry needs the bit from before. The new value of an
+    /// `atomic_or32` no longer holds it, so the line is then
+    /// `tmp = atomic_fetch_or32(m, bit);`, which returns the old value.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The operation, `or`, `and` or `xor`.
+    /// * `place` - The address and the type of the memory.
+    /// * `operand` - The bit, or for `and` all others.
+    /// * `n` - The bit's index.
+    pub(in crate::analysis::decompile::lift) fn locked_bit(
+        &mut self,
+        name: &str,
+        (addr, ty): (Expr, Ty),
+        mut operand: Expr,
+        mut n: Expr,
+    ) {
+        let bits = ty.bits();
+        let loc = self.atomic_location(addr, ty, &mut [&mut operand, &mut n], None);
+        let operands = [&loc, &operand];
+        if self.flags_needed == 0 {
+            self.atomic_line(None, format_args!("atomic_{name}{bits}"), &operands);
+            self.flags = Flags::Unknown;
+            return;
+        }
+        let old = self.fresh_tmp(ty);
+        self.atomic_line(
+            Some(old),
+            format_args!("atomic_fetch_{name}{bits}"),
+            &operands,
+        );
+        self.flags = Flags::Carry(bit_at(Expr::Var(old), n, bits));
+    }
+
     /// Emits a `lock`-prefixed read-modify-write as an atomic intrinsic.
     ///
     /// `lock add [m], v` becomes `tmp = atomic_add32(m, v);`, the temporary

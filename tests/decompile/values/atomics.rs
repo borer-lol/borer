@@ -515,6 +515,27 @@ fn a_locked_bit_change_tests_the_old_value_its_atomic_returned() {
     }
 }
 
+/// A locked bit change by a register index reaches the word the index lies
+/// in, and reads an index loaded from memory once.
+#[test]
+fn a_locked_bit_set_by_index_reaches_past_its_operand() {
+    let text = lifted(
+        &program64(&[
+            0x8b, 0x02, // ASM: mov eax,[rdx]
+            0xf0, 0x0f, 0xab, 0x01, // ASM: lock bts [rcx],eax
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    let (_, call) = text.split_once("atomic_or32(").unwrap_or_default();
+    let (operands, _) = call.split_once(");").unwrap_or_default();
+    let (word, bit) = operands.split_once(", ").unwrap_or_default();
+    assert!(word.contains(">> 5"), "{text}");
+    assert!(bit.contains("1 << ") && bit.contains("0x1f"), "{text}");
+    assert_eq!(text.matches("*(uint32_t*)a2").count(), 1, "{text}");
+}
+
 /// A locked `neg` stays an instruction: no atomic negates, and a plain store
 /// would not say that the read and the write are one step.
 #[test]
