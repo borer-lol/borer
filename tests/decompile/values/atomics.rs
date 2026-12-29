@@ -524,24 +524,57 @@ fn a_locked_bit_change_tests_the_old_value_its_atomic_returned() {
 }
 
 /// A locked bit change by a register index reaches the word the index lies
-/// in, and reads an index loaded from memory once.
+/// in, at each width, and reads an index loaded from memory once.
 #[test]
-fn a_locked_bit_set_by_index_reaches_past_its_operand() {
-    let text = lifted(
-        &program64(&[
-            0x8b, 0x02, // ASM: mov eax,[rdx]
-            0xf0, 0x0f, 0xab, 0x01, // ASM: lock bts [rcx],eax
-            0x31, 0xc0, // ASM: xor eax,eax
-            0xc3, // ASM: ret
-        ]),
-        0x1_4000_1000,
+fn a_locked_bit_changed_by_index_reaches_past_its_operand() {
+    let forms: [(&[u8], &str, [&str; 2]); 5] = [
+        (&[0xf0, 0x0f, 0xab, 0x01], "atomic_or32(", [">> 5", "0x1f"]), // ASM: lock bts [rcx],eax
+        (&[0xf0, 0x0f, 0xb3, 0x01], "atomic_and32(", [">> 5", "0x1f"]), // ASM: lock btr [rcx],eax
+        (&[0xf0, 0x0f, 0xbb, 0x01], "atomic_xor32(", [">> 5", "0x1f"]), // ASM: lock btc [rcx],eax
+        (
+            &[0x66, 0xf0, 0x0f, 0xab, 0x01],
+            "atomic_or16(",
+            [">> 4", "0xf"],
+        ), // ASM: lock bts [rcx],ax
+        (
+            &[0xf0, 0x48, 0x0f, 0xab, 0x01],
+            "atomic_or64(",
+            [">> 6", "0x3f"],
+        ), // ASM: lock bts [rcx],rax
+    ];
+    for (form, name, [shift, last]) in forms {
+        let code = [
+            &[0x48, 0x8b, 0x02][..], // ASM: mov rax,[rdx]
+            form,                    // ASM: the locked change
+            &[0x31, 0xc0, 0xc3],     // ASM: xor eax,eax; ret
+        ]
+        .concat();
+        let text = lifted(&program64(&code), 0x1_4000_1000);
+        let (_, call) = text.split_once(name).unwrap_or_default();
+        let (operands, _) = call.split_once(");").unwrap_or_default();
+        let (word, bit) = operands.split_once(", ").unwrap_or_default();
+        assert!(word.contains(shift), "{text}");
+        assert!(bit.contains(" << ") && bit.contains(last), "{text}");
+        assert_eq!(bit.starts_with('~'), name.contains("and"), "{text}");
+        assert_eq!(text.matches("*)a2").count(), 1, "{text}");
+    }
+}
+
+/// A negative bit index reaches back: bit -1 is the last bit of the word
+/// before the operand.
+#[test]
+fn a_locked_bit_set_by_a_negative_index_reaches_back() {
+    let code = [
+        0xb8, 0xff, 0xff, 0xff, 0xff, // ASM: mov eax,-1
+        0xf0, 0x0f, 0xab, 0x01, // ASM: lock bts [rcx],eax
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert!(
+        text.contains("atomic_or32(*(uint32_t*)(a1 - 4), 0x80000000);"),
+        "{text}"
     );
-    let (_, call) = text.split_once("atomic_or32(").unwrap_or_default();
-    let (operands, _) = call.split_once(");").unwrap_or_default();
-    let (word, bit) = operands.split_once(", ").unwrap_or_default();
-    assert!(word.contains(">> 5"), "{text}");
-    assert!(bit.contains("1 << ") && bit.contains("0x1f"), "{text}");
-    assert_eq!(text.matches("*(uint32_t*)a2").count(), 1, "{text}");
 }
 
 /// A bit test or change leaves the zero flag as it was, so a `je` after it
