@@ -1060,6 +1060,24 @@ fn a_single_a_double_variable_holds_is_passed_as_the_number() {
     assert!(!text.contains(&format!("&{double}")), "{text}");
 }
 
+/// `fld` of a single and `fstp` of a quadword leave the bits of the `double` in the
+/// slot, for a general register as for a callee that takes its two halves.
+#[test]
+fn a_single_the_x87_stores_as_a_quadword_is_widened() {
+    let text = runs_agree(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xd9, 0x01, // ASM: fld dword [rcx]
+            0xdd, 0x5c, 0x24, 0x08, // ASM: fstp qword [rsp+8]
+            0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("(double)*(float*)a1"), "{text}");
+}
+
 /// A constant is passed as the `double` its bits are to a callee that reads its
 /// word both as a `double` and as an integer, since its header says `double`.
 #[test]

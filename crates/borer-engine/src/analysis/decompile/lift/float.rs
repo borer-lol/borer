@@ -979,12 +979,7 @@ impl Exec<'_, '_> {
                 self.push_st(v);
             }
             M::Fst | M::Fstp if instr.op0_kind() == OpKind::Memory => {
-                let v = self.st(0);
-                let v = if Self::mem_ty(instr) == Ty::F32 {
-                    self.single(instr, v)
-                } else {
-                    v
-                };
+                let v = self.stored_float(instr, self.st(0));
                 if mn == M::Fstp {
                     self.pop_st();
                 }
@@ -1191,34 +1186,38 @@ impl Exec<'_, '_> {
         true
     }
 
-    /// The value `fst dword [m]` stores: the register rounded to single
-    /// precision.
+    /// The value an x87 store writes: the register's, rounded to the single of a
+    /// dword store or widened to the double of a qword one.
     ///
     /// A constant is rounded here, so a slot that holds it holds the
     /// single's bits (a `movsd` copying the slot as a dword copies
     /// `0x3f800000` for 1.0, not the low half of the double); any other
-    /// value bound for a slot carries the conversion as a cast. A store
-    /// through a pointer prints as an assignment to a `float`, which C
-    /// rounds the same way.
+    /// value bound for a slot carries the conversion as a cast, since its
+    /// reader may take the bits. A store through a pointer prints as an
+    /// assignment to a `float` or a `double`, which C converts the same way.
     ///
     /// # Arguments
     ///
-    /// * `instr` - The store, whose operand 0 is a dword in memory.
+    /// * `instr` - The store, whose operand 0 is a dword or a qword in memory.
     /// * `v` - The register's value.
-    pub(super) fn single(&self, instr: &Instruction, v: Expr) -> Expr {
-        match v {
+    fn stored_float(&self, instr: &Instruction, v: Expr) -> Expr {
+        match (v, Self::mem_ty(instr)) {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "rounding to single precision is what the store does"
             )]
-            Expr::FConst(bits, Ty::F64) => {
+            (Expr::FConst(bits, Ty::F64), Ty::F32) => {
                 Expr::FConst(u64::from((f64::from_bits(bits) as f32).to_bits()), Ty::F32)
             }
-            Expr::FConst(..) => v,
-            other if matches!(self.addr(instr, 0), Expr::Sp(_)) => {
-                FloatCast::Resize.cast(other, Ty::F32)
+            (v @ Expr::FConst(..), Ty::F32) => v,
+            (v, ty) if matches!(self.addr(instr, 0), Expr::Sp(_)) => {
+                if ty == Ty::F32 {
+                    FloatCast::Resize.cast(v, ty)
+                } else {
+                    Self::widened(v)
+                }
             }
-            other => other,
+            (v, _) => v,
         }
     }
 
