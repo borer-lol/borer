@@ -120,6 +120,8 @@ const TYPE_DEPTH: u32 = 16;
 /// Bytes one link of a type chain adds to the type's spelling at most
 /// (`volatile`, a space).
 const LINK_TEXT: usize = 16;
+/// `DW_TAG_unspecified_type`: a type the producer knows nothing about.
+const TAG_UNSPECIFIED: u64 = 0x3b;
 /// `DW_TAG_variable`: a local or global variable's own entry.
 const TAG_VARIABLE: u64 = 0x34;
 /// `DW_TAG_member`: one field of a struct, class or union.
@@ -440,6 +442,50 @@ fn parameters_heap(children: &Children) -> usize {
     children.parameters.len() * PARAMETER_HEAP
 }
 
+/// What the subprograms of a unit read so far say of their signatures.
+#[derive(Clone, Copy)]
+enum Signatures {
+    /// None states a type or a prototype.
+    Unstated,
+    /// None states a prototype, and every type stated is the one at this
+    /// section offset.
+    OneType(u64),
+    /// One states a prototype, or two state different types.
+    Stated,
+}
+
+impl Signatures {
+    /// Counts in what one more subprogram states.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The subprogram's attributes.
+    fn note(&mut self, entry: &Entry<'_>) {
+        *self = match (*self, entry.type_ref) {
+            _ if entry.prototyped => Self::Stated,
+            (Self::Unstated, Some(at)) => Self::OneType(at),
+            (Self::OneType(seen), Some(at)) if seen != at => Self::Stated,
+            (stated, _) => stated,
+        };
+    }
+
+    /// Tells whether the unit states signatures.
+    ///
+    /// The GNU assembler gives every function of a unit one return type,
+    /// an unspecified one that stands at the unit's end, which says nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `nodes` - The unit's type entries, by section offset.
+    fn any(self, nodes: &BTreeMap<u64, TypeNode>) -> bool {
+        match self {
+            Self::Unstated => false,
+            Self::OneType(at) => nodes.get(&at).is_none_or(|n| n.tag != TAG_UNSPECIFIED),
+            Self::Stated => true,
+        }
+    }
+}
+
 /// Returns the entry of a unit at a section offset, when it states its own
 /// name.
 ///
@@ -456,9 +502,9 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// their own entries do, then marks the ones whose parameters are unread.
 ///
 /// A compiler told to write line tables only (`-g1`), an assembler and Go
-/// name a function and leave its signature out. None of them states a type or
-/// a prototype on any subprogram, so in such a unit a function that lists no
-/// parameters may still take some.
+/// name a function and leave its signature out. None of them states a known
+/// type or a prototype on any subprogram, so in such a unit a function that
+/// lists no parameters may still take some.
 ///
 /// # Arguments
 ///
@@ -466,13 +512,13 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// * `nodes` - The unit's type entries, by section offset, which receive those a
 ///   function needs ([`fetch_type`]).
 /// * `read` - Reads an entry of the unit again ([`fetch_type`]).
-/// * `signed` - Some subprogram of the unit states a type or a prototype.
+/// * `signatures` - What the unit's subprograms say of their signatures.
 /// * `text` - Budget charged for the names and the types' spelling.
 fn resolve_unit(
     unit: &mut [Walked],
     nodes: &mut BTreeMap<u64, TypeNode>,
     read: Option<&Reread<'_, '_>>,
-    signed: bool,
+    signatures: Signatures,
     text: &mut Text,
 ) {
     for k in 0..unit.len() {
@@ -500,6 +546,7 @@ fn resolve_unit(
             }
         }
     }
+    let signed = signatures.any(nodes);
     for f in unit {
         let whole = f
             .children
@@ -1842,7 +1889,7 @@ fn read_in(
             continue;
         };
         let first = out.len();
-        let mut signed = false;
+        let mut signatures = Signatures::Unstated;
         let mut depth: Vec<bool> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
@@ -1903,7 +1950,7 @@ fn read_in(
                 && entry.low_pc.is_some()
                 && entry.name.is_some();
             if abbreviation.tag == TAG_SUBPROGRAM {
-                signed |= entry.prototyped || entry.type_ref.is_some();
+                signatures.note(&entry);
                 let name = match (&entry.name, entry.origin) {
                     (Some(name), _) => Some(Naming::Is(Arc::clone(name))),
                     (None, Some(origin)) if entry.low_pc.is_some() => Some(Naming::Of(origin)),
@@ -1989,7 +2036,7 @@ fn read_in(
         };
         let read = Reread { missed, at: &read };
         let read = partial.then_some(&read);
-        resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
+        resolve_unit(&mut out[first..], &mut nodes, read, signatures, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
