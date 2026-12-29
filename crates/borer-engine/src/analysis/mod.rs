@@ -138,7 +138,9 @@ impl BlockTerm {
 pub struct BasicBlock {
     /// Address of the first instruction.
     pub start: u64,
-    /// End of the block's last instruction (exclusive).
+    /// End of the block's last instruction (exclusive), never below `start`:
+    /// every loader keeps a section's end an address, and a walk decodes no
+    /// byte past it.
     pub end: u64,
     /// How the block ends.
     pub term: BlockTerm,
