@@ -63,6 +63,8 @@ const STATUS_RUN_MAX: usize = 32;
 /// Most rounds of jump-table resolution one walk makes: each resolves the
 /// `br`s the code walked so far reaches, and walks their cases, which may
 /// reach a nested switch's `br`.
+///
+/// A walk whose tables nest deeper is cut short.
 const TABLE_ROUNDS_MAX: usize = 32;
 /// Walks committed per batch of a wave; only one batch's results are held
 /// at a time.
@@ -558,10 +560,9 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut found_noreturn: BTreeSet<u64> = BTreeSet::new();
     let mut unless_reached: Vec<u64> = Vec::new();
     let mut ends: Vec<(u64, Vec<u64>)> = Vec::new();
-    let (mut junk, mut terminated, mut fell_into_start, mut bad_entry) =
-        (false, false, false, false);
-    let (mut enters_covered, mut rounds, mut left) = (false, 0, Fuel::new(cap));
-    let (mut dispatches, mut tables) = (Vec::new(), Vec::new());
+    let (mut junk, mut terminated, mut fell_into_start) = (false, false, false);
+    let (mut bad_entry, mut enters_covered, mut rounds) = (false, false, 0);
+    let (mut dispatches, mut tables, mut left) = (Vec::new(), Vec::new(), Fuel::new(cap));
     loop {
         while let Some((va, via)) = pending.pop().or_else(|| reopen(&mut ends, &followed)) {
             if seen.contains(&va) {
@@ -659,7 +660,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                 }
             }
         }
-        if dispatches.is_empty() || left.short || rounds == TABLE_ROUNDS_MAX {
+        if dispatches.is_empty() || left.short {
             break;
         }
         rounds += 1;
@@ -688,10 +689,11 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             tables.push(table);
             false
         });
-        if tables.len() == before {
+        tables.sort_unstable_by_key(|t| t.site);
+        left.short |= tables.len() > before && rounds > TABLE_ROUNDS_MAX;
+        if tables.len() == before || left.short {
             break;
         }
-        tables.sort_unstable_by_key(|t| t.site);
     }
     callees.extend(unless_reached.into_iter().filter(|t| !seen.contains(t)));
     let (func, sites) = assemble(entry, insns, callees, &tables);

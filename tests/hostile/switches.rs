@@ -332,6 +332,43 @@ fn a_table_that_just_fits_the_walk_cap_is_not_cut() {
     }
 }
 
+/// An arm64 walk follows switches nested 32 deep, and one whose switches nest
+/// deeper is told as cut.
+///
+/// Each switch's two cases are the next one, and the last one's a return.
+#[test]
+fn switches_nested_past_the_rounds_of_a_walk_are_told_as_cut() {
+    let _held = serial();
+    for (switches, cut) in [(32, false), (33, true)] {
+        let code = (0..switches).flat_map(|k| {
+            let next = CODE + 40 * (k + 1);
+            [
+                0xf100_041f, // ASM: cmp x0, #1
+                0x5400_0088, // ASM: b.hi ret
+                0x1000_0081, // ASM: adr x1, table
+                0xf860_7822, // ASM: ldr x2, [x1, x0, lsl #3]
+                0xd61f_0040, // ASM: br x2
+                0xd65f_03c0, // ASM: ret
+                next,
+                0,
+                next,
+                0,
+            ]
+        });
+        let code: Vec<u32> = code.chain([0xd65f_03c0]).collect(); // ASM: ret
+        let bytes = bytes_of(&code);
+        let size = u64::try_from(bytes.len()).expect("fits");
+        let text = Section::mapped(".text", CODE.into(), 0, size, false, true);
+        let p = Program::raw(bytes, Arch::Arm64, 0, Some(CODE.into()), vec![text]);
+        let a = Analysis::compute(&p);
+        assert_eq!(a.cut_walks.contains(&u64::from(CODE)), cut);
+        let entry = a.function(CODE.into()).map(|f| f.instr_count);
+        let last = usize::from(!cut);
+        let read = usize::try_from(switches).expect("fits");
+        assert_eq!(entry, Some(6 * read + last));
+    }
+}
+
 /// Checks that the entry's walk is whole when a few of its switches read a
 /// table that is refused, and cut when many do.
 ///
