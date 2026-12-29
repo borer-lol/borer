@@ -1229,8 +1229,8 @@ enum Leaving {
         targets: Vec<u64>,
     },
     /// By a way the blocks do not show: a jump through a register or memory
-    /// or a far one, code that runs on past the last block, or a call that
-    /// may not come back to the loop after it.
+    /// or a far one, code that runs on past the last block, or a retpoline
+    /// ([`Body::replaces_return`]).
     Unknown,
 }
 
@@ -1243,10 +1243,8 @@ enum Leaving {
 /// part of the check. A thunk of an import that never returns
 /// (`ExitProcess`) is such a function itself.
 ///
-/// No way out seen is no proof that there is none. A retpoline thunk calls
-/// code that puts the jump's target in place of the return address, and the
-/// loop after the call only catches speculation. So where such a loop holds
-/// a call, the call may be the way out.
+/// No way out seen is no proof that there is none, and a retpoline
+/// ([`Body::replaces_return`]) is one that the blocks do not show.
 ///
 /// # Arguments
 ///
@@ -1259,6 +1257,9 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
         || named.is_some_and(|name| is_noreturn_name(bare_name(name)))
     {
         return Leaving::Never;
+    }
+    if f.callees.iter().any(|&t| body.replaces_return(t)) {
+        return Leaving::Unknown;
     }
     let failure = body.cookie_failure();
     let failing = failure
@@ -1273,10 +1274,9 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
             reached(&f.blocks.iter().map(inside).collect::<Vec<_>>(), vec![b])
         });
     let mut targets: Vec<u64> = Vec::new();
-    let (mut exits, mut ends) = (Vec::new(), Vec::new());
+    let mut exits: Vec<usize> = Vec::new();
     for (b, block) in f.blocks.iter().enumerate() {
         if failing.contains(&b) {
-            ends.push(b);
             continue;
         }
         let unseen = match block.term {
@@ -1292,20 +1292,13 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
         }));
         if block.term == BlockTerm::Ret || targets.len() > known {
             exits.push(b);
-        } else if !block.successors.iter().any(|s| index.contains_key(s)) {
-            ends.push(b);
         }
     }
-    let (out, ended) = (reached(preds, exits), reached(preds, ends));
-    let mut looped = f.blocks.iter().enumerate();
-    let hides = looped.any(|(b, block)| {
-        block.term == BlockTerm::Call && !out.contains(&b) && !ended.contains(&b)
-    });
-    if out.is_empty() || hides {
+    if exits.is_empty() {
         return Leaving::Unknown;
     }
     Leaving::Through {
-        blocks: out.into_iter().collect(),
+        blocks: reached(preds, exits).into_iter().collect(),
         targets,
     }
 }

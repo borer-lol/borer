@@ -57,6 +57,16 @@ impl<'a> Body<'a> {
         helpers::cookie_failure(self.program, self.bitness, self.f.entry)
     }
 
+    /// Tells whether a callee jumps by way of the return address
+    /// ([`helpers::replaces_return`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - The callee's entry.
+    pub(super) fn replaces_return(&self, callee: u64) -> bool {
+        helpers::replaces_return(self.program, self.bitness, callee)
+    }
+
     /// Returns the predecessor indices of every block, in the order the
     /// successor lists name them.
     pub(super) fn preds(&self) -> &[Vec<usize>] {

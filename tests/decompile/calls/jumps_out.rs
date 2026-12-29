@@ -38,6 +38,14 @@ const RETPOLINE: [u8; 17] = [
     0xc3, // ASM: ret
 ];
 
+/// [`RETPOLINE`] with a trap in the loop's place.
+const TRAPPED: [u8; 17] = [
+    0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call +7, past the traps
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3, seven times
+    0x48, 0x89, 0x04, 0x24, // ASM: mov [rsp],rax
+    0xc3, // ASM: ret
+];
+
 /// Lays functions out 16 bytes apart from the second on, which is at 0x20.
 ///
 /// # Arguments
@@ -410,13 +418,14 @@ fn an_x87_value_is_lost_at_a_call_that_pushes_before_a_jump_out() {
 /// A function that shows no way out may still have one, so a jump to it
 /// loses the register.
 ///
-/// The first is a retpoline thunk, `jmp rax` by way of the return address.
-/// The second runs on into the function after it.
+/// The first two are retpoline thunks, `jmp rax` by way of the return
+/// address. The third runs on into the function after it.
 #[test]
 fn a_jump_out_to_a_way_out_not_seen_loses_the_register() {
     let runs_on = [0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3]; // ASM: mov eax,5; ret
     for (third, starts) in [
         (&RETPOLINE[..], &[0x30][..]),
+        (&TRAPPED[..], &[0x30][..]),
         (&runs_on[..], &[0x30, 0x35][..]),
     ] {
         let code = laid_out(&[&LOADS, &BRANCHES, third]);
@@ -431,9 +440,12 @@ fn a_jump_out_to_a_way_out_not_seen_loses_the_register() {
 /// on the other may come back with any register written.
 #[test]
 fn a_retpoline_beside_a_ret_loses_the_register() {
-    let callee = [&[0x85, 0xc9, 0x75, 0x01, 0xc3], &RETPOLINE[..]].concat(); // ASM: test ecx,ecx; jne 0x25; ret
-    let p = named_at(program64(&laid_out(&[&LOADS, &callee])), CALLER, &[]);
-    assert!(!keeps_rax(&p, CALLER));
+    let returns = [0x85, 0xc9, 0x75, 0x01, 0xc3]; // ASM: test ecx,ecx; jne 0x25; ret
+    for retpoline in [RETPOLINE, TRAPPED] {
+        let callee = [&returns[..], &retpoline[..]].concat();
+        let p = program64(&laid_out(&[&LOADS, &callee]));
+        assert!(!keeps_rax(&p, CALLER), "{retpoline:x?}");
+    }
 }
 
 /// A callee that pushes on the x87 stack and runs on into the next function

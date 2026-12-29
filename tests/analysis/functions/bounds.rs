@@ -363,6 +363,41 @@ fn a_loop_not_proven_closed_leaves_its_caller_going_on() {
     }
 }
 
+/// A call to a retpoline thunk comes back, whatever its call is followed by,
+/// a loop or a trap, and though another function ends in a call to it.
+///
+/// That function, at 0x1400, calls it for a target that never returns, so
+/// the next one starts right after the call.
+#[test]
+fn a_retpoline_thunk_leaves_its_callers_going_on() {
+    let (pause, lfence) = ([0xf3, 0x90], [0x0f, 0xae, 0xe8]); // ASM: pause; lfence
+    let looped = [&pause[..], &lfence, &[0xeb, 0xf9]].concat(); // ASM: jmp 0x1305
+    let waits = [&pause[..], &lfence, &[0xcc]].concat(); // ASM: int3
+    for (name, after) in [("loop", looped), ("traps", vec![0xcc; 7]), ("waits", waits)] {
+        let jumps = 0x1305 + from_usize(after.len());
+        let thunk = [
+            call(0x1300, jumps),
+            after,
+            vec![0x48, 0x89, 0x04, 0x24, 0xc3], // ASM: mov [rsp], rax; ret
+        ];
+        let code = vec![
+            (0x1200, [call(0x1200, 0x1300), returns(5)].concat()),
+            (0x1300, thunk.concat()),
+            (0x1400, call(0x1400, 0x1300)),
+            (0x1405, returns(7)),
+        ];
+        let mut p = image(&code, 0x1200, &[]);
+        p.symbols = [0x1400, 0x1405]
+            .map(|addr| Symbol {
+                name: format!("at_{addr:x}"),
+                addr,
+                kind: SymbolKind::Local,
+            })
+            .to_vec();
+        caller_goes_on(name, &p);
+    }
+}
+
 /// Checks that the callee at 0x1300 is not taken never to return, and that
 /// its caller at 0x1200, `call 0x1300; mov eax, 5; ret`, keeps its code
 /// after the call, both relative to the image base.

@@ -764,6 +764,32 @@ fn global_guard(program: &Program, bitness: u32, va: u64) -> Option<(u64, Instru
     (compares && differs).then(|| (first.memory_displacement64(), second))
 }
 
+/// Tells whether the code at `va` jumps to where a register points by way of
+/// the return address: `mov [rsp], reg; ret`.
+///
+/// A retpoline calls such code, laid out behind a loop or a trap that only
+/// speculation runs into. The call comes back to no instruction after it, so
+/// where the function that makes it goes from there is not known.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - Decoder bitness.
+/// * `va` - The callee's entry.
+pub(crate) fn replaces_return(program: &Program, bitness: u32, va: u64) -> bool {
+    let Some(store) = decode_at(program, bitness, va) else {
+        return false;
+    };
+    store.mnemonic() == Mnemonic::Mov
+        && store.op0_kind() == OpKind::Memory
+        && store.memory_base().full_register() == Register::RSP
+        && store.memory_index() == Register::None
+        && store.memory_displacement64() == 0
+        && store.op1_kind() == OpKind::Register
+        && decode_at(program, bitness, store.next_ip())
+            .is_some_and(|ret| ret.flow_control() == FlowControl::Return)
+}
+
 /// Names a Rust panic entry at `va` by the message it formats.
 ///
 /// A panic entry (`core::panicking::panic_bounds_check`, the
