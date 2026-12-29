@@ -49,6 +49,19 @@ fn runs_under(lines: &[String], holds: &str, fails: &str, arm: &str) {
     assert!(lines.iter().any(|l| l == arm), "{arm}\n{lines:#?}");
 }
 
+/// Returns the lines of a text from the first `if` or `return` on, trimmed.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+fn from_branch(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .skip_while(|l| !l.starts_with("if (") && !l.starts_with("return "))
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Atomic {
     /// Finds the call of `name` in a lifted text.
     ///
@@ -66,12 +79,7 @@ impl Atomic {
         let (operands, rest) = after.split_once(");").unwrap_or_default();
         let result = before.split_whitespace().next_back().unwrap_or_default();
         assert!(!result.is_empty(), "{name}\n{text}");
-        let after = rest
-            .lines()
-            .map(str::trim)
-            .skip_while(|l| !l.starts_with("if (") && !l.starts_with("return "))
-            .map(str::to_owned)
-            .collect();
+        let after = from_branch(rest);
         Self {
             result: result.to_owned(),
             operands: operands.split(", ").map(str::to_owned).collect(),
@@ -534,6 +542,29 @@ fn a_locked_bit_set_by_index_reaches_past_its_operand() {
     assert!(word.contains(">> 5"), "{text}");
     assert!(bit.contains("1 << ") && bit.contains("0x1f"), "{text}");
     assert_eq!(text.matches("*(uint32_t*)a2").count(), 1, "{text}");
+}
+
+/// A locked `not` is an atomic exclusive or with every bit set, and the
+/// branch after it reads the flags from before.
+#[test]
+fn a_locked_not_flips_every_bit_and_no_flag() {
+    let text = lifted(
+        &program64(&[
+            0x85, 0xd2, // ASM: test edx,edx
+            0xf0, 0xf7, 0x11, // ASM: lock not dword [rcx]
+            0x74, 0x03, // ASM: je 0x14000100a
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    let (before, after) = text
+        .split_once("atomic_xor32(*(uint32_t*)a1, 0xffffffff);")
+        .unwrap_or_default();
+    assert!(!before.contains("*(uint32_t*)a1"), "{text}");
+    runs_under(&from_branch(after), "a2 == 0", "a2 != 0", "return 1;");
 }
 
 /// A locked `neg` stays an instruction: no atomic negates, and a plain store

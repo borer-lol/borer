@@ -916,10 +916,7 @@ impl Exec<'_, '_> {
                 self.flags = Flags::Cmp(Expr::Const(0), src, bits);
                 self.write_op0(instr, v);
             }
-            Mnemonic::Not if instr.op_count() == 1 => {
-                let v = unary(UnOp::Not, bits::whole(self.val(instr, 0), bits), bits);
-                self.write_op0(instr, v);
-            }
+            Mnemonic::Not if instr.op_count() == 1 => self.complement(instr, bits),
             Mnemonic::Bswap if instr.op_count() == 1 => {
                 let v = bits::counted(UnOp::Bswap, self.lane_operand(instr, 0, bits), bits);
                 self.write_op0(instr, v);

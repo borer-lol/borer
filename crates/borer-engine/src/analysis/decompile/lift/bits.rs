@@ -337,6 +337,22 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Lifts `not`, which leaves the flags as they were. A locked one is an
+    /// atomic exclusive or with every bit set.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `bits` - Operand width.
+    pub(super) fn complement(&mut self, instr: &Instruction, bits: u8) {
+        if self.is_atomic(instr) {
+            self.locked_not(instr, bits);
+            return;
+        }
+        let v = unary(UnOp::Not, whole(self.val(instr, 0), bits), bits);
+        self.write_op0(instr, v);
+    }
+
     /// Lifts `bts`, `btr` and `btc`: one bit set, cleared or flipped, the
     /// carry what it was before.
     ///
