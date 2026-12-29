@@ -1143,7 +1143,8 @@ struct Own {
 /// to another function comes back with what that one wrote, so it has to
 /// leave the register alone too ([`closed`]).
 ///
-/// Only functions of at most [`PRESERVE_MAX`] instructions are read, so a
+/// Only functions of at most [`PRESERVE_MAX`] instructions are read, and a
+/// cookie check however long the report read as a part of it is, so a
 /// jump to a longer one loses the register as a call to it does. One
 /// without a `ret` of its own is not listed, and for rax and xmm0 nor is a
 /// lone `ret`: a stub says nothing about its callers, as for its arity.
@@ -1163,10 +1164,10 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
             CLASSIFY_MIN,
             || RefCell::new(InstructionInfoFactory::new()),
             |factory, f| {
-                if f.instr_count > PRESERVE_MAX {
+                let body = Body::new(program, bitness, f);
+                if f.instr_count > PRESERVE_MAX && body.cookie_failure().is_none() {
                     return None;
                 }
-                let body = Body::new(program, bitness, f);
                 let (blocks, targets) = match leaving(&body, analysis) {
                     Leaving::Never => (Vec::new(), Vec::new()),
                     Leaving::Through { blocks, targets } => (blocks, targets),
@@ -1232,8 +1233,9 @@ enum Leaving {
 /// A jump to a function that never returns does not, and nor does the one a
 /// stack-cookie check makes to its failure report
 /// ([`Body::cookie_failure`]), whether or not discovery saw that never to
-/// return. A thunk of an import that never returns (`ExitProcess`) is such a
-/// function itself.
+/// return. Nor does any block after that jump, when the report was read as a
+/// part of the check. A thunk of an import that never returns
+/// (`ExitProcess`) is such a function itself.
 ///
 /// No way out seen is no proof that there is none. A retpoline thunk calls
 /// code that puts the jump's target in place of the return address, and the
@@ -1253,10 +1255,21 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
         return Leaving::Never;
     }
     let failure = body.cookie_failure();
+    let failing = failure
+        .and_then(|at| index.get(&at))
+        .map_or_else(BTreeSet::new, |&b| {
+            let inside = |b: &BasicBlock| {
+                let successors = b.successors.iter();
+                successors
+                    .filter_map(|s| index.get(s).copied())
+                    .collect::<Vec<usize>>()
+            };
+            reached(&f.blocks.iter().map(inside).collect::<Vec<_>>(), vec![b])
+        });
     let mut targets: Vec<u64> = Vec::new();
     let (mut exits, mut ends) = (Vec::new(), Vec::new());
     for (b, block) in f.blocks.iter().enumerate() {
-        if failure == Some(block.start) {
+        if failing.contains(&b) {
             ends.push(b);
             continue;
         }
@@ -1291,18 +1304,19 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
     }
 }
 
-/// Returns the blocks some path leads from to one of the given blocks, those
+/// Returns the blocks reached from some blocks along the edges given, those
 /// included.
 ///
 /// # Arguments
 ///
-/// * `preds` - The predecessor indices of every block.
-/// * `stack` - The blocks to reach.
-fn reached(preds: &[Vec<usize>], mut stack: Vec<usize>) -> BTreeSet<usize> {
+/// * `edges` - Per block, the blocks it leads to: its predecessors for the
+///   blocks that come to the given ones, its successors for those after.
+/// * `stack` - The blocks to start from.
+fn reached(edges: &[Vec<usize>], mut stack: Vec<usize>) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
     while let Some(b) = stack.pop() {
         if found.insert(b) {
-            stack.extend(preds.get(b).into_iter().flatten());
+            stack.extend(edges.get(b).into_iter().flatten());
         }
     }
     found

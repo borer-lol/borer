@@ -3,7 +3,7 @@
 //! them alone too.
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::{Program, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 use crate::decompiled::{decompiled, program64, program64_with_data};
 use crate::program32;
@@ -76,6 +76,30 @@ fn named_at(mut p: Program, base: u64, starts: &[u64]) -> Program {
         kind: SymbolKind::Local,
     });
     p.symbols = symbols.collect();
+    p
+}
+
+/// Builds a 32-bit image with a word of data at 0x402000.
+///
+/// # Arguments
+///
+/// * `code` - The bytes at 0x401000.
+/// * `word` - The word.
+fn program32_holding(code: &[u8], word: u32) -> Program {
+    let mut bytes = code.to_vec();
+    bytes.resize(0x1000, 0);
+    bytes.extend(word.to_le_bytes());
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86,
+        0x40_0000,
+        Some(CALLER32),
+        vec![
+            Section::mapped(".text", CALLER32, 0, 0x1000, false, true),
+            Section::mapped(".data", 0x40_2000, 0x1000, 4, true, false),
+        ],
+    );
+    p.format = BinaryFormat::Pe;
     p
 }
 
@@ -260,24 +284,27 @@ fn a_jump_to_a_thunk_that_never_returns_keeps_the_register() {
 }
 
 /// 32-bit code compares with the cookie and returns, as any function that
-/// jumps out when its argument is not some global does, so only the cookie
-/// the image states tells the two apart.
+/// jumps out when its argument is not some global does.
+///
+/// So only the cookie the image states tells the two apart, or without one
+/// the default cookie the file holds there.
 #[test]
-fn a_32_bit_cookie_check_is_one_only_by_the_stated_cookie() {
+fn a_32_bit_cookie_check_is_one_only_by_its_cookie() {
     let check = [
         0x3b, 0x0d, 0x00, 0x20, 0x40, 0x00, // ASM: cmp ecx,[0x402000]
         0x75, 0x08, // ASM: jne 0x30
         0xc3, // ASM: ret
     ];
     let code = laid_out(&[&LOADS, &check, &SETS_EAX, &[0xc3]]);
-    for (cookie, keeps) in [
-        (Some(0x40_2000), true),
-        (Some(0x40_2004), false),
-        (None, false),
+    for (held, cookie, keeps) in [
+        (0, Some(0x40_2000), true),
+        (0xbb40_e64e, Some(0x40_2004), false),
+        (0, None, false),
+        (0xbb40_e64e, None, true),
     ] {
-        let mut p = named(program32(&code), CALLER32);
+        let mut p = named(program32_holding(&code, held), CALLER32);
         p.headers.security_cookie = cookie;
-        assert_eq!(keeps_rax(&p, CALLER32), keeps, "{cookie:x?}");
+        assert_eq!(keeps_rax(&p, CALLER32), keeps, "{held:x} {cookie:x?}");
     }
 }
 
@@ -301,9 +328,9 @@ fn a_far_jump_out_loses_the_register() {
 /// A stack-cookie check's jump to its failure report keeps the registers,
 /// though the report looks as if it returned. No other jump does.
 ///
-/// The image states its cookie in one half of the cases. Without that only
-/// the whole shape counts: `if (p != g_current) switch_to(p);` compares
-/// with a global too.
+/// Without a stated cookie the global has to hold the default one or the
+/// check to have its whole shape: `if (p != g_current) switch_to(p);`
+/// compares with a global too.
 #[test]
 fn only_a_cookie_check_s_own_failure_jump_is_no_way_out() {
     let short = [
@@ -324,18 +351,23 @@ fn only_a_cookie_check_s_own_failure_jump_is_no_way_out() {
         &[0xc3],       // ASM: ret
     ]
     .concat();
-    for (callee, cookie, keeps) in [
-        (&short[..], Some(COOKIE), true),
-        (&short[..], Some(COOKIE + 8), false),
-        (&short[..], None, false),
-        (&whole[..], None, true),
-        (&second[..], Some(COOKIE), false),
+    let default = 0x2b99_2ddf_a232_u64;
+    for (callee, held, cookie, keeps) in [
+        (&short[..], default, Some(COOKIE), true),
+        (&short[..], default, Some(COOKIE + 8), false),
+        (&short[..], default, None, true),
+        (&short[..], default + 1, None, false),
+        (&whole[..], default + 1, None, true),
+        (&second[..], default, Some(COOKIE), false),
     ] {
         let code = laid_out(&[&LOADS, callee, &SETS_EAX, &SETS_EAX]);
-        let data = 0x2b99_2ddf_a232_u64.to_le_bytes();
-        let mut p = named(program64_with_data(&code, &data), CALLER);
+        let mut p = named(program64_with_data(&code, &held.to_le_bytes()), CALLER);
         p.headers.security_cookie = cookie;
-        assert_eq!(keeps_rax(&p, CALLER), keeps, "{callee:x?} {cookie:x?}");
+        assert_eq!(
+            keeps_rax(&p, CALLER),
+            keeps,
+            "{callee:x?} {held:x} {cookie:x?}"
+        );
     }
 }
 
@@ -414,4 +446,44 @@ fn an_x87_value_is_lost_at_a_call_that_runs_on_into_the_next_function() {
     let p = named_at(program32(&code), CALLER32, &[0x22]);
     let text = decompiled(&p, CALLER32);
     assert!(!text.contains(" = 1.0f;"), "{text}");
+}
+
+/// A function that checks its stack cookie before it returns keeps its
+/// result, though the image states no cookie.
+///
+/// The failure report looks as if it returned, once as a function of its own
+/// and once read as a part of the check.
+#[test]
+fn a_result_survives_a_check_of_the_default_cookie() {
+    let caller = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp,esp
+        0x51, // ASM: push ecx
+        0xa1, 0x00, 0x20, 0x40, 0x00, // ASM: mov eax,[0x402000]
+        0x33, 0xc5, // ASM: xor eax,ebp
+        0x89, 0x45, 0xfc, // ASM: mov [ebp-4],eax
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+        0x8b, 0x4d, 0xfc, // ASM: mov ecx,[ebp-4]
+        0x33, 0xcd, // ASM: xor ecx,ebp
+        0xe8, 0x13, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x8b, 0xe5, // ASM: mov esp,ebp
+        0x5d, // ASM: pop ebp
+        0xc3, // ASM: ret
+    ];
+    let check = [
+        0x3b, 0x0d, 0x00, 0x20, 0x40, 0x00, // ASM: cmp ecx,[0x402000]
+        0x75, 0x01, // ASM: jne 0x401039
+        0xc3, // ASM: ret
+        0xe9, 0x02, 0x00, 0x00, 0x00, // ASM: jmp 0x401040
+    ];
+    let mut code = caller.to_vec();
+    code.resize(0x30, 0xcc);
+    code.extend(check);
+    code.resize(0x40, 0xcc);
+    code.extend(SETS_EAX);
+    for starts in [&[][..], &[0x40][..]] {
+        let p = named_at(program32_holding(&code, 0xbb40_e64e), CALLER32, starts);
+        let text = decompiled(&p, CALLER32);
+        assert!(text.contains("return 5;"), "{text}");
+    }
 }
