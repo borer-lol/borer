@@ -2359,8 +2359,8 @@ impl<'a> Exec<'_, 'a> {
         self.write_out(key, &val);
     }
 
-    /// Copies an operand of the flags into a fresh temporary of the type
-    /// [`Exec::compared_ty`] says when `pred` selects it.
+    /// Copies an operand of the flags, as the condition reads it
+    /// ([`Exec::compared_as`]), into a fresh temporary when `pred` selects it.
     ///
     /// # Arguments
     ///
@@ -2368,8 +2368,11 @@ impl<'a> Exec<'_, 'a> {
     /// * `by` - How the condition reads it.
     /// * `pred` - Decides whether the copy is needed.
     fn compared_tmp(&mut self, e: Expr, by: Compared, pred: &dyn Fn(&Expr) -> bool) -> Expr {
-        let ty = self.compared_ty(&e, by);
-        self.tmp_if(e, ty, pred)
+        if !pred(&e) {
+            return e;
+        }
+        let e = self.compared_as(e, by);
+        self.tmp_if(e, by.ty(self.word_ty()), &|_| true)
     }
 
     /// Copies `e` into a fresh temporary when `pred` selects it.

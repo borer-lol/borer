@@ -472,29 +472,42 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Returns the type of a copy of an operand of the flags ([`Compared::ty`]).
+    /// Returns an operand of the flags as the condition reads it: one C reads as an
+    /// integer, under a float compare, is the float its bits are.
     ///
-    /// A variable the text declares an integer holds a float's bits, which C would
-    /// round to a `double`, so its copy is an integer too.
+    /// Copied as it is into a `double`, C would round the integer, and two numbers
+    /// one step apart would be equal.
     ///
     /// # Arguments
     ///
     /// * `e` - The operand.
     /// * `by` - How the condition reads it.
-    pub(super) fn compared_ty(&self, e: &Expr, by: Compared) -> Ty {
-        let integer = match e {
+    pub(super) fn compared_as(&self, e: Expr, by: Compared) -> Expr {
+        match by {
+            Compared::Float(_) if !self.reads_float(&e) => bitcast(e, by.ty(self.word_ty())),
+            Compared::Float(_) | Compared::Integer(_) | Compared::Word => e,
+        }
+    }
+
+    /// Tells whether C reads a value as a float: a variable by its declaration, a
+    /// choice where either arm is one, and anything else by what computes it.
+    ///
+    /// A stack slot not declared yet may become a float, so it counts as one.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn reads_float(&self, v: &Expr) -> bool {
+        match v {
             Expr::Var(slot @ Key::Slot(_)) => {
                 let declared = self.ctx.declared.get(slot);
-                declared.is_some_and(|ty| !matches!(ty, Ty::F32 | Ty::F64))
+                declared.is_none_or(|ty| matches!(ty, Ty::F32 | Ty::F64))
             }
-            Expr::Var(_) => self.float_width(e).is_none() && !self.float_param(e),
-            _ => false,
-        };
-        let by = match by {
-            Compared::Float(bits) if integer => Compared::Integer(bits),
-            Compared::Float(_) | Compared::Integer(_) | Compared::Word => by,
-        };
-        by.ty(self.word_ty())
+            Expr::Var(_) => self.float_width(v).is_some() || self.float_param(v),
+            Expr::Un(UnOp::Neg, x) => self.reads_float(x),
+            Expr::Ternary(_, a, b) => self.reads_float(a) || self.reads_float(b),
+            _ => v.is_float() || self.float_width(v).is_some(),
+        }
     }
 
     /// Sets the scalar type a vector register holds, replacing one already noted.

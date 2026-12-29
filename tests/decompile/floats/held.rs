@@ -52,9 +52,11 @@ fn a_compared_double_a_loop_replaces_keeps_its_fraction() {
     assert!(text.contains("while (1.25 > var2)"), "{text}");
 }
 
-/// Two registers a `movq` loaded and only a compare reads are declared integers,
-/// so the copy the compare reads after the loop replaced one is an integer: as a
-/// `double` it would round, and two doubles one step apart would be equal.
+/// The copy of a register declared an integer that a compare reads is the
+/// `double` its bits are.
+///
+/// A `movq` loads the registers and only the compare reads them. The number of the
+/// integer would round, and two doubles one step apart would be equal.
 #[test]
 fn the_bits_of_a_compared_double_a_loop_replaces_are_not_converted() {
     let text = decompiled(
@@ -70,7 +72,31 @@ fn the_bits_of_a_compared_double_a_loop_replaces_are_not_converted() {
         ]),
         0x1_4000_1000,
     );
-    assert_eq!(declared(&text, "double"), 0, "{text}");
+    assert_eq!(declared(&text, "double"), 1, "{text}");
+    assert!(text.contains("= *(double*)"), "{text}");
+}
+
+/// Two loads of a `movq` that a compare reads after a store are copied as the
+/// `double` each holds, not as the number of its bits.
+#[test]
+fn the_bits_of_two_loads_a_store_may_change_are_not_converted() {
+    let text = decompiled(
+        &program64(&[
+            0xf3, 0x0f, 0x7e, 0x01, // ASM: movq xmm0,[rcx]
+            0xf3, 0x0f, 0x7e, 0x0a, // ASM: movq xmm1,[rdx]
+            0x66, 0x0f, 0x2f, 0xc1, // ASM: comisd xmm0,xmm1
+            0x4c, 0x89, 0x01, // ASM: mov [rcx],r8
+            0x77, 0x03, // ASM: ja 0x140001014
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert_eq!(declared(&text, "double"), 2, "{text}");
+    assert!(!text.contains("= *(uint64_t*)"), "{text}");
+    assert!(!text.contains("uint64_t *"), "{text}");
 }
 
 /// Two vectors that take each other's value at a loop's end pass through a
