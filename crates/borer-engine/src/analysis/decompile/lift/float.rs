@@ -570,16 +570,22 @@ impl Exec<'_, '_> {
 
     /// The low 32 bits a `movd` moves out of a vector register: to memory the
     /// `float` the text knows the value as ([`Exec::memory_ty`]), else the bits,
-    /// those of a float parameter included ([`Exec::param_bits`]).
+    /// those of a float parameter included ([`Exec::param_bits`]). Of a register
+    /// a scalar move left bits above its lane in, that is the lane
+    /// ([`moved_lane`]).
     ///
     /// # Arguments
     ///
     /// * `instr` - The move.
     /// * `v` - The value of its source.
     pub(super) fn moved_dword(&self, instr: &Instruction, v: Expr) -> Expr {
-        if instr.op0_kind() == OpKind::Memory && self.text_ty(&v, 32) == Some(Ty::F32) {
+        let lane = moved_lane(&v, 32);
+        let single = lane.is_some();
+        let v = lane.unwrap_or(v);
+        let float = self.text_ty(&v, 32) == Some(Ty::F32);
+        if float && instr.op0_kind() == OpKind::Memory {
             v
-        } else if self.float_param(&v) {
+        } else if float && single || self.float_param(&v) {
             bitcast(v, Ty::U32)
         } else {
             mask(self.param_bits(v), 0xffff_ffff)

@@ -310,3 +310,20 @@ fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
     assert!(!text.contains("*(uint64_t*)&a3"), "{text}");
     assert!(!text.contains("var1 = a3;"), "{text}");
 }
+
+/// A `movd` of a register a `movss` wrote takes the lane written, and names
+/// neither the move nor what the register held, which nothing set.
+#[test]
+fn a_movd_takes_the_lane_a_movss_wrote() {
+    let text = runs_agree(
+        &program64(&[
+            0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+            0xf3, 0x0f, 0x10, 0xc8, // ASM: movss xmm1,xmm0
+            0x66, 0x0f, 0x7e, 0xc8, // ASM: movd eax,xmm1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(!text.contains("movss("), "{text}");
+    assert!(!text.contains("xmm1"), "{text}");
+}
