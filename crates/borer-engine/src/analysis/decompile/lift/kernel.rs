@@ -295,7 +295,7 @@ impl Exec<'_, '_> {
         let mut values: Vec<Expr> = read.iter().map(|r| self.reg_read(*r)).collect();
         let written = self.before_call(Some(0), false, StackWords::default(), &[], &operands);
         for (v, r) in values.iter_mut().zip(&read) {
-            if v.mem_dependent() || written.iter().any(|k| v.mentions(*k)) {
+            if v.mem_dependent() || Self::reads_any(std::iter::once(&*v), &written) {
                 *v = self.reg_read(*r);
             }
         }

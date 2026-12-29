@@ -50,7 +50,7 @@ impl Exec<'_, '_> {
         let (mut args, rendered, mut values) = self.args_for(Some(target));
         let arity = self.callee_stack_args(Some(target), self.callee_prototype(Some(target)));
         let written = self.before_call(arity, false, rendered, &values, &[]);
-        if Self::reads_any(&values, &written) {
+        if Self::reads_any(values.iter().map(|(_, e)| e), &written) {
             (args, _, values) = self.args_for(Some(target));
         }
         self.forwarding = false;
@@ -103,7 +103,7 @@ impl Exec<'_, '_> {
             .or_else(|| self.fallback_stack_args(reached));
         let held = self.target_registers(instr);
         let written = self.before_call(arity, false, rendered, &values, &held);
-        if Self::reads_any(&values, &written) {
+        if Self::reads_any(values.iter().map(|(_, e)| e), &written) {
             (args, _, values) = self.args_for(reached);
         }
         self.call_through = None;

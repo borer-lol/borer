@@ -1123,10 +1123,11 @@ impl Exec<'_, '_> {
     ///
     /// * `values` - The operands' values.
     /// * `written` - The variables written out.
-    pub(super) fn reads_any(values: &[(ArgAt, Expr)], written: &[Key]) -> bool {
-        values
-            .iter()
-            .any(|(_, e)| written.iter().any(|k| e.mentions(*k)))
+    pub(super) fn reads_any<'e>(
+        mut values: impl Iterator<Item = &'e Expr>,
+        written: &[Key],
+    ) -> bool {
+        values.any(|e| written.iter().any(|k| e.mentions(*k)))
     }
 
     /// Writes out one value [`Exec::before_call`] forces out, or forgets a
@@ -1980,10 +1981,9 @@ impl Exec<'_, '_> {
                 (!pre.any_var(&|k| !stable(k))).then_some(pre)
             });
         let written = self.before_call(arity, preserves, rendered, &values, &held);
-        let stale = Self::reads_any(&values, &written)
-            || virt
-                .as_ref()
-                .is_some_and(|v| written.iter().any(|k| v.receiver.mentions(*k)));
+        let receiver = virt.iter().map(|v| &v.receiver);
+        let operands = values.iter().map(|(_, e)| e).chain(receiver);
+        let stale = Self::reads_any(operands, &written);
         let virt = if stale && !matches!(x87, x87::Call::Helper(_)) {
             let virt = virt.and_then(|v| {
                 self.virtual_target(instr)
