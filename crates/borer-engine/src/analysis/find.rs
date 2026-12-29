@@ -449,7 +449,7 @@ pub fn everywhere(p: &Program, a: &Analysis, o: &Overlay, q: &Query, limit: usiz
         ..Found::default()
     };
     let m = Matcher::new(q);
-    if !m.needle.is_empty() {
+    if !m.text().is_empty() {
         match q.scope {
             Scope::All(place) => {
                 if let Some(place) = place {
@@ -830,15 +830,12 @@ fn notes(a: &Analysis, o: &Overlay, m: &Matcher<'_>, entries: bool, found: &mut 
     best.keep(found, Source::Comment);
 }
 
-/// One query's needle, ready to rank texts: a case-folded Knuth-Morris-Pratt
-/// search, linear in the text and the needle.
+/// One query's needle, ready to rank texts by one case-folded search,
+/// linear in the text and the needle ([`Needle::starts`]).
 #[derive(Debug)]
 struct Matcher<'q> {
-    /// The lowered needle's bytes.
-    needle: &'q [u8],
-    /// The needle's failure table: for each prefix, the longest proper
-    /// prefix of it that is also its suffix.
-    fail: Vec<usize>,
+    /// The lowered needle.
+    needle: &'q Needle,
     /// The needle was cut, so no text matches it whole.
     cut: bool,
 }
@@ -850,30 +847,15 @@ impl<'q> Matcher<'q> {
     ///
     /// * `q` - The query.
     fn new(q: &'q Query) -> Self {
-        let needle = q.needle.as_str().as_bytes();
-        let mut fail = vec![0; needle.len()];
-        let mut k = 0;
-        for i in 1..needle.len() {
-            while k > 0 && needle.get(i) != needle.get(k) {
-                k = fail.get(k - 1).copied().unwrap_or(0);
-            }
-            if needle.get(i) == needle.get(k) {
-                k += 1;
-            }
-            if let Some(slot) = fail.get_mut(i) {
-                *slot = k;
-            }
-        }
         Self {
-            needle,
-            fail,
+            needle: &q.needle,
             cut: q.cut,
         }
     }
 
     /// Returns the lowered needle.
     fn text(&self) -> &str {
-        std::str::from_utf8(self.needle).unwrap_or_default()
+        self.needle.as_str()
     }
 
     /// Returns how well `hay` holds the needle, in any case.
@@ -893,7 +875,7 @@ impl<'q> Matcher<'q> {
     /// The best place the needle starts at; `None` when it is nowhere, or
     /// empty.
     fn rank(&self, hay: &str) -> Option<Rank> {
-        if self.needle.is_empty() {
+        if self.text().is_empty() {
             return None;
         }
         if hay.is_ascii() {
@@ -927,38 +909,16 @@ impl<'q> Matcher<'q> {
     /// * `hay` - The text's bytes, folded case-insensitively.
     /// * `word` - Whether a match starting at a byte starts a word.
     fn best(&self, hay: &[u8], word: impl Fn(usize) -> bool) -> Option<Rank> {
-        let n = self.needle.len();
-        let mut k = 0;
         let mut seen = None;
-        for (i, b) in hay.iter().enumerate() {
-            while k > 0
-                && !self
-                    .needle
-                    .get(k)
-                    .is_some_and(|c| c.eq_ignore_ascii_case(b))
-            {
-                k = self.fail.get(k - 1).copied().unwrap_or(0);
-            }
-            if self
-                .needle
-                .get(k)
-                .is_some_and(|c| c.eq_ignore_ascii_case(b))
-            {
-                k += 1;
-            }
-            if k < n {
-                continue;
-            }
-            let at = i + 1 - n;
+        for at in self.needle.starts(hay.iter().copied()) {
             if at == 0 {
-                let whole = hay.len() == n && !self.cut;
+                let whole = hay.len() == self.text().len() && !self.cut;
                 return Some(if whole { Rank::Exact } else { Rank::Prefix });
             }
             if word(at) {
                 return Some(Rank::Word);
             }
             seen = Some(Rank::Substring);
-            k = self.fail.get(k - 1).copied().unwrap_or(0);
         }
         seen
     }

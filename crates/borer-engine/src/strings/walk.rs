@@ -334,49 +334,16 @@ fn walk_rows(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) ->
     }
 }
 
-/// Returns whether `raw` holds `needle` under ASCII case folding, byte for
-/// byte with no copy of the text.
-///
-/// # Arguments
-///
-/// * `raw` - The bytes a string's whole text spells.
-/// * `needle` - The lowered filter text, all ASCII.
-fn contains_fold_ascii(raw: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty()
-        || raw.len() >= needle.len()
-            && raw
-                .windows(needle.len())
-                .any(|w| w.iter().zip(needle).all(|(b, n)| b.eq_ignore_ascii_case(n)))
-}
-
-/// Returns whether the UTF-16LE code units `raw` spells hold `needle` under
-/// ASCII case folding, tested against the units in place.
-///
-/// # Arguments
-///
-/// * `raw` - The run's bytes: one ASCII low byte and one zero high byte
-///   per unit.
-/// * `needle` - The lowered filter text, all ASCII.
-fn contains_fold_wide(raw: &[u8], needle: &[u8]) -> bool {
-    let units = raw.len() / 2;
-    if needle.is_empty() {
-        return true;
-    }
-    if units < needle.len() {
-        return false;
-    }
-    (0..=units - needle.len()).any(|u| {
-        needle
-            .iter()
-            .enumerate()
-            .all(|(k, n)| raw[2 * (u + k) + 1] == 0 && raw[2 * (u + k)].eq_ignore_ascii_case(n))
-    })
-}
-
 /// A string filter, lowered once, so every row it tests is folded against
 /// the same text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Needle(String);
+pub struct Needle {
+    /// The lowered text.
+    text: String,
+    /// The text's failure table: for each prefix, the length of the longest
+    /// proper prefix of it that is also its suffix.
+    fail: Vec<usize>,
+}
 
 impl Needle {
     /// Returns the filter `text`, lowered.
@@ -386,13 +353,46 @@ impl Needle {
     /// * `text` - The filter as given, in any case.
     #[must_use]
     pub fn new(text: &str) -> Self {
-        Self(text.to_lowercase())
+        let text = text.to_lowercase();
+        let needle = text.as_bytes();
+        let mut fail = vec![0; needle.len()];
+        let mut k = 0;
+        for i in 1..needle.len() {
+            while k > 0 && needle[i] != needle[k] {
+                k = fail[k - 1];
+            }
+            k += usize::from(needle[i] == needle[k]);
+            fail[i] = k;
+        }
+        Self { text, fail }
     }
 
     /// Returns the lowered text.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// Returns where the text starts in `hay` under ASCII case folding,
+    /// ascending; an empty text starts nowhere.
+    ///
+    /// A Knuth-Morris-Pratt search: each byte of `hay` is read once, however
+    /// far the text matches at every one of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `hay` - The bytes searched.
+    pub(crate) fn starts(&self, hay: impl Iterator<Item = u8>) -> impl Iterator<Item = usize> {
+        let needle = self.text.as_bytes();
+        let mut k = 0;
+        hay.enumerate().filter_map(move |(i, b)| {
+            let goes_on = |k: usize| needle.get(k).is_some_and(|n| n.eq_ignore_ascii_case(&b));
+            while k > 0 && !goes_on(k) {
+                k = self.fail[k - 1];
+            }
+            k += usize::from(goes_on(k));
+            (k > 0 && k == needle.len()).then(|| i + 1 - k)
+        })
     }
 }
 
@@ -412,16 +412,21 @@ impl Needle {
 ///   case; `None` passes every row.
 #[must_use]
 pub fn row_matches(p: &Program, row: &StringRow, needle: Option<&Needle>) -> bool {
-    let Some(Needle(needle)) = needle else {
+    let Some(needle) = needle.filter(|n| !n.text.is_empty()) else {
         return true;
     };
     match row {
-        StringRow::Span(s) if needle.is_ascii() => {
+        StringRow::Span(s) if needle.text.is_ascii() => {
             let raw = s.raw_bytes(&p.bytes);
+            if raw.len() / s.encoding.unit() < needle.text.len() {
+                return false;
+            }
             if s.encoding == Encoding::Ascii {
-                contains_fold_ascii(raw, needle.as_bytes())
+                needle.starts(raw.iter().copied()).next().is_some()
             } else {
-                contains_fold_wide(raw, needle.as_bytes())
+                let units = raw.as_chunks::<2>().0.iter();
+                let folded = units.map(|&[low, high]| if high == 0 { low } else { u8::MAX });
+                needle.starts(folded).next().is_some()
             }
         }
         StringRow::Span(_) => false,

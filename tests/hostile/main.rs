@@ -56,6 +56,7 @@ mod resolvers;
 mod rsrc;
 mod scripts;
 mod search;
+mod strings;
 mod syscalls;
 mod tables;
 mod text;
