@@ -17,7 +17,7 @@ use super::helpers::{
 };
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
-use super::tables::{ResolvedTable, resolve_jump_table};
+use super::tables::{ResolvedTable, Tables, resolve_jump_table};
 use super::{
     ArgConst, ArgExt, Cursors, FINALLY_CALL_REACH, FINALLY_REACH, GAP_INSTRS_MIN, GUESS_WALK_MAX,
     HANDLER_REACH, InstrRec, Lanes, PARAM_VALUES_MAX, Recorded, Registration, SEEDS_MAX,
@@ -45,8 +45,6 @@ pub(super) struct Walked {
     pub(super) data_refs: Vec<DataRef>,
     /// Jump tables resolved.
     pub(super) tables: Vec<ResolvedTable>,
-    /// The sites among `tables` a byte index table expanded.
-    pub(super) indexed: BTreeSet<u64>,
     /// What this function's calls and tail jumps pass and register.
     pub(super) calls: Called,
     /// The `__chkstk` callee, when the `call X; sub rsp, rax` idiom appeared.
@@ -215,10 +213,8 @@ pub(super) struct WalkState<'a> {
     /// millions of them one commit at a time; every reader that cares for
     /// order sorts what it takes.
     pub(super) xrefs: FxHashMap<u64, Vec<RefSite>>,
-    /// Indirect-jump site to resolved targets.
-    pub(super) jump_tables: BTreeMap<u64, Vec<u64>>,
-    /// Sites whose table a byte index table expanded.
-    pub(super) indexed_tables: BTreeSet<u64>,
+    /// The jump tables resolved.
+    pub(super) tables: Tables,
     /// Per function committed, what its walk read off its calls and tail
     /// jumps, counted only once discovery ends ([`agreed_values`]): a
     /// function walked again replaces what its earlier walk read.
@@ -943,8 +939,8 @@ impl WalkState<'_> {
             }
             held.retain(|&e| !opens_a_function(&mut self.worker.cursors, e));
         }
-        if !self.jump_tables.is_empty() {
-            let cases: FxHashSet<u64> = self.jump_tables.values().flatten().copied().collect();
+        if !self.tables.targets.is_empty() {
+            let cases: FxHashSet<u64> = self.tables.targets.values().flatten().copied().collect();
             held.extend(self.functions.iter().map(|f| f.entry).filter(|&e| {
                 self.accepted_guesses.contains(&e) && cases.contains(&e) && !called(e)
             }));
@@ -1206,7 +1202,6 @@ impl WalkState<'_> {
             recs,
             data_refs,
             tables,
-            indexed,
             mut calls,
             chkstk,
             frame_helper,
@@ -1290,10 +1285,7 @@ impl WalkState<'_> {
         for r in data_refs {
             self.record_site(r.target, r.va, r.kind, from);
         }
-        for t in tables {
-            self.jump_tables.insert(t.site, t.targets);
-        }
-        self.indexed_tables.extend(indexed);
+        self.tables.record(entry, tables);
         let registrations = std::mem::take(&mut calls.registrations);
         self.class_ids
             .extend(registrations.into_iter().map(|r| (r.class, r.code)));
@@ -1720,7 +1712,6 @@ pub(super) fn walk_function(
     let mut recorded = Recorded::default();
     let mut data_refs: Vec<DataRef> = Vec::new();
     let mut tables: Vec<ResolvedTable> = Vec::new();
-    let mut indexed: BTreeSet<u64> = BTreeSet::new();
     let mut callees: BTreeSet<u64> = BTreeSet::new();
     let mut followed: BTreeSet<u64> = BTreeSet::new();
     let mut followed_calls: BTreeSet<u64> = BTreeSet::new();
@@ -1932,17 +1923,11 @@ pub(super) fn walk_function(
                     }
                     None => {
                         let within = entry..known.starts.next_after(addr).unwrap_or(u64::MAX);
-                        if let Some(table) =
+                        if let Some(read) =
                             resolve_jump_table(program, bitness, addr, &recorded, &within)
                         {
-                            pending.extend(table.targets.iter().map(|&t| (t, Via::Branch)));
-                            if table.picker.is_some() {
-                                indexed.insert(addr);
-                            }
-                            tables.push(ResolvedTable {
-                                site: addr,
-                                targets: table.targets,
-                            });
+                            pending.extend(read.targets.iter().map(|&t| (t, Via::Branch)));
+                            tables.push(ResolvedTable { site: addr, read });
                         } else {
                             terminated = true;
                         }
@@ -2136,7 +2121,6 @@ pub(super) fn walk_function(
         recs,
         data_refs,
         tables,
-        indexed,
         calls: recorded.read_calls(program, bitness),
         chkstk,
         frame_helper,

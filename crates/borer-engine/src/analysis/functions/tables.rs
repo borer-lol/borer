@@ -60,8 +60,18 @@ const NEXT_TABLE_SCAN: usize = 256;
 pub(super) struct ResolvedTable {
     /// The jump's address.
     pub(super) site: u64,
-    /// The case targets in table order.
-    pub(super) targets: Vec<u64>,
+    /// What it reads.
+    pub(super) read: TableRead,
+}
+
+/// Where the entries read from a jump table stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableEnd {
+    /// Where the index's own bound says.
+    Bound,
+    /// Before an entry that did not read as a case, which an index can
+    /// still pick.
+    Guess,
 }
 
 /// What a jump table read produced.
@@ -71,6 +81,66 @@ pub(super) struct TableRead {
     pub(super) targets: Vec<u64>,
     /// The byte index table that picked them, when one did.
     pub(super) picker: Option<u64>,
+    /// Where they stop.
+    pub(super) end: TableEnd,
+}
+
+impl TableRead {
+    /// Returns a table read up to its index's bound.
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - The case targets in table order.
+    /// * `picker` - The byte index table that picked them, when one did.
+    fn bounded(targets: Vec<u64>, picker: Option<u64>) -> Self {
+        Self {
+            targets,
+            picker,
+            end: TableEnd::Bound,
+        }
+    }
+}
+
+/// The jump tables of the functions committed so far.
+#[derive(Debug, Default)]
+pub(super) struct Tables {
+    /// [`Analysis::jump_tables`].
+    pub(super) targets: BTreeMap<u64, Vec<u64>>,
+    /// [`Analysis::indexed_tables`].
+    indexed: BTreeSet<u64>,
+    /// [`Analysis::open_tables`].
+    open: BTreeSet<u64>,
+}
+
+impl Tables {
+    /// Records the tables one function jumps through.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `tables` - What its walk resolved.
+    pub(super) fn record(&mut self, entry: u64, tables: Vec<ResolvedTable>) {
+        for ResolvedTable { site, read } in tables {
+            if read.picker.is_some() {
+                self.indexed.insert(site);
+            }
+            if read.end == TableEnd::Guess {
+                self.open.insert(entry);
+            }
+            self.targets.insert(site, read.targets);
+        }
+    }
+
+    /// Hands the tables to the analysis.
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - The analysis being built.
+    pub(super) fn hand_over(self, analysis: &mut Analysis) {
+        analysis.jump_tables = self.targets;
+        analysis.indexed_tables = self.indexed;
+        analysis.open_tables = self.open;
+    }
 }
 
 /// Recovers the instructions immediately before `va`.
@@ -249,7 +319,10 @@ pub(super) fn resolve_jump_table(
         .iter()
         .take_while(|t| t.abs_diff(jmp_va) <= LOOSE_REACH && within.contains(*t))
         .count();
-    table.targets.truncate(near);
+    if near < table.targets.len() {
+        table.targets.truncate(near);
+        table.end = TableEnd::Guess;
+    }
     (near > 0).then_some(table)
 }
 
@@ -305,15 +378,10 @@ fn read_jump_table(
                             .collect::<Vec<u64>>()
                     })
                     .filter(|t| t.len() == entries)
-                    .map(|targets| TableRead {
-                        targets,
-                        picker: Some(picker),
-                    })
+                    .map(|targets| TableRead::bounded(targets, Some(picker)))
             }
-            None => table_targets(program, table, entries).map(|targets| TableRead {
-                targets,
-                picker: None,
-            }),
+            None => table_targets(program, table, entries)
+                .map(|targets| TableRead::bounded(targets, None)),
         };
         if found.is_some() {
             return found;
@@ -359,10 +427,7 @@ fn read_jump_table(
             None => offset_targets(program, table, entries, base),
         };
         if let Some(targets) = expanded.filter(|t| t.len() == entries) {
-            return Some(TableRead {
-                targets,
-                picker: narrow,
-            });
+            return Some(TableRead::bounded(targets, narrow));
         }
     }
 
@@ -402,10 +467,7 @@ fn read_jump_table(
         program.section_at(t).is_some_and(|s| s.va.0 == jmp_section)
             && decode_at(program, bitness, t).is_some_and(|i| i.code() != Code::INVALID)
     });
-    plausible.then_some(TableRead {
-        targets,
-        picker: None,
-    })
+    plausible.then(|| TableRead::bounded(targets, None))
 }
 
 /// Returns where the search for a byte-table pick starts: past the last
@@ -529,6 +591,7 @@ fn unbounded_table(
     (targets.len() >= UNBOUNDED_ENTRIES_MIN).then_some(TableRead {
         targets,
         picker: None,
+        end: TableEnd::Guess,
     })
 }
 

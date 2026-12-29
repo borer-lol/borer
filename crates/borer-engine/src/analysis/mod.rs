@@ -1517,6 +1517,11 @@ pub struct Analysis {
     /// table expanded, so the case labels are the values the source
     /// switched on and not the byte the compiler looked up.
     pub indexed_tables: BTreeSet<u64>,
+    /// The functions that jump through a table read only up to an entry that
+    /// did not look like a case, by entry: an index can still pick one past
+    /// it, which no block's successors list. x86 discovery alone reads such
+    /// tables.
+    pub open_tables: BTreeSet<u64>,
     /// The Itanium LSDA call sites of each function that carries one, by its
     /// entry: the code ranges a call may throw through, and where the
     /// unwinder resumes inside the function ([`crate::lsda`]). Empty without

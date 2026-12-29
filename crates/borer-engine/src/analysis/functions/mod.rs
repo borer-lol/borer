@@ -57,7 +57,7 @@ use helpers::{
 use seeds::{got_base, mapped_range, pointer_seeds, record_table_refs, reloc_seeds};
 use sets::{AddrSet, Covered, RelocSites, RelocWords};
 use sites::{ArgExt, call_arg_consts, class_registration, straight_line_before, widened_args};
-use tables::ResolvedTable;
+use tables::{ResolvedTable, Tables};
 use walk::{Known, SplitWatch, WalkState, Walked, Worker, agreed_values, walk_capped};
 
 /// Smallest instruction budget for one full analysis pass.
@@ -567,8 +567,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         done: AddrSet::new(program),
         functions: Vec::new(),
         xrefs: FxHashMap::default(),
-        jump_tables: BTreeMap::new(),
-        indexed_tables: BTreeSet::new(),
+        tables: Tables::default(),
         calls: BTreeMap::new(),
         class_ids: BTreeMap::new(),
         chkstk: BTreeSet::new(),
@@ -696,8 +695,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         .collect();
     analysis.functions = st.functions;
     analysis.xrefs = xrefs;
-    analysis.jump_tables = st.jump_tables;
-    analysis.indexed_tables = st.indexed_tables;
+    st.tables.hand_over(&mut analysis);
     analysis.throw_sites = throw_sites;
     analysis.classes.ids = st.class_ids;
     (analysis.param_values, analysis.wide_args) = agreed_values(program, &analysis.xrefs, st.calls);
@@ -1707,7 +1705,7 @@ fn build_blocks(
 ) -> Vec<BasicBlock> {
     let mut leaders: Vec<u64> = vec![entry];
     for t in tables {
-        leaders.extend(t.targets.iter().copied());
+        leaders.extend(t.read.targets.iter().copied());
     }
     for (_, rec) in recs {
         match rec.flow {
@@ -1777,7 +1775,7 @@ fn build_blocks(
                     None => {
                         if let Some(t) = tables.iter().find(|t| t.site == addr) {
                             block.term = BlockTerm::Indirect;
-                            block.successors.extend(t.targets.iter().copied());
+                            block.successors.extend(t.read.targets.iter().copied());
                         }
                     }
                 }
@@ -1785,7 +1783,7 @@ fn build_blocks(
             FlowControl::IndirectBranch => {
                 block.term = BlockTerm::Indirect;
                 if let Some(t) = tables.iter().find(|t| t.site == addr) {
-                    block.successors.extend(t.targets.iter().copied());
+                    block.successors.extend(t.read.targets.iter().copied());
                 }
             }
             FlowControl::Call | FlowControl::IndirectCall => {

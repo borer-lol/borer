@@ -541,6 +541,7 @@ fn past_its_table(code: &[u8], out: u64, to: u64) -> borer_engine::program::Prog
     let a = Analysis::compute(&p);
     let read: Vec<_> = a.jump_tables.values().map(Vec::as_slice).collect();
     assert_eq!(read, [[F + out, F + out]]);
+    assert!(a.open_tables.iter().eq([&F]));
     p
 }
 
