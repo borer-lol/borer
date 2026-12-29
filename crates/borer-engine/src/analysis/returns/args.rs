@@ -124,7 +124,7 @@ fn reads_rdx_arg(
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite => read = true,
                     OpAccess::Write | OpAccess::CondWrite => {
-                        wrote |= full_names(Register::RDX).contains(&ur.register());
+                        wrote |= matches!(ur.register(), Register::RDX | Register::EDX);
                     }
                     OpAccess::None | OpAccess::NoMemAccess => {}
                 }

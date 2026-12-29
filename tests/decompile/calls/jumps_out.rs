@@ -63,9 +63,10 @@ fn named(mut p: Program, base: u64) -> Program {
 /// # Arguments
 ///
 /// * `p` - The image.
-fn keeps_rax(p: &Program) -> bool {
+/// * `base` - Where its code starts.
+fn keeps_rax(p: &Program, base: u64) -> bool {
     Analysis::compute(p)
-        .function(CALLEE)
+        .function(base + 0x20)
         .is_some_and(|f| f.preserves_rax)
 }
 
@@ -79,7 +80,7 @@ fn a_result_register_no_jump_out_writes_survives_the_call() {
             program64(&laid_out(&[caller, &BRANCHES, &STORES, &[0xc3]])),
             CALLER,
         );
-        assert!(keeps_rax(&p));
+        assert!(keeps_rax(&p, CALLER));
         let text = decompiled(&p, CALLER);
         assert!(text.contains("*(uint32_t*)a1"), "{text}");
         assert!(text.contains("return "), "{text}");
@@ -139,9 +140,11 @@ fn rdx_is_handed_back_when_a_jump_out_writes_it() {
     }
 }
 
-/// A jump out keeps rax when the whole chain of jumps after it does. One
-/// through a register may lead to a function that writes it, and one to a
-/// function that never returns leads to no caller.
+/// A jump out keeps rax when the whole chain of jumps after it does, a chain
+/// that comes back to the callee among them.
+///
+/// One through a register may lead to a function that writes it, and one to
+/// a function that never returns leads to no caller.
 #[test]
 fn where_a_jump_out_leads_decides_what_it_keeps() {
     let through = [
@@ -152,14 +155,125 @@ fn where_a_jump_out_leads_decides_what_it_keeps() {
     ];
     let hands_on = [0xeb, 0x0e]; // ASM: jmp 0x40
     let stops = [0xb8, 0x05, 0x00, 0x00, 0x00, 0x0f, 0x0b]; // ASM: mov eax,5; ud2
+    let back = [0x85, 0xd2, 0x75, 0xec, 0xc3]; // ASM: test edx,edx; jne 0x20; ret
+    let back_or_sets = [&back[..4], &SETS_EAX].concat();
     for (callee, third, fourth, keeps) in [
         (&BRANCHES[..], &hands_on[..], &STORES[..], true),
         (&BRANCHES[..], &hands_on[..], &SETS_EAX[..], false),
         (&through[..], &STORES[..], &STORES[..], false),
         (&BRANCHES[..], &stops[..], &STORES[..], true),
+        (&BRANCHES[..], &back[..], &STORES[..], true),
+        (&BRANCHES[..], &back_or_sets[..], &STORES[..], false),
     ] {
         let code = laid_out(&[&LOADS, callee, third, fourth]);
-        assert_eq!(keeps_rax(&named(program64(&code), CALLER)), keeps);
+        assert_eq!(keeps_rax(&named(program64(&code), CALLER), CALLER), keeps);
+    }
+}
+
+/// A callee that writes only a part of rdx, or only on a condition, hands it
+/// back to a caller that reads it.
+#[test]
+fn a_partial_write_of_rdx_hands_it_back() {
+    let caller = [
+        0xe8, 0x1b, 0x00, 0x00, 0x00, // ASM: call 0x20
+        0x0f, 0xb6, 0xc2, // ASM: movzx eax,dl
+        0xc3, // ASM: ret
+    ];
+    let flag = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x06, // ASM: je 0x2a
+        0x8b, 0xc1, // ASM: mov eax,ecx
+        0xb2, 0x01, // ASM: mov dl,1
+        0xeb, 0x04, // ASM: jmp 0x2e
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xb2, 0x00, // ASM: mov dl,0
+        0xc3, // ASM: ret
+    ];
+    let word = [0x8b, 0xc1, 0x66, 0xba, 0x05, 0x00, 0xc3]; // ASM: mov eax,ecx; mov dx,5; ret
+    let chosen = [
+        0x8b, 0xc1, // ASM: mov eax,ecx
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x0f, 0x44, 0xd1, // ASM: cmove edx,ecx
+        0xc3, // ASM: ret
+    ];
+    let compares = [0x8b, 0xc1, 0x80, 0xfa, 0x01, 0xc3]; // ASM: mov eax,ecx; cmp dl,1; ret
+    for (callee, handed_back) in [
+        (&flag[..], true),
+        (&word[..], true),
+        (&chosen[..], true),
+        (&compares[..], false),
+    ] {
+        let a = Analysis::compute(&program64(&laid_out(&[&caller, callee])));
+        let found = a.function(CALLEE).map(|f| f.hands_back_rdx);
+        assert_eq!(found, Some(handed_back), "{callee:x?}");
+    }
+}
+
+/// A jump to the thunk of an import that never returns leads to no caller.
+/// One to the thunk of any other import may write rax.
+#[test]
+fn a_jump_to_a_thunk_that_never_returns_keeps_the_register() {
+    let thunk = [0xff, 0x25, 0xca, 0x0f, 0x00, 0x00]; // ASM: jmp [0x140002000]
+    let calls_it = [0xe8, 0xeb, 0xff, 0xff, 0xff, 0xc3]; // ASM: call 0x30; ret
+    let code = laid_out(&[&LOADS, &BRANCHES, &thunk, &calls_it]);
+    for (import, keeps) in [
+        ("KERNEL32.dll!ExitProcess", true),
+        ("KERNEL32.dll!GetTickCount", false),
+    ] {
+        let mut p = program64_with_data(&code, &[0; 8]);
+        p.symbols = [
+            (import, COOKIE, SymbolKind::Import),
+            ("fourth", CALLER + 0x40, SymbolKind::Local),
+        ]
+        .map(|(name, addr, kind)| Symbol {
+            name: name.to_owned(),
+            addr,
+            kind,
+        })
+        .to_vec();
+        let a = Analysis::compute(&p);
+        let thunk = a.function(CALLER + 0x30).and_then(|f| f.thunk);
+        assert_eq!(thunk, Some(COOKIE), "{import}");
+        assert_eq!(keeps_rax(&p, CALLER), keeps, "{import}");
+    }
+}
+
+/// 32-bit code compares with the cookie and returns, as any function that
+/// jumps out when its argument is not some global does, so only the cookie
+/// the image states tells the two apart.
+#[test]
+fn a_32_bit_cookie_check_is_one_only_by_the_stated_cookie() {
+    let check = [
+        0x3b, 0x0d, 0x00, 0x20, 0x40, 0x00, // ASM: cmp ecx,[0x402000]
+        0x75, 0x08, // ASM: jne 0x30
+        0xc3, // ASM: ret
+    ];
+    let code = laid_out(&[&LOADS, &check, &SETS_EAX, &[0xc3]]);
+    for (cookie, keeps) in [
+        (Some(0x40_2000), true),
+        (Some(0x40_2004), false),
+        (None, false),
+    ] {
+        let mut p = named(program32(&code), CALLER32);
+        p.headers.security_cookie = cookie;
+        assert_eq!(keeps_rax(&p, CALLER32), keeps, "{cookie:x?}");
+    }
+}
+
+/// A far jump leaves for a segment the program does not name, so it may
+/// lead to code that writes the register.
+#[test]
+fn a_far_jump_out_loses_the_register() {
+    let far = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x75, 0x01, // ASM: jne 0x25
+        0xc3, // ASM: ret
+        0xea, 0x00, 0x20, 0x40, 0x00, 0x33, 0x00, // ASM: jmp 0x33:0x402000
+    ];
+    for (callee, keeps) in [(&far[..5], true), (&far[..], false)] {
+        let code = laid_out(&[&LOADS, callee, &STORES, &[0xc3]]);
+        let p = named(program32(&code), CALLER32);
+        assert_eq!(keeps_rax(&p, CALLER32), keeps, "{callee:x?}");
     }
 }
 
@@ -200,7 +314,7 @@ fn only_a_cookie_check_s_own_failure_jump_is_no_way_out() {
         let data = 0x2b99_2ddf_a232_u64.to_le_bytes();
         let mut p = named(program64_with_data(&code, &data), CALLER);
         p.headers.security_cookie = cookie;
-        assert_eq!(keeps_rax(&p), keeps, "{callee:x?} {cookie:x?}");
+        assert_eq!(keeps_rax(&p, CALLER), keeps, "{callee:x?} {cookie:x?}");
     }
 }
 
