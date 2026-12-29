@@ -1660,7 +1660,8 @@ impl Exec<'_, '_> {
 
     /// Lifts an instruction without a model: keeps the assembly as a comment
     /// that stands after the stores to the frame and the registers it reads
-    /// or keeps bits of ([`access_keeps`], [`Exec::show_reads`]), and forgets
+    /// or keeps bits of ([`access_keeps`], [`Exec::show_reads`]) and after a
+    /// status word it writes over ([`Exec::keep_status_word`]), and forgets
     /// every register, memory value and flag it may have changed, and, when it
     /// moves the x87 stack's top, which x87 registers are empty.
     ///
@@ -1685,6 +1686,7 @@ impl Exec<'_, '_> {
             }
             (read, written, sp_written)
         };
+        self.keep_status_word(instr);
         let kept = self.keep_reads(read.iter().copied());
         self.settle_reads(instr);
         if sp_written {
@@ -1700,9 +1702,7 @@ impl Exec<'_, '_> {
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;
         }
-        if written.contains(&self.canon(self.rax())) {
-            self.env.result_in_rax = false;
-        }
+        self.env.result_in_rax &= !written.contains(&self.canon(self.rax()));
         for k in &written {
             self.clobber(*k);
         }
