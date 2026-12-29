@@ -1733,7 +1733,7 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
         .collect();
     let floats = float_names(&lines);
     for line in &mut lines {
-        if let Some(next) = unmask_write(line, &widths, &floats) {
+        if let Some(next) = unmask_write(line, &widths, &floats, &types) {
             *line = next;
         }
     }

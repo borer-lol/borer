@@ -1,6 +1,7 @@
 //! Locals a 32-bit write zero-extends: the masks the lifter prints for
 //! them, read back as `uint32_t` declarations and compound assignments.
 
+use super::interp::header::RESULT;
 use super::kept::Wide;
 use super::*;
 
@@ -1070,7 +1071,9 @@ fn unwrap_lane(line: &str, lanes: &BTreeSet<&str>, floats: &BTreeSet<String>) ->
 
 /// Drops the mask from a write of a masked value to a narrow local that
 /// the mask covers: `local_dc = v & 0xffffffff;` is `local_dc = v;` when
-/// `local_dc` is a `uint32_t`.
+/// `local_dc` is a `uint32_t`. A `return` of a function whose result is a
+/// `uint32_t` is such a write too: the mask of a local folded into it is left
+/// with no declaration to say it.
 ///
 /// Converting a value to an integer type of `n` bits keeps its low `n`
 /// bits, and a mask at least that wide leaves those alone, so the mask
@@ -1083,6 +1086,7 @@ fn unwrap_lane(line: &str, lanes: &BTreeSet<&str>, floats: &BTreeSet<String>) ->
 /// * `line` - One line.
 /// * `widths` - The narrow locals, with their widths in bits.
 /// * `floats` - The names declared `float` or `double` ([`float_names`]).
+/// * `declared` - The function's types, read for a `return` alone.
 ///
 /// # Returns
 ///
@@ -1091,11 +1095,16 @@ pub(super) fn unmask_write(
     line: &str,
     widths: &BTreeMap<&str, u8>,
     floats: &BTreeSet<String>,
+    declared: &Declared,
 ) -> Option<String> {
     let indent = line.len() - line.trim_start().len();
     let (pad, trimmed) = line.split_at(indent);
-    let (lhs, rhs) = trimmed.strip_suffix(';')?.split_once(" = ")?;
-    let bits = *widths.get(lhs)?;
+    let statement = trimmed.strip_suffix(';')?;
+    let returned = statement.strip_prefix("return ").map(|rhs| (rhs, 32));
+    let (rhs, bits) = returned.or_else(|| {
+        let (lhs, rhs) = statement.split_once(" = ")?;
+        Some((rhs, *widths.get(lhs)?))
+    })?;
     let (kept, expr) = [32u8, 16, 8]
         .into_iter()
         .filter(|m| *m >= bits)
@@ -1118,7 +1127,9 @@ pub(super) fn unmask_write(
         }
     }
     let value = low_bits(peel(expr), kept, floats).filter(|_| balanced(expr) && depth == 0)?;
-    Some(format!("{pad}{lhs} = {value};"))
+    let head = statement.strip_suffix(rhs)?;
+    let keeps = returned.is_none() || declared.narrow(RESULT) && declared.holds_uint(RESULT);
+    keeps.then(|| format!("{pad}{head}{value};"))
 }
 
 /// The names the text declares `float` or `double`: its parameters and its

@@ -41,6 +41,27 @@ fn a_narrow_local_drops_the_mask_of_what_it_stores() {
     assert!(out.contains("local_c0 = a1 & 0xffffffff;"), "{out}");
 }
 
+/// A `return` of a `uint32_t` function converts its value as a write to a
+/// `uint32_t` does, so the mask of the whole value goes. It stays under `|`,
+/// and where the result is a word, a pointer or a `bool`, which takes every
+/// bit for its truth.
+#[test]
+fn a_uint32_result_drops_the_mask_of_what_it_returns() {
+    let whole = "return (a1 ^ a2) & 0xffffffff;";
+    let part = "return a1 | (a2 + 1) & 0xffffffff;";
+    for (result, line, expected) in [
+        ("uint32_t ", whole, "return a1 ^ a2;"),
+        ("uint32_t ", part, part),
+        ("uint64_t ", whole, whole),
+        ("uint32_t *", whole, whole),
+        ("bool ", whole, whole),
+    ] {
+        let text = format!("// signature: {result}f(uint64_t a1, uint64_t a2)\n\n{line}\n");
+        let out = type_locals(&text, 64);
+        assert!(out.contains(expected), "{result}: {out}");
+    }
+}
+
 /// A local already declared at the cast's width does not need the cast.
 /// A different width, a cast of a sum, a nonzero equality, and a zero
 /// test of a `uint64_t` stay.
