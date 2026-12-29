@@ -990,9 +990,9 @@ pub(super) fn stated_pair(ctx: &Ctx<'_>, entry: u64) -> bool {
 /// the declaration comes from; on a 32-bit x86 target an SDK prototype
 /// counts stack words, and ARM32 and RV32 code counts positions as a
 /// 64-bit target does, each in a register its procedure call standard
-/// names. An RV32 declaration with a 64-bit integer, which takes a pair of
-/// registers no position names, is not read; the body places the
-/// parameters instead.
+/// names. An RV32 declaration with a 64-bit integer or more floats than
+/// float registers, where one may take a pair of registers no position
+/// names, is not read; the body places the parameters instead.
 pub(super) fn declared_arity(
     ctx: &Ctx<'_>,
     f: &Function,
@@ -1004,19 +1004,21 @@ pub(super) fn declared_arity(
             crate::program::Arch::Arm | crate::program::Arch::RiscV32
         );
     if let Some(p) = ctx.overlay.prototypes.get(&f.entry) {
+        let float = |q: &Option<Pass>| matches!(q, Some(Pass::Float(_)));
         let word = u8::try_from(ctx.bitness).unwrap_or(64);
         let passes: Vec<Option<Pass>> = p
             .params
             .iter()
             .map(|q| q.ty.pass(&ctx.overlay.types, word, ctx.program.format))
             .collect();
-        if ctx.program.arch == crate::program::Arch::RiscV32 && passes.iter().any(|q| pair(*q)) {
+        let spills =
+            || passes.iter().filter(|q| float(q)).count() > usize::from(abi::rv::FLOAT_ARGS);
+        if ctx.program.arch == crate::program::Arch::RiscV32
+            && (passes.iter().any(|q| pair(*q)) || spills())
+        {
             return None;
         }
-        let floats = passes
-            .iter()
-            .map(|q| matches!(q, Some(Pass::Float(_))))
-            .collect();
+        let floats = passes.iter().map(float).collect();
         let count = if words {
             passes
                 .iter()
@@ -1049,6 +1051,31 @@ pub(super) fn declared_arity(
                 Declaration::Prototype,
             ))
         }
+    }
+}
+
+/// Returns the type of a parameter declared floating, `None` for any other and
+/// where nothing states the function's parameters.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the overlay.
+/// * `f` - The function.
+/// * `i` - The parameter's position from zero.
+pub(super) fn float_param_type(ctx: &Ctx<'_>, f: &Function, i: usize) -> Option<Ty> {
+    if let Some(p) = ctx.overlay.prototypes.get(&f.entry) {
+        let word = u8::try_from(ctx.bitness).unwrap_or(64);
+        let ty = &p.params.get(i)?.ty;
+        return match ty.pass(&ctx.overlay.types, word, ctx.program.format)? {
+            Pass::Float(32) => Some(Ty::F32),
+            Pass::Float(64) => Some(Ty::F64),
+            Pass::Float(_) | Pass::Void | Pass::Pointer | Pass::Int { .. } => None,
+        };
+    }
+    match f.signature.as_ref()?.params.get(i)?.trim() {
+        "float" => Some(Ty::F32),
+        "double" => Some(Ty::F64),
+        _ => None,
     }
 }
 

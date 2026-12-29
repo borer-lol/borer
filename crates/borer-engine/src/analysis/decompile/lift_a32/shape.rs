@@ -274,6 +274,49 @@ fn ordered(read: &BTreeSet<Reg>) -> Vec<Reg> {
     out
 }
 
+/// Reads which register each parameter of a function is in, and which are
+/// floating.
+///
+/// A declaration places them in its own order. A body reads its registers in
+/// the order [`ordered`] lists them, then its stack words.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context.
+/// * `f` - The function.
+/// * `code` - Each block's instructions.
+/// * `succs` - Successor block indices per block.
+/// * `entry` - Index of the entry block.
+///
+/// # Returns
+///
+/// Each position's register, `None` for one on the stack, and the floating
+/// positions.
+fn taken(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: &[Vec<Insn>],
+    succs: &[Vec<usize>],
+    entry: usize,
+) -> (Vec<Option<Reg>>, Positions) {
+    if let Some((count, floats, _, _)) = declared_arity(ctx, f, 0) {
+        return ((0..count).map(|i| arg_reg(i, floats)).collect(), floats);
+    }
+    let mut read = walk(ctx, code, succs, entry, true);
+    let stack = stack_params_read(code, succs, entry);
+    if stack > 0 {
+        read.extend((0..a32_abi::INT_ARGS).map(Reg::R));
+    }
+    let words = std::iter::repeat_n(None, usize::from(stack));
+    let regs: Vec<_> = (ordered(&read).into_iter().map(Some))
+        .chain(words)
+        .collect();
+    let floats = (regs.iter())
+        .map(|r| matches!(r, Some(Reg::S(_) | Reg::D(_))))
+        .collect();
+    (regs, floats)
+}
+
 /// The parameter registers of the function at `entry`, read once per
 /// function and overlay.
 ///
@@ -284,8 +327,12 @@ fn ordered(read: &BTreeSet<Reg>) -> Vec<Reg> {
 ///
 /// # Returns
 ///
-/// The registers in position order, `None` when no function starts there.
-pub(in crate::analysis::decompile) fn arg_regs(ctx: &Ctx<'_>, entry: u64) -> Option<Arc<Vec<Reg>>> {
+/// Each position's register, `None` for one on the stack; `None` for all when
+/// no function starts there.
+pub(in crate::analysis::decompile) fn arg_regs(
+    ctx: &Ctx<'_>,
+    entry: u64,
+) -> Option<Arc<Vec<Option<Reg>>>> {
     let f = ctx.analysis.function(entry).filter(|f| f.entry == entry)?;
     Some(ctx.analysis.derived.get_or_build_item(
         "a32 args",
@@ -294,17 +341,10 @@ pub(in crate::analysis::decompile) fn arg_regs(ctx: &Ctx<'_>, entry: u64) -> Opt
         || {
             let starts = f.blocks.iter().map(|b| b.start).collect();
             let fctx = new_ctx(ctx.program, ctx.analysis, ctx.overlay, f, 32, starts, &[]);
-            if let Some((count, floats, _, _)) = declared_arity(&fctx, f, 0) {
-                return (0..count).filter_map(|i| arg_reg(i, floats)).collect();
-            }
             let (code, succs, entry) = graph(&fctx, f);
-            let mut read = walk(&fctx, &code, &succs, entry, true);
-            if stack_params_read(&code, &succs, entry) > 0 {
-                read.extend((0..a32_abi::INT_ARGS).map(Reg::R));
-            }
-            ordered(&read)
+            taken(&fctx, f, &code, &succs, entry).0
         },
-        |v: &Vec<Reg>| v.capacity(),
+        |v: &Vec<Option<Reg>>| v.capacity(),
     ))
 }
 
@@ -948,39 +988,23 @@ pub(in crate::analysis::decompile) fn shape(
     succs: &[Vec<usize>],
     entry: usize,
 ) -> Shape {
-    let (regs, stack) = match declared_arity(ctx, f, 0) {
-        Some((count, floats, _, _)) => {
-            let regs: Vec<Reg> = (0..count).filter_map(|i| arg_reg(i, floats)).collect();
-            let stack = u8::try_from(count.saturating_sub(regs.len())).unwrap_or(0);
-            (regs, stack)
-        }
-        None => {
-            let mut read = walk(ctx, code, succs, entry, true);
-            let stack = stack_params_read(code, succs, entry);
-            if stack > 0 {
-                read.extend((0..a32_abi::INT_ARGS).map(Reg::R));
-            }
-            (ordered(&read), stack)
-        }
-    };
+    let (regs, floats) = taken(ctx, f, code, succs, entry);
+    let held = regs.iter().flatten().count();
+    let stack = u32::try_from(regs.len() - held).unwrap_or(u32::MAX);
     Shape {
         conv: &abi::AAPCS32,
         params: Vec::new(),
         variadic: false,
         this_param: false,
         result_param: None,
-        count: regs.len() + usize::from(stack),
-        stack: u32::from(stack),
-        passed: Some(u32::from(stack)),
-        placement: abi::plain_placement(ctx, f, regs.len()),
+        count: regs.len(),
+        stack,
+        passed: Some(stack),
+        placement: abi::plain_placement(ctx, f, held),
         stated_short: None,
         low_only: 0,
-        float_mask: Some(
-            regs.iter()
-                .map(|r| matches!(r, Reg::S(_) | Reg::D(_)))
-                .collect(),
-        ),
-        held: Positions::up_to(regs.len()),
+        float_mask: Some(floats),
+        held: regs.iter().map(Option::is_some).collect(),
     }
 }
 
@@ -1026,16 +1050,6 @@ pub(in crate::analysis::decompile) fn built(
     shape(&ctx, f, &code, &succs, entry)
 }
 
-/// The entry of the function a context is for: the start of its entry
-/// block.
-///
-/// # Arguments
-///
-/// * `ctx` - The function's context.
-pub(in crate::analysis::decompile) fn entry_of(ctx: &Ctx<'_>) -> Option<u64> {
-    ctx.block_starts.iter().nth(ctx.entry_block).copied()
-}
-
 /// Returns the state at a function's entry: each parameter in its
 /// register.
 ///
@@ -1044,11 +1058,12 @@ pub(in crate::analysis::decompile) fn entry_of(ctx: &Ctx<'_>) -> Option<u64> {
 /// * `ctx` - The function's context.
 pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
     let mut env = Env::entry();
-    let regs = entry_of(ctx)
+    let regs = ctx
+        .entry()
         .and_then(|e| arg_regs(ctx, e))
         .map_or_default(|a| a.to_vec());
     for (p, r) in regs.iter().enumerate().take(ctx.arg_count) {
-        if let Ok(i) = u8::try_from(p) {
+        if let (Some(r), Ok(i)) = (r, u8::try_from(p)) {
             env.vals.insert(Key::A32(*r), Expr::Var(Key::Param(i)));
         }
     }
@@ -1106,22 +1121,24 @@ pub(in crate::analysis::decompile) fn param_types(
     code: &[Vec<Insn>],
     entry: usize,
 ) -> BTreeMap<usize, String> {
-    let regs = entry_of(ctx)
+    let regs = ctx
+        .entry()
         .and_then(|e| arg_regs(ctx, e))
         .map_or_default(|a| a.to_vec());
     let mut typed: BTreeMap<usize, String> = BTreeMap::new();
     let mut holds: BTreeMap<Reg, usize> = BTreeMap::new();
     for (p, r) in regs.iter().enumerate().take(ctx.arg_count) {
         match r {
-            Reg::S(_) => {
+            Some(Reg::S(_)) => {
                 typed.insert(p, "float".to_owned());
             }
-            Reg::D(_) => {
+            Some(Reg::D(_)) => {
                 typed.insert(p, "double".to_owned());
             }
-            Reg::R(_) => {
+            Some(r @ Reg::R(_)) => {
                 holds.insert(*r, p);
             }
+            None => {}
         }
     }
     /// Accesses through one parameter.

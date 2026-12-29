@@ -14,9 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::abi::{self, rv as rv_abi};
-use super::super::expr::{Expr, Key};
+use super::super::expr::{Expr, Key, Ty, bitcast};
 use super::super::lift::{self, Env};
-use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
+use super::super::{
+    Ctx, PATHS_MAX, Shape, declared_arity, float_param_type, new_ctx, pointee_type,
+};
 use super::{decode_blocks, live};
 use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, Function, Overlay};
@@ -36,8 +38,11 @@ fn bitness(program: &Program) -> u32 {
 }
 
 /// The register a call passes argument position `i` in when nothing says
-/// more than which positions are floating: integer positions take `a0` to `a7`, floating
-/// ones `fa0` to `fa7`, each bank counting its own.
+/// more than which positions are floating.
+///
+/// Integer positions take `a0` to `a7`, floating ones `fa0` to `fa7`, each
+/// bank counting its own, and a floating one past `fa7` takes the next
+/// integer register.
 ///
 /// # Arguments
 ///
@@ -48,8 +53,9 @@ fn bitness(program: &Program) -> u32 {
 ///
 /// The register, or `None` past the registers the convention passes in.
 pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: Positions) -> Option<Reg> {
-    let before = floats.before(i);
-    let (make, k, count): (fn(u8) -> Reg, usize, u8) = if floats.at(i) {
+    let bank = usize::from(rv_abi::FLOAT_ARGS);
+    let before = floats.before(i).min(bank);
+    let (make, k, count): (fn(u8) -> Reg, usize, u8) = if floats.at(i) && before < bank {
         (Reg::F, before, rv_abi::FLOAT_ARGS)
     } else {
         (Reg::X, i - before, rv_abi::INT_ARGS)
@@ -267,8 +273,12 @@ fn ordered(read: &BTreeSet<Reg>) -> Vec<Reg> {
 ///
 /// # Returns
 ///
-/// The registers in position order, `None` when no function starts there.
-pub(in crate::analysis::decompile) fn arg_regs(ctx: &Ctx<'_>, entry: u64) -> Option<Arc<Vec<Reg>>> {
+/// Each position's register, `None` for one on the stack; `None` for all when
+/// no function starts there.
+pub(in crate::analysis::decompile) fn arg_regs(
+    ctx: &Ctx<'_>,
+    entry: u64,
+) -> Option<Arc<Vec<Option<Reg>>>> {
     let f = ctx.analysis.function(entry).filter(|f| f.entry == entry)?;
     Some(ctx.analysis.derived.get_or_build_item(
         "rv args",
@@ -279,12 +289,13 @@ pub(in crate::analysis::decompile) fn arg_regs(ctx: &Ctx<'_>, entry: u64) -> Opt
             let bits = bitness(ctx.program);
             let fctx = new_ctx(ctx.program, ctx.analysis, ctx.overlay, f, bits, starts, &[]);
             if let Some((count, floats, _, _)) = declared_arity(&fctx, f, 0) {
-                return (0..count).filter_map(|i| arg_reg(i, floats)).collect();
+                return (0..count).map(|i| arg_reg(i, floats)).collect();
             }
             let (code, succs, entry) = graph(&fctx, f);
-            ordered(&walk(&fctx, &code, &succs, entry, true))
+            let read = walk(&fctx, &code, &succs, entry, true);
+            ordered(&read).into_iter().map(Some).collect()
         },
-        |v: &Vec<Reg>| v.capacity(),
+        |v: &Vec<Option<Reg>>| v.capacity(),
     ))
 }
 
@@ -320,14 +331,16 @@ pub(in crate::analysis::decompile) fn shape(
     succs: &[Vec<usize>],
     entry: usize,
 ) -> Shape {
-    let (regs, stack, variadic) = match declared_arity(ctx, f, 0) {
-        Some((count, floats, variadic, _)) => {
-            let regs: Vec<Reg> = (0..count).filter_map(|i| arg_reg(i, floats)).collect();
-            let stack = count.saturating_sub(regs.len());
-            (regs, stack, variadic)
+    let (count, floats, variadic) = match declared_arity(ctx, f, 0) {
+        Some((count, floats, variadic, _)) => (count, floats, variadic),
+        None => {
+            let regs = ordered(&walk(ctx, code, succs, entry, true));
+            let floats = regs.iter().map(|r| matches!(r, Reg::F(_))).collect();
+            (regs.len(), floats, false)
         }
-        None => (ordered(&walk(ctx, code, succs, entry, true)), 0, false),
     };
+    let in_regs = (0..count).filter_map(|i| arg_reg(i, floats)).count();
+    let stack = u32::try_from(count - in_regs).unwrap_or(u32::MAX);
     let conv = match super::xlen(ctx.program) {
         Xlen::X32 => &abi::RISCV_ILP32,
         Xlen::X64 => &abi::RISCV_LP64,
@@ -338,14 +351,16 @@ pub(in crate::analysis::decompile) fn shape(
         variadic,
         this_param: false,
         result_param: None,
-        count: regs.len() + stack,
-        stack: u32::try_from(stack).unwrap_or(0),
-        passed: u32::try_from(stack).ok(),
-        placement: abi::plain_placement(ctx, f, regs.len()),
+        count,
+        stack,
+        passed: Some(stack),
+        placement: abi::plain_placement(ctx, f, in_regs),
         stated_short: None,
         low_only: 0,
-        float_mask: Some(regs.iter().map(|r| matches!(r, Reg::F(_))).collect()),
-        held: Positions::up_to(regs.len()),
+        float_mask: Some(floats),
+        held: (0..Positions::COVERED)
+            .map(|i| arg_reg(i, floats).is_some())
+            .collect(),
     }
 }
 
@@ -391,21 +406,34 @@ pub(in crate::analysis::decompile) fn built(
     shape(&ctx, f, &code, &succs, entry)
 }
 
-/// The parameter registers of the function a context is for.
+/// The register of each parameter of the function a context is for, `None`
+/// for one on the stack.
 ///
 /// # Arguments
 ///
 /// * `ctx` - The function's context.
-fn params_of(ctx: &Ctx<'_>) -> Vec<Reg> {
-    ctx.block_starts
-        .iter()
-        .nth(ctx.entry_block)
-        .and_then(|e| arg_regs(ctx, *e))
-        .map_or_default(|a| a.to_vec())
+fn params_of(ctx: &Ctx<'_>) -> Vec<Option<Reg>> {
+    (ctx.entry().and_then(|e| arg_regs(ctx, e))).map_or_default(|a| a.to_vec())
+}
+
+/// Returns the type of a parameter whose bits are in an integer register: a
+/// float past `fa7`.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the overlay.
+/// * `entry` - The function that takes it.
+/// * `i` - Its position from zero.
+/// * `r` - Its register.
+pub(super) fn float_bits(ctx: &Ctx<'_>, entry: u64, i: usize, r: Reg) -> Option<Ty> {
+    let f = ctx.analysis.function(entry)?;
+    matches!(r, Reg::X(_))
+        .then(|| float_param_type(ctx, f, i))
+        .flatten()
 }
 
 /// Returns the state at a function's entry: each parameter in its
-/// register.
+/// register, a float in an integer one as its bits.
 ///
 /// # Arguments
 ///
@@ -413,8 +441,13 @@ fn params_of(ctx: &Ctx<'_>) -> Vec<Reg> {
 pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
     let mut env = Env::entry();
     for (p, r) in params_of(ctx).iter().enumerate().take(ctx.arg_count) {
-        if let Ok(i) = u8::try_from(p) {
-            env.vals.insert(Key::Rv(*r), Expr::Var(Key::Param(i)));
+        if let (Some(r), Ok(i)) = (r, u8::try_from(p)) {
+            let value = Expr::Var(Key::Param(i));
+            let bits = match ctx.entry().and_then(|e| float_bits(ctx, e, p, *r)) {
+                Some(float) => bitcast(value, Ty::from_bits(float.bits())),
+                None => value,
+            };
+            env.vals.insert(Key::Rv(*r), bits);
         }
     }
     env
@@ -468,13 +501,14 @@ pub(in crate::analysis::decompile) fn param_types(
     let mut floats: BTreeMap<Reg, usize> = BTreeMap::new();
     for (p, r) in params_of(ctx).iter().enumerate().take(ctx.arg_count) {
         match r {
-            Reg::F(_) => {
+            Some(r) if ctx.arg_floats.at(p) => {
                 typed.insert(p, "double".to_owned());
                 floats.insert(*r, p);
             }
-            Reg::X(_) => {
+            Some(r) => {
                 holds.insert(*r, p);
             }
+            None => {}
         }
     }
     let mut widths: BTreeMap<usize, (BTreeSet<usize>, BTreeSet<i64>)> = BTreeMap::new();

@@ -180,24 +180,24 @@ impl Lift<'_, '_> {
         Some(())
     }
 
-    /// The argument registers a callee takes, when its body or a
-    /// declaration says.
+    /// The register of each argument a callee takes, `None` for one on the
+    /// stack, when its body or a declaration says.
     ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry, when the call names one.
     /// * `reached` - The import slot a stub reaches, when it reaches one.
-    fn callee_args(&self, target: Option<u64>, reached: Option<u64>) -> Option<Vec<Reg>> {
+    fn callee_args(&self, target: Option<u64>, reached: Option<u64>) -> Option<Vec<Option<Reg>>> {
         let ctx = &*self.ex.ctx;
         if let Some(t) = target
             && let Some(words) =
                 runtime_words(&crate::analysis::name_of(ctx.analysis, ctx.overlay, t))
         {
-            return Some((0..words).map(Reg::R).collect());
+            return Some((0..words).map(|n| Some(Reg::R(n))).collect());
         }
         if let Some(p) = lift::import_prototype(ctx, reached.or(target)) {
             let count = usize::from(p.params);
-            return Some((0..count).filter_map(|i| arg_reg(i, p.floats)).collect());
+            return Some((0..count).map(|i| arg_reg(i, p.floats)).collect());
         }
         let t = target.map(|t| abi::reached(ctx.analysis, t))?;
         let f = ctx.analysis.function(t).filter(|f| f.thunk.is_none())?;
@@ -273,7 +273,7 @@ impl Lift<'_, '_> {
         })
     }
 
-    /// The arguments a call passes, each with its register.
+    /// The arguments a call passes, each with where it passes.
     ///
     /// # Arguments
     ///
@@ -286,19 +286,24 @@ impl Lift<'_, '_> {
         reached: Option<u64>,
         tail: bool,
     ) -> Vec<(ArgAt, Expr)> {
-        let regs = self
-            .callee_args(target, reached)
-            .unwrap_or_else(|| self.written_since_call(tail));
-        let mut out: Vec<(ArgAt, Expr)> = regs
-            .into_iter()
-            .map(|r| (ArgAt::A32(r), self.arg_value(r)))
-            .collect();
+        let regs = self.callee_args(target, reached).unwrap_or_else(|| {
+            (self.written_since_call(tail).into_iter())
+                .map(Some)
+                .collect()
+        });
         let stack_args = target
             .and_then(|t| {
                 super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
             })
             .map_or(0, |s| i64::from(s.stack));
-        out.extend(self.ex.stack_arguments(stack_args, 4));
+        let mut words = self.ex.stack_arguments(stack_args, 4).into_iter();
+        let out: Vec<(ArgAt, Expr)> = regs
+            .into_iter()
+            .filter_map(|r| match r {
+                Some(r) => Some((ArgAt::A32(r), self.arg_value(r))),
+                None => words.next(),
+            })
+            .collect();
         for (_, e) in &out {
             self.ex.note_escape(e);
         }
@@ -317,7 +322,7 @@ impl Lift<'_, '_> {
         let taken = target.and_then(|t| self.callee_args(Some(t), None));
         (0..a32_abi::INT_ARGS)
             .map(Reg::R)
-            .filter(|r| taken.as_ref().is_none_or(|regs| regs.contains(r)))
+            .filter(|r| taken.as_ref().is_none_or(|regs| regs.contains(&Some(*r))))
             .map(Key::A32)
             .collect()
     }
@@ -567,9 +572,9 @@ impl Lift<'_, '_> {
                 .stack;
         let returns = self.returns(Some(entry), None);
         let plain = stack == 0
-            && regs.iter().all(|r| matches!(r, Reg::R(_)))
+            && regs.iter().all(|r| matches!(r, Some(Reg::R(_))))
             && !matches!(returns, Returns::Float(_));
-        plain.then(|| (regs.into_iter().map(Key::A32).collect(), returns))
+        plain.then(|| (regs.into_iter().flatten().map(Key::A32).collect(), returns))
     }
 
     /// Lifts a return: the loads of a `pop` or load into `pc` first, then

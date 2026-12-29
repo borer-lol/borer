@@ -20,6 +20,8 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::isa::a32::{Mode, Modes};
 use borer_engine::program::{Arch, BinaryFormat, Feature, Program, Section, Symbol, SymbolKind};
 
+use crate::a32_image::{Code, image};
+
 mod conditions;
 mod shifts;
 pub(crate) mod thumb;
@@ -681,6 +683,26 @@ fn a_thumb_jump_through_a_table_of_import_thunks_stays_a_goto() {
     let a = Analysis::compute(&p);
     let out = decompile(&p, &a, &Overlay::default(), BASE).expect("decompiles");
     assert!(out.contains("goto *"), "{out}");
+}
+
+/// A fifth declared integer is on the stack, and the double declared after it
+/// is still the one in `d0`.
+#[test]
+fn a_double_after_a_stack_word_keeps_its_register() {
+    let p = image(
+        BASE,
+        Code::Arm(&[
+            0xeebd_0bc0, // ASM: vcvt.s32.f64 s0, d0
+            0xee10_0a10, // ASM: vmov r0, s0
+            0xe12f_ff1e, // ASM: bx lr
+        ]),
+    );
+    let declared = "int f(int a, int b, int c, int d, int e, double x)";
+    let mut o = Overlay::default();
+    o.prototypes
+        .insert(BASE, Proto::parse(declared).expect("parses"));
+    let text = decompile(&p, &Analysis::compute(&p), &o, BASE).expect("decompiles");
+    assert!(text.contains("(int32_t)x"), "{text}");
 }
 
 /// Decompiles a Thumb function made of `halves` at [`BASE`].

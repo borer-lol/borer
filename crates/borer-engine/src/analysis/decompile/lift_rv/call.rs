@@ -13,15 +13,28 @@
 
 use super::super::Ctx;
 use super::super::abi::{self, rv as rv_abi};
-use super::super::expr::{Expr, Key, Ty};
+use super::super::expr::{Expr, Key, Ty, bitcast, mask, mask_bits};
 use super::super::lift::{self, ArgAt, Callee, EffectKind, Returns, Shown, stated_returns};
 use super::Lift;
-use super::shape::{arg_reg, arg_regs};
+use super::shape::{arg_reg, arg_regs, float_bits};
 use crate::isa::rv::{Insn, Op as ROp, Reg};
 use crate::program::BinaryFormat;
 
 /// The register a Linux system call takes its number in, `a7`.
 pub(super) const SYSCALL_NR: Reg = Reg::X(17);
+
+/// Reads the bits an integer register passes as the float they are.
+///
+/// # Arguments
+///
+/// * `bits` - The register's value.
+/// * `float` - The parameter's type, `None` for one that is no float.
+fn passed_float(bits: Expr, float: Option<Ty>) -> Expr {
+    match float {
+        Some(ty) => bitcast(mask(bits, mask_bits(ty.bits())), ty),
+        None => bits,
+    }
+}
 
 /// Returns the name and argument registers of the Linux system call `nr`
 /// names in an image of `ctx`.
@@ -123,10 +136,10 @@ impl Lift<'_, '_> {
         }
     }
 
-    /// The argument registers a callee takes, the stack words past them
-    /// and whether a variable list follows, when its body or a declaration
-    /// says; a variable list adds the integer registers the caller set
-    /// past the fixed ones.
+    /// The register of each argument a callee takes, `None` for one on the
+    /// stack, and whether a variable list follows, when its body or a
+    /// declaration says; a variable list adds the integer registers the
+    /// caller set past the fixed ones.
     ///
     /// # Arguments
     ///
@@ -136,30 +149,30 @@ impl Lift<'_, '_> {
         &self,
         target: Option<u64>,
         reached: Option<u64>,
-    ) -> Option<(Vec<Reg>, i64, bool)> {
+    ) -> Option<(Vec<Option<Reg>>, bool)> {
         let ctx = &*self.ex.ctx;
-        let (mut regs, stack, variadic) =
-            if let Some(p) = lift::import_prototype(ctx, reached.or(target)) {
-                let count = usize::from(p.params);
-                let regs: Vec<Reg> = (0..count).filter_map(|i| arg_reg(i, p.floats)).collect();
-                let stack = count.saturating_sub(regs.len());
-                (regs, stack, p.variadic)
-            } else {
-                let t = target.map(|t| abi::reached(ctx.analysis, t))?;
-                let f = ctx.analysis.function(t).filter(|f| f.thunk.is_none())?;
-                let s = super::shape::callee_shape(ctx, f.entry)?;
-                let regs = arg_regs(ctx, f.entry)?.to_vec();
-                (regs, usize::try_from(s.stack).unwrap_or(0), s.variadic)
-            };
-        if variadic && stack == 0 {
-            let fixed: Vec<Reg> = regs.clone();
+        let (mut regs, variadic) = if let Some(p) = lift::import_prototype(ctx, reached.or(target))
+        {
+            let regs: Vec<Option<Reg>> = (0..usize::from(p.params))
+                .map(|i| arg_reg(i, p.floats))
+                .collect();
+            (regs, p.variadic)
+        } else {
+            let t = target.map(|t| abi::reached(ctx.analysis, t))?;
+            let f = ctx.analysis.function(t).filter(|f| f.thunk.is_none())?;
+            let s = super::shape::callee_shape(ctx, f.entry)?;
+            (arg_regs(ctx, f.entry)?.to_vec(), s.variadic)
+        };
+        if variadic && regs.iter().all(Option::is_some) {
+            let fixed = regs.clone();
             regs.extend(
                 self.written_since_call(false)
                     .into_iter()
-                    .filter(|r| matches!(r, Reg::X(_)) && !fixed.contains(r)),
+                    .map(Some)
+                    .filter(|r| matches!(r, Some(Reg::X(_))) && !fixed.contains(r)),
             );
         }
-        Some((regs, i64::try_from(stack).unwrap_or(0), variadic))
+        Some((regs, variadic))
     }
 
     /// The argument registers the caller set since the last call: the
@@ -222,7 +235,7 @@ impl Lift<'_, '_> {
         })
     }
 
-    /// The arguments a call passes, each with its register.
+    /// The arguments a call passes, each with where it passes.
     ///
     /// # Arguments
     ///
@@ -235,15 +248,26 @@ impl Lift<'_, '_> {
         reached: Option<u64>,
         tail: bool,
     ) -> Vec<(ArgAt, Expr)> {
-        let (regs, stack, _) = self
-            .callee_args(target, reached)
-            .unwrap_or_else(|| (self.written_since_call(tail), 0, false));
-        let mut out: Vec<(ArgAt, Expr)> = regs
-            .into_iter()
-            .map(|r| (ArgAt::Rv(r), self.arg_value(r)))
+        let regs = match self.callee_args(target, reached) {
+            Some((regs, _)) => regs,
+            None => (self.written_since_call(tail).into_iter())
+                .map(Some)
+                .collect(),
+        };
+        let stack = regs.iter().filter(|r| r.is_none()).count();
+        let words = i64::try_from(stack).unwrap_or(0);
+        let mut words = (self.ex.stack_arguments(words, i64::from(self.w() / 8))).into_iter();
+        let callee = target.map(|t| abi::reached(self.ex.ctx.analysis, t));
+        let out: Vec<(ArgAt, Expr)> = (regs.into_iter().enumerate())
+            .filter_map(|(i, r)| match r {
+                Some(r) => {
+                    let v = self.arg_value(r);
+                    let float = callee.and_then(|t| float_bits(self.ex.ctx, t, i, r));
+                    Some((ArgAt::Rv(r), passed_float(v, float)))
+                }
+                None => words.next(),
+            })
             .collect();
-        let word = i64::from(self.w() / 8);
-        out.extend(self.ex.stack_arguments(stack, word));
         for (_, e) in &out {
             self.ex.note_escape(e);
         }
@@ -371,11 +395,11 @@ impl Lift<'_, '_> {
     ///
     /// * `entry` - The function.
     pub(super) fn arg_keys(&self, entry: u64) -> Option<(Vec<Key>, Returns)> {
-        let (regs, stack, variadic) = self.callee_args(Some(entry), None)?;
-        let ints = regs.iter().all(|r| matches!(r, Reg::X(_)));
+        let (regs, variadic) = self.callee_args(Some(entry), None)?;
+        let ints = regs.iter().all(|r| matches!(r, Some(Reg::X(_))));
         let returns = self.returns(Some(entry), None);
-        let plain = ints && stack == 0 && !variadic && !matches!(returns, Returns::Float(_));
-        plain.then(|| (regs.into_iter().map(Key::Rv).collect(), returns))
+        let plain = ints && !variadic && !matches!(returns, Returns::Float(_));
+        plain.then(|| (regs.into_iter().flatten().map(Key::Rv).collect(), returns))
     }
 
     /// Lifts a return: `return a0;` (or `fa0`) when the function hands a

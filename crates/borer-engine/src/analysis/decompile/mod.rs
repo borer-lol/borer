@@ -432,6 +432,11 @@ impl<'a> Ctx<'a> {
         Some(i)
     }
 
+    /// Returns the address of the function's entry block.
+    fn entry(&self) -> Option<u64> {
+        self.block_starts.iter().nth(self.entry_block).copied()
+    }
+
     /// Returns the name resolver for rendering.
     ///
     /// An x86 function's stack arguments sit above its return address and

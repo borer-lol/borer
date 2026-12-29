@@ -393,6 +393,71 @@ fn a_stack_parameter_past_a_float_takes_its_own_position() {
     assert!(text.contains("return j;"), "{text}");
 }
 
+/// A ninth declared double is in `a0`, the first integer register, as its
+/// bits, and the integer after it in `a1`.
+#[test]
+fn a_ninth_double_takes_an_integer_register() {
+    let nine = "double a, double b, double c, double d, double e, double g, double h, \
+                double i, double j";
+    let cases = [
+        (
+            format!("double f({nine})"),
+            0xf205_0553, // ASM: fmv.d.x fa0, a0
+            "return j;",
+        ),
+        (
+            format!("long f({nine})"),
+            0x0015_0513, // ASM: addi a0, a0, 1
+            "*(uint64_t*)&j + 1",
+        ),
+        (
+            format!("long f({nine}, long k)"),
+            0x0005_8513, // ASM: mv a0, a1
+            "return k;",
+        ),
+    ];
+    for (declared, body, shown) in cases {
+        let code = [(body, 4), (0x0000_8067, 4)]; // ASM: ret
+        let text = declared_as(&code, Arch::RiscV64, &declared);
+        assert!(text.contains(shown), "{declared}\n{text}");
+    }
+}
+
+/// A ninth integer is on the stack, and the double declared after it is still
+/// the one in `fa0`, in the function and in a call to it.
+#[test]
+fn a_double_after_a_stack_word_keeps_its_register() {
+    let declared = "long f(long a, long b, long c, long d, long e, long g, long h, long i, \
+                    long j, double x)";
+    let code = [
+        (0xc225_1553, 4), // ASM: fcvt.l.d a0, fa0, rtz
+        (0x0000_8067, 4), // ASM: ret
+        (0xff01_0113, 4), // ASM: addi sp, sp, -16
+        (0x0011_3423, 4), // ASM: sd ra, 8(sp)
+        (0x0070_0293, 4), // ASM: li t0, 7
+        (0x0051_3023, 4), // ASM: sd t0, 0(sp)
+        (0xfe9f_f0ef, 4), // ASM: jal 0x10000
+        (0x0081_3083, 4), // ASM: ld ra, 8(sp)
+        (0x0101_0113, 4), // ASM: addi sp, sp, 16
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let text = declared_as(&code, Arch::RiscV64, declared);
+    assert!(text.contains("(int64_t)x"), "{text}");
+    let mut p = image(&assemble(&code), Arch::RiscV64);
+    p.symbols.push(Symbol {
+        name: "caller".to_owned(),
+        addr: AT + 8,
+        kind: SymbolKind::Export,
+    });
+    let mut o = Overlay::default();
+    o.prototypes
+        .insert(AT, Proto::parse(declared).expect("parses"));
+    let caller = decompile(&p, &Analysis::compute(&p), &o, AT + 8).expect("decompiles");
+    assert!(caller.contains("a9, 7, a1)"), "{caller}");
+    let rows = calls_tsv(&p, &Analysis::compute(&p), &o, "0x10000").expect("calls");
+    assert!(rows.contains("a9, 7, a1)"), "{rows}");
+}
+
 /// On RV32 a declared 64-bit integer takes the pair `a0` and `a1`, which
 /// the declaration's positions cannot say, so the body places the
 /// parameters and a read of `a2` is the third one, not a local.

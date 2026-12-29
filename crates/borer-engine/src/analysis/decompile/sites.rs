@@ -243,10 +243,14 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
                 floats_seen += 1;
                 next
             }
-            ArgAt::Operand | ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => next,
+            ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => {
+                regs_seen += 1;
+                next
+            }
+            ArgAt::Operand => next,
             ArgAt::Stack(off, _) | ArgAt::Room(off) => {
                 let first = if regs_a64 > 0 {
-                    regs_a64
+                    regs_seen
                 } else if bitness == 32 {
                     regs32
                 } else {
