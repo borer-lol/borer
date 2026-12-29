@@ -391,11 +391,26 @@ impl Exec<'_, '_> {
             Some(addr) => self.read_at(addr.clone(), Self::mem_ty(instr)),
             None => self.val(instr, 0),
         };
-        self.flags = Flags::Carry(bit_at(v.clone(), n, bits));
+        self.bit_flags(bit_at(v.clone(), n, bits));
         let result = fold(op, v, operand, bits);
         match addr {
             Some(addr) => self.store_at(addr, Self::mem_ty(instr), result),
             None => self.write_op0(instr, result),
+        }
+    }
+
+    /// Sets the flags `bt`, `bts`, `btr` and `btc` leave: the carry is the
+    /// bit from before.
+    ///
+    /// SPEC: Intel SDM Vol. 2, BT: the zero flag is unaffected, so where only
+    /// that is read the flags from before stay.
+    ///
+    /// # Arguments
+    ///
+    /// * `bit` - The bit, 0 or 1.
+    pub(super) fn bit_flags(&mut self, bit: Expr) {
+        if self.flags_needed & !RflagsBits::ZF != 0 {
+            self.flags = Flags::Carry(bit);
         }
     }
 

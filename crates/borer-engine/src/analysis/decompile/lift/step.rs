@@ -1076,7 +1076,7 @@ impl Exec<'_, '_> {
                     }
                 };
                 let bit = bit_at(v, n, bits);
-                self.flags = Flags::Carry(bit);
+                self.bit_flags(bit);
             }
             Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
                 if instr.op_count() == 2

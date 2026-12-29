@@ -289,7 +289,9 @@ impl Exec<'_, '_> {
     ///
     /// A reader of the carry needs the bit from before. The new value of an
     /// `atomic_or32` no longer holds it, so the line is then
-    /// `tmp = atomic_fetch_or32(m, bit);`, which returns the old value.
+    /// `tmp = atomic_fetch_or32(m, bit);`, which returns the old value. A
+    /// reader of the zero flag alone needs neither: the flags from before
+    /// stay ([`Exec::bit_flags`]).
     ///
     /// # Arguments
     ///
@@ -307,9 +309,8 @@ impl Exec<'_, '_> {
         let bits = ty.bits();
         let loc = self.atomic_location(addr, ty, &mut [&mut operand, &mut n], None);
         let operands = [&loc, &operand];
-        if self.flags_needed == 0 {
+        if self.flags_needed & !RflagsBits::ZF == 0 {
             self.atomic_line(None, format_args!("atomic_{name}{bits}"), &operands);
-            self.flags = Flags::Unknown;
             return;
         }
         let old = self.fresh_tmp(ty);
@@ -318,7 +319,7 @@ impl Exec<'_, '_> {
             format_args!("atomic_fetch_{name}{bits}"),
             &operands,
         );
-        self.flags = Flags::Carry(bit_at(Expr::Var(old), n, bits));
+        self.bit_flags(bit_at(Expr::Var(old), n, bits));
     }
 
     /// Writes `lock not [m]` as an atomic exclusive or with every bit set.
