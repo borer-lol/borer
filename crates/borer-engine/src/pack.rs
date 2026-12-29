@@ -217,7 +217,7 @@ pub const KEYS: &[Key] = &[
         list: true,
         extends: false,
         defaults: &[],
-        meaning: "a script file, relative to the pack's own file, that runs after the analysis; the names it proposes go on functions borer left unnamed or named by vtable slot",
+        meaning: "a script file, relative to the pack's own file, that runs after the analysis; the names it proposes go on functions borer left unnamed or named by vtable slot; the scripts of every pack loaded share 2000 `decompile` and `scenario` calls an analysis",
     },
     Key {
         section: "imports",

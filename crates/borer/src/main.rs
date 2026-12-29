@@ -107,6 +107,10 @@ struct BorerServer {
     analysis: Arc<RwLock<Option<Arc<Analysis>>>>,
     /// Cold requests for this load share one computation until it is published.
     pending_analysis: Arc<Mutex<state::PendingAnalysis>>,
+    /// The analysis of the loaded program whose pack scripts were stopped
+    /// with their request, for the next request to run them on; reset by
+    /// `load_binary`.
+    unscripted: Arc<Mutex<Option<state::Unscripted>>>,
     /// Coordinates two readers at the same cold miss in the sharing test.
     #[cfg(test)]
     cold_probe: Option<Arc<state::ColdProbe>>,
@@ -804,17 +808,18 @@ fn slim_tool(mut t: Tool) -> Tool {
 impl BorerServer {
     /// Lists function names (overlay, symbols, `sub_X`) starting with a prefix.
     ///
+    /// It reads only an analysis already held: a completion runs outside the
+    /// gate, with no deadline, so it must not start one.
+    ///
     /// # Arguments
     ///
     /// * `prefix` - Lower-cased prefix; empty lists everything.
     ///
     /// # Returns
     ///
-    /// Sorted, deduplicated names; empty when no analysis is available.
+    /// Sorted, deduplicated names; empty when no analysis is held.
     fn complete_names(&self, prefix: &str) -> Vec<String> {
-        let Ok(a) = self.ensure_analysis() else {
-            return Vec::new();
-        };
+        let a = self.analysis_held();
         let o = self.overlay();
         let mut names: Vec<String> = a
             .functions
