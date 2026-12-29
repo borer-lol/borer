@@ -189,9 +189,9 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
     super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
-/// Checks that a function of 256 blocks takes at most three times the heap
-/// one of 128 does to decompile, where each block leaves the ones after it
-/// facts of its own.
+/// Checks that a function of twice the blocks takes at most three times the
+/// heap to decompile, where each block leaves the ones after it facts of
+/// its own.
 ///
 /// A block's state knows what every block before it left. A copy of it all
 /// per block takes four times the heap for twice the blocks.
@@ -200,22 +200,25 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
 ///
 /// * `arch` - The instruction set, x86 or x64.
 /// * `head` - What the function starts with.
+/// * `short` - The blocks of the shorter function.
+/// * `fills` - The facts a block leaves, then it branches to `tail`.
 /// * `fill` - The instructions that leave the fact of a number, as many
-///   bytes for each. A block holds sixteen, then a branch to `tail`.
+///   bytes for each.
 /// * `tail` - The one exit.
 fn blocks_that_fill_take_little_heap(
     arch: Arch,
     head: &[u8],
+    short: u32,
+    fills: u32,
     fill: impl Fn(u32) -> Vec<u8>,
     tail: &[u8],
 ) {
-    const FILLS: u32 = 16;
     let _serial = super::serial();
     let filled = |blocks: u32| {
         let mut code = head.to_vec();
         for i in 0..blocks {
             let start = code.len();
-            code.extend((0..FILLS).flat_map(|n| fill(FILLS * i + n)));
+            code.extend((0..fills).flat_map(|n| fill(fills * i + n)));
             code.extend([0xf7, 0xc7]); // ASM: test edi, 1 << (i % 31)
             code.extend((1u32 << (i % 31)).to_le_bytes());
             code.extend([0x0f, 0x85]); // ASM: jnz to the tail
@@ -229,7 +232,7 @@ fn blocks_that_fill_take_little_heap(
         let a = Analysis::compute(&p);
         (p, a)
     };
-    let [short, long] = [128, 256].map(|blocks| {
+    let [little, much] = [short, 2 * short].map(|blocks| {
         let (_, text, peak) = super::comparable(
             || filled(blocks),
             |(p, a)| decompile(p, a, &Overlay::default(), 0x1000),
@@ -238,8 +241,8 @@ fn blocks_that_fill_take_little_heap(
         peak
     });
     assert!(
-        long < 3 * short,
-        "{short} bytes for 128 blocks, {long} for 256"
+        much < 3 * little,
+        "{little} bytes for {short} blocks, {much} for twice as many"
     );
 }
 
@@ -253,21 +256,26 @@ fn with_dword(opcode: &[u8], last: u32) -> Vec<u8> {
     [opcode, &last.to_le_bytes()].concat()
 }
 
-/// Blocks that each fill stack slots of their own decompile in little heap.
+/// Blocks that each fill stack slots of their own decompile in little heap,
+/// sixteen a block or one.
 #[test]
 fn a_slot_filled_per_block_decompiles_in_little_heap() {
-    blocks_that_fill_take_little_heap(
-        Arch::X86_64,
-        &[0x48, 0x81, 0xec, 0x00, 0x00, 0x04, 0x00], // ASM: sub rsp, 0x40000
-        |i| {
-            let store = [0xc7, 0x84, 0x24]; // ASM: mov dword [rsp + 8 * i], i + 7
-            with_dword(&with_dword(&store, 8 * i), i + 7)
-        },
-        &[
-            0x48, 0x81, 0xc4, 0x00, 0x00, 0x04, 0x00, // ASM: add rsp, 0x40000
-            0xc3, // ASM: ret
-        ],
-    );
+    for (short, fills) in [(128, 16), (256, 1)] {
+        blocks_that_fill_take_little_heap(
+            Arch::X86_64,
+            &[0x48, 0x81, 0xec, 0x00, 0x00, 0x04, 0x00], // ASM: sub rsp, 0x40000
+            short,
+            fills,
+            |i| {
+                let store = [0xc7, 0x84, 0x24]; // ASM: mov dword [rsp + 8 * i], i + 7
+                with_dword(&with_dword(&store, 8 * i), i + 7)
+            },
+            &[
+                0x48, 0x81, 0xc4, 0x00, 0x00, 0x04, 0x00, // ASM: add rsp, 0x40000
+                0xc3, // ASM: ret
+            ],
+        );
+    }
 }
 
 /// Blocks that each push words a call left nothing in decompile in little
@@ -281,6 +289,8 @@ fn a_room_pushed_per_block_decompiles_in_little_heap() {
             0x89, 0xe5, // ASM: mov ebp, esp
             0xff, 0xd0, // ASM: call eax
         ],
+        128,
+        16,
         |_| vec![0x51], // ASM: push ecx
         &[
             0x89, 0xec, // ASM: mov esp, ebp
@@ -297,6 +307,8 @@ fn a_wide_access_per_block_decompiles_in_little_heap() {
     blocks_that_fill_take_little_heap(
         Arch::X86_64,
         &[0x48, 0x81, 0xec, 0x00, 0x00, 0x04, 0x00], // ASM: sub rsp, 0x40000
+        128,
+        16,
         |i| {
             let store = [0xc5, 0xfc, 0x11, 0x84, 0x24]; // ASM: vmovups [rsp + 64 * i], ymm0
             let load = [0xc5, 0xfc, 0x10, 0x8c, 0x24]; // ASM: vmovups ymm1, [rsp + 64 * i + 32]
@@ -319,6 +331,8 @@ fn an_alloca_per_block_decompiles_in_little_heap() {
             0x55, // ASM: push rbp
             0x48, 0x89, 0xe5, // ASM: mov rbp, rsp
         ],
+        128,
+        16,
         |_| {
             vec![
                 0x48, 0x89, 0xec, // ASM: mov rsp, rbp
