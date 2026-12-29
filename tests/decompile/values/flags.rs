@@ -278,3 +278,20 @@ fn a_subtract_with_borrow_after_a_float_compare_reads_the_compare() {
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert_flags_known(&text);
 }
+
+/// A branch on the zero flag of an `adc` that adds no carry reads the sum
+/// where it lands, not a copy of the count from before.
+#[test]
+fn a_zero_test_of_an_add_with_a_clear_carry_reads_the_sum() {
+    let code = [
+        0xb8, 0xf8, 0xff, 0xff, 0xff, // ASM: mov eax, -8
+        0x01, 0xd1, // ASM: add ecx, edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d, r8d
+        0x83, 0xd0, 0x01, // ASM: adc eax, 1
+        0x75, 0xf6, // ASM: jne 0x140001005
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(!text.contains("tmp_"), "{text}");
+}
