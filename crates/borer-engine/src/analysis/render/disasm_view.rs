@@ -2,7 +2,7 @@
 //! the plain-text listing ([`disasm_function_with`]) and the typed token
 //! [`View`] ([`disasm_view`]) cannot drift.
 
-use super::{Analysis, BasicBlock, Overlay, disasm, name_of, short_name};
+use super::{Analysis, BasicBlock, Overlay, disasm, function_notes, name_of, short_name};
 use crate::analysis::decompile::lexer::{self, Lex, Piece};
 use crate::analysis::decompile::view::{import_id, said};
 use crate::analysis::syscalls::{self, SyscallSite};
@@ -97,6 +97,9 @@ pub fn disasm_function(
 }
 
 /// Renders a whole function's disassembly block by block as plain text.
+///
+/// What was not read of the function follows the header
+/// ([`super::text_notes`]).
 ///
 /// Block starts get `L_<addr>:` labels, overlay names and comments appear
 /// inline, and branch targets that are functions or named addresses get a
@@ -271,6 +274,10 @@ fn disasm_into<S: Sink>(
         None,
     );
     out.end_line();
+    for note in function_notes(p, a, entry, "//").lines() {
+        out.put(note, Kind::Comment, None);
+        out.end_line();
+    }
     let mut budget = max_instrs;
     let sites = syscalls::sites_of(p, a, f);
     let mut x86 = match isa {

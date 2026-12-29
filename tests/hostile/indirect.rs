@@ -12,7 +12,7 @@ use borer_engine::analysis::decompile::export::{Library, export};
 use borer_engine::analysis::decompile::{answer_header, decompile};
 use borer_engine::analysis::render::{
     CANDIDATES_MAX, Census, Form, INCOMPLETE_NOTE, UNREAD_TABLE_NOTE, census, certify_tsv,
-    cfg_mermaid, function_detail, function_summary,
+    cfg_mermaid, disasm_function, function_detail, function_summary,
 };
 use borer_engine::analysis::vtables::ClassInfo;
 use borer_engine::analysis::{Analysis, Overlay};
@@ -1015,8 +1015,8 @@ fn a_call_of_a_cut_function_goes_on() {
     }
 }
 
-/// The summary, the detail and the control-flow graph of a function that was cut
-/// short say so in their own comments, and those of one that fits do not.
+/// The summary, the detail, the control-flow graph and the listing of a function
+/// that was cut short say so in their own comments, and those of one that fits do not.
 ///
 /// The function before it is told of the lists that may be short alone.
 #[test]
@@ -1031,6 +1031,7 @@ fn every_answer_about_a_cut_function_says_so() {
                 ("#", function_summary(&p, &a, &o, entry)),
                 ("#", function_detail(&p, &a, &o, entry, 0)),
                 ("%%", cfg_mermaid(&p, &a, &o, entry, 0)),
+                ("//", disasm_function(&p, &a, &o, entry, 10, false)),
             ]
             .map(|(mark, text)| (mark, text.expect("a function")))
         };
