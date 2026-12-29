@@ -41,7 +41,7 @@ use super::Ctx;
 use super::expr::{Expr, Flags, Key, Op, fold};
 use super::lift::region::Touch;
 use super::lift::{
-    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
+    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn, status_needed,
 };
 use crate::analysis::a32::{decode as decode_at, guarded, skip};
 use crate::analysis::{BlockTerm, Function};
@@ -146,6 +146,7 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
     };
     let live = flags::live_after(instrs, facts.flags_out);
     let readers = flags::readers_after(instrs, facts.flags_out);
+    let status = status_needed(instrs, flags::status_use);
     let mut out = BlockOut::default();
     let mut jcc = None;
     for (idx, i) in instrs.iter().enumerate() {
@@ -154,6 +155,7 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
             lift.ex.comment(i.va);
         }
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
+        lift.ex.status_needed = status.get(idx).copied().unwrap_or(true);
         lift.ex.need_at(idx);
         lift.readers = readers.get(idx).copied().unwrap_or_default();
         if guarded(i) && idx != 0 {

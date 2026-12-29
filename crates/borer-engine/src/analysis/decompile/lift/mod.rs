@@ -74,8 +74,8 @@ use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, s
 use state::Operand;
 pub(in crate::analysis::decompile) use state::is_register;
 pub(in crate::analysis::decompile) use stated::*;
-pub(in crate::analysis::decompile) use status::Status;
-use status::high_byte;
+pub(in crate::analysis::decompile) use status::{Status, StatusUse, status_needed};
+use status::{high_byte, status_use};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -936,6 +936,9 @@ pub(super) struct Exec<'c, 'a> {
     /// the flags are dead at the current instruction, every bit when the
     /// reader is out of sight.
     pub(super) flags_needed: u32,
+    /// The current instruction or a later one may fetch the outcome in the
+    /// status word ([`status_needed`]).
+    pub(super) status_needed: bool,
     /// A variable known to hold a constant throughout this block (the edge
     /// into it was an equality branch); substituted into the values read,
     /// as far as the constant reaches ([`Exec::assumed`]).
@@ -1093,6 +1096,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             readers: None,
             rax_live_out: None,
             flags_needed: u32::MAX,
+            status_needed: true,
             big_written: BTreeMap::new(),
             shown: BTreeSet::new(),
             deferred: None,
@@ -1211,6 +1215,23 @@ impl Exec<'_, '_> {
     }
 }
 
+/// Returns the flag bits a later reader needs after each instruction of a
+/// block, every bit past one whose successors read the flags.
+///
+/// # Arguments
+///
+/// * `instrs` - The block's instructions.
+/// * `flags_out` - Whether a successor reads the flags.
+fn flags_live_after(instrs: &[Instruction], flags_out: bool) -> Vec<u32> {
+    let mut live_after = vec![0u32; instrs.len()];
+    let mut live: u32 = if flags_out { u32::MAX } else { 0 };
+    for (after, instr) in live_after.iter_mut().zip(instrs).rev() {
+        *after = live;
+        live = (live & !flags_always_written(instr)) | instr.rflags_read();
+    }
+    live_after
+}
+
 /// Executes one block from `env`, returning its lines and control-flow facts.
 ///
 /// Flags inherited from the predecessors seed the executor. Flag liveness is
@@ -1259,12 +1280,8 @@ pub(super) fn exec_block(
         let rax = Key::Reg(canon(Register::RAX, ex.bitness()));
         ex.rax_live_out = Some(live(rax));
     }
-    let mut flags_live_after = vec![0u32; instrs.len()];
-    let mut live_flags: u32 = if flags_out { u32::MAX } else { 0 };
-    for (idx, instr) in instrs.iter().enumerate().rev() {
-        flags_live_after[idx] = live_flags;
-        live_flags = (live_flags & !flags_always_written(instr)) | instr.rflags_read();
-    }
+    let flags_live_after = flags_live_after(instrs, flags_out);
+    let status_needed = status_needed(instrs, status_use);
     let mut out = BlockOut::default();
     let mut jcc: Option<(Cc, u64, u64)> = None;
     let mut go_folded = false;
@@ -1273,6 +1290,7 @@ pub(super) fn exec_block(
         ex.arrive(instr, &mut out.depths);
         ex.ahead.step = idx;
         ex.flags_needed = flags_live_after[idx];
+        ex.status_needed = status_needed[idx];
         ex.need_at(idx);
         match instr.flow_control() {
             FlowControl::ConditionalBranch => {

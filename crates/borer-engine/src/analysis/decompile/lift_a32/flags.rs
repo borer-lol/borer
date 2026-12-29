@@ -11,7 +11,7 @@
 //! too, its carry and overflow computed.
 
 use super::super::expr::{Cc, Cond as XCond, Expr, Flags, Op, fold, ternary};
-use super::super::lift::FLAGS_MAX;
+use super::super::lift::{FLAGS_MAX, StatusUse};
 use crate::isa::a32::{Cond, DpKind, Flow, Insn, Op as AOp, Operand, PC, Reg, Shift};
 use crate::isa::x86::ConditionCode;
 
@@ -205,6 +205,22 @@ pub(super) fn live_after(instrs: &[Insn], flags_out: bool) -> Vec<u32> {
         }
     }
     after
+}
+
+/// Returns what an instruction does with the outcome of a float compare in
+/// the status word. One that may not run ends nothing.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+pub(super) fn status_use(i: &Insn) -> StatusUse {
+    match i.op {
+        AOp::Vmrs { rt: PC } => StatusUse::Reads,
+        _ if i.predicated() => StatusUse::Keeps,
+        AOp::FpCmp { .. } | AOp::Vmsr { .. } => StatusUse::Sets,
+        _ if matches!(i.flow(), Flow::Call | Flow::Return) => StatusUse::Ends,
+        _ => StatusUse::Keeps,
+    }
 }
 
 /// Tells whether a block reads the flags before it sets them.

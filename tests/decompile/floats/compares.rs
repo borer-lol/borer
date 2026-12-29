@@ -161,6 +161,34 @@ fn an_x87_compare_already_read_is_not_kept() {
     assert!(!text.contains("tmp_"), "{text}");
 }
 
+/// A compare whose outcome nothing fetches, as one used for its pop, needs no
+/// copy either.
+#[test]
+fn a_compare_nothing_reads_is_not_kept() {
+    let popped = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx,[esp+8]
+        0x8b, 0x54, 0x24, 0x0c, // ASM: mov edx,[esp+0xc]
+        0xdd, 0x00, // ASM: fld qword [eax]
+        0xdc, 0x19, // ASM: fcomp qword [ecx]
+        0xc7, 0x02, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [edx],7
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program32(&popped), ENTRY);
+    assert!(text.contains(" = 7;"), "{text}");
+    assert!(!text.contains("tmp_"), "{text}");
+    let single = [
+        0xed90_0a00, // ASM: vldr s0, [r0]
+        0xeeb4_0a60, // ASM: vcmp.f32 s0, s1
+        0xe580_1000, // ASM: str r1, [r0]
+        0xe3a0_0000, // ASM: mov r0, #0
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &single);
+    assert!(text.contains(" = a2;"), "{text}");
+    assert!(!text.contains("tmp_"), "{text}");
+}
+
 /// An x87 compare through a register the text writes out before the status
 /// word is read keeps what it read through the old one.
 #[test]
