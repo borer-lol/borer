@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use super::GUESS_WALK_MAX;
 use crate::analysis::Function;
 use crate::num::from_usize;
 use crate::program::Program;
@@ -103,6 +104,21 @@ pub(in crate::analysis) fn block_records(func: &Function) -> usize {
 /// * `program` - The loaded image.
 pub(super) fn ahead(program: &Program) -> u64 {
     code_bytes(program).clamp(AHEAD_MIN, AHEAD_MAX)
+}
+
+/// Returns how many instructions one lane may walk of a batch: its share, or a
+/// guess's whole cap where that is more.
+///
+/// A lane hands back nothing of a walk past its budget, which is then made again
+/// on the pass's own walker. A guess that ran too long keeps nothing, so the
+/// larger budget holds no more for it.
+///
+/// # Arguments
+///
+/// * `ahead` - What the batch may hold ([`ahead`]).
+/// * `lanes` - How many lanes share it, one at least.
+pub(super) fn per_lane(ahead: u64, lanes: usize) -> u64 {
+    (ahead / from_usize(lanes).max(1)).max(GUESS_WALK_MAX)
 }
 
 /// Counts the bytes of the file its executable sections hold, each once

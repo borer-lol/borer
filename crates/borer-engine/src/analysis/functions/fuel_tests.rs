@@ -8,7 +8,7 @@
 
 use std::num::NonZeroUsize;
 
-use super::room::{block_records, code_bytes};
+use super::room::{block_records, code_bytes, per_lane};
 use super::sets::AddrSet;
 use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Worker, walk_capped};
 use super::{
@@ -158,6 +158,14 @@ fn tiny_functions_stop_at_the_room_there_is() {
     let a = Analysis::compute(&p);
     assert!(a.incomplete);
     assert_eq!(a.functions.len(), 116_508);
+}
+
+/// A lane may walk its share of a batch, and never less than a guess's whole cap.
+#[test]
+fn a_lane_may_walk_a_whole_guess() {
+    assert_eq!(per_lane(1 << 20, 4), 262_144);
+    assert_eq!(per_lane(1 << 20, 32), 65_536);
+    assert_eq!(per_lane(1 << 16, 2), 65_536);
 }
 
 /// A lane hands back a guess that ran too long, holding nothing, and walks

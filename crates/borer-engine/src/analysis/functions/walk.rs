@@ -15,7 +15,7 @@ use super::guess::{
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
 };
-use super::room::{Room, block_records};
+use super::room::{Room, block_records, per_lane};
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
 use super::tables::{ResolvedTable, resolve_jump_table};
@@ -33,7 +33,6 @@ use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, FlowControl, Instruction, Mnemonic, OpKind, Register, immediate_dword,
 };
-use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 use smallvec::SmallVec;
 
@@ -1136,7 +1135,7 @@ impl WalkState<'_> {
             }
             let threads = lanes.lanes.len().min(batch.len());
             let sent = (batch.len() >= WAVE_MIN && threads > 1).then(|| {
-                let budget = self.worker.fuel.min(self.ahead / from_usize(threads));
+                let budget = self.worker.fuel.min(per_lane(self.ahead, threads));
                 Ahead {
                     batch,
                     threads,
