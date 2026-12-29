@@ -3,9 +3,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::analysis::decompile::abi::{Conv, takes_go_registers};
 use crate::analysis::is_imm;
 use crate::fxmap::FxHashMap;
 use crate::isa::x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
+use crate::program::Program;
 
 /// Most stack-passed arguments a body is credited with.
 ///
@@ -167,10 +169,11 @@ impl FrameFacts {
     ///
     /// # Arguments
     ///
-    /// * `shadow` - Bytes of callee-owned home space above the return address
-    ///   (32 for the Microsoft x64 convention, 0 for SysV and 32-bit code).
-    /// * `word` - Stack word size in bytes: what a push moves the stack
-    ///   pointer by, the width of the return address, and the distance
+    /// * `program` - The loaded image, for its Go function table.
+    /// * `entry` - The function's entry.
+    /// * `conv` - The program's convention: its shadow space above the
+    ///   return address, and its stack word, which is what a push moves the
+    ///   stack pointer by, the width of the return address, and the distance
     ///   between two arguments.
     ///
     /// # Returns
@@ -179,7 +182,9 @@ impl FrameFacts {
     /// the return address and shadow space, of those within [`ARGS_MAX`]: a
     /// read past it is no argument. Zero when the frame
     /// is sized at runtime and its size is unknown, since a local read cannot
-    /// then be told from an argument.
+    /// then be told from an argument. Zero for a Go function too: it keeps
+    /// its register arguments above the return address, and these references
+    /// do not say which of them it wrote.
     ///
     /// Each read is placed against the stack pointer as it stood at that
     /// instruction: the pushes, pops and cleanups before it, and every
@@ -192,10 +197,11 @@ impl FrameFacts {
     /// ([`FrameFacts::epilogues`]). The pushes, pops and cleanups are sorted
     /// once, so each read is placed by a search, not a pass over them all:
     /// an obfuscator's body holds a hundred thousand of each.
-    pub(super) fn stack_args(&self, shadow: i64, word: i64) -> u32 {
-        if self.dynamic_frame && self.sub_rsp.is_none() {
+    pub(super) fn stack_args(&self, program: &Program, entry: u64, conv: &Conv) -> u32 {
+        if (self.dynamic_frame && self.sub_rsp.is_none()) || takes_go_registers(program, entry) {
             return 0;
         }
+        let word = conv.word;
         let epilogue = self.epilogues();
         let mut pushes = self.pushes.clone();
         pushes.sort_unstable();
@@ -245,7 +251,7 @@ impl FrameFacts {
                     frame_pointer?
                 };
                 let entry_rel = disp - below;
-                let first = word + shadow;
+                let first = word + conv.shadow;
                 (entry_rel >= first)
                     .then(|| (entry_rel - first) / word + 1)
                     .filter(|n| *n <= ARGS_MAX)

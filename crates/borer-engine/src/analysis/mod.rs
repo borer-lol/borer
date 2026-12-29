@@ -345,6 +345,8 @@ pub struct Function {
     /// Stack-passed arguments this function reads (slots above the shadow
     /// space and return address), from `[rsp+X]`/`[rbp+X]` accesses after the
     /// prologue. Callers need only materialize that many outgoing slots.
+    /// Zero for a Go function, which keeps its register arguments in the
+    /// same place: the decompiler tells those apart.
     pub stack_args: u32,
     /// Bytes of arguments the function pops on return (`ret imm16`), which
     /// a `stdcall` or `thiscall` function states exactly; zero when the

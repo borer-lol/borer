@@ -2127,7 +2127,7 @@ pub(super) fn walk_function(
         param_hints: BTreeMap::new(),
         ret_hint: None,
         stack_args: frame
-            .stack_args(conv.shadow, conv.word)
+            .stack_args(program, entry, conv)
             .max(stack_pop / u32::try_from(conv.word).unwrap_or(8)),
         stack_pop,
     };

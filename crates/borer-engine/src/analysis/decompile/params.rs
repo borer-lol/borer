@@ -1309,7 +1309,9 @@ fn frame_pointer(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> Opti
 /// read above the return address and the shadow space before its
 /// block writes it is an argument; the highest one within
 /// [`STACK_PARAMS_MAX`] sets the count, and a read beyond that is no
-/// argument.
+/// argument. A Go function keeps its register arguments in slots above the
+/// stack ones and reads them back in another block, so a slot it writes in
+/// any block is none.
 ///
 /// # Arguments
 ///
@@ -1332,7 +1334,8 @@ pub(super) fn stack_params_read(
     let frame = frame_pointer(ctx, code, entry);
     let word = ctx.conv.word;
     let first = word + ctx.conv.shadow;
-    let mut most = 0u32;
+    let keeps_registers = *ctx.conv == abi::GO_X64;
+    let (mut read, mut kept) = (BTreeSet::new(), BTreeSet::new());
     for (block, at) in code.iter().zip(&depths) {
         let mut sp = *at;
         let mut written: BTreeSet<i64> = BTreeSet::new();
@@ -1356,20 +1359,25 @@ pub(super) fn stack_params_read(
                     | OpAccess::CondRead
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite
-                        if o >= first && (o - first) % word == 0 && !written.contains(&o) =>
+                        if o >= first
+                            && (o - first) % word == 0
+                            && (o - first) / word < i64::from(STACK_PARAMS_MAX)
+                            && !written.contains(&o) =>
                     {
-                        let n = u32::try_from((o - first) / word + 1).unwrap_or(u32::MAX);
-                        if n <= STACK_PARAMS_MAX {
-                            most = most.max(n);
-                        }
+                        read.insert(o);
                     }
                     _ => {}
                 }
             }
             sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
         }
+        if keeps_registers {
+            kept.append(&mut written);
+        }
     }
-    most
+    read.difference(&kept)
+        .max()
+        .map_or(0, |o| u32::try_from((o - first) / word + 1).unwrap_or(0))
 }
 
 /// Returns how far an instruction moves the stack pointer, when that is

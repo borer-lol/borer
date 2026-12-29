@@ -744,7 +744,50 @@ fn a_go_function_that_spills_its_arguments_is_not_variadic() {
     let shown = decompile(&p, &Analysis::compute(&p), &Overlay::default(), MAIN);
     let shown = shown.expect("main.main decompiles");
     assert!(shown.contains(" a9"), "{shown}");
+    assert!(!shown.contains("a10"), "{shown}");
     assert!(!shown.contains("..."), "{shown}");
+}
+
+/// The slots a Go function keeps its register arguments in are no stack
+/// arguments.
+///
+/// `main.main` stores its one argument above the return address across a
+/// call and reads it back in another block. The slot counted as the first
+/// stack argument, and the signature listed ten. `main.tenth` reads its
+/// tenth argument from the same place and never writes it.
+#[test]
+fn a_go_function_s_spill_slots_are_no_stack_arguments() {
+    let mut text = vec![0xccu8; 0x46];
+    let code: [(usize, &[u8]); 13] = [
+        (0x00, &[0x55]),                         // ASM: push rbp
+        (0x01, &[0x48, 0x89, 0xe5]),             // ASM: mov rbp,rsp
+        (0x04, &[0x48, 0x83, 0xec, 0x10]),       // ASM: sub rsp,0x10
+        (0x08, &[0x48, 0x89, 0x44, 0x24, 0x20]), // ASM: mov [rsp+0x20],rax
+        (0x0d, &[0xe8, 0x1e, 0, 0, 0]),          // ASM: call 0x1030
+        (0x12, &[0x48, 0x85, 0xc0]),             // ASM: test rax,rax
+        (0x15, &[0x74, 0x05]),                   // ASM: je 0x101c
+        (0x17, &[0x48, 0x8b, 0x44, 0x24, 0x20]), // ASM: mov rax,[rsp+0x20]
+        (0x1c, &[0x48, 0x83, 0xc4, 0x10]),       // ASM: add rsp,0x10
+        (0x20, &[0x5d, 0xc3]),                   // ASM: pop rbp; ret
+        (0x30, &[0x48, 0x8b, 0x00, 0xc3]),       // ASM: mov rax,[rax]; ret
+        (0x40, &[0x48, 0x03, 0x44, 0x24, 0x08]), // ASM: add rax,[rsp+8]
+        (0x45, &[0xc3]),                         // ASM: ret
+    ];
+    let funcs = [
+        (0x00, "main.main"),
+        (0x30, "main.load"),
+        (0x40, "main.tenth"),
+    ];
+    let p = go_program(&mut text, &code, MAIN, pclntab(&funcs, 0x46));
+    let a = Analysis::compute(&p);
+    let read = |entry| decompile(&p, &a, &Overlay::default(), entry).expect("it decompiles");
+    let shown = read(MAIN);
+    assert!(shown.contains("a1") && !shown.contains("a2"), "{shown}");
+    let tenth = read(0x1040);
+    assert!(
+        tenth.contains("a1 + a10") || tenth.contains("a10 + a1"),
+        "{tenth}"
+    );
 }
 
 /// What the callers of a Go function pass is filed under its registers.
