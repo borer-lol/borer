@@ -42,9 +42,10 @@ fn a_narrow_local_drops_the_mask_of_what_it_stores() {
 }
 
 /// A `return` of a `uint32_t` function converts its value as a write to a
-/// `uint32_t` does, so the mask of the whole value goes. It stays under `|`,
-/// and where the result is a word, a pointer or a `bool`, which takes every
-/// bit for its truth.
+/// `uint32_t` does, so the mask of the whole value goes.
+///
+/// It stays under `|`, and where the result is a word, a pointer or a `bool`,
+/// which takes every bit for its truth.
 #[test]
 fn a_uint32_result_drops_the_mask_of_what_it_returns() {
     let whole = "return (a1 ^ a2) & 0xffffffff;";

@@ -1071,9 +1071,10 @@ fn unwrap_lane(line: &str, lanes: &BTreeSet<&str>, floats: &BTreeSet<String>) ->
 
 /// Drops the mask from a write of a masked value to a narrow local that
 /// the mask covers: `local_dc = v & 0xffffffff;` is `local_dc = v;` when
-/// `local_dc` is a `uint32_t`. A `return` of a function whose result is a
-/// `uint32_t` is such a write too: the mask of a local folded into it is left
-/// with no declaration to say it.
+/// `local_dc` is a `uint32_t`.
+///
+/// A `return` of a function whose result is a `uint32_t` is such a write too:
+/// the mask of a local folded into it is left with no declaration to say it.
 ///
 /// Converting a value to an integer type of `n` bits keeps its low `n`
 /// bits, and a mask at least that wide leaves those alone, so the mask
