@@ -1061,31 +1061,7 @@ impl Exec<'_, '_> {
                 if instr.op_count() == 2
                     && matches!(instr.op0_kind(), OpKind::Register | OpKind::Memory) =>
             {
-                let string = self.bit_string(instr, bits);
-                let (v, n) = match &string {
-                    Some((addr, n)) => (self.read_at(addr.clone(), Self::mem_ty(instr)), n.clone()),
-                    None => {
-                        let n = fold(
-                            Op::And,
-                            self.val(instr, 1),
-                            Expr::Const(u64::from(bits - 1)),
-                            bits,
-                        );
-                        (self.val(instr, 0), n)
-                    }
-                };
-                let old = bit_at(v.clone(), n.clone(), bits);
-                let bit = fold(Op::Shl, Expr::Const(1), n, bits);
-                let result = match mn {
-                    Mnemonic::Bts => fold(Op::Or, v, bit, bits),
-                    Mnemonic::Btr => fold(Op::And, v, unary(UnOp::Not, bit, bits), bits),
-                    _ => fold(Op::Xor, v, bit, bits),
-                };
-                self.flags = self.bit_test_flags(old);
-                match string {
-                    Some((addr, _)) => self.store_at(addr, Self::mem_ty(instr), result),
-                    None => self.write_op0(instr, result),
-                }
+                self.bit_change(instr, bits);
             }
             Mnemonic::Push if let Some((word, ty)) = stack_value(instr) => {
                 let v = self.val(instr, 0);
