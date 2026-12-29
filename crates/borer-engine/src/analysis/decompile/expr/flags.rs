@@ -48,7 +48,8 @@ impl Stepped {
 impl Flags {
     /// Returns the flags a condition over a code holds: these, or after
     /// `inc` or `dec` ([`Flags::Step`]) the one source the code reads. The
-    /// signed codes and the overflow read the count's step by one.
+    /// signed codes and the overflow read the count's step by one. The carry
+    /// alone is unknown where nothing says what the step kept.
     ///
     /// # Arguments
     ///
@@ -67,8 +68,8 @@ impl Flags {
         let one = Expr::Const(1);
         match (cc.0, carry) {
             (C::b | C::ae | C::be | C::a, Some(carry)) => Flags::Shift(value, bits, carry),
-            (C::b | C::ae | C::be | C::a, None)
-            | (C::None | C::e | C::ne | C::s | C::ns | C::p | C::np, _) => {
+            (C::b | C::ae, None) => Flags::Unknown,
+            (C::be | C::a, None) | (C::None | C::e | C::ne | C::s | C::ns | C::p | C::np, _) => {
                 Flags::Result(value, bits)
             }
             (C::o | C::no | C::l | C::ge | C::le | C::g, _) => match by {

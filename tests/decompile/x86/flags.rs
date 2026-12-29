@@ -1030,7 +1030,9 @@ fn a_locked_inc_keeps_the_carry() {
     never_disagrees_with_the_emulator(&image(&block));
 }
 
-/// `adc` and `sbb` stay instructions where nothing says what the carry is:
+/// `adc`, `sbb` and `setb` stay instructions and `jb` tests unknown flags
+/// where nothing says what the carry is.
+///
 /// `inc` keeps an unknown carry unknown, and so does a join one of whose
 /// blocks leaves it so.
 #[test]
@@ -1053,6 +1055,28 @@ fn an_unknown_carry_stays_unknown_past_inc_and_a_join() {
                 0xf3, 0xa6, // ASM: repe cmpsb
                 0x41, 0x43, // ASM: inc ecx; inc ebx
                 0x83, 0xd0, 0x00, // ASM: adc eax, 0
+                0xc3, // ASM: ret
+            ][..],
+        ),
+        (
+            "asm: setb",
+            &[
+                0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx, 4
+                0xf3, 0xa6, // ASM: repe cmpsb
+                0x41, // ASM: inc ecx
+                0x0f, 0x92, 0xc0, // ASM: setb al
+                0xc3, // ASM: ret
+            ][..],
+        ),
+        (
+            "FLAGS_UNKNOWN",
+            &[
+                0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx, 4
+                0xf3, 0xa6, // ASM: repe cmpsb
+                0x41, // ASM: inc ecx
+                0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+                0x72, 0x05, // ASM: jb 0x401014
+                0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov eax, 2
                 0xc3, // ASM: ret
             ][..],
         ),

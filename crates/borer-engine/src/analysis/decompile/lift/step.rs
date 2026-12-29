@@ -1560,11 +1560,11 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The instruction.
     pub(super) fn setcc(&mut self, instr: &Instruction) {
-        if self.flags == Flags::Unknown {
+        let cond = self.condition(Cc(instr.condition_code()));
+        if cond.flags == Flags::Unknown {
             self.unmodeled(instr);
             return;
         }
-        let cond = self.condition(Cc(instr.condition_code()));
         self.write_op0(instr, cond.truth());
     }
 
@@ -1577,11 +1577,11 @@ impl Exec<'_, '_> {
     /// * `instr` - The instruction.
     /// * `bits` - Operand width (unused; the ternary keeps the operands' shape).
     pub(super) fn cmovcc(&mut self, instr: &Instruction, bits: u8) {
-        if self.flags == Flags::Unknown || instr.op0_kind() != OpKind::Register {
+        let cond = self.condition(Cc(instr.condition_code()));
+        if cond.flags == Flags::Unknown || instr.op0_kind() != OpKind::Register {
             self.unmodeled(instr);
             return;
         }
-        let cond = self.condition(Cc(instr.condition_code()));
         let taken = self.val(instr, 1);
         let kept = self.reg_read(instr.op0_register());
         let v = crate::analysis::decompile::expr::ternary(cond, taken, kept);
