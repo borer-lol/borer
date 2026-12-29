@@ -664,6 +664,47 @@ impl Exec<'_, '_> {
         matches!(width, 32 | 64).then(|| Ty::from_size(usize::from(width / 8), true))
     }
 
+    /// Spells the word a call passes at a stack slot so that C hands its bits to the
+    /// callee ([`Exec::stack_word`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - What the callee takes ([`Exec::printing_shape`]).
+    /// * `prototype` - What declares the callee, if anything does.
+    /// * `at` - The word's index and the offset of its slot, as
+    ///   [`Exec::word_taken`] takes them.
+    /// * `e` - The word.
+    pub(super) fn passed_word(
+        &self,
+        callee: Option<&Shape>,
+        prototype: Option<Prototype>,
+        at: (i64, i64),
+        e: Expr,
+    ) -> Expr {
+        let taken = self.word_taken(callee, prototype, at);
+        self.stack_word(taken, self.env.slot_bits.get(&at.1).copied(), e)
+    }
+
+    /// The `float` in the low half of a value stored in 64 bits, where C would
+    /// convert the number.
+    ///
+    /// Of a value stored in 32 bits nothing is cut: a `double` variable that holds
+    /// a single has it as the number, which C converts back.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    fn low_float(&self, e: Expr) -> Expr {
+        let bits = match (self.text_ty(&e, 64), e) {
+            (_, Expr::Deref(at, Ty::F64)) => return Expr::deref(*at, Ty::F32),
+            (_, e @ Expr::Var(Key::Global(_, 64))) => bitcast(e, Ty::U64),
+            (Some(ty), e) if ty.is_float() => bitcast(e, Ty::U64),
+            (Some(_), e) => e,
+            (None, e) => return self.word_as(e, Ty::F32),
+        };
+        bitcast(mask(bits, mask_bits(32)), Ty::F32)
+    }
+
     /// Spells a word a call passes on the stack so that C hands on its bits.
     ///
     /// A slot is read at the type the callee takes, or where that is not known at
@@ -673,8 +714,14 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `taken` - The type the callee takes ([`Exec::word_taken`]).
+    /// * `stored` - The width the word was last stored at, where it is known.
     /// * `e` - The word.
-    pub(in crate::analysis::decompile) fn stack_word(&self, taken: Option<Ty>, e: Expr) -> Expr {
+    pub(in crate::analysis::decompile) fn stack_word(
+        &self,
+        taken: Option<Ty>,
+        stored: Option<u8>,
+        e: Expr,
+    ) -> Expr {
         let slot = match &e {
             Expr::Var(Key::Slot(o)) => Some((*o, self.declared_ty(Key::Slot(*o)).bits())),
             Expr::Deref(from, ty) => match **from {
@@ -685,6 +732,7 @@ impl Exec<'_, '_> {
         };
         let Some((o, bits)) = slot else {
             return match taken {
+                Some(Ty::F32) if stored == Some(64) => self.low_float(e),
                 Some(ty) => self.word_as(e, ty),
                 None => e,
             };
