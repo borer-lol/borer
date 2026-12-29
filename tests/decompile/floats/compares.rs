@@ -236,6 +236,36 @@ fn an_x87_compare_ends_where_the_status_word_is_replaced() {
     }
 }
 
+/// An x87 compare outlives a call to a function that only returns, which the
+/// text leaves out.
+///
+/// A store over an operand before the call ends it: no copy of what it read
+/// reaches the block after the call.
+#[test]
+fn an_x87_compare_crosses_a_call_the_text_leaves_out() {
+    let compared = [
+        0xdd, 0x01, // ASM: fld qword [rcx]
+        0xdc, 0x1a, // ASM: fcomp qword [rdx]
+    ];
+    let stored = [0x4c, 0x89, 0x02]; // ASM: mov [rdx],r8
+    let called = [0xe8, 0x0a, 0x00, 0x00, 0x00]; // ASM: call past the ret
+    let returns = [
+        0xc3, // ASM: ret
+        0xc3, // ASM: ret
+    ];
+    let code = [&compared[..], &called, &X87_GREATER, &returns].concat();
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(
+        text.contains("return *(double*)a1 > *(double*)a2;"),
+        "{text}"
+    );
+    let code = [&compared[..], &stored, &called, &X87_GREATER, &returns].concat();
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("/* asm: seta al */"), "{text}");
+    assert!(!text.contains("isgreater"), "{text}");
+    assert!(!text.contains("tmp_"), "{text}");
+}
+
 /// `sahf` reads `ah`: loaded with anything but the status word, it says
 /// nothing of the compare before it.
 ///
