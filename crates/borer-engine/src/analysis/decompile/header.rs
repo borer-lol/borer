@@ -193,11 +193,11 @@ fn param_list(
     (params, floated.into_iter().flatten().collect())
 }
 
-/// Returns the type an x86 function's header prints for each word it is passed
-/// on the stack: C converts a call's argument to it.
+/// Returns the type an x86 function's header prints for each float it is passed
+/// in a register and each word on the stack: C converts a call's argument to it.
 ///
 /// Only the Microsoft x64 convention places a declared parameter by its
-/// position alone, so any other one's words are known only where nothing
+/// position alone, so any other one's types are known only where nothing
 /// declares the function.
 ///
 /// # Arguments
@@ -211,18 +211,18 @@ fn param_list(
 ///
 /// # Returns
 ///
-/// The float each word is declared, or the integer of its width, by the word's
-/// index. A word past the parameters is left out, and so are the two of a
-/// `double` on a 32-bit stack and a word whose position System V also gives a
-/// vector register.
-pub(super) fn stack_types(
+/// The float each position is declared, or the integer of a stack word's width. An
+/// integer register is left out, and so are the two words of a `double` on a
+/// 32-bit stack. Where System V gives a stack word and a vector register one
+/// position, the type is the register's.
+pub(super) fn passed_types(
     ctx: &mut Ctx<'_>,
     f: &Function,
     shape: &Shape,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
-) -> BTreeMap<i64, Ty> {
-    if shape.stack == 0 {
+) -> BTreeMap<usize, Ty> {
+    if shape.stack == 0 && shape.header_floats() == 0 {
         return BTreeMap::new();
     }
     ctx.take_shape(shape);
@@ -239,12 +239,13 @@ pub(super) fn stack_types(
     let word = if ctx.conv.word == 4 { Ty::U32 } else { Ty::U64 };
     let float = |p: usize| floats.get(&u8::try_from(p).ok()?).copied();
     let wide = |p: usize| float(p).is_some_and(|ty| ty.bits() > word.bits());
-    (0..shape.stack)
-        .filter_map(|n| {
-            let p = ctx.conv.args.len() + usize::try_from(n).ok()?;
-            let split = wide(p) || p.checked_sub(1).is_some_and(wide);
-            let shared = float_at(shape.header_floats(), p);
-            (p < shape.count && !split && !shared).then(|| (i64::from(n), float(p).unwrap_or(word)))
+    let registers = ctx.conv.args.len();
+    let words = usize::try_from(shape.stack).unwrap_or(usize::MAX);
+    (0..shape.count.min(registers.saturating_add(words)))
+        .filter(|&p| !wide(p) && !p.checked_sub(1).is_some_and(wide))
+        .filter_map(|p| {
+            let ty = float(p).or_else(|| (p >= registers).then_some(word))?;
+            Some((p, ty))
         })
         .collect()
 }
@@ -693,7 +694,7 @@ fn by_class(
 }
 
 /// Whether the header's floating register mask covers this position.
-fn float_at(mask: u16, i: usize) -> bool {
+pub(super) fn float_at(mask: u16, i: usize) -> bool {
     i < 16 && mask & (1 << i) != 0
 }
 
