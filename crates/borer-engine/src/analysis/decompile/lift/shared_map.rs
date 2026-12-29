@@ -104,7 +104,7 @@ impl<K, V> SharedMap<K, V> {
     }
 }
 
-impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
+impl<K: Copy + Ord, V: Clone + PartialEq> SharedMap<K, V> {
     /// Returns the index of the run a key is in, or belongs in.
     ///
     /// # Arguments
@@ -160,13 +160,17 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
         self.find(key).is_some()
     }
 
-    /// Gives a key a value, in place of the one it has.
+    /// Gives a key a value, in place of the one it has; a map that holds the
+    /// value there stays shared.
     ///
     /// # Arguments
     ///
     /// * `key` - The key.
     /// * `value` - Its value.
     pub(in crate::analysis::decompile) fn insert(&mut self, key: K, value: V) {
+        if self.get(&key) == Some(&value) {
+            return;
+        }
         let at = self.run_of(&key);
         let Some(run) = self.run_mut(at) else {
             *self = Self::One(Arc::new(vec![(key, value)]));
@@ -416,6 +420,7 @@ mod tests {
         let mut copy = map.clone();
         assert_eq!(copy.remove(&501), None);
         copy.retain(|k, v| k == v);
+        copy.insert(500, 500);
         assert!(std::ptr::eq(copy.runs(), map.runs()));
         copy.insert(500, 7);
         let own = copy
