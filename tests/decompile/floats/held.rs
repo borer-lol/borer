@@ -273,3 +273,24 @@ fn a_vector_moved_to_a_general_register_is_its_low_half() {
         assert!(!text.contains(whole), "{text}");
     }
 }
+
+/// A `movd` clears what it does not load, so a `comisd` of its register reads
+/// no eight bytes of memory.
+#[test]
+fn a_compared_double_loaded_from_four_bytes_reads_four() {
+    let text = decompiled(
+        &program64(&[
+            0x66, 0x0f, 0x6e, 0x01, // ASM: movd xmm0,[rcx]
+            0x66, 0x0f, 0x2f, 0xc1, // ASM: comisd xmm0,xmm1
+            0x4c, 0x89, 0x01, // ASM: mov [rcx],r8
+            0x77, 0x03, // ASM: ja 0x140001010
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("*(uint32_t*)a1"), "{text}");
+    assert!(!text.contains("*(double*)a1"), "{text}");
+}
