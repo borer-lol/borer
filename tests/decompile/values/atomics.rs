@@ -527,22 +527,34 @@ fn a_locked_bit_change_tests_the_old_value_its_atomic_returned() {
 /// in, at each width, and reads an index loaded from memory once.
 #[test]
 fn a_locked_bit_changed_by_index_reaches_past_its_operand() {
-    let forms: [(&[u8], &str, [&str; 2]); 5] = [
-        (&[0xf0, 0x0f, 0xab, 0x01], "atomic_or32(", [">> 5", "0x1f"]), // ASM: lock bts [rcx],eax
-        (&[0xf0, 0x0f, 0xb3, 0x01], "atomic_and32(", [">> 5", "0x1f"]), // ASM: lock btr [rcx],eax
-        (&[0xf0, 0x0f, 0xbb, 0x01], "atomic_xor32(", [">> 5", "0x1f"]), // ASM: lock btc [rcx],eax
+    let forms: [(&[u8], &str, [&str; 4]); 5] = [
+        (
+            &[0xf0, 0x0f, 0xab, 0x01],
+            "atomic_or32(",
+            [">> 5", "uint32_t", "1 << ", "0x1f"],
+        ), // ASM: lock bts [rcx],eax
+        (
+            &[0xf0, 0x0f, 0xb3, 0x01],
+            "atomic_and32(",
+            [">> 5", "uint32_t", "1 << ", "0x1f"],
+        ), // ASM: lock btr [rcx],eax
+        (
+            &[0xf0, 0x0f, 0xbb, 0x01],
+            "atomic_xor32(",
+            [">> 5", "uint32_t", "1 << ", "0x1f"],
+        ), // ASM: lock btc [rcx],eax
         (
             &[0x66, 0xf0, 0x0f, 0xab, 0x01],
             "atomic_or16(",
-            [">> 4", "0xf"],
+            [">> 4", "uint16_t", " << ", "0xf"],
         ), // ASM: lock bts [rcx],ax
         (
             &[0xf0, 0x48, 0x0f, 0xab, 0x01],
             "atomic_or64(",
-            [">> 6", "0x3f"],
+            [">> 6", "uint64_t", " << ", "0x3f"],
         ), // ASM: lock bts [rcx],rax
     ];
-    for (form, name, [shift, last]) in forms {
+    for (form, name, [shift, ty, one, last]) in forms {
         let code = [
             &[0x48, 0x8b, 0x02][..], // ASM: mov rax,[rdx]
             form,                    // ASM: the locked change
@@ -553,8 +565,10 @@ fn a_locked_bit_changed_by_index_reaches_past_its_operand() {
         let (_, call) = text.split_once(name).unwrap_or_default();
         let (operands, _) = call.split_once(");").unwrap_or_default();
         let (word, bit) = operands.split_once(", ").unwrap_or_default();
-        assert!(word.contains(shift), "{text}");
-        assert!(bit.contains(" << ") && bit.contains(last), "{text}");
+        let element = word.starts_with(&format!("(({ty}*)a1)["))
+            || word.starts_with("a1[") && text.contains(&format!("{ty} *a1"));
+        assert!(element && word.contains(shift), "{text}");
+        assert!(bit.contains(one) && bit.contains(last), "{text}");
         assert_eq!(bit.starts_with('~'), name.contains("and"), "{text}");
         assert_eq!(text.matches("*)a2").count(), 1, "{text}");
     }
@@ -624,7 +638,12 @@ fn a_locked_not_flips_every_bit_and_no_flag() {
         .split_once("atomic_xor32(*(uint32_t*)a1, 0xffffffff);")
         .unwrap_or_default();
     assert!(!before.contains("*(uint32_t*)a1"), "{text}");
-    runs_under(&from_branch(after), "a2 == 0", "a2 != 0", "return 1;");
+    runs_under(
+        &from_branch(after),
+        "(uint32_t)a2 == 0",
+        "(uint32_t)a2 != 0",
+        "return 1;",
+    );
 }
 
 /// A locked `neg` stays an instruction: no atomic negates, and a plain store
