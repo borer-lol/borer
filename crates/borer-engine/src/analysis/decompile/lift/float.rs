@@ -506,7 +506,19 @@ impl Exec<'_, '_> {
             Expr::Var(_) => self.float_width(v).is_some() || self.float_param(v),
             Expr::Un(UnOp::Neg, x) => self.reads_float(x),
             Expr::Ternary(_, a, b) => self.reads_float(a) || self.reads_float(b),
-            _ => v.is_float() || self.float_width(v).is_some(),
+            Expr::Const(_)
+            | Expr::Str(_)
+            | Expr::Sp(_)
+            | Expr::Bin(..)
+            | Expr::Un(..)
+            | Expr::Deref(..)
+            | Expr::Cond(_)
+            | Expr::Sext(..)
+            | Expr::Cast(..)
+            | Expr::Bitcast(..)
+            | Expr::Call(..)
+            | Expr::Helper(..)
+            | Expr::FConst(..) => v.is_float() || self.float_width(v).is_some(),
         }
     }
 
