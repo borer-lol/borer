@@ -1022,17 +1022,17 @@ impl Exec<'_, '_> {
                 let l = self.val(instr, 0);
                 let r = self.val(instr, 1);
                 let sum = fold(op, l.clone(), r.clone(), bits);
+                let v = fold(op, sum.clone(), cf.clone(), bits);
                 self.flags = match (&cf, op) {
+                    _ if self.zero_or_sign_only() => Flags::Result(v.clone(), bits),
                     (Expr::Const(0), Op::Add) => Flags::Add(l, r, bits),
                     (Expr::Const(0), _) => Flags::Cmp(l, r, bits),
                     _ => {
                         let first = fold(ovf, l, r, bits);
-                        let second = fold(ovf, sum.clone(), cf.clone(), bits);
-                        let carry = fold(Op::Or, first, second, bits);
+                        let carry = fold(Op::Or, first, fold(ovf, sum, cf, bits), bits);
                         Flags::Truth(carry, Cc(ConditionCode::b))
                     }
                 };
-                let v = fold(op, sum, cf, bits);
                 self.write_op0(instr, v);
             }
             Mnemonic::Test if instr.op_count() == 2 => {
