@@ -191,7 +191,7 @@ impl Copies {
                 self.left = left;
                 true
             }
-            kept => {
+            kept @ (Onward::Watched | Onward::Copied(..) | Onward::Stays) => {
                 self.onward = kept;
                 false
             }
