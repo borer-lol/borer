@@ -970,6 +970,40 @@ fn a_stack_word_takes_the_type_the_callee_reads() {
     assert!(integer.contains("*(uint64_t*)a1)"), "{integer}");
 }
 
+/// A callee that reads a `float` from a word a `double` was stored to takes the
+/// low four bytes, of a loaded `double` and of one passed on, never the number.
+#[test]
+fn a_double_on_the_stack_of_a_callee_that_reads_a_float_is_its_low_half() {
+    let loaded = [
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+    ];
+    let parameter = [
+        0x0f, 0x1f, 0x40, 0x00, // ASM: nop dword [rax]
+        0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm1
+    ];
+    for (store, passed) in [(loaded, "*(float*)a1)"), (parameter, "*(uint64_t*)&a2")] {
+        let mut code = vec![0x48, 0x83, 0xec, 0x38]; // ASM: sub rsp,0x38
+        code.extend(store);
+        code.extend([
+            0xe8, 0x1d, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x30, 0xcc);
+        code.extend([
+            0xf3, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movss xmm0,[rsp+0x28]
+            0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+            0xc3, // ASM: ret
+        ]);
+        let p = program64(&code);
+        let callee = decompiled(&p, 0x1_4000_1030);
+        assert!(callee.contains("float a5)"), "{callee}");
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(passed), "{text}");
+    }
+}
+
 /// A constant is passed as the `double` its bits are to a callee that reads its
 /// word both as a `double` and as an integer, since its header says `double`.
 #[test]

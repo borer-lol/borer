@@ -73,6 +73,19 @@ pub(super) fn float_result(v: Expr) -> Expr {
     }
 }
 
+/// The `float` in the low half of a `double`: what a reader of the low four
+/// bytes takes, where C would convert the number.
+///
+/// # Arguments
+///
+/// * `v` - The `double`.
+fn low_half(v: Expr) -> Expr {
+    match v {
+        Expr::Deref(at, Ty::F64) => Expr::deref(*at, Ty::F32),
+        v => bitcast(mask(bitcast(v, Ty::U64), mask_bits(32)), Ty::F32),
+    }
+}
+
 impl Expr {
     /// Reads an integer load as the float of its own width, for a vector register
     /// an argument is passed in: nothing certain says the parameter's width.
@@ -708,7 +721,8 @@ impl Exec<'_, '_> {
     }
 
     /// Reads a stack word that is no slot at the type its callee takes: a float
-    /// as its bits, or an integer as the float they are.
+    /// as its bits, an integer as the float they are, or a `double` as the
+    /// `float` its low half is ([`low_half`]).
     ///
     /// A value whose own type is not certain ([`Exec::text_ty`]) is itself.
     ///
@@ -723,6 +737,7 @@ impl Exec<'_, '_> {
                 bitcast(mask(e, mask_bits(ty.bits())), ty)
             }
             Some(from) if from.is_float() && !ty.is_float() => bitcast(e, ty),
+            None if ty == Ty::F32 && self.text_ty(&e, 64) == Some(Ty::F64) => low_half(e),
             Some(_) | None => e,
         }
     }
