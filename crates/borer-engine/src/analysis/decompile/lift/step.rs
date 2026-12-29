@@ -1014,6 +1014,7 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Adc | Mnemonic::Sbb
                 if instr.op_count() == 2
+                    && !instr.has_lock_prefix()
                     && let Some(cf) = self.carry() =>
             {
                 let (op, ovf) = if mn == Mnemonic::Adc {
@@ -1021,8 +1022,7 @@ impl Exec<'_, '_> {
                 } else {
                     (Op::Sub, Op::USubO(bits))
                 };
-                let l = self.val(instr, 0);
-                let r = self.val(instr, 1);
+                let (l, r) = (self.val(instr, 0), self.val(instr, 1));
                 let sum = fold(op, l.clone(), r.clone(), bits);
                 let v = fold(op, sum.clone(), cf.clone(), bits);
                 self.flags = match (&cf, op) {
