@@ -381,6 +381,29 @@ pub(super) struct Library {
 }
 
 impl Ctx<'_> {
+    /// Takes what the function's shape says of its parameters.
+    ///
+    /// Whether one is the address of its result settles what a variable
+    /// called `result` prints as ([`declared::Variables::beside_result`]),
+    /// before any name is read.
+    ///
+    /// # Arguments
+    ///
+    /// * `shape` - The function's shape.
+    pub(super) fn take_shape(&mut self, shape: &Shape) {
+        self.conv = shape.conv;
+        self.params.clone_from(&shape.params);
+        self.variadic = shape.variadic;
+        self.this_param = shape.this_param;
+        self.result_param = shape.result_param;
+        self.stack_params = shape.stack;
+        self.arg_count = shape.count;
+        self.arg_floats = shape.floats();
+        if shape.result_param.is_some() {
+            std::sync::Arc::make_mut(&mut self.vars).beside_result(self.program.arch);
+        }
+    }
+
     /// Tells whether a callee hands back the address of a class
     /// ([`abi::returns_address`]).
     ///
