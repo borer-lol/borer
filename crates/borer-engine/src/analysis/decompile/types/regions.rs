@@ -162,19 +162,6 @@ fn respell_parts(line: &mut String, arrays: &[Region<'_>], visit: &BTreeSet<(usi
     }
 }
 
-/// Returns each member of an array of slots with its place in the array.
-///
-/// # Arguments
-///
-/// * `members` - The slots, the array's own first.
-pub(super) fn places(members: &[String]) -> BTreeMap<&str, usize> {
-    members
-        .iter()
-        .enumerate()
-        .map(|(k, m)| (m.as_str(), k))
-        .collect()
-}
-
 /// Returns the places of the names `line` holds as words, ascending.
 ///
 /// A rewrite may visit only these places when it visits names in the
@@ -185,50 +172,18 @@ pub(super) fn places(members: &[String]) -> BTreeMap<&str, usize> {
 /// removed is found nowhere at its turn either way. Removing an `&` joins
 /// the name after it to the text before it, which makes no `local_` name.
 ///
-/// [`stack_arrays`] reads the line again for each array, whose first
-/// member is its name ([`index_members`]). [`filled_regions`] reads it once
-/// for every region ([`respell`]): each region's name is its first slot's,
-/// and regions share no slot, since overlapping spans are merged.
+/// [`filled_regions`] reads the line once for every region ([`respell`]):
+/// each region's name is its first slot's, and regions share no slot, since
+/// overlapping spans are merged.
 ///
 /// # Arguments
 ///
 /// * `line` - One line.
 /// * `places` - The names with their places.
-pub(super) fn places_named<P: Copy + Ord>(line: &str, places: &BTreeMap<&str, P>) -> BTreeSet<P> {
+fn places_named(line: &str, places: &BTreeMap<&str, (usize, usize)>) -> BTreeSet<(usize, usize)> {
     tokens(line)
         .filter_map(|w| places.get(w).copied())
         .collect()
-}
-
-/// Writes the uses of an array's members in one line as its elements.
-///
-/// `local_20` becomes `name[1]`, and the first member's address `name`.
-///
-/// # Arguments
-///
-/// * `line` - One line, rewritten in place.
-/// * `name` - The array's name.
-/// * `members` - The slots, the array's own first.
-/// * `visit` - The places of the members to rewrite.
-pub(super) fn index_members(
-    line: &mut String,
-    name: &str,
-    members: &[String],
-    visit: &BTreeSet<usize>,
-) {
-    for &k in visit {
-        let Some(member) = members.get(k) else {
-            continue;
-        };
-        for pos in word_positions(line, member).into_iter().rev() {
-            let head = line.get(..pos).unwrap_or("");
-            if k == 0 && head.ends_with('&') {
-                line.replace_range(pos - 1..pos + member.len(), name);
-                continue;
-            }
-            line.replace_range(pos..pos + member.len(), &format!("{name}[{k}]"));
-        }
-    }
 }
 
 /// The frame slots the declarations name, by depth below the frame base.
