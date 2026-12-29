@@ -14,7 +14,7 @@
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::{Verdict, check_generated_iso};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::program::{Arch, BinaryFormat, Program};
+use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 
 /// Builds a System V image of `code` at 0x401000, entered there.
 ///
@@ -585,4 +585,41 @@ fn a_callee_clears_a_local_nothing_set() {
     ]);
     let text = iso_agrees(&crate::decompiled::program64(&code), 0x1_4000_1000);
     assert!(text.contains("sub_140001040("), "{text}");
+}
+
+/// A register the function a callee's conditional jump enters writes does
+/// not keep its value across the call.
+///
+/// The callee itself never names `r10`: the function its `jne` leaves for
+/// sets it to 5.
+#[test]
+fn a_register_written_past_a_conditional_jump_out_is_lost_at_the_call() {
+    let mut code = vec![
+        0x41, 0x89, 0xca, // ASM: mov r10d,ecx
+        0xe8, 0x18, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x44, 0x89, 0xd0, // ASM: mov eax,r10d
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x75, 0x0c, // ASM: jne 0x140001030
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x41, 0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov r10d,5
+        0x44, 0x89, 0xd0, // ASM: mov eax,r10d
+        0xc3, // ASM: ret
+    ]);
+    let mut p = crate::decompiled::program64(&code);
+    p.symbols = vec![Symbol {
+        name: "five".to_owned(),
+        addr: 0x1_4000_1030,
+        kind: SymbolKind::Local,
+    }];
+    let text = crate::decompiled::decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("r10"), "{text}");
+    assert!(!text.contains("return a1;"), "{text}");
 }

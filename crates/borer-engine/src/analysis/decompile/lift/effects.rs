@@ -889,7 +889,8 @@ pub(in crate::analysis::decompile) struct OwnWrites {
     leaves: bool,
     /// The registers its instructions write, as canonical keys.
     written: BTreeSet<Key>,
-    /// The function entries it calls or tail-jumps to.
+    /// The function entries it calls or jumps out to, on a condition too,
+    /// but for one a condition enters and that never returns.
     callees: BTreeSet<u64>,
 }
 
@@ -917,12 +918,7 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
             let Some(f) = ctx.analysis.function(target).filter(|f| f.entry == target) else {
                 return leaves;
             };
-            let entry_of = |t: u64| {
-                ctx.analysis
-                    .function(t)
-                    .is_some_and(|g| g.entry == t)
-                    .then_some(t)
-            };
+            let entry_of = |t: u64| Some(ctx.analysis.function(t)?.entry).filter(|e| *e == t);
             let starts: BTreeSet<u64> = f.blocks.iter().map(|b| b.start).collect();
             let mut factory = InstructionInfoFactory::new();
             let mut out = OwnWrites::default();
@@ -946,10 +942,18 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
                         FlowControl::Call | FlowControl::IndirectCall => {
                             near_target(&i).and_then(entry_of).map(Some)
                         }
-                        FlowControl::UnconditionalBranch => match near_target(&i) {
-                            Some(t) if starts.contains(&t) => Some(None),
-                            t => t.and_then(entry_of).map(Some),
-                        },
+                        FlowControl::ConditionalBranch
+                            if near_target(&i)
+                                .is_some_and(|t| ctx.analysis.noreturn.contains(&t)) =>
+                        {
+                            Some(None)
+                        }
+                        FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                            match near_target(&i) {
+                                Some(t) if starts.contains(&t) => Some(None),
+                                t => t.and_then(entry_of).map(Some),
+                            }
+                        }
                         FlowControl::IndirectBranch => ctx
                             .analysis
                             .jump_tables
@@ -958,9 +962,7 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
                         FlowControl::Interrupt
                         | FlowControl::Exception
                         | FlowControl::XbeginXabortXend => None,
-                        FlowControl::Next
-                        | FlowControl::ConditionalBranch
-                        | FlowControl::Return => Some(None),
+                        FlowControl::Next | FlowControl::Return => Some(None),
                     };
                     match onward {
                         None => return leaves,
