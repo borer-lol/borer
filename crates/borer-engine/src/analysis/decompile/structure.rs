@@ -1114,7 +1114,7 @@ fn decision<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, lifted: &Lifted) -> 
             (None, br.clone(), call)
         }
         None => {
-            let (s, br, call) = call_then_test(ctx, st, b, out)?;
+            let (s, br, _, call) = call_then_test(ctx, st, b, out)?;
             (Some(s), br, Some(call))
         }
     };
@@ -1145,14 +1145,15 @@ fn decision<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, lifted: &Lifted) -> 
 ///
 /// # Returns
 ///
-/// The test block, its branch, and how many of `p`'s lines stay with the
+/// The test block, its branch, the tail call that branch makes
+/// ([`BlockOut::branch_tail`]), and how many of `p`'s lines stay with the
 /// call the test takes in; `None` when `p` is no such block.
 pub(super) fn call_then_test<L: Lifter>(
     ctx: &mut Ctx<'_>,
     st: &Emit<'_, L>,
     p: usize,
     out: &BlockOut,
-) -> Option<(usize, Branch, (usize, InCond))> {
+) -> Option<(usize, Branch, Option<Vec<String>>, (usize, InCond))> {
     let &[s] = st.succs.get(p)?.as_slice() else {
         return None;
     };
@@ -1174,10 +1175,11 @@ pub(super) fn call_then_test<L: Lifter>(
             && lifted.env.sp == st.in_envs[s].sp
             && br.cond.eval().is_none()
     });
+    let tail = br.as_ref().and_then(|_| test.branch_tail.clone());
     lifted.hold(ctx, &st.succs[s]);
     let br = br?;
     let call = call_in_cond(ctx, st, s, out, &br.cond)?;
-    Some((s, br, call))
+    Some((s, br, tail, call))
 }
 
 /// Merges the pure condition blocks hanging off `i`'s branch into one

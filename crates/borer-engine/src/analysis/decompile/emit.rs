@@ -169,10 +169,10 @@ pub(super) fn emit_block<L: Lifter>(
         Some(_) => None,
         None => call_then_test(ctx, st, i, &block_out),
     };
-    if let Some((s, br, in_cond)) = tested {
+    if let Some((s, br, tail, in_cond)) = tested {
         consume(st, i, s, &mut Journal::default());
         call = Some(in_cond);
-        block_out.branch = Some(br);
+        (block_out.branch, block_out.branch_tail) = (Some(br), tail);
     }
     let Some(br) = block_out.branch else {
         if matches!(st.blocks[i].term, BlockTerm::Fall | BlockTerm::Call)
