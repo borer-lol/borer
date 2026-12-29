@@ -516,21 +516,19 @@ fn drop_clobbered(
 /// as its suffix (`ucomisd`, `movss`). A packed double instruction names a
 /// double too (`andpd`, `movapd`): no compiler picks one for singles. A
 /// packed single one names none, since compilers use `andps` and `movaps`
-/// on doubles as well, and an integer one names none. A move into a
-/// general register reads the width it moves: `movd` a single, `movq` a
-/// double.
+/// on doubles as well, and an integer one names none. A move into another
+/// register reads the width it moves: `movd` a single, `movq` a double.
 ///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
 fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
-    let to_general = instr.op1_kind() == OpKind::Register
+    let to_register = instr.op1_kind() == OpKind::Register
         && instr.op1_register().is_vector_register()
-        && instr.op0_kind() == OpKind::Register
-        && !instr.op0_register().is_vector_register();
+        && instr.op0_kind() == OpKind::Register;
     match instr.mnemonic() {
-        Mnemonic::Movd | Mnemonic::Vmovd if to_general => return Some(4),
-        Mnemonic::Movq | Mnemonic::Vmovq if to_general => return Some(8),
+        Mnemonic::Movd | Mnemonic::Vmovd if to_register => return Some(4),
+        Mnemonic::Movq | Mnemonic::Vmovq if to_register => return Some(8),
         _ => {}
     }
     let name = format!("{:?}", instr.mnemonic()).to_ascii_lowercase();

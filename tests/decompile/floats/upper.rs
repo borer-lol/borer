@@ -236,18 +236,30 @@ fn a_scalar_move_of_one_register_twice_is_a_copy() {
 /// halves, for the caller may have passed a vector in it.
 ///
 /// A `movq` clears the bits above the parameter, and the text stores zeros there.
+/// The store shows no width, so the header guesses a `float`. The `movq` reads 64
+/// bits, which a `float` does not have.
 #[test]
 fn a_system_v_parameter_stored_whole_keeps_the_bits_above_it() {
     let store = [0x0f, 0x29, 0x07, 0xc3]; // ASM: movaps [rdi],xmm0; ret
     let cut = [0xf3, 0x0f, 0x7e, 0xc0]; // ASM: movq xmm0,xmm0
-    for (code, line) in [
-        (store.to_vec(), "*(uint128_t*)a1 = movsd(a2, a2);"),
-        ([cut, store].concat(), "*(uint128_t*)a1 = *(uint64_t*)&a2;"),
+    for (code, header, line) in [
+        (
+            store.to_vec(),
+            "(void *a1, float a2)",
+            "*(uint128_t*)a1 = movss(a2, a2);",
+        ),
+        (
+            [cut, store].concat(),
+            "(void *a1, double a2)",
+            "*(uint128_t*)a1 = *(uint64_t*)&a2;",
+        ),
     ] {
         let mut p = program64(&code);
         p.format = BinaryFormat::Elf;
         let text = decompiled(&p, 0x1_4000_1000);
-        assert!(text.contains(line), "missing `{line}`\n{text}");
+        for part in [header, line] {
+            assert!(text.contains(part), "missing `{part}`\n{text}");
+        }
     }
 }
 
