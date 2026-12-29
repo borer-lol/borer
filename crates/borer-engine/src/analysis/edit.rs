@@ -28,14 +28,14 @@ use std::fmt;
 
 use super::decompile::abi::lists_result;
 use super::decompile::line::variable_name;
-use super::decompile::{Beside, decompile_named};
+use super::decompile::{Beside, decompile_named, stated_names};
 use super::protos::{self, Proto, Var, VarKey};
 use super::reads::{Tag, Tracked};
 use super::settable::{self, Annotation};
 use super::stated::{self, Field, Mode, Statement};
 use super::utypes::{self, TypeExpr, UserType};
 use super::{Analysis, Overlay, ResolveError, apply, cdecl, name_of, parse_addr, project, resolve};
-use crate::dwarf::local_name_ok;
+use crate::dwarf::{Subprogram, local_name_ok};
 use crate::program::Program;
 use crate::view::Said;
 
@@ -710,6 +710,53 @@ impl Draft {
         self.changes.push(written);
     }
 
+    /// Returns why each variable of a function that has another's name over
+    /// the draft, and had not over the overlay before it, may not have it.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The program.
+    /// * `before` - The overlay the draft was begun over.
+    /// * `(entry, record)` - The function, and what the debug information
+    ///   records for it.
+    /// * `from` - The first of the draft's changes to take for the cause: the
+    ///   message names the variable they leave alone.
+    ///
+    /// # Returns
+    ///
+    /// The reasons, by the variable and its name.
+    fn clashes(
+        &self,
+        p: &Program,
+        before: &Overlay,
+        (entry, record): (u64, Option<&Subprogram>),
+        from: usize,
+    ) -> BTreeMap<(VarKey, String), String> {
+        let had = clashes(record, before, entry);
+        let written = |key: VarKey| {
+            self.changes.iter().skip(from).any(|c| match c {
+                Change::Var(at, k, _) => (*at, *k) == (entry, key),
+                Change::Proto(at, _) => *at == entry && matches!(key, VarKey::Param(_)),
+                Change::Name(..)
+                | Change::Comment(..)
+                | Change::Type(..)
+                | Change::Applied(..)
+                | Change::Field(..) => false,
+            })
+        };
+        clashes(record, &self.overlay, entry)
+            .into_iter()
+            .filter(|(clash, _)| !had.contains_key(clash))
+            .map(|((key, name), other)| {
+                let holder = if written(key) { other } else { key };
+                let (stack, shadow, frame) = protos::slot_words(p, entry);
+                let holder = holder.spell(stack, shadow, frame);
+                let why = format!("{name} already names {holder} of this function");
+                ((key, name.to_owned()), why)
+            })
+            .collect()
+    }
+
     /// Checks one edit over the draft and writes it there.
     ///
     /// # Arguments
@@ -1138,10 +1185,9 @@ impl Draft {
     }
 
     /// Writes a change taken back over the draft, refusing what [`plan`]
-    /// refuses of the entry it leaves: a name another address answers to,
-    /// a variable's name another of the function's has. It says what it
-    /// does as a plan does: a name's line, a comment's, else what it takes
-    /// back.
+    /// refuses of the entry it leaves: a name another address answers to.
+    /// It says what it does as a plan does: a name's line, a comment's, else
+    /// what it takes back.
     ///
     /// # Arguments
     ///
@@ -1158,11 +1204,6 @@ impl Draft {
         }
         let named = if let Change::Name(target, s) = &change {
             s.after().map(|n| (*target, n.clone()))
-        } else {
-            None
-        };
-        let var = if let Change::Var(entry, key, s) = &change {
-            s.after().map(|v| (*entry, *key, v.name.clone()))
         } else {
             None
         };
@@ -1188,9 +1229,6 @@ impl Draft {
         self.put(change);
         if let Some((target, name)) = &named {
             self.refuse_taken((p, a), *target, name)?;
-        }
-        if let Some((entry, key, name)) = var {
-            var_taken(p, &self.overlay, (entry, key), &name)?;
         }
         if let Some((target, old)) = renamed {
             self.lines.push(Line::Named {
@@ -1223,39 +1261,66 @@ fn changed(change: &Change) -> String {
 /// off.
 pub const TAKE_IT: &str = ", or force=true to take it";
 
-/// Refuses a name for a function's variable that another of its variables
-/// already has.
+/// Returns the variables of a function that have the name of another, each
+/// with that name and one that has it too.
+///
+/// A name the debug information itself gives a variable is no clash of that
+/// variable: the file may call two alike. A local it names makes way for a
+/// statement ([`stated_names`]), so it is not looked at.
 ///
 /// # Arguments
 ///
-/// * `p` - The loaded program, for how the function's text spells slots.
+/// * `record` - What the debug information records for the function.
 /// * `o` - The overlay.
-/// * `(entry, key)` - The function and the variable named.
-/// * `name` - The name.
-///
-/// # Errors
-///
-/// When another variable of the function has the name; the message names
-/// it as the function's text spells it.
-fn var_taken(
-    p: &Program,
-    o: &Overlay,
-    (entry, key): (u64, VarKey),
-    name: &str,
-) -> Result<(), String> {
-    let other = o
-        .vars
-        .get(&entry)
-        .and_then(|vs| vs.iter().find(|(k, v)| v.name == name && **k != key));
-    match other {
-        Some((other, _)) => {
-            let (stack, shadow, frame) = protos::slot_words(p, entry);
-            Err(format!(
-                "{name} already names {} of this function",
-                other.spell(stack, shadow, frame)
-            ))
+/// * `entry` - The function.
+fn clashes<'a>(
+    record: Option<&'a Subprogram>,
+    o: &'a Overlay,
+    entry: u64,
+) -> BTreeMap<(VarKey, &'a str), VarKey> {
+    let (proto, vars) = (o.prototypes.get(&entry), o.vars.get(&entry));
+    let mut named: BTreeMap<&str, BTreeSet<VarKey>> = BTreeMap::new();
+    for (key, name) in stated_names(proto, vars) {
+        named.entry(name).or_default().insert(key);
+    }
+    let unstated = record.filter(|_| proto.is_none());
+    for (i, q) in (0..=u8::MAX).zip(unstated.into_iter().flat_map(|d| &d.parameters)) {
+        let key = VarKey::Param(i);
+        if !q.name.is_empty() && !vars.is_some_and(|vs| vs.contains_key(&key)) {
+            named.entry(&q.name).or_default().insert(key);
         }
-        None => Ok(()),
+    }
+    let mut out = BTreeMap::new();
+    for (name, keys) in &named {
+        for key in keys {
+            let other = keys.iter().find(|k| *k != key);
+            if let Some(other) = other.filter(|_| recorded_name(record, *key) != Some(*name)) {
+                out.insert((*key, *name), *other);
+            }
+        }
+    }
+    out
+}
+
+/// Returns the name the debug information gives a variable of a function.
+///
+/// # Arguments
+///
+/// * `record` - What the debug information records for the function.
+/// * `key` - The variable.
+///
+/// # Returns
+///
+/// The name, or `None` where the debug information names it nothing.
+fn recorded_name(record: Option<&Subprogram>, key: VarKey) -> Option<&str> {
+    let d = record?;
+    match key {
+        VarKey::Slot(off) => d.locals.get(&off).map(String::as_str),
+        VarKey::Param(i) => d
+            .parameters
+            .get(usize::from(i))
+            .map(|q| q.name.as_str())
+            .filter(|n| !n.is_empty()),
     }
 }
 
@@ -1285,6 +1350,9 @@ pub(crate) struct VarNames<'a> {
     vars: Option<&'a BTreeMap<VarKey, Var>>,
     /// The parameters of the stated prototype, none without one.
     prototyped: &'a [protos::Param],
+    /// The names statements and the stated prototype give ([`stated_names`]):
+    /// a local the debug information names so makes way.
+    taken: BTreeSet<&'a str>,
     /// How the function's text spells slots ([`protos::slot_words`]).
     words: (i64, i64, i64),
     /// The variable each stated name, as the text prints it, is for: the
@@ -1339,11 +1407,15 @@ impl<'a> VarNames<'a> {
         for (i, q) in (0..=u8::MAX).zip(prototype.into_iter().flat_map(|q| &q.params)) {
             index(&mut stated, &q.name, VarKey::Param(i));
         }
+        let taken: BTreeSet<&str> = stated_names(prototype, vars)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
         let mut debug = BTreeMap::new();
         let unnamed = |key| vars.is_none_or(|vs| !vs.contains_key(&key));
         for (off, name) in record.into_iter().flat_map(|d| &d.locals) {
             let key = VarKey::Slot(*off);
-            if unnamed(key) {
+            if unnamed(key) && !taken.contains(name.as_str()) {
                 index(&mut debug, name, key);
             }
         }
@@ -1358,6 +1430,7 @@ impl<'a> VarNames<'a> {
             record,
             vars,
             prototyped: prototype.map_or(&[], |q| &q.params),
+            taken,
             words,
             stated,
             debug,
@@ -1513,8 +1586,8 @@ impl<'a> VarNames<'a> {
         }
     }
 
-    /// Returns the name the debug information gives one of the function's
-    /// variables.
+    /// Returns the name one of the function's variables has by the debug
+    /// information.
     ///
     /// # Arguments
     ///
@@ -1522,17 +1595,13 @@ impl<'a> VarNames<'a> {
     ///
     /// # Returns
     ///
-    /// The name, or `None` where the debug information names it nothing.
+    /// The name, or `None` where the debug information names it nothing, or a
+    /// local by a name stated for a variable.
     fn recorded(&self, key: VarKey) -> Option<&'a str> {
-        let d = self.record?;
-        match key {
-            VarKey::Slot(off) => d.locals.get(&off).map(String::as_str),
-            VarKey::Param(i) => d
-                .parameters
-                .get(usize::from(i))
-                .map(|q| q.name.as_str())
-                .filter(|n| !n.is_empty()),
-        }
+        recorded_name(self.record, key).filter(|name| match key {
+            VarKey::Param(_) => true,
+            VarKey::Slot(_) => !self.taken.contains(name),
+        })
     }
 
     /// Tells whether the function's text spells one of its variables by its
@@ -1602,8 +1671,7 @@ impl<'a> VarNames<'a> {
 /// # Errors
 ///
 /// When `var` names no parameter or slot, `name` is missing or refused,
-/// the type does not parse, another variable of the function already has
-/// the name, or the overlay holds as many variables as it can.
+/// the type does not parse, or the overlay holds as many variables as it can.
 fn plan_var(
     (p, a): (&Program, &Analysis),
     o: &Overlay,
@@ -1619,7 +1687,6 @@ fn plan_var(
     let name = if kept { names.restated(name) } else { name };
     let decl = ty.map_or_else(|| name.to_owned(), |t| format!("{t} {name}"));
     let var = Var::parse(&decl).map_err(|e| e.to_string())?;
-    var_taken(p, o, (entry, key), &var.name)?;
     let held: usize = o.vars.values().map(BTreeMap::len).sum();
     if held >= protos::VARS_MAX && !stated.is_some_and(|vs| vs.contains_key(&key)) {
         return Err(format!(
@@ -1651,6 +1718,8 @@ fn base(program: &Program, overlay: &Overlay) -> u64 {
 ///
 /// The overlay the edits leave must hold no more than a project file
 /// holds ([`project::held`]), so a dry run refuses what its commit would.
+/// Two variables of a function may share a name between two of the edits,
+/// so that a list can swap two names, but not once all are made.
 ///
 /// # Arguments
 ///
@@ -1683,7 +1752,9 @@ pub fn plan(
         lines: Vec::with_capacity(edits.len()),
         taken: false,
     };
+    let mut shared: BTreeMap<(u64, (VarKey, String)), (usize, String)> = BTreeMap::new();
     for (i, edit) in edits.iter().enumerate() {
+        let from = draft.changes.len();
         draft
             .step((program, analysis), edit, force)
             .map_err(|why| Refused {
@@ -1691,6 +1762,18 @@ pub fn plan(
                 why,
                 taken: draft.taken,
             })?;
+        if let Edit::Var { entry, .. } | Edit::Proto { entry, .. } = edit {
+            let function = (*entry, program.debug_function(*entry));
+            let now = draft.clashes(program, overlay, function, from);
+            shared.retain(|(at, clash), _| at != entry || now.contains_key(clash));
+            for (clash, why) in now {
+                shared.entry((*entry, clash)).or_insert((i, why));
+            }
+        }
+    }
+    if let Some((edit, why)) = shared.into_values().min() {
+        let taken = false;
+        return Err(Refused { edit, why, taken }.into());
     }
     project::held(&draft.overlay).map_err(anyhow::Error::msg)?;
     Ok(Plan {
@@ -1799,6 +1882,25 @@ pub fn revert(
         draft
             .undo((program, analysis), change.inverse())
             .map_err(anyhow::Error::msg)?;
+    }
+    let mut named: BTreeMap<u64, Option<&Subprogram>> = BTreeMap::new();
+    for change in &draft.changes {
+        if let Change::Var(entry, ..) | Change::Proto(entry, _) = change {
+            named.insert(*entry, None);
+        }
+    }
+    if !named.is_empty() {
+        for record in &program.debug_functions {
+            if let Some(function) = named.get_mut(&record.low_pc) {
+                function.get_or_insert(record);
+            }
+        }
+    }
+    for function in named {
+        let shared = draft.clashes(program, overlay, function, 0);
+        if let Some(why) = shared.into_values().next() {
+            return Err(anyhow::Error::msg(why));
+        }
     }
     let fielded = draft
         .changes

@@ -767,6 +767,134 @@ fn an_offered_prototype_keeps_a_parameter_called_result() {
     }
 }
 
+/// A variable takes no name another one of the function has by its prototype
+/// or its debug record, in a plan or by taking an edit back.
+#[test]
+fn a_variable_takes_no_name_the_prototype_or_the_record_gives_another() {
+    let (p, a) = through_x8(&STORES_TWO, vec![parameter("first"), parameter("second")]);
+    let mut o = Overlay::default();
+    let refused = |o: &Overlay, var: &str, name: &str| {
+        let made = plan(&p, &a, o, &rename(var, None, name), Force::Refuse);
+        made.expect_err("a taken name").to_string()
+    };
+    let make = |o: &mut Overlay, edits: &[Edit]| {
+        let made = plan(&p, &a, o, edits, Force::Refuse).expect("planned");
+        commit(&p, &a, o, &made).expect("committed");
+        made
+    };
+    let taken = refused(&o, "second", "first");
+    assert!(taken.contains("first already names a1"), "{taken}");
+    make(&mut o, &rename("second", None, "second"));
+    let away = make(&mut o, &rename("second", None, "third"));
+    let onto = make(&mut o, &rename("first", None, "second"));
+    let back = edit::revert(&p, &a, &o, away.changes()).expect_err("second names a1 now");
+    assert!(
+        back.to_string().contains("second already names a1"),
+        "{back}"
+    );
+    let changes: Vec<_> = away
+        .changes()
+        .iter()
+        .chain(onto.changes())
+        .cloned()
+        .collect();
+    edit::revert(&p, &a, &o, &changes).expect("both go back");
+    let mut o = Overlay::default();
+    let proto = Proto::parse("void f(void *self, int other)").expect("a prototype");
+    make(&mut o, &[Edit::Proto { entry: TEXT, proto }]);
+    let taken = refused(&o, "other", "self");
+    assert!(taken.contains("self already names a1"), "{taken}");
+    make(&mut o, &rename("other", None, "second"));
+}
+
+/// A local the debug information names makes way for a parameter given its
+/// name, by a rename or by a prototype, and goes by its slot.
+#[test]
+fn a_recorded_local_makes_way_for_a_parameter_stated_by_its_name() {
+    let (local, off) = filling_local();
+    let locals = BTreeMap::from([(off, "count".to_owned())]);
+    let (p, a) = debugged(vec![parameter("first")], locals);
+    let before = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    assert!(
+        before.contains("*first)\n") && before.contains("count") && !before.contains(&local),
+        "{before}"
+    );
+    let proto = Proto::parse("void f(void *count)").expect("a prototype");
+    let [renamed] = rename("first", None, "count");
+    for edit in [renamed, Edit::Proto { entry: TEXT, proto }] {
+        let (_, o) = committed((&p, &a), &[edit], VarKey::Param(0));
+        let text = decompile_named(&p, &a, &o, TEXT).expect("a text");
+        assert!(
+            text.contains("*count)\n") && text.contains(&local),
+            "{text}"
+        );
+        let edits = rename(&local, None, "kept");
+        let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+        assert!(
+            matches!(made.changes(), [edit::Change::Var(TEXT, VarKey::Slot(at), _)] if *at == off),
+            "{:?}",
+            made.changes()
+        );
+    }
+}
+
+/// A prototype gives no parameter the name a statement gives a local, and
+/// taking one back leaves no parameter the name a local took since.
+#[test]
+fn a_prototype_shares_no_name_with_a_stated_local() {
+    let (local, _) = filling_local();
+    let (p, a) = debugged(vec![parameter("first")], BTreeMap::new());
+    let make = |o: &mut Overlay, edits: &[Edit]| {
+        let made = plan(&p, &a, o, edits, Force::Refuse).expect("planned");
+        commit(&p, &a, o, &made).expect("committed");
+        made
+    };
+    let stating = |text: &str| {
+        let proto = Proto::parse(text).expect("a prototype");
+        [Edit::Proto { entry: TEXT, proto }]
+    };
+    let mut o = Overlay::default();
+    make(&mut o, &rename(&local, None, "count"));
+    let edits = stating("void f(void *count)");
+    let taken = plan(&p, &a, &o, &edits, Force::Refuse).expect_err("a taken name");
+    let holder = format!("count already names {local}");
+    assert!(taken.to_string().contains(&holder), "{taken}");
+    let mut o = Overlay::default();
+    let stated = make(&mut o, &stating("void f(void *self)"));
+    let onto = make(&mut o, &rename(&local, None, "first"));
+    let back = edit::revert(&p, &a, &o, stated.changes()).expect_err("first names the local now");
+    let holder = format!("first already names {local}");
+    assert!(back.to_string().contains(&holder), "{back}");
+    let both: Vec<_> = [stated.changes(), onto.changes()].concat();
+    edit::revert(&p, &a, &o, &both).expect("both go back");
+}
+
+/// One list swaps the names of two parameters, and one that leaves them
+/// alike is refused at the edit that made them so.
+#[test]
+fn a_list_of_edits_swaps_two_names() {
+    let (p, a) = through_x8(&STORES_TWO, vec![parameter("first"), parameter("second")]);
+    let [onto] = rename("first", None, "second");
+    let [back] = rename("a2", None, "first");
+    let swap = [onto.clone(), back];
+    let (named, o) = committed((&p, &a), &swap, VarKey::Param(0));
+    assert_eq!(named.as_deref(), Some("second"));
+    let text = decompile_named(&p, &a, &o, TEXT).expect("a text");
+    assert!(
+        text.contains("(void *result, void *second, void *first)\n"),
+        "{text}"
+    );
+    let comment = Edit::Comment {
+        at: TEXT,
+        text: "later".to_owned(),
+    };
+    let half = [onto, comment];
+    let why = plan(&p, &a, &Overlay::default(), &half, Force::Refuse).expect_err("a taken name");
+    let refused = why.downcast_ref::<edit::Refused>().expect("a refused edit");
+    assert_eq!(refused.edit, 0);
+    assert!(why.to_string().contains("second already names a2"), "{why}");
+}
+
 /// A stated `result` is the hidden address only where the text would print
 /// that one: at its place, of its type, and no name of a parameter there.
 ///

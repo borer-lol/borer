@@ -121,7 +121,7 @@ pub use asserts::*;
 pub use checked::{checked_header, text_check};
 pub use choice::{Choices, Site};
 use data_model::DataModel;
-pub(crate) use declared::Beside;
+pub(crate) use declared::{Beside, stated_names};
 use declared::{Seen, Shown};
 use emit::*;
 pub use enums::*;

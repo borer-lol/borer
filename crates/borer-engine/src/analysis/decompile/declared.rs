@@ -121,7 +121,7 @@ impl Variables {
         beside: std::sync::Arc<Beside>,
     ) -> Self {
         let mut params = params(proto, debug, vars);
-        let mut locals = locals(debug, vars);
+        let mut locals = locals(proto, debug, vars);
         let print = |name: &mut String, own: &str| {
             *name = variable_name(program.arch, name, own, &beside, || false).into_owned();
         };
@@ -329,18 +329,55 @@ fn params(
     out
 }
 
-/// The stack locals a function's text names, by slot offset: the debug
-/// information's, each stated variable's name over its slot.
+/// Returns the variables of a function a statement or its stated prototype
+/// names, each with that name.
+///
+/// A parameter both name goes by the statement's name alone.
 ///
 /// # Arguments
 ///
+/// * `proto` - The prototype stated for the function, if any.
+/// * `vars` - The variables stated in it, if any.
+pub(crate) fn stated_names<'a>(
+    proto: Option<&'a Proto>,
+    vars: Option<&'a BTreeMap<VarKey, Var>>,
+) -> Vec<(VarKey, &'a str)> {
+    let listed = (0..=u8::MAX)
+        .zip(proto.into_iter().flat_map(|q| &q.params))
+        .map(|(i, q)| (VarKey::Param(i), q.name.as_str()))
+        .filter(|(key, _)| !vars.is_some_and(|vs| vs.contains_key(key)));
+    let named = vars.into_iter().flatten();
+    named
+        .map(|(key, var)| (*key, var.name.as_str()))
+        .chain(listed)
+        .filter(|(_, name)| !name.is_empty())
+        .collect()
+}
+
+/// The stack locals a function's text names, by slot offset: the debug
+/// information's, each stated variable's name over its slot.
+///
+/// A name the debug information gives a local makes way for the variable
+/// stated by it ([`stated_names`]), and the local goes by its slot.
+///
+/// # Arguments
+///
+/// * `proto` - The prototype stated for the function, if any.
 /// * `debug` - What the debug information records for the function.
 /// * `vars` - The variables stated in it.
 fn locals(
+    proto: Option<&Proto>,
     debug: Option<&crate::dwarf::Subprogram>,
     vars: Option<&BTreeMap<VarKey, Var>>,
 ) -> BTreeMap<i64, String> {
     let mut out = debug.map_or_default(|d| d.locals.clone());
+    if !out.is_empty() {
+        let stated: BTreeSet<&str> = stated_names(proto, vars)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        out.retain(|_, n| !stated.contains(n.as_str()));
+    }
     for (key, var) in vars.into_iter().flatten() {
         if let VarKey::Slot(off) = *key {
             out.retain(|_, n| *n != var.name);
