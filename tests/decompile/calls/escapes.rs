@@ -324,9 +324,10 @@ fn a_store_is_written_out_before_a_variadic_system_call_given_its_address() {
 }
 
 /// An instruction the text shows as its assembly may leave a frame address in
-/// the register it writes: the kernel, or a callee, handed that register
-/// reads and writes the slot. The RISC-V call stays its assembly, since
-/// nothing says what that register passes.
+/// the register it writes.
+///
+/// The kernel, or a callee, handed that register reads and writes the slot. The
+/// RISC-V call stays its assembly, since nothing says what that register passes.
 #[test]
 fn a_call_reaches_a_slot_whose_address_went_through_an_unmodeled_instruction() {
     let x64 = [
