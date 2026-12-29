@@ -863,6 +863,141 @@ fn a_carry_set_for_the_caller_keeps_its_instruction() {
     assert!(text.contains("stc"), "{text}");
 }
 
+/// The line that sets the carry stays where an instruction without a model
+/// reads it, whose text does not say what it was. A lifted reader before
+/// that still knows it.
+#[test]
+fn a_carry_an_unshown_reader_gets_keeps_its_instruction() {
+    // ASM: setb al; movzx eax, al
+    let read = [0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0];
+    let cases: [(&str, &[u8]); 4] = [
+        ("adc", &[0xf0, 0x83, 0x12, 0x00, 0xc3]), // ASM: lock adc dword [rdx], 0; ret
+        ("rcl", &[0xc1, 0xd1, 0x03, 0x89, 0x0a, 0xc3]), // ASM: rcl ecx, 3; mov [rdx], ecx; ret
+        ("pushfq", &[0x9c, 0x59, 0x48, 0x89, 0x0a, 0xc3]), // ASM: pushfq; pop rcx; mov [rdx], rcx; ret
+        ("cmc", &[0xf5, 0xc3]),                            // ASM: cmc; ret
+    ];
+    for (reader, tail) in cases {
+        for known in [&[][..], &read] {
+            let text = dc64(&[&[0xf9][..], known, tail].concat()); // ASM: stc
+            assert!(text.contains("stc"), "{reader}: {text}");
+            assert!(text.contains(reader), "{reader}: {text}");
+            assert!(
+                known.is_empty() || text.contains("return 1;"),
+                "{reader}: {text}"
+            );
+        }
+    }
+}
+
+/// A callee gets the carry its caller sets, and so does the code a jump
+/// goes on to outside the function, so the instruction stays, beside a
+/// reader in the caller too.
+#[test]
+fn a_carry_another_function_gets_keeps_its_instruction() {
+    let read_after = dc64(&[
+        0xf9, // ASM: stc
+        0xe8, 0x04, 0x00, 0x00, 0x00, // ASM: call 0x40100a
+        0x0f, 0x92, 0xc0, // ASM: setb al
+        0xc3, // ASM: ret
+        0xc3, // ASM: ret
+    ]);
+    assert!(read_after.contains("stc"), "{read_after}");
+    let read_before = [
+        0xf9, // ASM: stc
+        0x0f, 0x92, 0xc1, // ASM: setb cl
+        0x88, 0x0a, // ASM: mov [rdx], cl
+    ];
+    let called = [0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xc3]; // ASM: call 0x40100c; ret; ret
+    let jumped = [0xff, 0xe0]; // ASM: jmp rax
+    for tail in [&called[..], &jumped] {
+        let text = dc64(&[&read_before[..], tail].concat());
+        assert!(text.contains("stc"), "{text}");
+        assert!(text.contains(" = 1;"), "{text}");
+    }
+}
+
+/// Where two paths set the carry apart and the code they meet in asks for
+/// the zero flag first, the carry does not reach the reader after it, so
+/// neither path loses the instruction that sets it.
+#[test]
+fn a_carry_lost_where_two_paths_meet_keeps_both_instructions() {
+    let text = dc64(&[
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x74, 0x03, // ASM: je 0x401007
+        0xf9, // ASM: stc
+        0xeb, 0x01, // ASM: jmp 0x401008
+        0xf8, // ASM: clc
+        0x74, 0x0b, // ASM: je 0x401015
+        0x72, 0x03, // ASM: jb 0x40100f
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+        0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov eax, 2
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("stc"), "{text}");
+    assert!(text.contains("clc"), "{text}");
+}
+
+/// `stc` after an integer operation leaves the zero and the sign flag to
+/// that operation, whatever the carry.
+#[test]
+fn a_carry_set_after_an_operation_keeps_its_zero_and_sign() {
+    // ASM: movzx eax, al; setb dl; movzx edx, dl; lea eax, [rax+rdx*2]; ret
+    let rest = [
+        0x0f, 0xb6, 0xc0, 0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2, 0x8d, 0x04, 0x50, 0xc3,
+    ];
+    let operations = [
+        [0x39, 0xd1], // ASM: cmp ecx, edx
+        [0x85, 0xd1], // ASM: test ecx, edx
+        [0x01, 0xd1], // ASM: add ecx, edx
+    ];
+    // ASM: sete al / sets al
+    for read in [[0x0f, 0x94, 0xc0], [0x0f, 0x98, 0xc0]] {
+        for operation in operations {
+            let code = [&operation[..], &[0xf9], &read, &rest].concat(); // ASM: stc
+            agrees_with_the_emulator_64(&code);
+            let text = dc64(&code);
+            assert!(!text.contains("flags_"), "{text}");
+            assert!(!text.contains("stc"), "{text}");
+        }
+    }
+}
+
+/// `below or equal` holds under a set carry whatever the zero flag is, and
+/// `above` does not.
+#[test]
+fn a_set_carry_decides_below_or_equal() {
+    for (setcc, want) in [(0x96, "return 1;"), (0x97, "return 0;")] {
+        let code = [
+            0x39, 0xd1, // ASM: cmp ecx, edx
+            0xf9, // ASM: stc
+            0x0f, setcc, 0xc0, // ASM: setbe al / seta al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+            0xc3, // ASM: ret
+        ];
+        agrees_with_the_emulator_64(&code);
+        let text = dc64(&code);
+        assert!(text.contains(want), "{text}");
+    }
+}
+
+/// A `stc` whose carry nothing in the function reads leaves every other flag
+/// of the compare before it known, the overflow among them.
+#[test]
+fn a_carry_no_one_reads_leaves_a_signed_compare_known() {
+    let text = dc64(&[
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0xf9, // ASM: stc
+        0x0f, 0x9c, 0xc0, // ASM: setl al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("stc"), "{text}");
+    assert!(text.contains(" < "), "{text}");
+}
+
 /// `pushfq` of an overflow nothing computed does not come back from `popfq`
 /// as a known clear.
 ///

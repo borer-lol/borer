@@ -1208,11 +1208,9 @@ impl Cond {
             }
             Flags::Shift(e, bits, c) => match (self.cc.0, e, c) {
                 (C::b | C::ae, _, Expr::Const(c)) => return Some((cc == C::b) == (*c != 0)),
-                (C::be, Expr::Const(e), Expr::Const(c)) => {
-                    return Some(*c != 0 || e & mask_bits(*bits) == 0);
-                }
-                (C::a, Expr::Const(e), Expr::Const(c)) => {
-                    return Some(*c == 0 && e & mask_bits(*bits) != 0);
+                (C::be | C::a, _, Expr::Const(c)) if *c != 0 => return Some(cc == C::be),
+                (C::be | C::a, Expr::Const(e), Expr::Const(_)) => {
+                    return Some((cc == C::be) == (e & mask_bits(*bits) == 0));
                 }
                 (C::e | C::ne | C::s | C::ns, Expr::Const(e), _) => (*e, 0, *bits),
                 _ => return None,

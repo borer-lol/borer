@@ -49,7 +49,7 @@ mod strings;
 mod switch;
 
 pub(in crate::analysis::decompile) use again::lifted_again;
-pub(in crate::analysis::decompile) use carry::{CarryUse, carry_use, flags_read_after};
+pub(in crate::analysis::decompile) use carry::{CarryRead, CarryUse, carry_use, flags_read_after};
 pub(in crate::analysis::decompile) use classes::Edge;
 pub(in crate::analysis::decompile) use conv::*;
 pub(in crate::analysis::decompile) use crossing::LocalFlags;
@@ -631,8 +631,8 @@ pub(super) enum Rebase {
 pub(super) struct BlockFacts<'n> {
     /// Some successor reads the flags this block leaves.
     pub flags_out: bool,
-    /// The carry this block leaves is read before it is set again.
-    pub carry_out: bool,
+    /// What reads the carry this block leaves, before it is set again.
+    pub carry_out: CarryRead,
     /// Per instruction, the registers read later with the lane width
     /// ([`Needs`]); `None` treats every register as needed.
     pub need: Option<&'n Needs>,
@@ -926,10 +926,10 @@ pub(super) struct Exec<'c, 'a> {
     /// the flags are dead at the current instruction, every bit when the
     /// reader is out of sight.
     pub(super) flags_needed: u32,
-    /// The carry the current instruction leaves is read before it is set
+    /// What reads the carry the current instruction leaves, before it is set
     /// again. [`Self::flags_needed`] says so too of a carry no one reads,
     /// where a block after this one reads some other flag.
-    carry_read: bool,
+    carry_read: CarryRead,
     /// A variable known to hold a constant throughout this block (the edge
     /// into it was an equality branch); substituted into the values read,
     /// as far as the constant reaches ([`Exec::assumed`]).
@@ -1091,7 +1091,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             readers: None,
             rax_live_out: None,
             flags_needed: u32::MAX,
-            carry_read: false,
+            carry_read: CarryRead::default(),
             big_written: BTreeMap::new(),
             shown: BTreeSet::new(),
             deferred: None,

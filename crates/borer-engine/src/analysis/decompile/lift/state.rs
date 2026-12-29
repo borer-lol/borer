@@ -1794,7 +1794,9 @@ impl<'a> Exec<'_, 'a> {
         let new = Expr::Var(key);
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
-            _ if self.carry_read && matches!(instr.mnemonic(), Mnemonic::Inc | Mnemonic::Dec) => {
+            _ if self.carry_read.here
+                && matches!(instr.mnemonic(), Mnemonic::Inc | Mnemonic::Dec) =>
+            {
                 self.keep_carry(instr.mnemonic(), new, bits)
             }
             Mnemonic::Add => Flags::Add(fold(Op::Sub, new, v.clone(), bits), v, bits),

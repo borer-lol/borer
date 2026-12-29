@@ -94,6 +94,29 @@ pub(super) trait Lifter {
         lift::CarryUse::Sets
     }
 
+    /// Tells, per block, whether something whose text does not show the
+    /// carry reads the one the block leaves ([`unshown_carry`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Per-function state, with the blocks that read the carry.
+    /// * `code` - Per block, its decoded instructions.
+    /// * `succs` - Successor block indices per block.
+    /// * `ins` - Per block, the state the dataflow starts it in.
+    ///
+    /// # Returns
+    ///
+    /// One answer per block, or none where no instruction sets the carry
+    /// alone. `None` when the request was cancelled.
+    fn unshown_carry(
+        _ctx: &Ctx<'_>,
+        _code: &[Vec<Self::Insn>],
+        _succs: &[Vec<usize>],
+        _ins: &[Env],
+    ) -> Option<Vec<bool>> {
+        Some(Vec::new())
+    }
+
     /// Returns the condition the first reader of a block's inherited flags
     /// tests.
     ///
@@ -398,6 +421,15 @@ impl Lifter for X86 {
 
     fn carry_use(instrs: &[Instruction]) -> lift::CarryUse {
         lift::carry_use(instrs)
+    }
+
+    fn unshown_carry(
+        ctx: &Ctx<'_>,
+        code: &[Vec<Instruction>],
+        succs: &[Vec<usize>],
+        ins: &[Env],
+    ) -> Option<Vec<bool>> {
+        unshown_carry(ctx, code, succs, ins)
     }
 
     fn join_reader_cc(instrs: &[Instruction]) -> Option<Cc> {

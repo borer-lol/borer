@@ -81,7 +81,7 @@ impl Exec<'_, '_> {
     ///   does not answer it.
     pub(super) fn share_truth(&mut self, cc: Cc, id: u32, asked: Option<&mut Cond>) {
         let carry_asked = matches!(cc.0, ConditionCode::b | ConditionCode::ae);
-        if self.flags == Flags::Unknown || carry_asked && self.carry().is_none() {
+        if self.flags == Flags::Unknown || carry_asked && self.flags.carry().is_none() {
             return;
         }
         let cond = self.condition(cc);

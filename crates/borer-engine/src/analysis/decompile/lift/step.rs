@@ -891,10 +891,10 @@ impl Exec<'_, '_> {
                 let x = self.val(instr, 0);
                 let v = fold(op, x.clone(), Expr::Const(1), bits);
                 self.flags = if self.carry_only()
-                    && let Some(carry) = self.carry()
+                    && let Some(carry) = self.flags.carry()
                 {
                     Flags::Carry(carry)
-                } else if self.carry_read {
+                } else if self.carry_read.here {
                     self.keep_carry(mn, v.clone(), bits)
                 } else if self.flags_needed & RflagsBits::OF == 0 {
                     Flags::Result(v.clone(), bits)
@@ -979,7 +979,7 @@ impl Exec<'_, '_> {
             Mnemonic::Rcr | Mnemonic::Rcl
                 if instr.op_count() == 2
                     && matches!(self.val(instr, 1), Expr::Const(1))
-                    && let Some(cf) = self.carry() =>
+                    && let Some(cf) = self.flags.carry() =>
             {
                 let x = self.val(instr, 0);
                 let top = Expr::Const(u64::from(bits) - 1);
@@ -1010,7 +1010,7 @@ impl Exec<'_, '_> {
             Mnemonic::Adc | Mnemonic::Sbb
                 if instr.op_count() == 2
                     && !instr.has_lock_prefix()
-                    && let Some(cf) = self.carry() =>
+                    && let Some(cf) = self.flags.carry() =>
             {
                 let (op, ovf) = if mn == Mnemonic::Adc {
                     (Op::Add, Op::UAddO(bits))

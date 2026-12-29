@@ -352,6 +352,9 @@ struct Ctx<'a> {
     /// Per block: the carry it starts with is read before it is set again,
     /// in the block or after it.
     carry_readers: std::sync::Arc<Vec<bool>>,
+    /// Per block: something whose text does not show the carry reads the one
+    /// the block leaves ([`unshown_carry`]). Empty before the last dataflow.
+    unshown_carry: std::sync::Arc<Vec<bool>>,
     /// Per block, how its out flags are re-expressed because a successor
     /// join's other predecessors compare the same value.
     rebase_flags: std::sync::Arc<Vec<Option<Rebase>>>,
@@ -786,6 +789,7 @@ fn new_ctx<'a>(
         short_tables: BTreeMap::new(),
         flag_readers: std::sync::Arc::default(),
         carry_readers: std::sync::Arc::default(),
+        unshown_carry: std::sync::Arc::default(),
         rebase_flags: std::sync::Arc::default(),
         tmp_count: 0,
         effects: BTreeMap::new(),
@@ -1483,6 +1487,7 @@ fn decompile_in<L: Lifter>(
     let edges = block_assumptions::<L>(&ctx, &code, &preds, &first.recorded);
     let earlier = Some((first, lifts));
     let (round, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges, earlier);
+    ctx.unshown_carry = L::unshown_carry(&ctx, &code, &succs, &round.ins)?.into();
     lap.end(crate::timing::Step::Lift);
     (!crate::cancel::Cancel::raised()).then_some(())?;
 
@@ -1571,8 +1576,7 @@ fn decompile_in<L: Lifter>(
             }
         }
     }
-    let mut cursor = 0usize;
-    let mut follow = Some(entry_block);
+    let (mut cursor, mut follow) = (0usize, Some(entry_block));
     let mut named: BTreeSet<u64> = BTreeSet::new();
     loop {
         let i = match follow.take().filter(|&x| !st.emitted[x]) {
