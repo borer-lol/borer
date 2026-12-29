@@ -302,6 +302,8 @@ struct Ctx<'a> {
     /// The return type the stated prototype gives, else the one the debug
     /// information recorded; `None` for `void` or when nothing states one.
     debug_ret: Option<String>,
+    /// The debug information states that the function returns nothing.
+    debug_void: bool,
     /// The function's parameters and stack locals, as the stated prototype
     /// and variables name them, else as the debug information recorded them
     /// ([`declared::Variables`]).
@@ -769,6 +771,7 @@ fn new_ctx<'a>(
             Some(p) => p.ret.as_ref().map(crate::analysis::protos::CType::spell),
             None => debug.and_then(|d| d.return_type.clone()),
         },
+        debug_void: debug.is_some_and(crate::dwarf::Subprogram::returns_nothing),
         vars: std::sync::Arc::new(declared::Variables::of(stated, debug, vars)),
         debug_source: pdb_sources(program, analysis)
             .get(&f.entry)
@@ -1425,10 +1428,9 @@ fn decompile_in<L: Lifter>(
     };
     ctx.ret_sse = bitness == 32
         && matches!(program.arch.isa(), Some(crate::isa::Isa::X86 { .. }))
-        && ctx.stated.is_none()
+        && declared_returns.is_none()
         && f.signature.is_none()
         && f.ret_float.is_none()
-        && ctx.library.is_none()
         && lift::sse_callee(&ctx, Some(f.entry)).returns;
     if ctx.ret_sse {
         ctx.ret_float = true;

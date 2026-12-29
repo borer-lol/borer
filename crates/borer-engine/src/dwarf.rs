@@ -281,6 +281,13 @@ pub struct Subprogram {
     pub locals: BTreeMap<i64, String>,
 }
 
+impl Subprogram {
+    /// Tells whether the entry states that the function returns nothing.
+    pub(crate) fn returns_nothing(&self) -> bool {
+        self.return_type.is_none() && self.extent == Extent::Whole
+    }
+}
+
 /// Where the walk stands on the name of a subprogram's entry.
 enum Naming {
     /// The entry's own name, or the one its origin has.

@@ -208,8 +208,10 @@ fn a_cdecl_decoration_names_its_c_function() {
 }
 
 /// A function the debug information records is no library function's
-/// copy, though the record says only `void clock(void)`: no result type
-/// and no parameters.
+/// copy, though the record says only `void clock(void)`.
+///
+/// The text returns nothing then, and what the body returns where the
+/// type did not read.
 #[test]
 fn a_debug_entry_rules_out_the_library() {
     let code = [
@@ -229,19 +231,26 @@ fn a_debug_entry_rules_out_the_library() {
         library.contains("// signature: clock_t clock()\n"),
         "{library}"
     );
-    p.debug_functions.push(Subprogram {
-        low_pc: T,
-        name: "clock".to_owned(),
-        extent: Extent::Whole,
-        parameters: Vec::new(),
-        return_type: None,
-        locals: std::collections::BTreeMap::new(),
-    });
-    let debug = render(&p, T, None);
-    assert!(
-        debug.contains("// signature: uint32_t clock()\n"),
-        "{debug}"
-    );
+    for (extent, signature, returns) in [
+        (Extent::Whole, "// signature: void clock()\n", false),
+        (
+            Extent::ReturnUnread,
+            "// signature: uint32_t clock()\n",
+            true,
+        ),
+    ] {
+        p.debug_functions = vec![Subprogram {
+            low_pc: T,
+            name: "clock".to_owned(),
+            extent,
+            parameters: Vec::new(),
+            return_type: None,
+            locals: std::collections::BTreeMap::new(),
+        }];
+        let debug = render(&p, T, None);
+        assert!(debug.contains(signature), "{debug}");
+        assert_eq!(debug.contains("return "), returns, "{debug}");
+    }
 }
 
 /// Microsoft x64 passes `log`'s `double` in `xmm0`; code reading `rcx`
