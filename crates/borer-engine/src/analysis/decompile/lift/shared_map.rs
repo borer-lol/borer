@@ -235,7 +235,10 @@ impl<K: Copy + Ord, V: Clone + PartialEq> SharedMap<K, V> {
     /// # Arguments
     ///
     /// * `other` - The other map.
-    fn apart<'m>(&'m self, other: &'m Self) -> impl Iterator<Item = (&'m K, &'m V)> {
+    pub(in crate::analysis::decompile) fn apart<'m>(
+        &'m self,
+        other: &'m Self,
+    ) -> impl Iterator<Item = (&'m K, &'m V)> {
         self.runs
             .iter()
             .filter(move |run| {
