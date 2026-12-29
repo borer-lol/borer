@@ -56,6 +56,11 @@ impl Exec<'_, '_> {
     /// `__thiscall` callee whose `ecx` a call clobbered gets `ecx` first
     /// and its stack arguments after it, never shifted into `this`.
     ///
+    /// A position the callee takes and no register is left for is the next stack
+    /// word, listed there: a System V `printf` reads its sixth integer from the
+    /// stack before a `double` from `xmm0`. The words past the positions stated
+    /// come last.
+    ///
     /// A callee of unknown arity without a body gets only the registers
     /// written for it, in the call's own block since the last call, the
     /// object a call through a vtable is made on, and the caller's own
@@ -154,8 +159,19 @@ impl Exec<'_, '_> {
         } else {
             self.ctx.conv.reg_args()
         };
+        let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
+        let mut words = (0i64..).zip(&stack);
+        let mut shown = 0;
         for i in 0..reg_slots {
+            let takes = stated.map(|c| i < c);
             let Some(r) = self.ctx.conv.arg_reg(i, floats) else {
+                if open
+                    && takes == Some(true)
+                    && let Some(word) = words.next()
+                {
+                    self.stack_argument(target, first, word, &mut out, &mut values);
+                    shown += 1;
+                }
                 continue;
             };
             let k = Key::Reg(r);
@@ -164,7 +180,6 @@ impl Exec<'_, '_> {
             if self.call_through == Some(r) {
                 open = false;
             }
-            let takes = stated.map(|c| i < c);
             if !open || (takes == Some(false) && !variadic) {
                 continue;
             }
@@ -202,29 +217,15 @@ impl Exec<'_, '_> {
                 None => open = false,
             }
         }
+        for word in words.filter(|_| open) {
+            self.stack_argument(target, first, word, &mut out, &mut values);
+            shown += 1;
+        }
         let prototype = self.callee_prototype(target);
-        let rendered = self.stack_words(target, prototype, if open { stack.len() } else { 0 });
+        let rendered = self.stack_words(target, prototype, shown);
         let passed = self.call_stack_args(target, prototype);
         self.args_short =
             passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
-        if open {
-            let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
-            for (i, e) in (0i64..).zip(&stack) {
-                out.push(self.argument_text(target, out.len(), e, &self.on_stack(first, i), None));
-            }
-            if emit && let Some(sp) = self.env.sp {
-                let full = u8::try_from(word * 8).unwrap_or(64);
-                values.extend((0i64..).zip(stack).map(|(i, e)| {
-                    let at = first + i * word;
-                    let place = match self.env.slot_bits.get(&(sp + at)) {
-                        Some(&bits) => ArgAt::Stack(at, bits),
-                        None if self.env.rooms.contains(&(sp + at)) => ArgAt::Room(at),
-                        None => ArgAt::Stack(at, full),
-                    };
-                    (place, e)
-                }));
-            }
-        }
         (out, rendered, values)
     }
 

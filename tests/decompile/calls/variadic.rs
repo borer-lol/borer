@@ -508,3 +508,32 @@ fn an_entry_entered_again_keeps_the_branch() {
         ..Shape::default()
     });
 }
+
+/// A System V `printf` lists its arguments as its format reads them: the sixth
+/// integer, on the stack for want of a register, before the `double` in `xmm0`.
+#[test]
+fn a_format_with_a_stack_word_before_a_double_lists_them_in_its_order() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0xf2, 0x0f, 0x10, 0x05, 0x04, 0x10, 0x00, 0x00, // ASM: movsd xmm0,[0x140002010]
+        0xc7, 0x04, 0x24, 0x06, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],6
+        0x41, 0xb9, 0x05, 0x00, 0x00, 0x00, // ASM: mov r9d,5
+        0x41, 0xb8, 0x04, 0x00, 0x00, 0x00, // ASM: mov r8d,4
+        0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx,3
+        0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx,2
+        0xbe, 0x01, 0x00, 0x00, 0x00, // ASM: mov esi,1
+        0x48, 0x8d, 0x3d, 0xe3, 0x0f, 0x00, 0x00, // ASM: lea rdi,[0x140002018]
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xff, 0x15, 0xc0, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let mut data = vec![0u8; 0x10];
+    data.extend(2.5f64.to_le_bytes());
+    data.extend(b"%d %d %d %d %d %d %f\n\0");
+    let mut p = program64_with_imports(&code, &data, &[(0x1_4000_2000, "libc.so.6!printf")]);
+    p.format = BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    let call = r#"printf("%d %d %d %d %d %d %f\n", 1, 2, 3, 4, 5, 6, 2.5);"#;
+    assert!(text.contains(call), "{text}");
+}
