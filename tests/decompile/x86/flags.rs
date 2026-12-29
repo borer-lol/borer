@@ -873,8 +873,8 @@ fn a_carry_an_unshown_reader_gets_keeps_its_instruction() {
     let cases: [(&str, &[u8]); 4] = [
         ("adc", &[0xf0, 0x83, 0x12, 0x00, 0xc3]), // ASM: lock adc dword [rdx], 0; ret
         ("rcl", &[0xc1, 0xd1, 0x03, 0x89, 0x0a, 0xc3]), // ASM: rcl ecx, 3; mov [rdx], ecx; ret
-        ("pushfq", &[0x9c, 0x59, 0x48, 0x89, 0x0a, 0xc3]), // ASM: pushfq; pop rcx; mov [rdx], rcx; ret
-        ("cmc", &[0xf5, 0xc3]),                            // ASM: cmc; ret
+        ("pushf", &[0x9c, 0x59, 0x48, 0x89, 0x0a, 0xc3]), // ASM: pushfq; pop rcx; mov [rdx], rcx; ret
+        ("cmc", &[0xf5, 0xc3]),                           // ASM: cmc; ret
     ];
     for (reader, tail) in cases {
         for known in [&[][..], &read] {
