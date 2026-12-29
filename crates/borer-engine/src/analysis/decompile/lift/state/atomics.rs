@@ -4,6 +4,19 @@
 use super::*;
 
 impl Exec<'_, '_> {
+    /// Tells whether the text has to show an instruction as one step that no
+    /// other thread writes in between.
+    ///
+    /// The symbolic check compares values only, so it reads a locked
+    /// instruction as the plain one.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(in crate::analysis::decompile::lift) fn is_atomic(&self, instr: &Instruction) -> bool {
+        instr.has_lock_prefix() && !self.ctx.symbolic_only
+    }
+
     /// Builds the location expression of a memory operand for intrinsics that
     /// update memory in place.
     ///

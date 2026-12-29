@@ -910,7 +910,7 @@ impl Exec<'_, '_> {
                 };
                 self.write_op0(instr, v);
             }
-            Mnemonic::Neg if instr.op_count() == 1 => {
+            Mnemonic::Neg if instr.op_count() == 1 && !self.is_atomic(instr) => {
                 let src = self.val(instr, 0);
                 let v = unary(UnOp::Neg, bits::whole(src.clone(), bits), bits);
                 self.flags = Flags::Cmp(Expr::Const(0), src, bits);

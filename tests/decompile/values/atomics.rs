@@ -516,6 +516,18 @@ fn a_locked_bit_set_tests_the_bit_read_before_its_store() {
     assert!(read.contains("*(uint32_t*)a1 >> 3"), "{text}");
 }
 
+/// A locked `neg` stays an instruction: no atomic negates, and a plain store
+/// would not say that the read and the write are one step.
+#[test]
+fn a_locked_neg_stays_an_instruction() {
+    let neg = [0xf7, 0x19, 0x31, 0xc0, 0xc3]; // ASM: neg dword [rcx]; xor eax,eax; ret
+    let plain = lifted(&program64(&neg), 0x1_4000_1000);
+    let locked = lifted(&program64(&[&[0xf0], &neg[..]].concat()), 0x1_4000_1000);
+    assert!(plain.contains("*(uint32_t*)a1 = -"), "{plain}");
+    assert!(locked.contains("lock neg dword [rcx]"), "{locked}");
+    assert!(!locked.contains("*(uint32_t*)a1"), "{locked}");
+}
+
 /// Checks the first block of an x64 function against the emulator.
 ///
 /// # Arguments
