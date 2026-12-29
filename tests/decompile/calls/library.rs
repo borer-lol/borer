@@ -253,6 +253,36 @@ fn a_debug_entry_rules_out_the_library() {
     }
 }
 
+/// A caller that reads the result outweighs a record of `void`: the linker
+/// may have folded a function that returns one into the same code.
+#[test]
+fn a_recorded_void_a_caller_reads_keeps_its_result() {
+    let code = [
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax, [rip+0xffa]
+        0xc3, // ASM: ret
+        0xe8, 0xf4, 0xff, 0xff, 0xff, // ASM: call get
+        0x83, 0xc0, 0x04, // ASM: add eax, 4
+        0xc3, // ASM: ret
+    ];
+    let mut p = image(
+        Arch::X86_64,
+        BinaryFormat::Elf,
+        &code,
+        &[("get", T, Local), ("caller", T + 7, Local)],
+    );
+    p.debug_functions = vec![Subprogram {
+        low_pc: T,
+        name: "get".to_owned(),
+        extent: Extent::Whole,
+        parameters: Vec::new(),
+        return_type: None,
+        locals: std::collections::BTreeMap::new(),
+    }];
+    let text = render(&p, T, None);
+    assert!(text.contains("// signature: uint32_t get()\n"), "{text}");
+    assert!(text.contains("return "), "{text}");
+}
+
 /// Microsoft x64 passes `log`'s `double` in `xmm0`; code reading `rcx`
 /// is no `log`.
 #[test]

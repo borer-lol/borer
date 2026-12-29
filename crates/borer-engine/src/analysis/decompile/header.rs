@@ -362,7 +362,8 @@ pub(super) fn library(ctx: &Ctx<'_>, f: &Function, shape: &Shape) -> Option<Libr
 ///
 /// The stated prototype says it, else the library prototype the function
 /// follows ([`library`], kept in [`Ctx::library`]), else debug information
-/// that states `void` where the function has no signature. With none, the
+/// that states `void` where the function has no signature and no caller
+/// reads a result. With none, the
 /// signature's `void` or the callers' verdict decides alone.
 ///
 /// # Arguments
