@@ -1351,6 +1351,23 @@ fn an_integer_register_is_not_cut_to_a_float_of_unknown_width() {
     assert!(caller.contains("sub_140001020(a1, a2)"), "{caller}");
 }
 
+/// A parameter one path clears and another keeps is still the `double` the block
+/// both reach works on, though the clearing block comes first by address.
+#[test]
+fn a_parameter_one_path_overwrites_keeps_its_width_on_the_other() {
+    let code = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x03, // ASM: je past the zero
+        0x0f, 0x57, 0xc9, // ASM: xorps xmm1,xmm1
+        0xf2, 0x0f, 0x58, 0xc9, // ASM: addsd xmm1,xmm1
+        0x0f, 0x28, 0xc1, // ASM: movaps xmm0,xmm1
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("double a2)"), "{text}");
+    assert!(!text.contains("float"), "{text}");
+}
+
 /// A callee that stores 64 bits of its argument takes a `double`, the one scalar
 /// that holds them, stores it as one and is passed one.
 #[test]

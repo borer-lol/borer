@@ -231,6 +231,46 @@ pub(super) fn param_types(
     finish_param_types(ctx, code, entry, seen, floats)
 }
 
+/// Returns the type of the scalar the code certainly takes in each parameter in
+/// a vector register that `floats` shows nothing of, as a call to the function
+/// reads it ([`lanes::taken_width`]).
+///
+/// [`param_types`] reads the blocks by address, so a register one path
+/// overwrites is lost to a block another path reaches with the parameter still
+/// in it. This follows the paths, for those parameters alone.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, its shape applied.
+/// * `at` - The function's entry.
+/// * `floats` - What the blocks show, by position.
+fn taken_types(
+    ctx: &Ctx<'_>,
+    at: u64,
+    floats: &BTreeMap<usize, BTreeSet<LaneRead>>,
+) -> Vec<(usize, &'static str)> {
+    let open: Vec<(Register, usize)> = if ctx.bitness == 64 {
+        let vectors = ctx.params.iter().filter(|r| r.is_vector_register());
+        vectors
+            .filter_map(|r| Some((*r, ctx.conv.param_pos(*r, &ctx.params)?)))
+            .filter(|(_, p)| !floats.contains_key(p))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let function = || ctx.analysis.function(at);
+    let Some(f) = (!open.is_empty()).then(function).flatten() else {
+        return Vec::new();
+    };
+    open.into_iter()
+        .filter_map(|(r, p)| {
+            let taken = lanes::taken_width(&f.blocks, at, |va| ctx.decode(va), r, ctx.conv)?;
+            let ty = if taken.bits == 64 { "double" } else { "float" };
+            (!taken.more).then_some((p, ty))
+        })
+        .collect()
+}
+
 /// Assembles the parameter type map from pointer accesses, float lane widths,
 /// and 64-bit 4-byte prologue frame spills.
 fn finish_param_types(
@@ -245,10 +285,14 @@ fn finish_param_types(
         .filter(|(_, s)| s.addressed)
         .map(|(p, s)| (p, pointee_type(&s.widths, &s.offsets, s.walk).to_owned()))
         .collect();
+    let at = code.get(entry).and_then(|c| c.first()).map(Instruction::ip);
     for (p, reads) in &floats {
         if let Some(ty) = lanes::shown_type(reads) {
             types.entry(*p).or_insert_with(|| ty.to_owned());
         }
+    }
+    for (p, ty) in at.map_or_else(Vec::new, |at| taken_types(ctx, at, &floats)) {
+        types.entry(p).or_insert_with(|| ty.to_owned());
     }
     for (p, witness) in home_spills(ctx, code, entry) {
         let ty = match witness {
@@ -258,7 +302,6 @@ fn finish_param_types(
         };
         types.entry(p).or_insert_with(|| ty.to_owned());
     }
-    let at = code.get(entry).and_then(|c| c.first()).map(Instruction::ip);
     let widened = at
         .and_then(|a| ctx.analysis.wide_args.get(&a))
         .filter(|_| ctx.bitness == 64);
