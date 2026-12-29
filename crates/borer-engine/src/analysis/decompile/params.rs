@@ -230,7 +230,7 @@ pub(super) fn param_types(
             holds.remove(&r);
         }
     }
-    finish_param_types(ctx, code, entry, seen, floats)
+    finish_param_types(ctx, code, entry, seen, &floats)
 }
 
 /// Returns the type of the scalar the code certainly takes in each parameter in
@@ -280,7 +280,7 @@ fn finish_param_types(
     code: &[Vec<Instruction>],
     entry: usize,
     seen: BTreeMap<usize, Seen>,
-    floats: BTreeMap<usize, BTreeSet<LaneRead>>,
+    floats: &BTreeMap<usize, BTreeSet<LaneRead>>,
 ) -> BTreeMap<usize, String> {
     let mut types: BTreeMap<usize, String> = seen
         .into_iter()
@@ -288,12 +288,12 @@ fn finish_param_types(
         .map(|(p, s)| (p, pointee_type(&s.widths, &s.offsets, s.walk).to_owned()))
         .collect();
     let at = code.get(entry).and_then(|c| c.first()).map(Instruction::ip);
-    for (p, reads) in &floats {
+    for (p, reads) in floats {
         if let Some(ty) = lanes::shown_type(reads) {
             types.entry(*p).or_insert_with(|| ty.to_owned());
         }
     }
-    for (p, ty) in at.map_or_else(Vec::new, |at| taken_types(ctx, at, &floats)) {
+    for (p, ty) in at.map_or_else(Vec::new, |at| taken_types(ctx, at, floats)) {
         types.entry(p).or_insert_with(|| ty.to_owned());
     }
     for (p, witness) in home_spills(ctx, code, entry) {

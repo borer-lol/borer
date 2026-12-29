@@ -559,10 +559,14 @@ impl Text {
     ///
     /// # Returns
     ///
-    /// The string, or why [`string_at`] or a budget gives none. The search for
-    /// its end is work each time it is not shared. A type's is returned unshared
-    /// where the heap has no room for it, which has none for its entry either
-    /// ([`own_name_heap`]), so what the entry says of the name is still known.
+    /// The string. The search for its end is work each time it is not shared. A
+    /// type's is returned unshared where the heap has no room for it, which has
+    /// none for its entry either ([`own_name_heap`]), so what the entry says of
+    /// the name is still known.
+    ///
+    /// # Errors
+    ///
+    /// Why [`string_at`] or a budget gives none.
     pub(super) fn at(
         &mut self,
         strings: &Strings<'_>,

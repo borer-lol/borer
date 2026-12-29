@@ -184,7 +184,7 @@ fn parameters_typed_over_one_index_agree_with_a_fresh_one_for_each() {
             let sig = format!("// signature: W f({t1} a1, {t2} a2, {t3} a3)").replace('W', word);
             let body = drawn_lines(&pool, seed, 8).join(";\n");
             let text = format!("{sig}\n{word} x;\nint32_t local_10;\n\n{body};\n");
-            let typed = super::type_parameters(&text, word, &BTreeSet::new());
+            let typed = super::type_parameters(&text, model_of(word), &BTreeSet::new());
             assert_eq!(typed, typed_per_parameter(&text, word), "{text}");
             let (was, now) = (
                 declared_params(&lines(&text)),

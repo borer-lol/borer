@@ -144,7 +144,7 @@ impl Level {
                     let esp = prologue.frame_in(Register::ESP)?;
                     return Some(Level {
                         slot: esp.checked_sub(2 * WORD)?,
-                        frame: Some(esp - WORD).filter(|_| keeps_frame(program, f, at)),
+                        frame: keeps_frame(program, f, at).then_some(esp - WORD),
                         built: (f.entry, at),
                         builder: Builder::Unseen {
                             past: at,

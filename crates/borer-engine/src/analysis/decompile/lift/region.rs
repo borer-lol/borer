@@ -909,7 +909,7 @@ impl Exec<'_, '_> {
             return StackWords::default();
         }
         let shape = target.and_then(|t| callee_shape(self.ctx, t));
-        let changes = shape.as_ref().map(|s| s.changes).unwrap_or_default();
+        let changes = shape.as_ref().map_or_default(|s| s.changes);
         let past = target.filter(|_| changes.hands_on);
         let past = past.map_or(0, |t| changed_past(self.ctx, t));
         let positions = match prototype {

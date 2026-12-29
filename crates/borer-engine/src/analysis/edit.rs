@@ -1345,7 +1345,7 @@ fn names_word(text: &str, word: &str) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct VarNames<'a> {
     /// The function's debug information, if it has any.
-    record: Option<&'a crate::dwarf::Subprogram>,
+    record: Option<&'a Subprogram>,
     /// The variables statements name.
     vars: Option<&'a BTreeMap<VarKey, Var>>,
     /// The parameters of the stated prototype, none without one.
