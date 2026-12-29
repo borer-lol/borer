@@ -567,7 +567,10 @@ fn a_loop_closed_past_a_tables_cases_steps_its_value() {
     p.format = borer_engine::program::BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
     let stores_zero = |l: &str| l.contains("a2") && l.ends_with("= 0;");
-    assert!(text.contains("a2") && !text.lines().any(stores_zero), "{text}");
+    assert!(
+        text.contains("a2") && !text.lines().any(stores_zero),
+        "{text}"
+    );
 }
 
 /// Such a loop with a way out leaves after the passes the binary makes.
