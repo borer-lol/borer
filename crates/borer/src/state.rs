@@ -40,9 +40,25 @@ pub(crate) type PendingAnalysis = std::sync::Weak<std::sync::OnceLock<Option<Arc
 /// ([`Analysis::compute_unscripted`]).
 pub(crate) type Unscripted = (Arc<Program>, Box<Analysis>);
 
-/// The refusal of a request stopped while it ran the pack scripts
+/// Returns the refusal of a request stopped while it ran the pack scripts
 /// ([`Analysis::run_scripts`]).
-const SCRIPTS_CUT: &str = "the request stopped before the scripts of the packs ended; what the analysis found before them is kept, so ask again, load the binary without the pack whose script runs long, or raise BORER_DEADLINE_SECS";
+///
+/// # Arguments
+///
+/// * `packs` - The packs the analysis runs with; those with a script are
+///   named.
+fn scripts_cut(packs: &Packs) -> String {
+    let scripted: Vec<&str> = packs
+        .packs
+        .iter()
+        .filter(|p| !p.scripts.is_empty())
+        .map(|p| p.name.as_str())
+        .collect();
+    format!(
+        "the request stopped before the pack scripts ended (packs with scripts: {}); what the analysis found before them is kept, so ask again; if they never end, take the pack out of BORER_PACKS, or start borer with BORER_AUTO_PACKS=0 when it loaded by itself, or raise BORER_DEADLINE_SECS",
+        scripted.join(", ")
+    )
+}
 
 /// The raw layout `load_binary` was asked to map a file by (its `arch`,
 /// `base`, `entry` and `regions`, as given); all `None` when the file's
@@ -211,7 +227,9 @@ impl BorerServer {
         loop {
             match self.shared_analysis()? {
                 Some(a) => return Ok(a),
-                None if Cancel::raised() => return Err(SCRIPTS_CUT.to_owned()),
+                None if Cancel::raised() => {
+                    return Err(scripts_cut(&read_lock(&self.program_packs)));
+                }
                 None => {}
             }
         }
@@ -988,7 +1006,10 @@ mod tests {
         let flag = Cancel::new();
         flag.raise();
         let cut = flag.within(|| server.ensure_analysis());
-        assert_eq!(cut.err().as_deref(), Some(super::SCRIPTS_CUT));
+        let why = cut.err().expect("the scripts were stopped");
+        for named in ["slow", "BORER_PACKS", "BORER_AUTO_PACKS=0"] {
+            assert!(why.contains(named), "{named} is missing: {why}");
+        }
         assert!(super::read_lock(&server.analysis).is_none());
         let mut kept = super::lock(&server.unscripted);
         let (_, analysis) = kept.as_mut().expect("the phases before the scripts");
