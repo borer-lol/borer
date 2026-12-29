@@ -21,6 +21,10 @@ pub(super) const EPILOG_INSTRS_MAX: usize = 12;
 /// Most instructions in the `/GS` cookie check: the compare, the two
 /// tests of the x64 form, the rotates back and the jump to the report.
 pub(super) const COOKIE_CHECK_INSTRS_MAX: usize = 10;
+/// The cookie the Microsoft C runtime's 32-bit code is compiled with.
+const DEFAULT_COOKIE_32: u32 = 0xbb40_e64e;
+/// The cookie the Microsoft C runtime's 64-bit code is compiled with.
+const DEFAULT_COOKIE_64: u64 = 0x2b99_2ddf_a232;
 /// Most instructions in a Rust panic entry: the frame, the arguments it
 /// lays out for the message and the call that never returns.
 pub(super) const PANIC_INSTRS_MAX: usize = 24;
@@ -685,10 +689,11 @@ pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Opt
 /// not the cookie.
 ///
 /// Where the image states its cookie, a check is a function that opens by
-/// comparing with that one. Elsewhere it takes the whole 64-bit shape
-/// ([`cookie_check_name`]): `if (p != g_current) switch_to(p);` opens the
-/// same way on a global of its own, and in 32-bit code it is the same to its
-/// `ret`, so there nothing else is one.
+/// comparing with that one. Elsewhere it compares with a global the file
+/// holds the C runtime's default cookie in ([`holds_default_cookie`]), or
+/// takes the whole 64-bit shape ([`cookie_check_name`]). `if (p !=
+/// g_current) switch_to(p);` opens the same way on a global of its own, and
+/// in 32-bit code it is the same to its `ret`, so nothing else is one.
 ///
 /// # Arguments
 ///
@@ -699,9 +704,29 @@ pub(crate) fn cookie_failure(program: &Program, bitness: u32, va: u64) -> Option
     let (global, jump) = global_guard(program, bitness, va)?;
     let checks = match program.headers.security_cookie {
         Some(cookie) => cookie == global,
-        None => bitness == 64 && cookie_check_name(program, bitness, va).is_some(),
+        None => {
+            holds_default_cookie(program, bitness, global)
+                || (bitness == 64 && cookie_check_name(program, bitness, va).is_some())
+        }
     };
     checks.then(|| jump.near_branch_target())
+}
+
+/// Tells whether the file holds the C runtime's default `/GS` cookie at an
+/// address: the value `__security_cookie` is compiled with, which the
+/// runtime replaces when the program starts.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - 32 or 64, for the cookie's width.
+/// * `va` - The global's address.
+fn holds_default_cookie(program: &Program, bitness: u32, va: u64) -> bool {
+    if bitness == 64 {
+        program.read_va(va, size_of::<u64>()) == Some(&DEFAULT_COOKIE_64.to_le_bytes()[..])
+    } else {
+        program.read_va(va, size_of::<u32>()) == Some(&DEFAULT_COOKIE_32.to_le_bytes()[..])
+    }
 }
 
 /// Reads the opening `cmp rcx, [global]; jne L`, `ecx` in 32-bit code.
