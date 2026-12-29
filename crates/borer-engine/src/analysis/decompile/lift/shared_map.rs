@@ -14,9 +14,10 @@ type Run<K, V> = Vec<(K, V)>;
 /// The lifter keeps a state per block, and a block changes a few variables
 /// of the state it starts from. PERF: a copy costs no entry, and a write
 /// copies the one run it lands in and the list of runs, so the states of a
-/// function hold what its blocks write, not every slot known at each block.
-/// Most maps are short: an empty one allocates nothing, and one run needs
-/// no list.
+/// function hold what its blocks write and a pointer for each run, not every
+/// slot known at each block. The list is kept at its length, or each state
+/// would hold room for as many runs again. Most maps are short: an empty one
+/// allocates nothing, and one run needs no list.
 #[derive(Debug, Clone, Default)]
 pub(in crate::analysis::decompile) enum SharedMap<K, V> {
     /// No entry.
@@ -178,7 +179,11 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
         if run.len() > RUN_MAX {
             let upper = Arc::new(run.split_off(RUN_MAX / 2));
             match self {
-                Self::Many(runs) => Arc::make_mut(runs).insert(at + 1, upper),
+                Self::Many(runs) => {
+                    let runs = Arc::make_mut(runs);
+                    runs.reserve_exact(1);
+                    runs.insert(at + 1, upper);
+                }
                 Self::Empty | Self::One(_) => {
                     let runs = self.runs().iter().cloned().chain([upper]).collect();
                     *self = Self::Many(Arc::new(runs));
