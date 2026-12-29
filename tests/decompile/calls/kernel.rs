@@ -129,6 +129,9 @@ fn a_load_cut_to_a_word_is_cut_in_a_system_call() {
 
 /// The register a system call's arguments are read through is reloaded from a
 /// slot the kernel may write: they are read before it changes.
+///
+/// The slot's address is handed to `f`, which the RISC-V text shows only if
+/// `f` reads it.
 #[test]
 fn a_system_call_reads_through_a_register_before_it_is_reloaded() {
     let arm64 = [
@@ -165,10 +168,14 @@ fn a_system_call_reads_through_a_register_before_it_is_reloaded() {
         0x0101_3083, // ASM: ld ra, 0x10(sp)
         0x0201_0113, // ASM: addi sp, sp, 0x20
         0x0000_8067, // ASM: ret
-        0x0000_8067, // ASM: ret (f)
+        0x0005_3783, // ASM: ld a5, 0(a0) (f)
+        0x0000_8067, // ASM: ret
     ];
-    for (arch, words, base) in [(Arch::Arm64, arm64, "x19"), (Arch::RiscV64, riscv, "s1")] {
-        let text = lifted_linux(arch, &code_of(&words));
+    for (arch, words, base) in [
+        (Arch::Arm64, &arm64[..], "x19"),
+        (Arch::RiscV64, &riscv[..], "s1"),
+    ] {
+        let text = lifted_linux(arch, &code_of(words));
         ordered(&text, &format!("{base} = local_18;"), "write(1, ");
         let line = text.lines().find(|l| l.contains("write(1, ")).expect(&text);
         assert!(!line.contains(base), "{text}");
