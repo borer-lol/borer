@@ -3,9 +3,10 @@
 
 use super::{Fact, Live, SlotRec, block_facts, carry_flags};
 use crate::analysis::decompile::arch::Lifter;
+use crate::analysis::decompile::flow::Join;
 use crate::analysis::decompile::lift::region::Asked;
 use crate::analysis::decompile::lift::{self, Env};
-use crate::analysis::decompile::{Ctx, table_target};
+use crate::analysis::decompile::{Ctx, folded_jump};
 use crate::analysis::{Analysis, BasicBlock};
 
 #[cfg(test)]
@@ -44,8 +45,7 @@ pub(in crate::analysis::decompile) struct Lifts {
 
 impl Round {
     /// Returns the edges the graph lacks: each block whose table jump lands
-    /// on a block that is none of its successors, with where that block
-    /// starts.
+    /// on a block that is none of its successors.
     ///
     /// Discovery ends a table no check bounds at its first entry that is no
     /// code, and an index folded to a constant can pick one past it.
@@ -62,15 +62,19 @@ impl Round {
         blocks: &[BasicBlock],
         succs: &[Vec<usize>],
         at: impl Fn(&u64) -> Option<usize>,
-    ) -> Vec<(usize, u64)> {
+    ) -> Vec<Join> {
         self.recorded
             .iter()
             .zip(blocks.iter().zip(succs))
             .enumerate()
-            .filter_map(|(b, (rec, (block, known)))| {
+            .filter_map(|(from, (rec, (block, known)))| {
                 let target = rec.lands(analysis, block, &at)?;
                 let to = at(&target)?;
-                (!known.contains(&to)).then_some((b, target))
+                (!known.contains(&to)).then(|| Join {
+                    from,
+                    case: rec.switch_const.and_then(|k| usize::try_from(k).ok()),
+                    target,
+                })
             })
             .collect()
     }
@@ -269,8 +273,8 @@ impl<L: Lifter> Start<'_, L> {
 }
 
 impl SlotRec {
-    /// Returns where the block's table jump lands, when its target folds to
-    /// the start of a block of the function.
+    /// Returns where the block's table jump lands, when its target folds
+    /// ([`folded_jump`]).
     ///
     /// # Arguments
     ///
@@ -283,9 +287,8 @@ impl SlotRec {
         block: &BasicBlock,
         at: impl Fn(&u64) -> Option<usize>,
     ) -> Option<u64> {
-        let starts = |t: &u64| at(t).is_some();
-        let listed = || table_target(analysis, block, self.switch_const?).filter(starts);
-        self.switch_dest.filter(starts).or_else(listed)
+        let folded = (self.switch_dest, self.switch_const);
+        folded_jump(analysis, block, folded, |t| at(t).is_some())
     }
 
     /// Tells whether two runs of a block recorded the same.

@@ -36,12 +36,68 @@ pub(super) struct Flow<'a, L: Lifter> {
     pub(super) round: Round,
 }
 
+/// An edge of a table jump that discovery did not record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Join {
+    /// The jump's block, by index.
+    pub(super) from: usize,
+    /// The case that takes it, when the index folded to one.
+    pub(super) case: Option<usize>,
+    /// Where it goes: the start of a block of the function.
+    pub(super) target: u64,
+}
+
 impl<L: Lifter> Flow<'_, L> {
     /// Returns the edges the graph lacks ([`Round::missed`]).
-    pub(super) fn missed(&self) -> Vec<(usize, u64)> {
+    fn missed(&self) -> Vec<Join> {
         let at = |va: &u64| block_at(&self.idx, &self.twins, va);
         self.round
             .missed(self.ctx.analysis, &self.f.blocks, &self.succs, at)
+    }
+
+    /// Notes what the text cannot say of the table jumps with edges
+    /// discovery did not record.
+    ///
+    /// Where a joined edge leaves the index unknown, the text switches on
+    /// it: the switch gets the case that takes the edge
+    /// ([`Ctx::past_tables`]), and the header says that the table was not
+    /// read past its list. An edge that is not joined is named there too.
+    ///
+    /// # Arguments
+    ///
+    /// * `joined` - The edges the lift took in.
+    /// * `missed` - Those it did not.
+    fn note(&mut self, joined: &[Join], missed: &[Join]) {
+        for join in joined {
+            let (analysis, block) = (self.ctx.analysis, &self.f.blocks[join.from]);
+            let at = |va: &u64| block_at(&self.idx, &self.twins, va);
+            let folded = self.round.recorded[join.from].lands(analysis, block, at);
+            let Some((site, listed)) = analysis.block_table(block).filter(|_| folded.is_none())
+            else {
+                continue;
+            };
+            let past = self.ctx.past_tables.entry(site).or_default();
+            past.extend(join.case.map(|case| (case, join.target)));
+            let note = format!(
+                "the table jump at {site:#x} was read for {} cases and also goes to {:#x}; its \
+                 other cases past those are not in this text",
+                listed.len(),
+                join.target
+            );
+            self.ctx.short_tables.insert(site, note);
+        }
+        for join in missed {
+            let block = &self.f.blocks[join.from];
+            let Some((site, _)) = self.ctx.analysis.block_table(block) else {
+                continue;
+            };
+            let note = format!(
+                "the table jump at {site:#x} also goes to {:#x}, a way in that is not joined; \
+                 the values there may be wrong",
+                join.target
+            );
+            self.ctx.short_tables.insert(site, note);
+        }
     }
 }
 
@@ -87,34 +143,24 @@ const LIFTS_MAX: usize = 8;
 ///
 /// # Returns
 ///
-/// The last lift, or `None` as [`lifted`]. An edge the last lift allowed
-/// still misses is named in the header ([`Ctx::short_tables`]).
+/// The last lift, or `None` as [`lifted`].
 pub(super) fn settled<'a, L: Lifter>(
     run: Subject<'a>,
     bitness: u32,
     assume: &[(u8, u64)],
     traced: bool,
 ) -> Option<Flow<'a, L>> {
-    let mut joined = Vec::new();
-    for _ in 1..LIFTS_MAX {
-        let flow = lifted::<L>(run, bitness, assume, traced, &joined)?;
+    let (mut joined, mut lifts) = (Vec::new(), 1);
+    loop {
+        let mut flow = lifted::<L>(run, bitness, assume, traced, &joined)?;
         let missed = flow.missed();
-        if missed.is_empty() {
+        if missed.is_empty() || lifts == LIFTS_MAX {
+            flow.note(&joined, &missed);
             return Some(flow);
         }
         joined.extend(missed);
+        lifts += 1;
     }
-    let mut flow = lifted::<L>(run, bitness, assume, traced, &joined)?;
-    for (b, target) in flow.missed() {
-        if let Some((site, _)) = run.1.block_table(&flow.f.blocks[b]) {
-            let note = format!(
-                "the table jump at {site:#x} also goes to {target:#x}, a way in that is not \
-                 joined; the values there may be wrong"
-            );
-            flow.ctx.short_tables.insert(site, note);
-        }
-    }
-    Some(flow)
 }
 
 /// Lifts a function: both rounds of the dataflow over its graph.
@@ -126,8 +172,7 @@ pub(super) fn settled<'a, L: Lifter>(
 /// * `bitness` - The register width in bits: 32 or 64.
 /// * `assume` - Parameter slots a scenario fixes, and their values.
 /// * `traced` - Whether to keep which block spells each statement.
-/// * `joined` - The edges to add to those discovery found, each a block's
-///   index and the address it jumps to.
+/// * `joined` - The edges to add to those discovery found.
 ///
 /// # Returns
 ///
@@ -138,15 +183,15 @@ fn lifted<'a, L: Lifter>(
     bitness: u32,
     assume: &[(u8, u64)],
     traced: bool,
-    joined: &[(usize, u64)],
+    joined: &[Join],
 ) -> Option<Flow<'a, L>> {
     let (program, analysis, overlay, entry) = run;
     let mut lap = crate::timing::Lap::new();
     let f = analysis.function(entry)?;
     let idx = lift::block_starts(f);
     let mut succs = lift::successors(f, &idx);
-    for (b, target) in joined {
-        succs[*b].extend(idx.get(target));
+    for join in joined {
+        succs[join.from].extend(idx.get(&join.target));
     }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
     for (i, ss) in succs.iter().enumerate() {

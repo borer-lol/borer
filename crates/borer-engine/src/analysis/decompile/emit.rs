@@ -134,15 +134,13 @@ pub(super) fn emit_block<L: Lifter>(
 
     if st.blocks[i].term == BlockTerm::Indirect {
         if let Some(idx_expr) = &block_out.switch_idx {
-            if let Some(t) = block_out
-                .switch_target
-                .as_ref()
-                .and_then(|t| fold_static(ctx.program, t, FOLD_DEPTH))
-                .filter(|t| st.index_of(*t).is_some())
-                .or_else(|| {
-                    const_index(idx_expr).and_then(|k| table_target(ctx.analysis, &st.blocks[i], k))
-                })
-            {
+            let target = block_out.switch_target.as_ref();
+            let folded = (
+                target.and_then(|t| fold_static(ctx.program, t, FOLD_DEPTH)),
+                const_index(idx_expr),
+            );
+            let starts = |t: &u64| st.index_of(*t).is_some();
+            if let Some(t) = folded_jump(ctx.analysis, &st.blocks[i], folded, starts) {
                 let _ = writeln!(out, "{}", jump_to(st, t));
                 return i + 1;
             }
@@ -1547,11 +1545,11 @@ pub(super) fn try_switch<L: Lifter>(
     depth: usize,
 ) -> Option<usize> {
     let block = &st.blocks[i];
-    let (_, targets) = ctx.analysis.block_table(block)?;
+    let (site, targets) = ctx.analysis.block_table(block)?;
     if targets.is_empty() || targets.len() > SWITCH_VALUES_MAX {
         return None;
     }
-    let mut arms: Vec<Arm> = table_arms(targets)
+    let mut arms: Vec<Arm> = table_arms(ctx, site, targets)
         .into_iter()
         .filter_map(|(target, ns)| {
             Some(Arm {

@@ -348,6 +348,10 @@ struct Ctx<'a> {
     /// table lists ([`ladder`]), or a way in was left out
     /// ([`flow::settled`]).
     short_tables: BTreeMap<u64, String>,
+    /// The cases of a table jump past those discovery read that the lift
+    /// followed, each with where it goes, by the jump's address
+    /// ([`flow::Join`]).
+    past_tables: BTreeMap<u64, Vec<(usize, u64)>>,
     /// Per block: reads flags it did not set itself (a `jcc` at its start).
     /// Shared, as is the next: a kept lift is checked on a copy of this state.
     flag_readers: std::sync::Arc<Vec<bool>>,
@@ -783,6 +787,7 @@ fn new_ctx<'a>(
         dispatches: BTreeMap::new(),
         pointer_dispatches: BTreeMap::new(),
         short_tables: BTreeMap::new(),
+        past_tables: BTreeMap::new(),
         flag_readers: std::sync::Arc::default(),
         rebase_flags: std::sync::Arc::default(),
         tmp_count: 0,

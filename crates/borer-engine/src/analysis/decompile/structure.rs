@@ -374,14 +374,18 @@ pub(super) struct Arm {
 }
 
 /// Groups a jump table's entries by target, in first-appearance order,
-/// each with the case numbers that reach it.
+/// each with the case numbers that reach it: those discovery read, then
+/// those the lift followed past them ([`Ctx::past_tables`]).
 ///
 /// # Arguments
 ///
+/// * `ctx` - Per-function state.
+/// * `site` - The jump's address.
 /// * `targets` - The table's targets, indexed by case number.
-pub(super) fn table_arms(targets: &[u64]) -> Vec<(u64, Vec<usize>)> {
+pub(super) fn table_arms(ctx: &Ctx<'_>, site: u64, targets: &[u64]) -> Vec<(u64, Vec<usize>)> {
+    let past = ctx.past_tables.get(&site).into_iter().flatten().copied();
     let mut arms: Vec<(u64, Vec<usize>)> = Vec::new();
-    for (n, &target) in targets.iter().enumerate() {
+    for (n, target) in targets.iter().copied().enumerate().chain(past) {
         match arms.iter_mut().find(|(t, _)| *t == target) {
             Some((_, ns)) => ns.push(n),
             None => arms.push((target, vec![n])),
@@ -1871,7 +1875,7 @@ pub(super) fn goto_switch<L: Lifter>(
     out: &mut String,
 ) {
     let block = &st.blocks[i];
-    let Some((_, targets)) = ctx.analysis.block_table(block) else {
+    let Some((site, targets)) = ctx.analysis.block_table(block) else {
         return;
     };
     let names = ctx.names();
@@ -1880,7 +1884,7 @@ pub(super) fn goto_switch<L: Lifter>(
         other => other,
     };
     let _ = writeln!(out, "switch ({}) {{", idx.render(&names));
-    for (t, ns) in table_arms(targets) {
+    for (t, ns) in table_arms(ctx, site, targets) {
         let _ = writeln!(out, "{} {}", case_labels(&ns).join(" "), jump_to(st, t));
     }
     out.push_str("}\n");
@@ -2312,7 +2316,8 @@ pub(super) fn jump_to<L: Lifter>(st: &Emit<'_, L>, va: u64) -> String {
 ///
 /// It drops the edges no run of the text takes: the dead side of a branch
 /// the dataflow folded, every target but one of a jump table whose
-/// destination is known, and the edge into a variadic prologue's vector
+/// destination is known (every one, when that is no block of the function),
+/// and the edge into a variadic prologue's vector
 /// saves ([`lift::vector_saves`]), whose test the text writes as the jump
 /// over them.
 ///
@@ -2344,11 +2349,12 @@ pub(super) fn live_edges(
         preds[d].retain(|p| *p != b);
     }
     for (b, (rec, block)) in recorded.iter().zip(blocks).enumerate() {
-        let Some(live) = rec.lands(analysis, block, &at).and_then(|t| at(&t)) else {
+        let Some(target) = rec.lands(analysis, block, &at) else {
             continue;
         };
-        for d in std::mem::replace(&mut succs[b], vec![live]) {
-            if d != live {
+        let live = at(&target);
+        for d in std::mem::replace(&mut succs[b], live.into_iter().collect()) {
+            if Some(d) != live {
                 preds[d].retain(|p| *p != b);
             }
         }
@@ -2439,6 +2445,31 @@ pub(super) fn const_index(e: &Expr) -> Option<u64> {
         Expr::Cast(inner, ..) => const_index(inner),
         _ => None,
     }
+}
+
+/// Returns where a table jump goes when its target or its index folded to a
+/// constant, the one rule the graph and the text both follow.
+///
+/// The target read from the image comes first where a block starts there,
+/// then the case discovery listed for the index, then the target read
+/// anyway: a jump that leaves the function.
+///
+/// # Arguments
+///
+/// * `analysis` - The resolved jump tables.
+/// * `block` - The block ending in the table's jump.
+/// * `folded` - The target and the index, each when it folded.
+/// * `starts` - Tells whether a block of the function starts at an address.
+pub(super) fn folded_jump(
+    analysis: &Analysis,
+    block: &BasicBlock,
+    (target, index): (Option<u64>, Option<u64>),
+    starts: impl Fn(&u64) -> bool,
+) -> Option<u64> {
+    target
+        .filter(starts)
+        .or_else(|| table_target(analysis, block, index?))
+        .or(target)
 }
 
 /// Where the jump table ending a block sends an index.

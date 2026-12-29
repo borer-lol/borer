@@ -640,6 +640,56 @@ fn a_jump_past_a_table_found_by_joining_another_is_joined_too() {
     assert!(!text.contains("a way in that is not joined"), "{text}");
 }
 
+/// An index that is a constant past the table's cases only until its edge is
+/// joined keeps that case in the switch, and the header says the table was
+/// not read to its end.
+#[test]
+fn a_case_past_its_table_stays_in_the_switch() {
+    const F: u64 = 0x1_4000_1000;
+    const T: u64 = 0x1_4000_2000;
+    let code = [
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x85, 0xff, // ASM: test edi,edi
+        0x74, 0x19, // ASM: je 0x1f
+        0x89, 0x0e, // ASM: mov [rsi],ecx
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0x83, 0xc0, 0x03, // ASM: add eax,3
+        0xff, 0xc1, // ASM: inc ecx
+        0x48, 0x8d, 0x15, 0xea, 0x0f, 0x00, 0x00, // ASM: lea rdx,[rip+0xfea]
+        0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xff, 0xe0, // ASM: jmp rax
+        0xc3, // ASM: ret
+    ];
+    let out = F + 0x1f;
+    let table = rel32_entries(T, &[out, out, T, F + 0x06, out]);
+    let mut p = program64_with_data(&code, &table);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, F);
+    assert!(text.contains("case 3:"), "{text}");
+    assert!(
+        text.contains("read for 2 cases and also goes to 0x140001006"),
+        "{text}"
+    );
+}
+
+/// A constant index whose entry is no code of the function is a jump there,
+/// not a switch of the table's other cases.
+#[test]
+fn a_jump_folded_out_of_the_function_is_no_switch() {
+    let code = [
+        0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov eax,2
+        0x48, 0x8d, 0x15, 0xf4, 0x0f, 0x00, 0x00, // ASM: lea rdx,[rip+0xff4]
+        0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xff, 0xe0, // ASM: jmp rax
+        0xc3, // ASM: ret
+    ];
+    let text = decompiled(&past_its_table(&code, 0x15, 0x15), 0x1_4000_1000);
+    assert!(text.contains("goto *0x140002000;"), "{text}");
+    assert!(!text.contains("case 0:"), "{text}");
+}
+
 /// Nine tests of a counter, each dispatching past its table's cases to the
 /// next one, need a join each: the lift stops short of the last and says so.
 #[test]
