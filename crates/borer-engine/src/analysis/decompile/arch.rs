@@ -104,24 +104,45 @@ pub(super) trait Lifter {
     /// * `instrs` - The block's instructions.
     fn effects(ctx: &Ctx<'_>, instrs: &[Self::Insn]) -> Vec<lift::Effects>;
 
+    /// Tells whether an instruction is a call into the kernel whose lift
+    /// keeps the registers it reads itself ([`lift::Needs::with_reads`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_ctx` - The function's state, for the image's system.
+    /// * `_i` - The instruction.
+    fn enters_kernel(_ctx: &Ctx<'_>, _i: &Self::Insn) -> bool {
+        false
+    }
+
     /// Computes, for every instruction of a block, the registers needed
     /// while it is lifted, each at the widest lane read.
     ///
     /// Those are the registers a later instruction reads. The arm and RISC-V
     /// lifters add those the instruction reads itself, since they may write
-    /// values out before they read its operands. The x86 lifter adds a call's
+    /// values out before they read its operands, but not those of a call into
+    /// the kernel ([`Lifter::enters_kernel`]). The x86 lifter adds a call's
     /// itself, while the call writes values out.
     ///
     /// # Arguments
     ///
-    /// * `effects` - What each of the block's instructions reads and writes.
+    /// * `ctx` - The function's state.
+    /// * `instrs` - The block's instructions.
+    /// * `effects` - What each of them reads and writes.
     /// * `out` - Registers live at the block's exit.
     ///
     /// # Returns
     ///
     /// The needs of each instruction, indexed like `effects`.
-    fn need_after(effects: &[lift::Effects], out: FxHashMap<Key, u8>) -> lift::Needs {
-        lift::Needs::with_reads(effects, out)
+    fn need_after(
+        ctx: &Ctx<'_>,
+        instrs: &[Self::Insn],
+        effects: &[lift::Effects],
+        out: FxHashMap<Key, u8>,
+    ) -> lift::Needs {
+        lift::Needs::with_reads(effects, out, |at| {
+            instrs.get(at).is_some_and(|i| Self::enters_kernel(ctx, i))
+        })
     }
 
     /// Returns the first instruction of a block a call ending its
@@ -392,7 +413,12 @@ impl Lifter for X86 {
         lift::block_effects(ctx, instrs)
     }
 
-    fn need_after(effects: &[lift::Effects], out: FxHashMap<Key, u8>) -> lift::Needs {
+    fn need_after(
+        _ctx: &Ctx<'_>,
+        _instrs: &[Instruction],
+        effects: &[lift::Effects],
+        out: FxHashMap<Key, u8>,
+    ) -> lift::Needs {
         lift::Needs::after(effects, out)
     }
 
@@ -536,6 +562,10 @@ impl Lifter for A64 {
 
     fn effects(ctx: &Ctx<'_>, instrs: &[a64::Insn]) -> Vec<lift::Effects> {
         instrs.iter().map(|i| lift_a64::effects(ctx, i)).collect()
+    }
+
+    fn enters_kernel(ctx: &Ctx<'_>, i: &a64::Insn) -> bool {
+        lift_a64::modeled_call(ctx.program, i)
     }
 
     fn after(_code: &[Vec<a64::Insn>], _s: usize) -> Option<Instruction> {
@@ -785,6 +815,10 @@ impl Lifter for Rv {
 
     fn effects(ctx: &Ctx<'_>, instrs: &[rv::Insn]) -> Vec<lift::Effects> {
         instrs.iter().map(|i| lift_rv::effects(ctx, i)).collect()
+    }
+
+    fn enters_kernel(ctx: &Ctx<'_>, i: &rv::Insn) -> bool {
+        i.op == rv::Op::Ecall && ctx.program.calls_linux()
     }
 
     fn after(_code: &[Vec<rv::Insn>], _s: usize) -> Option<Instruction> {

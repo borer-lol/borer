@@ -120,8 +120,11 @@ impl Live {
         let regs = lift::live_from(&effects, succs)?;
         let need = effects
             .into_iter()
+            .zip(code)
             .zip(succs)
-            .map(|(effects, succs)| L::need_after(&effects, live_out(succs, &regs)))
+            .map(|((effects, instrs), succs)| {
+                L::need_after(ctx, instrs, &effects, live_out(succs, &regs))
+            })
             .collect();
         Some(Live {
             regs: regs.iter().map(lift::LiveRegs::of).collect(),

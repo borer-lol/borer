@@ -76,6 +76,40 @@ fn a_load_only_a_system_call_reads_stays_in_its_line() {
     ordered(&text, "local_10 = ", "write(1, &local_10, ");
 }
 
+/// So does what is loaded into the register the call answers in. What is read
+/// again after the call has a line of its own.
+#[test]
+fn only_a_load_read_again_after_a_system_call_leaves_its_line() {
+    let arm64 = [
+        0xf940_0000, // ASM: ldr x0, [x0]
+        0xd280_0728, // ASM: mov x8, #57
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ];
+    let riscv = [
+        0x0005_3503, // ASM: ld a0, 0(a0)
+        0x0390_0893, // ASM: li a7, 57
+        0x0000_0073, // ASM: ecall
+        0x0000_8067, // ASM: ret
+    ];
+    for (arch, words) in [(Arch::Arm64, arm64), (Arch::RiscV64, riscv)] {
+        let text = lifted_linux(arch, &code_of(&words));
+        assert!(text.contains("close(*(uint64_t*)a1)"), "{text}");
+    }
+    let read_again = [
+        0xf940_0001, // ASM: ldr x1, [x0]
+        0xd280_0020, // ASM: mov x0, #0x1
+        0xd280_0102, // ASM: mov x2, #0x8
+        0xd280_0808, // ASM: mov x8, #0x40
+        0xd400_0001, // ASM: svc #0
+        0xaa01_03e0, // ASM: mov x0, x1
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::Arm64, &code_of(&read_again));
+    ordered(&text, "x1 = *(uint64_t*)a1;", "write(1, x1, 8)");
+    assert!(text.contains("return x1;"), "{text}");
+}
+
 /// An argument a 32-bit write left is cut to its low half in the call's line.
 #[test]
 fn a_load_cut_to_a_word_is_cut_in_a_system_call() {

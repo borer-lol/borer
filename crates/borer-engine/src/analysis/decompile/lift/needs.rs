@@ -10,7 +10,7 @@ use std::num::NonZeroU8;
 
 use super::super::expr::Key;
 use super::regs::code;
-use super::{Effects, Exec, Lanes, add_reads, transfer};
+use super::{Effects, Exec, Lanes, transfer};
 use crate::fxmap::FxHashMap;
 
 /// The lane width in bits each register is needed at, by its [`code`]:
@@ -72,6 +72,10 @@ impl Needed {
 /// on, `None` where nothing reads it any more.
 type Change = (u8, Option<NonZeroU8>);
 
+/// The registers an instruction reads and those it writes, as far as the
+/// needs at the instruction itself count them.
+type Own<'e> = (&'e [(Key, u8)], &'e [(Key, u8)]);
+
 /// The registers needed at each instruction of a block, as changes.
 ///
 /// Both lists run from the last instruction to the first, the order the walk
@@ -98,55 +102,75 @@ impl Needs {
         effects: &[Effects],
         out: FxHashMap<Key, u8>,
     ) -> Self {
-        Self::walked_back(effects, out, |_| &[])
+        let none: &[(Key, u8)] = &[];
+        Self::walked_back(effects, out, |_, _| (none, none))
     }
 
     /// Notes, for every instruction of a block, the registers some later
     /// instruction reads and those it reads itself, each at the wider lane.
     ///
+    /// A call into the kernel is lifted by code that keeps what it reads
+    /// itself ([`Exec::keep_reads`]) and has to know which of it nothing
+    /// reads later. Its needs are the registers whose value before the call
+    /// a later instruction reads, so not the one it answers in.
+    ///
     /// # Arguments
     ///
     /// * `effects` - What each instruction reads and writes.
     /// * `out` - Each register live at the block's exit, with its lane.
+    /// * `enters_kernel` - Tells whether the instruction at an index is such
+    ///   a call.
     pub(in crate::analysis::decompile) fn with_reads(
         effects: &[Effects],
         out: FxHashMap<Key, u8>,
+        enters_kernel: impl Fn(usize) -> bool,
     ) -> Self {
-        Self::walked_back(effects, out, |(reads, _)| reads.as_slice())
+        let none: &[(Key, u8)] = &[];
+        Self::walked_back(effects, out, |at, (reads, writes)| {
+            if enters_kernel(at) {
+                (none, writes.as_slice())
+            } else {
+                (reads.as_slice(), none)
+            }
+        })
     }
 
     /// Walks a block back from its exit and notes what changes at each
     /// instruction.
     ///
-    /// One map holds the needs all the way. An instruction's own reads may
-    /// be in it when [`transfer`] passes over the instruction: that adds the
-    /// same reads, so the needs before it are those it gives without them.
+    /// One map holds the needs all the way. What an instruction reads and
+    /// writes itself may be counted in it when [`transfer`] passes over the
+    /// instruction: that counts the same, so the needs before it are those it
+    /// gives without.
     ///
     /// # Arguments
     ///
     /// * `effects` - What each instruction reads and writes.
     /// * `need` - Each register live at the block's exit, with its lane.
-    /// * `own` - Returns the reads needed at the instruction itself.
-    fn walked_back(
-        effects: &[Effects],
+    /// * `own` - Returns what the needs at the instruction itself count of
+    ///   its effects, by its index and those.
+    fn walked_back<'e>(
+        effects: &'e [Effects],
         mut need: FxHashMap<Key, u8>,
-        own: fn(&Effects) -> &[(Key, u8)],
+        own: impl Fn(usize, &'e Effects) -> Own<'e>,
     ) -> Self {
         let mut changes = Vec::new();
         let mut counts = Vec::with_capacity(effects.len());
         let mut held: Lanes = Vec::new();
-        if let Some(last) = effects.last() {
-            add_reads(&mut need, own(last));
+        if let Some((at, last)) = effects.iter().enumerate().next_back() {
+            let (read, written) = own(at, last);
+            transfer(&mut need, read, written);
         }
-        for [earlier, (reads, writes)] in effects.array_windows().rev() {
+        for (at, [earlier, (reads, writes)]) in effects.array_windows().enumerate().rev() {
+            let (read, written) = own(at, earlier);
             held.clear();
-            for (k, _) in reads.iter().chain(writes).chain(own(earlier)) {
+            for (k, _) in reads.iter().chain(writes).chain(read).chain(written) {
                 if held.iter().all(|(seen, _)| seen != k) {
                     held.push((*k, need.get(k).copied().unwrap_or(0)));
                 }
             }
             transfer(&mut need, reads, writes);
-            add_reads(&mut need, own(earlier));
+            transfer(&mut need, read, written);
             counts.push(note(&held, &need, &mut changes));
         }
         if !effects.is_empty() {
@@ -333,5 +357,38 @@ mod tests {
         }
         assert_eq!(skipping.at(8), None);
         assert_eq!(Needs::after(&[], rows[0].clone()).walk().at(0), None);
+    }
+
+    /// At a call into the kernel only what a later instruction reads again is
+    /// needed, not what the call alone reads nor the register it answers in,
+    /// and the instruction before it needs all the call reads.
+    #[test]
+    fn a_call_into_the_kernel_needs_what_is_read_again() {
+        use Register::{RAX, RCX, RDX, RSI};
+        let [rax, rcx, rdx, rsi] = [RAX, RCX, RDX, RSI].map(Key::Reg);
+        let effects: [Effects; 4] = [
+            (vec![(rcx, 64)], vec![(rdx, 64)]),
+            (vec![(rcx, 64)], vec![(rax, 64)]),
+            (vec![(rax, 64), (rdx, 64), (rsi, 64)], vec![(rax, 64)]),
+            (vec![(rax, 64), (rsi, 32)], vec![]),
+        ];
+        let rows = [
+            vec![(rcx, 64), (rdx, 64), (rsi, 64)],
+            vec![(rax, 64), (rcx, 64), (rdx, 64), (rsi, 64)],
+            vec![(rsi, 32)],
+            vec![(rax, 64), (rsi, 32)],
+        ];
+        let call = |at: usize| at == 2;
+        let needs = Needs::with_reads(&effects, FxHashMap::default(), call);
+        let mut walk = needs.walk();
+        for (n, row) in rows.into_iter().enumerate() {
+            let row: FxHashMap<Key, u8> = row.into_iter().collect();
+            let now = walk.at(n).expect("the needs of each row");
+            assert!(now.holds(&row), "row {n}: {row:?}");
+        }
+        let answer = [(rax, 64)].into_iter().collect();
+        let last = Needs::with_reads(&effects[..3], answer, call);
+        let nothing = FxHashMap::default();
+        assert!(last.walk().at(2).is_some_and(|now| now.holds(&nothing)));
     }
 }

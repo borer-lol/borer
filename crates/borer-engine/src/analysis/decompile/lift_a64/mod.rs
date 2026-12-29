@@ -508,10 +508,15 @@ impl Lift<'_, '_> {
     }
 
     /// Settles memory before a supervisor call of no known arguments, which
-    /// may take every argument register ([`Exec::enter_kernel`]).
+    /// may take every argument register ([`Exec::enter_kernel`]). What those
+    /// and the call's number read from memory is written out.
     fn enter_kernel(&mut self) {
-        self.ex.kernel_arguments(None, &kernel_registers());
+        let registers = kernel_registers();
+        self.ex.kernel_arguments(None, &registers);
+        let number = Key::A64(Reg::X(8));
+        let kept = self.ex.keep_reads(registers.into_iter().chain([number]));
         self.ex.enter_kernel(&[]);
+        self.ex.leave_kernel(&kept);
     }
 
     /// Lifts an instruction without a model: keeps its assembly as a
