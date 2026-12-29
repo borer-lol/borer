@@ -208,7 +208,7 @@ pub(super) fn live_after(instrs: &[Insn], flags_out: bool) -> Vec<u32> {
 }
 
 /// Returns what an instruction does with the outcome of a float compare in
-/// the status word. One that may not run ends nothing.
+/// the status word. One that may not run replaces nothing.
 ///
 /// # Arguments
 ///
@@ -218,7 +218,6 @@ pub(super) fn status_use(i: &Insn) -> StatusUse {
         AOp::Vmrs { rt: PC } => StatusUse::Reads,
         _ if i.predicated() => StatusUse::Keeps,
         AOp::FpCmp { .. } | AOp::Vmsr { .. } => StatusUse::Sets,
-        _ if matches!(i.flow(), Flow::Call | Flow::Return) => StatusUse::Ends,
         _ => StatusUse::Keeps,
     }
 }
