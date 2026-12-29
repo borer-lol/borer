@@ -109,7 +109,7 @@ pub(super) fn result_classes(
     overlay: &Overlay,
     f: &Function,
 ) -> BTreeMap<String, String> {
-    let (mut out, key) = (BTreeMap::new(), overlay.fingerprint());
+    let (mut out, key, all) = (BTreeMap::new(), overlay.fingerprint(), abi::Edges::Joined);
     for &callee in &f.callees {
         let g = analysis.function(callee);
         let Some((g, sig)) = g.and_then(|g| Some((g, g.signature.as_ref()?))) else {
@@ -122,7 +122,7 @@ pub(super) fn result_classes(
             continue;
         };
         let ty = sig.ret.trim().trim_start_matches("const ").trim();
-        let by_value = abi::returns_address(program, analysis, overlay, key, g).then_some(ty);
+        let by_value = abi::returns_address(program, analysis, overlay, key, g, all).then_some(ty);
         if let Some(class) = pointee_class(&sig.ret)
             .or(by_value)
             .filter(|c| c.contains("::") || analysis.classes.by_name.contains_key(*c))

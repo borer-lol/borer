@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::super::{Ctx, Shape, header, name_of};
 use super::SYSV_X64;
-use super::function::{ResultAt, result_at, shape};
+use super::function::{Edges, ResultAt, result_at, shape};
 use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::typelib::{Pass, pass_of};
 use crate::analysis::vtables::object_type;
@@ -834,12 +834,13 @@ pub(in crate::analysis) fn returns_address(
     overlay: &Overlay,
     key: u64,
     f: &Function,
+    edges: Edges,
 ) -> bool {
     f.signature.as_ref().is_some_and(|sig| sig.by_pointer)
         && match result_at(program) {
             ResultAt::BeforeObject => {
                 let bitness = program.arch.bitness().unwrap_or(64);
-                let shape = shape(program, analysis, overlay, key, f, bitness);
+                let shape = shape(program, analysis, overlay, key, f, bitness, edges);
                 shape.placement.lists_result()
             }
             ResultAt::AfterObject | ResultAt::OwnRegister | ResultAt::OwnRegisterOrPlace => true,
@@ -953,7 +954,7 @@ impl<'a> Passed<'a> {
     ) -> Option<Self> {
         let bitness = program.arch.bitness().unwrap_or(64);
         let read = f.signature.is_some() && f.thunk.is_none() && f.instr_count > 1;
-        let shape = read.then(|| shape(program, analysis, overlay, key, f, bitness));
+        let shape = read.then(|| shape(program, analysis, overlay, key, f, bitness, Edges::Joined));
         Self::of(program, overlay, f, shape.as_deref(), count)
     }
 

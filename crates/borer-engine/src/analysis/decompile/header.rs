@@ -225,6 +225,7 @@ impl Ctx<'_> {
             self.overlay,
             self.overlay_key,
             callee,
+            self.edges,
         )
     }
 
@@ -519,8 +520,15 @@ pub(super) fn declared_objects(
         let class = pointee_class(ty)?;
         Some((format!("a{}", lead + j + 1), class.to_owned()))
     });
-    let result = abi::returns_address(program, analysis, overlay, overlay.fingerprint(), f)
-        .then(|| ("result".to_owned(), sig.ret.clone()));
+    let result = abi::returns_address(
+        program,
+        analysis,
+        overlay,
+        overlay.fingerprint(),
+        f,
+        abi::Edges::Joined,
+    )
+    .then(|| ("result".to_owned(), sig.ret.clone()));
     result.into_iter().chain(params).collect()
 }
 

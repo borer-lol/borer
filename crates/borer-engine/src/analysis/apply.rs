@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::classes::{ClassLayout, FieldLabel};
-use super::decompile::abi::{self, ResultAt};
+use super::decompile::abi::{self, Edges, ResultAt};
 use super::edit::{Change, to};
 use super::naming::split_params;
 use super::protos::{CType, PROTOTYPES_MAX, Param, Proto, is_type_word};
@@ -520,7 +520,7 @@ fn typed(
             let f = a.function(entry);
             let sig = f.and_then(|f| f.signature.as_ref());
             let returns_address =
-                f.is_some_and(|f| abi::returns_address(p, a, o, o.fingerprint(), f));
+                f.is_some_and(|f| abi::returns_address(p, a, o, o.fingerprint(), f, Edges::Joined));
             match abi::result_at(p) {
                 ResultAt::BeforeObject if returns_address => {
                     return Err("its hidden result may come before its object".to_owned());

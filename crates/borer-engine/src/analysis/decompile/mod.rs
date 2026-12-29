@@ -204,6 +204,8 @@ struct Ctx<'a> {
     /// [`Overlay::fingerprint`] of `overlay`: what a result derived under
     /// these names is memoized by ([`callee_shape`]).
     overlay_key: u64,
+    /// The edges the shapes this lift asks for are read over.
+    edges: abi::Edges,
     /// Decoder bitness (32 or 64).
     bitness: u32,
     /// Calling convention of the program.
@@ -736,6 +738,7 @@ fn new_ctx<'a>(
         analysis,
         overlay,
         overlay_key: overlay.fingerprint(),
+        edges: abi::Edges::Joined,
         bitness,
         conv,
         spelled: None,
@@ -1349,7 +1352,7 @@ fn decompile_in<L: Lifter>(
 ) -> Option<Decompiled> {
     let (program, analysis, overlay, entry) = run;
     let traced = kept.has(Kept::ORIGINS);
-    let flow = flow::settled::<L>(run, bitness, assume, traced)?;
+    let (flow, _) = flow::settled::<L>(run, bitness, assume, traced, abi::Edges::Joined)?;
     let mut lap = crate::timing::Lap::new();
     let flow::Flow {
         f,

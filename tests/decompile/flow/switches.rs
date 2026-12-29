@@ -641,6 +641,40 @@ fn a_jump_past_a_table_found_by_joining_another_is_joined_too() {
     assert!(!text.contains("a way in that is not joined"), "{text}");
 }
 
+/// A parameter only the block past the table's cases reads is in the header,
+/// and a caller passes it.
+#[test]
+fn a_parameter_read_past_a_tables_cases_is_passed() {
+    const F: u64 = 0x1_4000_1000;
+    const G: u64 = F + 0x10;
+    const T: u64 = 0x1_4000_2000;
+    let code = [
+        0xba, 0x07, 0x00, 0x00, 0x00, // ASM: mov edx,7
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x10
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 x5
+        0x85, 0xff, // ASM: test edi,edi
+        0x74, 0x04, // ASM: je 0x18
+        0x31, 0xd2, // ASM: xor edx,edx
+        0xeb, 0x16, // ASM: jmp 0x2e
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+        0x48, 0x8d, 0x0d, 0xdc, 0x0f, 0x00, 0x00, // ASM: lea rcx,[rip+0xfdc]
+        0x48, 0x63, 0x04, 0x81, // ASM: movsxd rax,dword [rcx+rax*4]
+        0x48, 0x01, 0xc8, // ASM: add rax,rcx
+        0xff, 0xe0, // ASM: jmp rax
+        0xc3, // ASM: ret
+        0x89, 0x16, // ASM: mov [rsi],edx
+        0xc3, // ASM: ret
+    ];
+    let table = rel32_entries(T, &[F + 0x2d, F + 0x2d, T, F + 0x2e]);
+    let mut p = program64_with_data(&code, &table);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let callee = runs_agree(&p, G);
+    assert!(callee.contains("a3"), "{callee}");
+    let caller = decompiled(&p, F);
+    assert!(caller.contains(", 7)"), "{caller}");
+}
+
 /// An index that is a constant past the table's cases only until its edge is
 /// joined keeps that case in the switch, and the header says the table was
 /// not read to its end.

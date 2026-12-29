@@ -117,6 +117,66 @@ pub(super) fn block_at(
     idx.get(va).map(|i| *twins.get(i).unwrap_or(i))
 }
 
+/// Returns each block's successors, by index: those discovery found and the
+/// edges joined to them.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `idx` - Its blocks by address.
+/// * `joins` - The edges to add.
+pub(super) fn successors(
+    f: &Function,
+    idx: &BTreeMap<u64, usize>,
+    joins: &[Join],
+) -> Vec<Vec<usize>> {
+    let mut succs = lift::successors(f, idx);
+    for join in joins {
+        succs[join.from].extend(idx.get(&join.target));
+    }
+    succs
+}
+
+/// Returns the edges a function's folded jumps take past its tables, found
+/// once per function and overlay through [`Analysis::derived`].
+///
+/// The function's own text, its header and every call to it are read over
+/// these, so the three state the same parameters.
+///
+/// PERF: finding them takes a lift, at most [`LIFTS_MAX`] of them, so only
+/// a function that jumps through a table read to a guessed end pays
+/// ([`Analysis::open_tables`]); any other costs one look at a set.
+///
+/// # Arguments
+///
+/// * `run` - The loaded image, its discovery results, the user names and
+///   comments, and the function's entry address.
+///
+/// # Returns
+///
+/// The edges, or `None` when there are none.
+pub(super) fn joins(run: Subject<'_>) -> Option<std::sync::Arc<Vec<Join>>> {
+    let (program, analysis, overlay, entry) = run;
+    if !analysis.open_tables.contains(&entry) {
+        return None;
+    }
+    let find = || {
+        let Some(crate::isa::Isa::X86 { bits }) = program.arch.isa() else {
+            return None;
+        };
+        settled::<arch::X86>(run, bits, &[], false, abi::Edges::Discovered)
+            .map(|(_, joined)| joined)
+    };
+    let found = analysis.derived.get_or_build_item(
+        "joined_edges",
+        overlay.fingerprint(),
+        entry,
+        || stack::roomy(find).unwrap_or_default(),
+        |joins| joins.capacity() * size_of::<Join>(),
+    );
+    (!found.is_empty()).then_some(found)
+}
+
 /// Most times [`settled`] lifts one function.
 ///
 /// Each lift past the first needs an index that is one constant only on an
@@ -140,23 +200,33 @@ const LIFTS_MAX: usize = 8;
 /// * `bitness` - The register width in bits: 32 or 64.
 /// * `assume` - Parameter slots a scenario fixes, and their values.
 /// * `traced` - Whether to keep which block spells each statement.
+/// * `edges` - [`Joined`](abi::Edges::Joined) starts from the edges
+///   [`joins`] found, which took its lifts already, so without a scenario
+///   one more is enough. [`Discovered`](abi::Edges::Discovered) finds them.
 ///
 /// # Returns
 ///
-/// The last lift, or `None` as [`lifted`].
+/// The last lift and the edges it took in, or `None` as [`lifted`].
 pub(super) fn settled<'a, L: Lifter>(
     run: Subject<'a>,
     bitness: u32,
     assume: &[(u8, u64)],
     traced: bool,
-) -> Option<Flow<'a, L>> {
-    let (mut joined, mut lifts) = (Vec::new(), 1);
+    edges: abi::Edges,
+) -> Option<(Flow<'a, L>, Vec<Join>)> {
+    let known = match edges {
+        abi::Edges::Discovered => None,
+        abi::Edges::Joined => joins(run),
+    };
+    let done = known.is_some() && assume.is_empty();
+    let mut lifts = if done { LIFTS_MAX } else { 1 };
+    let mut joined = known.map_or_default(|known| known.to_vec());
     loop {
-        let mut flow = lifted::<L>(run, bitness, assume, traced, &joined)?;
+        let mut flow = lifted::<L>(run, bitness, assume, (traced, edges), &joined)?;
         let missed = flow.missed();
         if missed.is_empty() || lifts == LIFTS_MAX {
             flow.note(&joined, &missed);
-            return Some(flow);
+            return Some((flow, joined));
         }
         joined.extend(missed);
         lifts += 1;
@@ -171,7 +241,8 @@ pub(super) fn settled<'a, L: Lifter>(
 ///   comments, and the function's entry address.
 /// * `bitness` - The register width in bits: 32 or 64.
 /// * `assume` - Parameter slots a scenario fixes, and their values.
-/// * `traced` - Whether to keep which block spells each statement.
+/// * `(traced, edges)` - Whether to keep which block spells each statement,
+///   and the edges the shapes it asks for are read over.
 /// * `joined` - The edges to add to those discovery found.
 ///
 /// # Returns
@@ -182,17 +253,14 @@ fn lifted<'a, L: Lifter>(
     run: Subject<'a>,
     bitness: u32,
     assume: &[(u8, u64)],
-    traced: bool,
+    (traced, edges): (bool, abi::Edges),
     joined: &[Join],
 ) -> Option<Flow<'a, L>> {
     let (program, analysis, overlay, entry) = run;
     let mut lap = crate::timing::Lap::new();
     let f = analysis.function(entry)?;
     let idx = lift::block_starts(f);
-    let mut succs = lift::successors(f, &idx);
-    for join in joined {
-        succs[join.from].extend(idx.get(&join.target));
-    }
+    let mut succs = successors(f, &idx, joined);
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
     for (i, ss) in succs.iter().enumerate() {
         for &s in ss {
@@ -208,6 +276,7 @@ fn lifted<'a, L: Lifter>(
         idx.keys().copied().collect(),
         assume,
     );
+    ctx.edges = edges;
     ctx.spelled = traced.then(Spelled::new);
     let code = L::decode_blocks(&ctx, f);
     let twins = twin_tests::<L>(&code, &preds);

@@ -145,6 +145,7 @@ pub(crate) fn passing(
                 overlay.fingerprint(),
                 f,
                 bitness,
+                abi::Edges::Joined,
             )
             .conv
         }

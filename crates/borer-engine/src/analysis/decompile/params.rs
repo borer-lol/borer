@@ -1472,15 +1472,17 @@ pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<
 /// * `overlay` - User names.
 /// * `f` - The function.
 /// * `bitness` - Decoder bitness.
+/// * `joins` - The edges to add to those discovery found.
 pub(super) fn shape_built(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     f: &Function,
     bitness: u32,
+    joins: &[flow::Join],
 ) -> Shape {
     let idx = lift::block_starts(f);
-    let succs = lift::successors(f, &idx);
+    let succs = flow::successors(f, &idx, joins);
     let mut ctx = new_ctx(
         program,
         analysis,
@@ -2279,7 +2281,7 @@ mod tests {
         p.format = BinaryFormat::Elf;
         let a = Analysis::compute(&p);
         let f = a.function(0x1000).expect("the entry is a function");
-        let params = || shape_built(&p, &a, &Overlay::default(), f, 64).params;
+        let params = || shape_built(&p, &a, &Overlay::default(), f, 64, &[]).params;
         assert_eq!(params(), [Register::RDI]);
         let cut = Cancel::new();
         cut.raise();

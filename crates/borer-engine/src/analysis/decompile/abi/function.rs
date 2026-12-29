@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::super::cir;
 use super::super::expr::Key;
-use super::super::{Ctx, Shape, header, lift_a32, lift_a64, lift_rv, shape_built};
+use super::super::{Ctx, Shape, flow, header, lift_a32, lift_a64, lift_rv, shape_built};
 use super::conv::{
     AAPCS32, AAPCS64, CDECL_X86, Conv, FASTCALL_X86, GO_X64, MS_X64, SYSV_X64, THISCALL_X86,
 };
@@ -243,6 +243,17 @@ pub(in crate::analysis::decompile) fn saved(conv: &Conv, key: Key, bits: u8) -> 
     }
 }
 
+/// Which edges of a function its [`Shape`] is read over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis) enum Edges {
+    /// Those discovery found, for the lift that looks for the rest
+    /// ([`flow::joins`]): one that asked for a shape over all of them could
+    /// wait on itself.
+    Discovered,
+    /// Those its text follows, the jumps folded past their tables included.
+    Joined,
+}
+
 /// Returns a function's [`Shape`], read once per function and overlay
 /// through [`Analysis::derived`], by the lifter of its instruction set.
 ///
@@ -257,6 +268,7 @@ pub(in crate::analysis::decompile) fn saved(conv: &Conv, key: Key, bits: u8) -> 
 ///   every name the overlay holds.
 /// * `f` - The function.
 /// * `bitness` - Decoder bitness, `32` or `64`.
+/// * `edges` - The edges to read it over.
 pub(in crate::analysis::decompile) fn shape(
     program: &Program,
     analysis: &Analysis,
@@ -264,7 +276,22 @@ pub(in crate::analysis::decompile) fn shape(
     key: u64,
     f: &Function,
     bitness: u32,
+    edges: Edges,
 ) -> Arc<Shape> {
+    let weigh = |shape: &Shape| shape.params.capacity() * size_of::<Register>();
+    let joins = match edges {
+        Edges::Discovered => None,
+        Edges::Joined => flow::joins((program, analysis, overlay, f.entry)),
+    };
+    if let Some(joins) = joins {
+        return analysis.derived.get_or_build_item(
+            "joined_shape",
+            key,
+            f.entry,
+            || shape_built(program, analysis, overlay, f, bitness, &joins),
+            weigh,
+        );
+    }
     analysis.derived.get_or_build_item(
         "shape",
         key,
@@ -273,9 +300,11 @@ pub(in crate::analysis::decompile) fn shape(
             Some(Isa::A64) => lift_a64::built_shape(program, analysis, overlay, f),
             Some(Isa::A32) => lift_a32::built_shape(program, analysis, overlay, f),
             Some(Isa::Rv(_)) => lift_rv::built_shape(program, analysis, overlay, f),
-            Some(Isa::X86 { .. }) | None => shape_built(program, analysis, overlay, f, bitness),
+            Some(Isa::X86 { .. }) | None => {
+                shape_built(program, analysis, overlay, f, bitness, &[])
+            }
         },
-        |shape| shape.params.capacity() * size_of::<Register>(),
+        weigh,
     )
 }
 
@@ -302,6 +331,7 @@ pub(in crate::analysis::decompile) fn callee(ctx: &Ctx<'_>, f: &Function) -> Arc
         ctx.overlay_key,
         f,
         ctx.bitness,
+        ctx.edges,
     );
     ctx.memo
         .shapes
@@ -327,7 +357,7 @@ pub(in crate::analysis::decompile) fn own_shape(
 ) -> Arc<Shape> {
     let bitness = program.arch.bitness().unwrap_or(64);
     let key = overlay.fingerprint();
-    shape(program, analysis, overlay, key, f, bitness)
+    shape(program, analysis, overlay, key, f, bitness, Edges::Joined)
 }
 
 /// Returns the ABI facts of the function at `entry`: its parameters, its
