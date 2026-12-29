@@ -548,6 +548,35 @@ fn a_lost_hash_table_beside_a_sound_one_loses_no_export() {
     assert_eq!(table_notes(&p), [note]);
 }
 
+/// A relocation inside the dynamic section leaves its other rows as the file has them,
+/// also those kept from the parser for a table the file does not hold.
+#[test]
+fn a_relocated_dynamic_section_keeps_what_the_parse_was_not_shown() {
+    /// Where the value of the `DT_DEBUG` row maps.
+    const DEBUG: u64 = 0x3388;
+    /// Where the tag of the `DT_GNU_HASH` row maps.
+    const HASH: u64 = 0x3390;
+    /// Where the value of the `DT_RELSZ` row maps.
+    const SIZE: u64 = 0x33b8;
+    let rows = [
+        (1, 1),
+        (7, TABLE),
+        (8, 24),
+        (9, 24),
+        (21, 0),
+        (0x6fff_fef5, NOWHERE),
+        (17, NOWHERE),
+        (18, 0x40),
+    ];
+    let table = elfgen::rela(DEBUG, 0, 8, 0x1010);
+    let p = relocated(EM_X86_64, &[], &rows, (RELA, table));
+    assert_eq!(p.relocated_words(), [DEBUG]);
+    assert_eq!(
+        [DEBUG, HASH, SIZE].map(|va| word(&p, va)),
+        [0x1010, 0x6fff_fef5, 0x40]
+    );
+}
+
 /// Returns the word the image holds at `va`.
 fn word(p: &Program, va: u64) -> u64 {
     let held = p.read_va(va, 8).expect("the word is mapped");

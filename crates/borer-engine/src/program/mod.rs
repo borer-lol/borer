@@ -1435,7 +1435,7 @@ impl Program {
                 /// Most slots one import is named at: a GOT slot and a PLT
                 /// slot are two, a table of thousands is hostile.
                 const SLOTS_PER_IMPORT: usize = 16;
-                let applied = crate::reloc::read_elf(elf, &bytes, &sections);
+                let applied = crate::reloc::read_elf(elf, &loosened.restored(&bytes), &sections);
                 let mut slots_of: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
                 for r in elf
                     .pltrelocs

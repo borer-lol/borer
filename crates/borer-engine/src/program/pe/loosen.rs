@@ -417,7 +417,20 @@ impl Loosened {
     ///
     /// * `bytes` - The whole file, as the parse holds it.
     pub(in crate::program) fn original<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        if !self.copy {
+        if self.copy {
+            self.restored(bytes)
+        } else {
+            Cow::Borrowed(bytes)
+        }
+    }
+
+    /// Returns the file as it was before any change, a copy when there was one.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole file, as the parse holds it.
+    pub(in crate::program) fn restored<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.patches.is_empty() && self.hidden().next().is_none() {
             return Cow::Borrowed(bytes);
         }
         let mut own = bytes.to_vec();
