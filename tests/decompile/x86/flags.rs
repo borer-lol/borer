@@ -916,6 +916,25 @@ fn a_carry_another_function_gets_keeps_its_instruction() {
     }
 }
 
+/// An instruction that makes the lifter forget the flags without setting the
+/// carry leaves the `stc` before it to the reader after it, and `cld`, which
+/// changes the direction flag alone, does not.
+#[test]
+fn a_carry_the_lifter_forgets_keeps_its_instruction() {
+    let cases: [(&[u8], bool); 5] = [
+        (&[0xfb], true),             // ASM: sti
+        (&[0xfa], true),             // ASM: cli
+        (&[0x0f, 0x01, 0xd0], true), // ASM: xgetbv
+        (&[0xcd, 0x80], true),       // ASM: int 0x80
+        (&[0xfc], false),            // ASM: cld
+    ];
+    let read = [0x0f, 0x92, 0xc0, 0xc3]; // ASM: setb al; ret
+    for (between, kept) in cases {
+        let text = dc64(&[&[0xf9][..], between, &read].concat()); // ASM: stc
+        assert_eq!(text.contains("stc"), kept, "{text}");
+    }
+}
+
 /// Where two paths set the carry apart and the code they meet in asks for
 /// the zero flag first, the carry does not reach the reader after it, so
 /// neither path loses the instruction that sets it.

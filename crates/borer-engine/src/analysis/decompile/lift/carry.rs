@@ -99,15 +99,22 @@ impl CarryRead {
 }
 
 /// Tells whether an instruction that leaves the carry as it was, or may,
-/// leaves flags that no longer say what it is. `inc` and `dec` keep it
-/// beside their result ([`Exec::keep_carry`]).
+/// leaves flags that no longer say what it is.
+///
+/// The lifter forgets its flags at any instruction that changes one, the
+/// interrupt flag among them, and at `xgetbv` and `int 0x80`, which change
+/// none. The direction flag is held apart, and `inc` and `dec` keep the
+/// carry beside their result ([`Exec::keep_carry`]).
 ///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
 fn may_lose_carry(instr: &Instruction) -> bool {
-    instr.rflags_modified() & (NOT_CARRY | RflagsBits::CF) != 0
-        && !matches!(instr.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
+    match instr.mnemonic() {
+        Mnemonic::Inc | Mnemonic::Dec => false,
+        Mnemonic::Xgetbv => true,
+        _ => instr.rflags_modified() & !RflagsBits::DF != 0 || kernel::is_linux_gate(instr),
+    }
 }
 
 /// The flags read after an instruction, before they are set again.
