@@ -685,9 +685,10 @@ pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Opt
 /// not the cookie.
 ///
 /// Where the image states its cookie, a check is a function that opens by
-/// comparing with that one. Elsewhere it takes the whole shape
+/// comparing with that one. Elsewhere it takes the whole 64-bit shape
 /// ([`cookie_check_name`]): `if (p != g_current) switch_to(p);` opens the
-/// same way on a global of its own.
+/// same way on a global of its own, and in 32-bit code it is the same to its
+/// `ret`, so there nothing else is one.
 ///
 /// # Arguments
 ///
@@ -698,7 +699,7 @@ pub(crate) fn cookie_failure(program: &Program, bitness: u32, va: u64) -> Option
     let (global, jump) = global_guard(program, bitness, va)?;
     let checks = match program.headers.security_cookie {
         Some(cookie) => cookie == global,
-        None => cookie_check_name(program, bitness, va).is_some(),
+        None => bitness == 64 && cookie_check_name(program, bitness, va).is_some(),
     };
     checks.then(|| jump.near_branch_target())
 }

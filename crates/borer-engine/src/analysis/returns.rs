@@ -36,8 +36,11 @@ use crate::isa::x86::{
 
 use super::decompile::lift::sets_without_reading;
 use super::functions::decode_at;
+use super::functions::helpers::is_noreturn_name;
 use super::typelib;
-use super::{Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped_with, x87};
+use super::{
+    Analysis, BasicBlock, BlockTerm, Function, RefKind, bare_name, is_imm, striped_with, x87,
+};
 use crate::program::{Program, SymbolKind};
 use body::Body;
 use calls::Called;
@@ -297,12 +300,32 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
 /// * `factory` - Register-access facts.
 /// * `i` - The instruction.
 fn rax_write(factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<Register> {
-    let written = factory
+    let written = written_part(factory, i, Register::RAX)?;
+    let operand = (i.op_count() > 0 && i.op0_kind() == OpKind::Register)
+        .then(|| i.op0_register())
+        .filter(|r| r.full_register() == Register::RAX);
+    Some(operand.unwrap_or(written))
+}
+
+/// The part of a register an instruction writes, or may write, whatever its
+/// width.
+///
+/// # Arguments
+///
+/// * `factory` - Register-access facts.
+/// * `i` - The instruction.
+/// * `full` - The 64-bit register.
+fn written_part(
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+    full: Register,
+) -> Option<Register> {
+    factory
         .info(i)
         .used_registers()
         .iter()
         .find(|ur| {
-            ur.register().full_register() == Register::RAX
+            ur.register().full_register() == full
                 && matches!(
                     ur.access(),
                     OpAccess::Write
@@ -311,11 +334,7 @@ fn rax_write(factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<Re
                         | OpAccess::ReadCondWrite
                 )
         })
-        .map(|ur| ur.register())?;
-    let operand = (i.op_count() > 0 && i.op0_kind() == OpKind::Register)
-        .then(|| i.op0_register())
-        .filter(|r| r.full_register() == Register::RAX);
-    Some(operand.unwrap_or(written))
+        .map(|ur| ur.register())
 }
 
 /// Tells whether an instruction is a call, which writes rax with its
@@ -341,20 +360,15 @@ fn writes_rax(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
     is_call(i) || rax_write(factory, i).is_some()
 }
 
-/// Tells whether an instruction writes `rdx` in full or calls, either of
-/// which leaves the register not as it found it.
+/// Tells whether an instruction writes any part of `rdx`, a call counting
+/// as a write.
 ///
 /// # Arguments
 ///
-/// * `factory` - Reused instruction-info factory.
+/// * `factory` - Register-access facts.
 /// * `i` - The instruction.
 fn writes_rdx(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
-    is_call(i)
-        || factory.info(i).used_registers().iter().any(|ur| {
-            ur.register().full_register() == Register::RDX
-                && matches!(ur.access(), OpAccess::Write | OpAccess::CondWrite)
-                && full_names(Register::RDX).contains(&ur.register())
-        })
+    is_call(i) || written_part(factory, i, Register::RDX).is_some()
 }
 
 /// The last write of a result register on a path to an exit.
@@ -417,6 +431,7 @@ fn handed_back(
         match blk.term {
             BlockTerm::Ret => stack.push((b, false)),
             BlockTerm::Jmp | BlockTerm::Cond | BlockTerm::Fall => {
+                out.unknown |= blk.term == BlockTerm::Jmp && blk.successors.is_empty();
                 for s in blk.successors.iter().filter(|s| !idx.contains_key(s)) {
                     if analysis.function(*s).is_some() {
                         out.calls.push(*s);
@@ -1108,7 +1123,7 @@ pub(crate) struct Kept {
 struct Own {
     /// The function's entry.
     entry: u64,
-    /// The functions it jumps out to ([`Leaving::targets`]).
+    /// The functions it jumps out to ([`Leaving::Through`]).
     targets: Vec<u64>,
     /// It leaves rax alone.
     rax: bool,
@@ -1128,7 +1143,8 @@ struct Own {
 /// to another function comes back with what that one wrote, so it has to
 /// leave the register alone too ([`closed`]).
 ///
-/// Only functions of at most [`PRESERVE_MAX`] instructions are read. One
+/// Only functions of at most [`PRESERVE_MAX`] instructions are read, so a
+/// jump to a longer one loses the register as a call to it does. One
 /// without a `ret` of its own is not listed, and for rax and xmm0 nor is a
 /// lone `ret`: a stub says nothing about its callers, as for its arity.
 /// Built once per analysis.
@@ -1151,10 +1167,14 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
                     return None;
                 }
                 let body = Body::new(program, bitness, f);
-                let out = leaving(&body, analysis)?;
+                let (blocks, targets) = match leaving(&body, analysis) {
+                    Leaving::Never => (Vec::new(), Vec::new()),
+                    Leaving::Through { blocks, targets } => (blocks, targets),
+                    Leaving::Unknown => return None,
+                };
                 let factory = &mut *factory.borrow_mut();
                 let mut free = |writes: fn(&mut InstructionInfoFactory, &Instruction) -> bool| {
-                    let mut code = out.blocks.iter().flat_map(|&b| body.code(b));
+                    let mut code = blocks.iter().flat_map(|&b| body.code(b));
                     code.all(|i| !writes(factory, i))
                 };
                 Some(Own {
@@ -1162,7 +1182,7 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
                     rax: free(writes_rax),
                     rdx: free(writes_rdx),
                     xmm0: free(|factory, i| is_call(i) || writes_xmm0(factory, i)),
-                    targets: out.targets,
+                    targets,
                 })
             },
         )
@@ -1188,11 +1208,19 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
 }
 
 /// How a function leaves for its caller.
-struct Leaving {
-    /// The blocks on a path to a `ret` or to a jump out, in order.
-    blocks: Vec<usize>,
-    /// The addresses it jumps out to.
-    targets: Vec<u64>,
+enum Leaving {
+    /// It never does: no path comes to a `ret` or to a jump out.
+    Never,
+    /// By a `ret`, or a jump to a function that returns for it.
+    Through {
+        /// The blocks on a path to a `ret` or to a jump out, in order.
+        blocks: Vec<usize>,
+        /// The addresses it jumps out to.
+        targets: Vec<u64>,
+    },
+    /// By a jump that names no address in the program's flat code: one
+    /// through a register or memory, or a far one.
+    Unknown,
 }
 
 /// Returns how a function leaves for its caller.
@@ -1200,19 +1228,19 @@ struct Leaving {
 /// A jump to a function that never returns does not, and nor does the one a
 /// stack-cookie check makes to its failure report
 /// ([`Body::cookie_failure`]), whether or not discovery saw that never to
-/// return.
+/// return. A thunk of an import that never returns (`ExitProcess`) is such a
+/// function itself.
 ///
 /// # Arguments
 ///
 /// * `body` - The function's body.
 /// * `analysis` - The functions known never to return.
-///
-/// # Returns
-///
-/// `None` when the function never returns, or a jump through a register or
-/// memory leaves for where nothing says.
-fn leaving(body: &Body<'_>, analysis: &Analysis) -> Option<Leaving> {
+fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
     let (f, index, preds) = (body.f, body.index(), body.preds());
+    let named = f.name.as_deref().filter(|_| f.thunk.is_some());
+    if named.is_some_and(|name| is_noreturn_name(bare_name(name))) {
+        return Leaving::Never;
+    }
     let failure = body.cookie_failure();
     let mut targets: Vec<u64> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -1220,8 +1248,9 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Option<Leaving> {
         if failure == Some(block.start) {
             continue;
         }
-        if block.term == BlockTerm::Indirect && block.successors.is_empty() {
-            return None;
+        if matches!(block.term, BlockTerm::Indirect | BlockTerm::Jmp) && block.successors.is_empty()
+        {
+            return Leaving::Unknown;
         }
         let known = targets.len();
         targets.extend(block.successors.iter().filter(|&s| {
@@ -1232,7 +1261,7 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Option<Leaving> {
         }
     }
     if stack.is_empty() {
-        return None;
+        return Leaving::Never;
     }
     let mut blocks = BTreeSet::new();
     while let Some(b) = stack.pop() {
@@ -1240,29 +1269,36 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Option<Leaving> {
             stack.extend(preds.get(b).into_iter().flatten());
         }
     }
-    Some(Leaving {
+    Leaving::Through {
         blocks: blocks.into_iter().collect(),
         targets,
-    })
+    }
 }
 
-/// Returns the functions whose every callee is one of them too, run to a
-/// fixpoint capped at [`PASS_ROUNDS_MAX`] rounds.
+/// Returns the functions whose every callee is one of them too: all of them
+/// but those a chain of callees leads from to a function not among them.
+///
+/// Functions that only hand over to each other stay, since no path through
+/// them meets a function that is not listed.
 ///
 /// # Arguments
 ///
 /// * `links` - Each function's entry and the functions it hands over to.
 fn closed(links: &[(u64, &[u64])]) -> BTreeSet<u64> {
-    let mut kept = BTreeSet::new();
-    for _ in 0..PASS_ROUNDS_MAX {
-        let before = kept.len();
-        for (entry, callees) in links {
-            if callees.iter().all(|c| kept.contains(c)) {
-                kept.insert(*entry);
-            }
+    let mut kept: BTreeSet<u64> = links.iter().map(|(entry, _)| *entry).collect();
+    let mut callers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (entry, callees) in links {
+        for callee in *callees {
+            callers.entry(*callee).or_default().push(*entry);
         }
-        if kept.len() == before {
-            break;
+    }
+    let unlisted = callers.keys().filter(|callee| !kept.contains(callee));
+    let mut lost: Vec<u64> = unlisted.copied().collect();
+    while let Some(callee) = lost.pop() {
+        for caller in callers.get(&callee).into_iter().flatten() {
+            if kept.remove(caller) {
+                lost.push(*caller);
+            }
         }
     }
     kept
@@ -1279,20 +1315,21 @@ fn closed(links: &[(u64, &[u64])]) -> BTreeSet<u64> {
 ///
 /// # Returns
 ///
-/// The callees, or `None` when an x87 instruction or a call through a
-/// pointer lies on a path out, the function never returns or leaves for
-/// where nothing says ([`leaving`]), or it is an import's thunk.
+/// The callees, none for a function that never returns, or `None` when an
+/// x87 instruction or a call through a pointer lies on a path out, the
+/// function leaves for where nothing says ([`leaving`]), or it is the thunk
+/// of an import that returns.
 fn x87_free_calls(
     body: &Body<'_>,
     analysis: &Analysis,
     factory: &mut InstructionInfoFactory,
 ) -> Option<Vec<u64>> {
-    if body.f.thunk.is_some() {
-        return None;
-    }
-    let out = leaving(body, analysis)?;
-    let mut calls = out.targets;
-    for b in out.blocks {
+    let (blocks, mut calls) = match leaving(body, analysis) {
+        Leaving::Never => return Some(Vec::new()),
+        Leaving::Through { blocks, targets } => (blocks, targets),
+        Leaving::Unknown => return None,
+    };
+    for b in blocks {
         for i in body.code(b) {
             if x87::touches(factory, i) {
                 return None;
@@ -1946,18 +1983,5 @@ fn classify(
         Site::Tail(caller.entry)
     } else {
         Site::Dead
-    }
-}
-
-/// The names whose write covers the whole of `reg`: its own and its
-/// 32-bit half's, the widths a compiler writes a full value in.
-///
-/// # Arguments
-///
-/// * `reg` - The result register.
-fn full_names(reg: Register) -> [Register; 2] {
-    match reg {
-        Register::RDX => [Register::RDX, Register::EDX],
-        _ => [Register::RAX, Register::EAX],
     }
 }
