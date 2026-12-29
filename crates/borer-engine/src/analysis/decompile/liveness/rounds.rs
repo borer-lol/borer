@@ -5,7 +5,7 @@ use super::{Fact, Live, SlotRec, block_facts, carry_flags};
 use crate::analysis::decompile::Ctx;
 use crate::analysis::decompile::arch::Lifter;
 use crate::analysis::decompile::lift::region::Asked;
-use crate::analysis::decompile::lift::{self, Env};
+use crate::analysis::decompile::lift::{self, Env, Rebase};
 
 #[cfg(test)]
 thread_local! {
@@ -61,8 +61,10 @@ impl Round {
     /// Takes a block's last lift out of this round, for the next round to
     /// keep where lifting the block again would repeat it.
     ///
-    /// Whether it is kept or not, the round holds nothing of the block
-    /// after, so two rounds are never held whole.
+    /// The next round may reach a block from other states before the one this
+    /// round ended with, so a lift made from another state stays here for a
+    /// later visit. One that no visit can repeat is dropped at once
+    /// ([`Ran::may_repeat`]).
     ///
     /// # Arguments
     ///
@@ -76,8 +78,9 @@ impl Round {
     /// # Returns
     ///
     /// The lift, or `None` when it has to be done: this round lifted the
-    /// block from another state or under other facts, or the lift asked what
-    /// is read after the block, which only the next round knows.
+    /// block from another state or under other facts, the lift asked what
+    /// is read after the block, which only the next round knows, or it was
+    /// taken before.
     pub(super) fn take(
         &mut self,
         lifts: &mut Lifts,
@@ -86,20 +89,46 @@ impl Round {
         (at_entry, assume): (&Env, Option<Fact>),
         now: &Ran,
     ) -> Option<Lifted> {
-        let was = std::mem::replace(&mut self.ins[b], Env::unknown());
-        let out = std::mem::replace(&mut lifts.outs[b], Env::unknown());
-        let record = std::mem::take(&mut self.recorded[b]);
-        let last = lifts.ran[b].take()?;
-        let same = last.repeats(ctx, now)
-            && !last.asked.past_calls
-            && !(out.rounding.sp || out.rounding.fp)
-            && self.assumes[b] == assume
-            && was == *at_entry;
-        same.then(|| Lifted {
-            ran: last.under(now.floor),
+        let rounding = lifts.outs[b].rounding;
+        let last = lifts.ran[b]
+            .filter(|last| last.may_repeat(ctx, b, now) && !(rounding.sp || rounding.fp));
+        let Some(last) = last else {
+            self.release(lifts, b);
+            return None;
+        };
+        if !(last.repeats(ctx, now) && self.assumes[b] == assume && self.ins[b] == *at_entry) {
+            lifts.ran[b] = Some(Ran {
+                passed_over: true,
+                ..last
+            });
+            return None;
+        }
+        let (record, out) = self.release(lifts, b);
+        Some(Lifted {
+            ran: Ran {
+                passed_over: false,
+                ..last.under(now.floor)
+            },
             record,
             out,
         })
+    }
+
+    /// Lets go of all this round holds of a block's lift.
+    ///
+    /// # Arguments
+    ///
+    /// * `lifts` - The rest of this round's lifts.
+    /// * `b` - The block.
+    ///
+    /// # Returns
+    ///
+    /// What the lift recorded and the state at the block's end.
+    fn release(&mut self, lifts: &mut Lifts, b: usize) -> (SlotRec, Env) {
+        lifts.ran[b] = None;
+        self.ins[b] = Env::unknown();
+        let out = std::mem::replace(&mut lifts.outs[b], Env::unknown());
+        (std::mem::take(&mut self.recorded[b]), out)
     }
 }
 
@@ -166,6 +195,7 @@ impl<L: Lifter> Start<'_, L> {
         loop {
             let mut env = self.at_entry.clone();
             let facts = block_facts::<L>(ctx, code, succs, self.live, self.assumes, b);
+            let rebase = facts.rebase_flags;
             let before = b.checked_sub(1).map(|p| code[p].as_slice());
             let out = L::exec_block(
                 ctx,
@@ -180,6 +210,7 @@ impl<L: Lifter> Start<'_, L> {
                 return Lifted {
                     ran: Ran {
                         asked: out.asked,
+                        rebase,
                         ..self.now
                     },
                     record: SlotRec::of(ctx.program, out, env.escapes),
@@ -281,6 +312,11 @@ pub(super) struct Ran {
     beside: Beside,
     /// What the lift asked.
     asked: Asked,
+    /// How the block's flags left it.
+    rebase: Option<Rebase>,
+    /// Whether the round after this lift's lifted the block since, from
+    /// another state.
+    passed_over: bool,
 }
 
 /// What any lift may read that other blocks' lifts change and that no
@@ -318,6 +354,8 @@ impl Ran {
                 arities: lift::arities_read(ctx),
             },
             asked: Asked::default(),
+            rebase: None,
+            passed_over: false,
         }
     }
 
@@ -328,6 +366,37 @@ impl Ran {
     /// * `floor` - The floor.
     pub(super) fn under(self, floor: Option<i64>) -> Self {
         Self { floor, ..self }
+    }
+
+    /// Tells whether the next round may still reach the block with what makes
+    /// a lift there repeat this one.
+    ///
+    /// The entry state, its rounding and the equality fact may come back.
+    /// All else only moves away from what this lift ran under: the escape
+    /// floor falls, arities and types are learnt, and a block is told once
+    /// how its flags leave it, or told another way.
+    ///
+    /// A lift notes the types of its callees' results over those noted
+    /// before. Another state's lift noted some since a passed over one, so
+    /// that one stands only while no note ever replaced a different one.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Per-function state.
+    /// * `b` - The block.
+    /// * `now` - What a lift would run under.
+    fn may_repeat(&self, ctx: &Ctx<'_>, b: usize, now: &Self) -> bool {
+        let entered_alike = Self {
+            beside: Beside {
+                rounded: self.beside.rounded,
+                ..now.beside
+            },
+            ..*now
+        };
+        self.repeats(ctx, &entered_alike)
+            && !self.asked.past_calls
+            && self.rebase == ctx.rebase_flags[b]
+            && (!self.passed_over || ctx.memo.results_replaced == 0)
     }
 
     /// Tells whether a lift under `now`, from the same entry state and facts,
@@ -358,7 +427,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::{block_assumptions, dataflow, flag_readers, settle_slots};
-    use super::{Ctx, LIFTED, Lifter, Lifts, Live, PLAIN, Ran, Round, lift};
+    use super::{Ctx, Env, LIFTED, Lifter, Lifts, Live, PLAIN, Ran, Round, lift};
     use crate::analysis::decompile::arch::{A32, X86};
     use crate::analysis::decompile::expr::{Expr, Key, Ty};
     use crate::analysis::decompile::frame::{Access, Frame};
@@ -657,10 +726,10 @@ mod tests {
     /// block before it assigns for that join, and loses it once the join is
     /// met.
     ///
-    /// Each round lifts it from both states, since the second reaches it
-    /// with the first of them. The blocks around it are kept.
+    /// The second round reaches it with both states too, lifts it from the
+    /// first and keeps the lift of the second. The blocks around it are kept.
     #[test]
-    fn a_block_beside_a_join_is_lifted_from_both_its_states_again() {
+    fn a_block_beside_a_join_keeps_the_lift_of_its_last_state() {
         let code = [
             0x85, 0xc9, // ASM: test ecx, ecx
             0x74, 0x02, // ASM: je 0x1006
@@ -669,7 +738,7 @@ mod tests {
             0xc3, // ASM: ret
         ];
         let rounds = both_rounds::<X86>(&placed(Arch::X86_64, &code), |_, _, _| {});
-        assert_eq!(rounds, [[1, 2, 1], [0, 2, 0]]);
+        assert_eq!(rounds, [[1, 2, 1], [0, 1, 0]]);
     }
 
     /// A call that takes the frame above it asks which slots are read after,
@@ -720,10 +789,12 @@ mod tests {
     }
 
     /// A loop's body is first reached in the second round as in the first,
-    /// before its back edge says what it changes, so it is lifted as often.
-    /// What runs before the loop is kept.
+    /// before its back edge says what it changes, so it is lifted from that
+    /// state again.
+    ///
+    /// The lift of its last state is kept, as is what runs before the loop.
     #[test]
-    fn a_loop_is_lifted_from_its_first_state_again() {
+    fn a_loop_keeps_the_lift_of_its_last_state() {
         let code = [
             0x31, 0xc0, // ASM: xor eax, eax
             0x01, 0xc8, // ASM: add eax, ecx
@@ -734,7 +805,75 @@ mod tests {
         let [first, second] = both_rounds::<X86>(&placed(Arch::X86_64, &code), |_, _, _| {});
         assert_eq!(second[0], 0, "{first:?} {second:?}");
         assert!(first[1] > 1, "{first:?}");
-        assert_eq!(second[1], first[1], "{first:?} {second:?}");
+        assert_eq!(second[1] + 1, first[1], "{first:?} {second:?}");
+    }
+
+    /// A lift passed over for another state stays for the state it was made
+    /// from, is given once, and is dropped with its states once it cannot
+    /// come back.
+    #[test]
+    fn a_lift_passed_over_is_held_until_it_is_taken_or_cannot_return() {
+        let p = placed(Arch::X86_64, &THREE_BLOCKS);
+        both_rounds::<X86>(&p, |ctx, round, lifts| {
+            let own = round.ins[1].clone();
+            let mut other = own.clone();
+            other.vals.insert(Key::Reg(Register::RBX), Expr::Const(5));
+            let now = Ran::now(ctx, &own);
+            assert!(round.take(lifts, ctx, 1, (&other, None), &now).is_none());
+            assert_eq!(round.ins[1], own);
+            let kept = round.take(lifts, ctx, 1, (&own, None), &now);
+            assert!(!kept.expect("the state came back").ran.passed_over);
+            assert!(round.take(lifts, ctx, 1, (&own, None), &now).is_none());
+
+            let own = round.ins[2].clone();
+            let now = Ran::now(ctx, &own);
+            assert!(round.take(lifts, ctx, 2, (&other, None), &now).is_none());
+            ctx.memo.results_replaced += 1;
+            assert!(round.take(lifts, ctx, 2, (&own, None), &now).is_none());
+            assert!(lifts.ran[2].is_none());
+            assert_eq!(round.ins[2], Env::unknown());
+        });
+    }
+
+    /// A block a join asks to leave its flags another way, after the second
+    /// round passed its kept lift over, is lifted again from the state that
+    /// lift was made from.
+    ///
+    /// The change between the rounds forgets the ways the first one gave, so
+    /// the second gives them anew and lifts as often as the first.
+    #[test]
+    fn a_kept_lift_is_dropped_once_its_flags_leave_another_way() {
+        let own_flags = [
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0x74, 0x02, // ASM: je 0x1006
+            0xff, 0xc1, // ASM: inc ecx
+            0x0f, 0x94, 0xc0, // ASM: sete al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+            0x01, 0xc8, // ASM: add eax, ecx
+            0xc3, // ASM: ret
+        ];
+        let compared = [
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0x74, 0x05, // ASM: je 0x1009
+            0xff, 0xc1, // ASM: inc ecx
+            0x83, 0xfa, 0x03, // ASM: cmp edx, 3
+            0x0f, 0x94, 0xc0, // ASM: sete al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+            0x01, 0xc8, // ASM: add eax, ecx
+            0xc3, // ASM: ret
+        ];
+        for code in [own_flags.as_slice(), &compared] {
+            let [first, second] =
+                both_rounds::<X86>(&placed(Arch::X86_64, code), |ctx, _, lifts| {
+                    let ways = ctx.rebase_flags.clone();
+                    assert!(ways[0].is_some() && ways[1].is_some(), "{ways:?}");
+                    ctx.rebase_flags = Arc::new(vec![None; ways.len()]);
+                    lifts.ran[0] = None;
+                    second_ran(lifts).rebase = None;
+                });
+            assert!(first[1] > 1, "{first:?}");
+            assert_eq!(second[..2], first[..2], "{code:x?}");
+        }
     }
 
     /// A block an equality branch leads to runs under a fact only the second

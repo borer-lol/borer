@@ -1135,9 +1135,9 @@ thread_local! {
 /// * `live` - Liveness oracle for phi placement.
 /// * `edges` - Per block, what the equality branch into it establishes
 ///   ([`block_assumptions`]).
-/// * `earlier` - The round before this one over the same blocks. A block it
-///   last lifted from the state and facts the block is first reached with
-///   here keeps that lift ([`Round::take`]).
+/// * `earlier` - The round before this one over the same blocks. A block
+///   reached here with the state and facts it was last lifted from there
+///   keeps that lift ([`Round::take`]).
 ///
 /// # Returns
 ///

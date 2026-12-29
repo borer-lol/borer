@@ -37,7 +37,7 @@ pub(in crate::analysis::decompile) struct Memo {
     pub(super) refused: Vec<refused::Held>,
     /// How often a note on a callee's result took the place of another
     /// ([`Exec::note_result_type`]).
-    pub(super) results_replaced: usize,
+    pub(in crate::analysis::decompile) results_replaced: usize,
 }
 
 impl Memo {
