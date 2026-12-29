@@ -147,7 +147,7 @@ pub(super) struct Env {
     pub slot_bits: BTreeMap<i64, u8>,
     /// The float last stored to a slot, `None` where the paths here stored
     /// different types; a slot in [`Env::slot_bits`] alone was stored an integer
-    /// on all of them, and one here alone is out of date.
+    /// on all of them.
     pub float_stores: BTreeMap<i64, Option<Ty>>,
     /// How many bytes the widest load of each slot read on some path here,
     /// where that is more than [`Ty::U128`] says: a pending 128-bit read of

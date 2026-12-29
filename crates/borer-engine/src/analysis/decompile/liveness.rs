@@ -712,7 +712,7 @@ fn exits<'e>(
 pub(super) fn drop_key(env: &mut Env, k: Key) {
     env.vals.remove(&k);
     if let Key::Slot(o) = k {
-        env.slot_bits.remove(&o);
+        env.forget_store(o);
     }
     if env.flags.mentions(k) {
         env.flags = Flags::Unknown;

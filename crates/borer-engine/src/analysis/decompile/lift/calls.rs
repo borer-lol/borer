@@ -1305,7 +1305,7 @@ impl Exec<'_, '_> {
         let dead: Vec<i64> = slots.filter(|o| self.ends_at_call(*o, rendered)).collect();
         for o in dead {
             self.env.vals.remove(&Key::Slot(o));
-            self.env.slot_bits.remove(&o);
+            self.env.forget_store(o);
         }
         self.end_exposed_tails();
     }
@@ -1436,7 +1436,7 @@ impl Exec<'_, '_> {
             if i.flow_control() == FlowControl::Return {
                 if let Some(sp) = self.env.sp {
                     self.env.vals.remove(&Key::Slot(sp));
-                    self.env.slot_bits.remove(&sp);
+                    self.env.forget_store(sp);
                     self.env.sp = sp.checked_add(word);
                 }
                 break;
@@ -1445,7 +1445,7 @@ impl Exec<'_, '_> {
         }
         for at in seeded {
             self.env.vals.remove(&Key::Slot(at));
-            self.env.slot_bits.remove(&at);
+            self.env.forget_store(at);
         }
         self.emit = emit;
         if prolog {
@@ -2211,7 +2211,7 @@ impl Exec<'_, '_> {
                 .collect();
             for o in gone {
                 self.env.vals.remove(&Key::Slot(o));
-                self.env.slot_bits.remove(&o);
+                self.env.forget_store(o);
             }
             self.env.sp = sp.checked_add(popped);
         }
