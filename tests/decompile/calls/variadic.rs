@@ -509,31 +509,117 @@ fn an_entry_entered_again_keeps_the_branch() {
     });
 }
 
-/// A System V `printf` lists its arguments as its format reads them: the sixth
-/// integer, on the stack for want of a register, before the `double` in `xmm0`.
-#[test]
-fn a_format_with_a_stack_word_before_a_double_lists_them_in_its_order() {
-    let code = [
-        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
-        0xf2, 0x0f, 0x10, 0x05, 0x04, 0x10, 0x00, 0x00, // ASM: movsd xmm0,[0x140002010]
-        0xc7, 0x04, 0x24, 0x06, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],6
+/// Builds a System V function that calls `printf` with a format and the
+/// integers 1 to 5 in registers.
+///
+/// `[0x140002008]` is the slot of `puts` and `[0x140002010]` holds 2.5.
+///
+/// # Arguments
+///
+/// * `format` - The format, at 0x140002018.
+/// * `before` - The code before the registers are set, from 0x140001000.
+/// * `after` - The code after the call.
+fn prints(format: &str, before: &[u8], after: &[u8]) -> Program {
+    let mut code = before.to_vec();
+    code.extend([
         0x41, 0xb9, 0x05, 0x00, 0x00, 0x00, // ASM: mov r9d,5
         0x41, 0xb8, 0x04, 0x00, 0x00, 0x00, // ASM: mov r8d,4
         0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx,3
         0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx,2
         0xbe, 0x01, 0x00, 0x00, 0x00, // ASM: mov esi,1
-        0x48, 0x8d, 0x3d, 0xe3, 0x0f, 0x00, 0x00, // ASM: lea rdi,[0x140002018]
+        0x48, 0x8d, 0x3d, // ASM: lea rdi,[0x140002018]
+    ]);
+    code.extend(rel(code.len() + 4, 0x1018));
+    code.extend([
         0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
-        0xff, 0x15, 0xc0, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
-        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
-        0xc3, // ASM: ret
-    ];
+        0xff, 0x15, // ASM: call [0x140002000]
+    ]);
+    code.extend(rel(code.len() + 4, 0x1000));
+    code.extend(after);
     let mut data = vec![0u8; 0x10];
     data.extend(2.5f64.to_le_bytes());
-    data.extend(b"%d %d %d %d %d %d %f\n\0");
-    let mut p = program64_with_imports(&code, &data, &[(0x1_4000_2000, "libc.so.6!printf")]);
+    data.extend(format.as_bytes());
+    data.push(0);
+    let imports = [
+        (0x1_4000_2000, "libc.so.6!printf"),
+        (0x1_4000_2008, "libc.so.6!puts"),
+    ];
+    let mut p = program64_with_imports(&code, &data, &imports);
     p.format = BinaryFormat::Elf;
-    let text = decompiled(&p, 0x1_4000_1000);
-    let call = r#"printf("%d %d %d %d %d %d %f\n", 1, 2, 3, 4, 5, 6, 2.5);"#;
+    p
+}
+
+/// A System V `printf` lists its arguments as its format reads them: the sixth
+/// integer, on the stack for want of a register, before the `double` in `xmm0`.
+#[test]
+fn a_format_with_a_stack_word_before_a_double_lists_them_in_its_order() {
+    let p = prints(
+        "%d %d %d %d %d %d %f",
+        &[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xf2, 0x0f, 0x10, 0x05, 0x04, 0x10, 0x00, 0x00, // ASM: movsd xmm0,[0x140002010]
+            0xc7, 0x04, 0x24, 0x06, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],6
+        ],
+        &[
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = decompiled(&p, ENTRY);
+    let call = r#"printf("%d %d %d %d %d %d %f", 1, 2, 3, 4, 5, 6, 2.5);"#;
     assert!(text.contains(call), "{text}");
+}
+
+/// Where the stack word is not known, the list ends before it: the `double`
+/// after it never takes its place.
+#[test]
+fn a_format_whose_stack_word_is_unknown_ends_its_list_there() {
+    let p = prints(
+        "%d %d %d %d %d %d %f",
+        &[
+            0x55, // ASM: push rbp
+            0x48, 0x89, 0xe5, // ASM: mov rbp,rsp
+            0x89, 0xf8, // ASM: mov eax,edi
+            0x48, 0x29, 0xc4, // ASM: sub rsp,rax
+            0xf2, 0x0f, 0x10, 0x05, 0xff, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002010]
+            0xc7, 0x04, 0x24, 0x06, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],6
+        ],
+        &[
+            0xc9, // ASM: leave
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = decompiled(&p, ENTRY);
+    let call = r#"printf("%d %d %d %d %d %d %f", 1, 2, 3, 4, 5);"#;
+    assert!(text.contains(call), "{text}");
+}
+
+/// A register no line sets, after a stack word the call lists, still leaves
+/// the call short: the `long double` its format reads is on the stack, past
+/// the words listed, and the text drops it.
+#[test]
+fn a_register_hole_after_a_stack_word_leaves_the_call_short() {
+    let p = prints(
+        "%d %d %d %d %d %d %Lf",
+        &[
+            0x53, // ASM: push rbx
+            0x48, 0x89, 0xfb, // ASM: mov rbx,rdi
+            0xff, 0x15, 0xfe, 0x0f, 0x00, 0x00, // ASM: call [0x140002008]
+            0xff, 0x73, 0x08, // ASM: push qword [rbx+8]
+            0xff, 0x33, // ASM: push qword [rbx]
+            0x48, 0x83, 0xec, 0x08, // ASM: sub rsp,8
+            0x6a, 0x06, // ASM: push 6
+        ],
+        &[
+            0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+            0x5b, // ASM: pop rbx
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = decompiled(&p, ENTRY);
+    let call = r#"printf("%d %d %d %d %d %d %Lf", 1, 2, 3, 4, 5, 6);"#;
+    assert!(text.contains(call), "{text}");
+    let header = checked_header(&p, &Analysis::compute(&p), &Overlay::default(), ENTRY);
+    let header = header.unwrap_or_default();
+    assert!(header.contains("1 call args dropped"), "{header}");
 }

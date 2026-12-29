@@ -1181,20 +1181,28 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct.
     /// * `first` - The first stack argument's offset from the stack pointer.
-    /// * `word` - The word's index from the first one, and its value.
+    /// * `word` - The word's index from the first one, and its value; `None`
+    ///   when it is not known.
     /// * `out` - The texts listed so far.
     /// * `values` - The values listed so far.
+    ///
+    /// # Returns
+    ///
+    /// Whether the word was known, and so listed.
     pub(super) fn stack_argument(
         &self,
         target: Option<u64>,
         first: i64,
-        (i, e): (i64, &Expr),
+        word: Option<(i64, &Expr)>,
         out: &mut Vec<String>,
         values: &mut Vec<(ArgAt, Expr)>,
-    ) {
+    ) -> bool {
+        let Some((i, e)) = word else {
+            return false;
+        };
         out.push(self.argument_text(target, out.len(), e, &self.on_stack(first, i), None));
         let Some(sp) = self.env.sp.filter(|_| self.emit) else {
-            return;
+            return true;
         };
         let word = self.ctx.conv.word;
         let from = first + i * word;
@@ -1204,6 +1212,7 @@ impl Exec<'_, '_> {
             None => ArgAt::Stack(from, self.word_ty().bits()),
         };
         values.push((place, e.clone()));
+        true
     }
 
     /// Returns what a callee's declaration makes of the argument in a
