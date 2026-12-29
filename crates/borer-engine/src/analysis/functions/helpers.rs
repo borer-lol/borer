@@ -652,7 +652,8 @@ pub(super) fn goes_through_fs(program: &Program, bitness: u32, f: &Function) -> 
         })
 }
 
-/// Names the `/GS` cookie check at `va` by its first three instructions.
+/// Names the `/GS` cookie check at `va` by its first three instructions and
+/// the cookie it compares with ([`cookie_failure`]).
 ///
 /// `__security_check_cookie` compares its argument with the cookie
 /// global and jumps to the failure report when they differ: on x64 `cmp
@@ -671,18 +672,32 @@ pub(super) fn goes_through_fs(program: &Program, bitness: u32, f: &Function) -> 
 /// # Returns
 ///
 /// The checker's name, or `None` when the code at `va` does not open like
-/// one.
+/// one or compares with another global.
 pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Option<&'static str> {
     let (_, jump) = global_guard(program, bitness, va)?;
-    let third = decode_at(program, bitness, jump.next_ip())?;
-    let then = if bitness == 64 {
-        third.mnemonic() == Mnemonic::Rol
-            && third.op0_kind() == OpKind::Register
-            && third.op0_register() == Register::RCX
-    } else {
-        third.flow_control() == FlowControl::Return
-    };
-    then.then_some("__security_check_cookie")
+    let checks = goes_on_as_a_check(program, bitness, &jump)
+        && cookie_failure(program, bitness, va).is_some();
+    checks.then_some("__security_check_cookie")
+}
+
+/// Tells whether the instruction after the opening jump is the one a `/GS`
+/// cookie check has there: `rol rcx, 16`, or `ret` in 32-bit code.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - Decoder bitness.
+/// * `jump` - The jump taken when the values differ ([`global_guard`]).
+fn goes_on_as_a_check(program: &Program, bitness: u32, jump: &Instruction) -> bool {
+    decode_at(program, bitness, jump.next_ip()).is_some_and(|third| {
+        if bitness == 64 {
+            third.mnemonic() == Mnemonic::Rol
+                && third.op0_kind() == OpKind::Register
+                && third.op0_register() == Register::RCX
+        } else {
+            third.flow_control() == FlowControl::Return
+        }
+    })
 }
 
 /// Returns where the `/GS` cookie check at `va` jumps when its argument is
@@ -691,7 +706,7 @@ pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Opt
 /// Where the image states its cookie, a check is a function that opens by
 /// comparing with that one. Elsewhere it compares with a global the file
 /// holds the C runtime's default cookie in ([`holds_default_cookie`]), or
-/// takes the whole 64-bit shape ([`cookie_check_name`]). `if (p !=
+/// takes the whole 64-bit shape ([`goes_on_as_a_check`]). `if (p !=
 /// g_current) switch_to(p);` opens the same way on a global of its own, and
 /// in 32-bit code it is the same to its `ret`, so nothing else is one.
 ///
@@ -706,7 +721,7 @@ pub(crate) fn cookie_failure(program: &Program, bitness: u32, va: u64) -> Option
         Some(cookie) => cookie == global,
         None => {
             holds_default_cookie(program, bitness, global)
-                || (bitness == 64 && cookie_check_name(program, bitness, va).is_some())
+                || (bitness == 64 && goes_on_as_a_check(program, bitness, &jump))
         }
     };
     checks.then(|| jump.near_branch_target())

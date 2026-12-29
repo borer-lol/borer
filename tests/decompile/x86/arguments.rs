@@ -307,8 +307,8 @@ fn a_cdecl_call_passes_what_its_caller_cleans_up() {
 /// eax,[ebp+8]; mov [0x402008],eax; ud2`). Its address of the word above
 /// the return address made the check take a stack argument, and the call
 /// passed the caller's local at the top of the stack as one. The check is
-/// the cookie check by its shape, which preserves every register and
-/// takes `ecx` alone, and the text folds it.
+/// the cookie check by the default cookie at 0x402000, which preserves
+/// every register and takes `ecx` alone, and the text folds it.
 #[test]
 fn a_callee_popping_nothing_takes_no_stack_argument() {
     let mut code = vec![
@@ -335,7 +335,7 @@ fn a_callee_popping_nothing_takes_no_stack_argument() {
         0xa3, 0x08, 0x20, 0x40, 0x00, // ASM: mov [0x402008], eax
         0x0f, 0x0b, // ASM: ud2
     ]);
-    let text = dc(&code);
+    let text = dc_data(&code, &0xbb40_e64e_u32.to_le_bytes(), &[]);
     assert!(text.contains("// folded: /GS cookie, 1 check"), "{text}");
     assert!(!text.contains('9'), "{text}");
 }

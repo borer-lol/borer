@@ -301,7 +301,8 @@ fn a_jump_to_a_thunk_that_never_returns_keeps_the_register() {
 /// jumps out when its argument is not some global does.
 ///
 /// So only the cookie the image states tells the two apart, or without one
-/// the default cookie the file holds there.
+/// the default cookie the file holds there. Any other keeps its own name, and
+/// the text its call.
 #[test]
 fn a_32_bit_cookie_check_is_one_only_by_its_cookie() {
     let check = [
@@ -319,6 +320,9 @@ fn a_32_bit_cookie_check_is_one_only_by_its_cookie() {
         let mut p = named(program32_holding(&code, held), CALLER32);
         p.headers.security_cookie = cookie;
         assert_eq!(keeps_rax(&p, CALLER32), keeps, "{held:x} {cookie:x?}");
+        let text = decompiled(&p, CALLER32);
+        let called = text.contains("return sub_401020(a1);");
+        assert_eq!(called, !keeps, "{held:x} {cookie:x?}: {text}");
     }
 }
 
