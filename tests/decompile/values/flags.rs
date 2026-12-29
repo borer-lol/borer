@@ -320,6 +320,23 @@ fn a_carry_kept_over_inc_passes_a_block_that_reads_another_flag() {
     assert_flags_known(&text);
 }
 
+/// The carry `xor` clears stays clear past a `dec` that would borrow, into
+/// the block after the `jz`.
+#[test]
+fn a_carry_cleared_before_dec_is_clear_in_the_next_block() {
+    let code = [
+        0x83, 0xe1, 0x01, // ASM: and ecx, 1
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xff, 0xc9, // ASM: dec ecx
+        0x74, 0x04, // ASM: jz 0x14000100d
+        0x0f, 0x92, 0xc0, // ASM: setb al
+        0xc3, // ASM: ret
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+}
+
 /// A loop that counts down with `dec` hands the carry of its `adc` to the
 /// next round and to the `adc` after it.
 #[test]
