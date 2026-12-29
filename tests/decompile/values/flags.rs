@@ -66,23 +66,47 @@ fn a_long_run_of_arm64_conditional_compares_names_its_condition() {
     assert!(long.contains("tmp_"), "{long}");
 }
 
-/// A run of `inc` that passes the carry on nests each reading of it in the
-/// next, so a long one names the carry.
+/// A run of `inc` keeps the carry whole, however long: the reader after it
+/// tests the compare itself.
 #[test]
-fn a_long_run_that_passes_the_carry_on_names_it() {
-    let run = |increments: usize| {
-        let mut code = vec![0x39, 0xd1]; // ASM: cmp ecx, edx
-        for _ in 0..increments {
-            code.extend([0x41, 0xff, 0xc0]); // ASM: inc r8d
+fn a_long_run_that_keeps_the_carry_leaves_the_compare() {
+    let mut code = vec![0x39, 0xd1]; // ASM: cmp ecx, edx
+    code.extend([0x41, 0xff, 0xc0].repeat(300)); // ASM: inc r8d
+    code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
+    code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
+    code.push(0xc3); // ASM: ret
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert!(
+        text.contains("return (uint32_t)a1 < (uint32_t)a2;"),
+        "{text}"
+    );
+    assert!(!text.contains("tmp_"), "{text}");
+}
+
+/// A run of `adc` nests each carry in the next, with an `inc` between them
+/// that keeps it, so a long one names the carry. Each sum starts from the
+/// same two arguments and is dropped, so only the carry grows.
+#[test]
+fn a_long_run_that_nests_the_carry_names_it() {
+    let run = |sums: usize| {
+        let mut code = vec![0x44, 0x39, 0xc2]; // ASM: cmp edx, r8d
+        for _ in 0..sums {
+            code.extend([0x89, 0xd0]); // ASM: mov eax, edx
+            code.extend([0x44, 0x11, 0xc0]); // ASM: adc eax, r8d
+            code.extend([0x41, 0xff, 0xc1]); // ASM: inc r9d
         }
         code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
         code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
         code.push(0xc3); // ASM: ret
-        lifted(&program64(&code), 0x1_4000_1000)
+        program64(&code)
     };
     let (short, long) = (run(2), run(300));
-    assert!(!short.contains("tmp_"), "{short}");
-    assert!(long.contains("tmp_"), "{long}");
+    let text = lifted(&short, 0x1_4000_1000);
+    assert!(!text.contains("tmp_"), "{text}");
+    let text = lifted(&long, 0x1_4000_1000);
+    assert!(text.contains("tmp_"), "{text}");
+    assert_flags_known(&text);
+    runs_agree(&long, 0x1_4000_1000);
 }
 
 /// Checks that a text answers every condition, from temporaries it assigns.

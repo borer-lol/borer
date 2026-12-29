@@ -951,10 +951,10 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// An instruction that reads the flags and sets them again nests the
     /// earlier ones in the new: twice for an A32 compare under a condition,
-    /// four times for an `adcs`, once for a `ccmp`, an x86 `adc` or an `inc`
-    /// that passes the carry on. A run of them would double, or deepen, at
-    /// each step. A compare holds only operands, which [`Exec::assign`]
-    /// keeps small.
+    /// four times for an `adcs`, once for a `ccmp` or an x86 `adc`. A run of
+    /// them would double, or deepen, at each step. A compare holds only
+    /// operands, which [`Exec::assign`] keeps small, and an `inc` keeps the
+    /// carry as it was.
     pub(in crate::analysis::decompile) fn bound_flags(&mut self) {
         let large = |e: &Expr| e.size() > FLAGS_MAX;
         if self.flags_needed != 0
