@@ -638,7 +638,7 @@ fn parent_end(program: &Program, parent: u64) -> Option<u64> {
 ///
 /// # Returns
 ///
-/// `(start, end, state)` for each non-empty range.
+/// `(start, end, state)` for each non-empty range, by state.
 fn state_spans(program: &Program, parent: u64, mut map: Vec<(u64, i64)>) -> Vec<(u64, u64, i64)> {
     map.sort_unstable();
     let end = parent_end(program, parent).unwrap_or(u64::MAX);
@@ -649,6 +649,7 @@ fn state_spans(program: &Program, parent: u64, mut map: Vec<(u64, i64)>) -> Vec<
             out.push((ip, next, state));
         }
     }
+    out.sort_by_key(|span| span.2);
     out
 }
 
@@ -660,7 +661,8 @@ fn state_spans(program: &Program, parent: u64, mut map: Vec<(u64, i64)>) -> Vec<
 /// # Arguments
 ///
 /// * `records` - What the reading may still hold.
-/// * `spans` - The ranges of each state ([`state_spans`]).
+/// * `spans` - The ranges of each state, by state ([`state_spans`]): any number
+///   of try blocks may read them, so each looks only at its own.
 /// * `states` - The try block's states.
 /// * `clauses` - Its catch clauses.
 /// * `out` - Where the guard goes.
@@ -675,12 +677,11 @@ fn try_block(
     clauses: Vec<Clause>,
     out: &mut Vec<Guard>,
 ) -> Option<()> {
-    let ranges: Vec<(u64, u64)> = spans
-        .iter()
-        .filter(|s| states.contains(&s.2))
-        .map(|s| (s.0, s.1))
-        .collect();
-    records.take(ranges.len())?;
+    let first = spans.partition_point(|s| s.2 < *states.start());
+    let past = spans.partition_point(|s| s.2 <= *states.end());
+    let own = spans.get(first..past).unwrap_or_default();
+    records.take(own.len())?;
+    let ranges: Vec<(u64, u64)> = own.iter().map(|s| (s.0, s.1)).collect();
     if !ranges.is_empty() && !clauses.is_empty() {
         out.push(Guard {
             dialect: Dialect::Cxx,
@@ -1461,9 +1462,12 @@ fn seh(program: &Program, records: &mut Records, parent: u64, data: u64) -> Opti
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
     use std::path::PathBuf;
 
-    use super::{Frame, Funclet, continuations, frame, funclets, guards};
+    use super::{
+        Frame, Funclet, Records, continuations, frame, funclets, guards, state_spans, try_block,
+    };
     use crate::analysis::FuncletRole;
     use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
     use crate::headers::{ExceptionHandler, Headers};
@@ -1824,6 +1828,44 @@ mod tests {
         ];
         assert_eq!(funclets(&image(&d, Some("__CxxFrameHandler3"))), expect);
         assert_eq!(funclets(&image(&d, None)), expect);
+    }
+
+    /// A try block takes the ranges of its own states alone, in address order,
+    /// wherever they lie among the ranges of others.
+    ///
+    /// # Panics
+    ///
+    /// When a range is missed or another state's is taken.
+    #[test]
+    fn a_try_block_takes_the_ranges_of_its_own_states() {
+        let mut p = image(&[0; 0x100], None);
+        let at = BASE + 0x1000;
+        p.function_ranges = vec![(at, at + 0x60)];
+        let map = [2, 0, 1, 0, -1, 2].into_iter().zip(0u64..);
+        let map = map.map(|(state, k)| (at + 0x10 * k, state)).collect();
+        let spans = state_spans(&p, at, map);
+        let clause = Clause {
+            kind: ClauseKind::Catch("...".to_owned()),
+            funclet: None,
+            resume: None,
+            selector: None,
+        };
+        for (states, want) in [
+            (0..=0, &[(0x10, 0x20), (0x30, 0x40)][..]),
+            (0..=1, &[(0x10, 0x40)][..]),
+            (-1..=-1, &[(0x40, 0x50)][..]),
+            (2..=9, &[(0x00, 0x10), (0x50, 0x60)][..]),
+            (3..=9, &[][..]),
+            (RangeInclusive::new(1, 0), &[][..]),
+        ] {
+            let mut out = Vec::new();
+            let clauses = vec![clause.clone()];
+            let taken = try_block(&mut Records::of(&p), &spans, &states, clauses, &mut out);
+            assert_eq!(taken, Some(()));
+            let found = out.iter().flat_map(|g| &g.ranges);
+            let found: Vec<(u64, u64)> = found.map(|r| (r.0 - at, r.1 - at)).collect();
+            assert_eq!(found, want, "{states:?}");
+        }
     }
 
     /// A `FuncInfo`'s try block covers the instructions its IP-to-state map
