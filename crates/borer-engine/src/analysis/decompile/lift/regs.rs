@@ -1,11 +1,11 @@
 //! Registers by their one-byte code, and the sets of them a block state and
 //! its liveness hold by it.
 
-use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 use std::ops::{BitAndAssign, BitOrAssign};
 
 use super::super::expr::{Key, a64_code};
+use super::shared_map::SharedMap;
 use super::{access_reads, access_writes};
 use crate::fxmap::FxHashMap;
 use crate::isa::x86::{OpAccess, Register};
@@ -150,7 +150,7 @@ pub(in crate::analysis::decompile) struct Written {
     /// The registers.
     registers: RegSet,
     /// The offsets of the slots.
-    slots: BTreeSet<i64>,
+    slots: SharedMap<i64, ()>,
 }
 
 impl Written {
@@ -161,7 +161,7 @@ impl Written {
     /// * `k` - The variable; one that is neither never was.
     pub(in crate::analysis::decompile) fn contains(&self, k: &Key) -> bool {
         match k {
-            Key::Slot(o) => self.slots.contains(o),
+            Key::Slot(o) => self.slots.contains_key(o),
             Key::Reg(_)
             | Key::A64(_)
             | Key::A32(_)
@@ -180,7 +180,7 @@ impl Written {
     pub(super) fn insert(&mut self, k: Key) {
         match k {
             Key::Slot(o) => {
-                self.slots.insert(o);
+                self.slots.insert(o, ());
             }
             Key::Reg(_)
             | Key::A64(_)
@@ -224,7 +224,7 @@ impl Written {
     /// * `other` - What was written on the other path.
     pub(super) fn meet(&mut self, other: &Self) {
         self.registers &= other.registers;
-        self.slots.retain(|o| other.slots.contains(o));
+        self.slots.meet(&other.slots);
     }
 }
 

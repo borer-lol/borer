@@ -727,10 +727,10 @@ impl<'a> Exec<'_, 'a> {
             format!("{} = alloca({});", n.key(t), asked.render(&n))
         });
         self.record(EffectKind::Assign(t, v.clone(), 64));
-        for (k, held) in &mut self.env.vals {
+        for (&k, held) in &self.env.vals.clone() {
             if held == v {
-                *held = Expr::Var(t);
-                self.shown.remove(k);
+                self.env.vals.insert(k, Expr::Var(t));
+                self.shown.remove(&k);
             }
         }
         if let Some((k, _)) = room_below(v) {
@@ -1544,8 +1544,8 @@ impl<'a> Exec<'_, 'a> {
         let held = self.tmp_if(value.clone(), &|e| {
             e.mem_dependent() || (replaces_register(bits) && e.mentions(key))
         });
-        if let Some(pending) = self.env.vals.get_mut(&key) {
-            *pending = pending.subst(value, &held);
+        if let Some(v) = self.env.vals.get(&key).map(|v| v.subst(value, &held)) {
+            self.env.vals.insert(key, v);
         }
         held
     }
