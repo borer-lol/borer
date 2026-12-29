@@ -1354,12 +1354,8 @@ fn decompile_in<L: Lifter>(
     let f = analysis.function(entry)?;
     let (blocks, n) = (&f.blocks, f.blocks.len());
 
-    let idx: BTreeMap<u64, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let mut succs = lift::edges(f).0;
+    let idx = lift::block_starts(f);
+    let mut succs = lift::successors(f, &idx);
     for &(b, to) in missed {
         succs[b].push(to);
     }

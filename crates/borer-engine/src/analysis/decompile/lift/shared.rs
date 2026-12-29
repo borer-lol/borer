@@ -133,6 +133,38 @@ impl FrameReads {
     }
 }
 
+/// Returns the index of the block at each address a block of the function
+/// starts at.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+pub(in crate::analysis::decompile) fn block_starts(f: &Function) -> BTreeMap<u64, usize> {
+    f.blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.start, i))
+        .collect()
+}
+
+/// Returns each block's successors that are blocks of the function, by
+/// index in [`Function::blocks`].
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `starts` - Its blocks by address ([`block_starts`]).
+pub(in crate::analysis::decompile) fn successors(
+    f: &Function,
+    starts: &BTreeMap<u64, usize>,
+) -> Vec<Vec<usize>> {
+    let within = |s: &u64| starts.get(s).copied();
+    f.blocks
+        .iter()
+        .map(|b| b.successors.iter().filter_map(within).collect())
+        .collect()
+}
+
 /// Returns a function's control-flow edges as block indices, and its entry
 /// block's index.
 ///
@@ -142,27 +174,12 @@ impl FrameReads {
 ///
 /// # Returns
 ///
-/// Each block's successors that are blocks of the function, by index in
-/// [`Function::blocks`], and the index of the block at the entry (0 when
-/// none starts there).
+/// Each block's [`successors`], and the index of the block at the entry (0
+/// when none starts there).
 pub(in crate::analysis::decompile) fn edges(f: &Function) -> (Vec<Vec<usize>>, usize) {
-    let idx: BTreeMap<u64, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let succs = f
-        .blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
-    (succs, idx.get(&f.entry).copied().unwrap_or(0))
+    let starts = block_starts(f);
+    let entry = starts.get(&f.entry).copied().unwrap_or(0);
+    (successors(f, &starts), entry)
 }
 
 /// Fewest leading words of a table that must start functions for a jump

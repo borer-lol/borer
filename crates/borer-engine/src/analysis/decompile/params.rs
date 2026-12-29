@@ -1479,22 +1479,8 @@ pub(super) fn shape_built(
     f: &Function,
     bitness: u32,
 ) -> Shape {
-    let idx: BTreeMap<u64, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let succs: Vec<Vec<usize>> = f
-        .blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
+    let idx = lift::block_starts(f);
+    let succs = lift::successors(f, &idx);
     let mut ctx = new_ctx(
         program,
         analysis,
