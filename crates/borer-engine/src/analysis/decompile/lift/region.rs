@@ -8,6 +8,7 @@ use std::ops::Bound;
 
 use smallvec::SmallVec;
 
+use super::needs::bits_read;
 use super::state::{memory_len, operand_bytes};
 use super::*;
 use crate::analysis::decompile::expr::reach::{FrameRead, FrameSource};
@@ -2700,77 +2701,5 @@ impl Exec<'_, '_> {
             Some(_) => e.subst(value, marker),
             None => e.clone(),
         }
-    }
-}
-
-/// Returns how many low bits of a value a read of an expression over it may
-/// look at, 0 when the expression does not hold the value.
-///
-/// A 32-bit register read is not masked, so the expression may hold more bits
-/// than its reader looks at. A carry moves up only, so a sum's low bits come
-/// from the low bits of its operands.
-///
-/// # Arguments
-///
-/// * `e` - The expression.
-/// * `value` - The value.
-/// * `bits` - The low bits of the expression its reader looks at.
-pub(super) fn bits_read(e: &Expr, value: &Expr, bits: u8) -> u8 {
-    if e == value {
-        return bits;
-    }
-    let of = |x: &Expr, bits: u8| bits_read(x, value, bits);
-    match e {
-        Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => 0,
-        Expr::Bin(Op::And, x, m) if let Expr::Const(m) = **m => {
-            let top = u8::try_from(m.bit_width()).unwrap_or(WHOLE);
-            of(x, bits.min(top))
-        }
-        Expr::Bin(Op::Shr(_), x, n) if let Expr::Const(n @ ..64) = **n => {
-            let n = u8::try_from(n).unwrap_or(WHOLE);
-            of(x, bits.saturating_add(n).min(WHOLE))
-        }
-        Expr::Bin(Op::Shl, x, n) if matches!(**n, Expr::Const(_)) => of(x, bits),
-        Expr::Bin(Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor, l, r) => {
-            of(l, bits).max(of(r, bits))
-        }
-        Expr::Bin(_, l, r) => of(l, WHOLE).max(of(r, WHOLE)),
-        Expr::Un(UnOp::Neg | UnOp::Not, x) => of(x, bits),
-        Expr::Sext(x, from) => of(x, bits.min(*from)),
-        Expr::Cast(x, ty, CastKind::Int(IntCast::Trunc | IntCast::Zext)) => {
-            of(x, bits.min(ty.bits()))
-        }
-        Expr::Un(_, x) | Expr::Deref(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
-            of(x, WHOLE)
-        }
-        Expr::Cond(c) => flag_bits_read(&c.flags, value),
-        Expr::Ternary(c, a, b) => flag_bits_read(&c.flags, value)
-            .max(of(a, bits))
-            .max(of(b, bits)),
-        Expr::Call(_, args) | Expr::Helper(_, args) => {
-            args.iter().map(|x| of(x, WHOLE)).max().unwrap_or(0)
-        }
-    }
-}
-
-/// Returns how many low bits of a value a condition's flags may look at
-/// ([`bits_read`]).
-///
-/// # Arguments
-///
-/// * `flags` - The flags.
-/// * `value` - The value.
-fn flag_bits_read(flags: &Flags, value: &Expr) -> u8 {
-    let of = |x: &Expr, bits: u8| bits_read(x, value, bits);
-    match flags {
-        Flags::Cmp(l, r, b)
-        | Flags::Float(l, r, b)
-        | Flags::FCmp(_, l, r, b)
-        | Flags::Test(l, r, b)
-        | Flags::Add(l, r, b) => of(l, *b).max(of(r, *b)),
-        Flags::Result(e, b) => of(e, *b),
-        Flags::Shift(e, b, out) => of(e, *b).max(of(out, WHOLE)),
-        Flags::Carry(e) | Flags::Truth(e, _) => of(e, WHOLE),
-        Flags::Unknown => 0,
     }
 }

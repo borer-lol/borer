@@ -1,7 +1,8 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use super::region::{Region, STORE_BYTES_MAX, bits_read, bytes_of, ranges_overlap};
+use super::needs::bits_read;
+use super::region::{Region, STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::expr_render::register_mask;
 use crate::analysis::decompile::frame::{Access, subnormal};
