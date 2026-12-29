@@ -36,7 +36,7 @@ use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
-use crate::num::from_usize;
+use crate::num::{from_usize, lo32};
 use crate::program::{BinaryFormat, Program};
 use crate::unwind::Read;
 
@@ -215,6 +215,8 @@ pub(in crate::analysis::functions) struct InstrRec {
 struct Recorded {
     /// By the address an instruction falls through to.
     by_next: FxHashMap<u64, FallsInto>,
+    /// The target of the last decoded near call by its return address.
+    last_call_before: FxHashMap<u64, u64>,
     /// By the address a near branch names: the last decoded conditional or
     /// unconditional branch to it.
     last_branch_to: FxHashMap<u64, u64>,
@@ -238,16 +240,17 @@ struct Recorded {
 }
 
 /// The records whose instruction falls through to one address.
+///
+/// A walk holds one for nearly every instruction it decodes, so it is kept to
+/// eight bytes.
 #[derive(Debug, Clone, Copy)]
 struct FallsInto {
-    /// How many there are.
-    count: usize,
-    /// The first decoded, for when it is the only one.
-    first: u64,
-    /// The last decoded, with its control-flow class.
-    last: (u64, FlowControl),
-    /// The target of the last decoded near call among them.
-    last_call: Option<u64>,
+    /// How many bytes before the address the last decoded one starts.
+    back: u32,
+    /// The control-flow class of the last decoded one.
+    flow: FlowControl,
+    /// Whether there is only one.
+    only: bool,
 }
 
 impl Recorded {
@@ -259,20 +262,23 @@ impl Recorded {
     /// * `rec` - Its record.
     fn push(&mut self, addr: u64, rec: &InstrRec) {
         self.decoded.push(addr);
-        let call = rec.target.filter(|_| rec.flow == FlowControl::Call);
+        if let Some(callee) = rec.target.filter(|_| rec.flow == FlowControl::Call) {
+            self.last_call_before.insert(rec.next, callee);
+        }
+        let falls = FallsInto {
+            back: lo32(rec.next.wrapping_sub(addr)),
+            flow: rec.flow,
+            only: true,
+        };
         self.by_next
             .entry(rec.next)
             .and_modify(|f| {
-                f.count += 1;
-                f.last = (addr, rec.flow);
-                f.last_call = call.or(f.last_call);
+                *f = FallsInto {
+                    only: false,
+                    ..falls
+                };
             })
-            .or_insert(FallsInto {
-                count: 1,
-                first: addr,
-                last: (addr, rec.flow),
-                last_call: call,
-            });
+            .or_insert(falls);
         if let Some(t) = rec.target
             && matches!(
                 rec.flow,
@@ -293,7 +299,7 @@ impl Recorded {
     ///
     /// The target of the last decoded near call that falls through to `va`.
     fn call_before(&self, va: u64) -> Option<u64> {
-        self.by_next.get(&va)?.last_call
+        self.last_call_before.get(&va).copied()
     }
 
     /// Finds the instruction control comes from to reach `va`.
@@ -315,7 +321,7 @@ impl Recorded {
     fn pred_of(&self, va: u64) -> Option<u64> {
         if let Some(f) = self.by_next.get(&va)
             && matches!(
-                f.last.1,
+                f.flow,
                 FlowControl::Next
                     | FlowControl::ConditionalBranch
                     | FlowControl::Call
@@ -323,7 +329,7 @@ impl Recorded {
                     | FlowControl::XbeginXabortXend
             )
         {
-            return Some(f.last.0);
+            return Some(va.wrapping_sub(f.back.into()));
         }
         self.last_branch_to.get(&va).copied()
     }
@@ -336,8 +342,8 @@ impl Recorded {
     fn only_before(&self, va: u64) -> Option<u64> {
         self.by_next
             .get(&va)
-            .filter(|f| f.count == 1)
-            .map(|f| f.first)
+            .filter(|f| f.only)
+            .map(|f| va.wrapping_sub(f.back.into()))
     }
 
     /// Tells whether the walk reaches `va` other than by falling into it: a
@@ -1998,7 +2004,7 @@ pub(super) fn build_callers_and_names(program: &Program, functions: &mut [Functi
                 let Some(got) = got_base(program) else {
                     continue;
                 };
-                u64::from(crate::num::lo32(got).wrapping_add(instr.memory_displacement32()))
+                u64::from(lo32(got).wrapping_add(instr.memory_displacement32()))
             }
             _ => continue,
         };

@@ -350,7 +350,7 @@ impl Recorded {
     pub(super) fn reopen(&mut self, ended: &mut Vec<u64>) -> Option<(u64, Via)> {
         let at = self.status_ends.iter().position(|(_, _, ways)| {
             ways.iter()
-                .any(|w| self.enters(*w) || self.by_next.get(w).is_some_and(|f| f.count > 1))
+                .any(|w| self.enters(*w) || self.by_next.get(w).is_some_and(|f| !f.only))
         })?;
         let (call, next, _) = self.status_ends.remove(at);
         ended.retain(|&e| e != call);

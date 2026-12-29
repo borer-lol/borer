@@ -1535,24 +1535,24 @@ impl Recorded {
     }
 
     /// Reads what each call and tail jump the walk decoded passes and
-    /// registers, now that the walk has every way in.
+    /// registers, now that the walk has every way in, and lets the records go.
     ///
     /// # Arguments
     ///
     /// * `program` - The loaded image.
     /// * `bitness` - Decode width.
-    fn read_calls(&self, program: &Program, bitness: u32) -> Called {
+    fn read_calls(self, program: &Program, bitness: u32) -> Called {
         let mut called = Called {
             sites: self.calls.iter().map(|&(_, callee)| callee).collect(),
             ..Called::default()
         };
         for &(at, callee) in &self.calls {
-            let (consts, exts) = call_arg_consts(program, bitness, at, callee, self);
+            let (consts, exts) = call_arg_consts(program, bitness, at, callee, &self);
             called.consts.extend(consts);
             called.exts.extend(exts);
             called
                 .registrations
-                .extend(class_registration(program, bitness, at, self));
+                .extend(class_registration(program, bitness, at, &self));
         }
         called
     }
@@ -1797,8 +1797,7 @@ pub(super) fn walk_function(
     let Worker {
         cursors, visited, ..
     } = worker;
-    let program = cursors.program;
-    let bitness = cursors.bitness;
+    let (program, bitness) = (cursors.program, cursors.bitness);
     let pe = program.format == crate::program::BinaryFormat::Pe;
     let user_mode = program.headers.user_mode();
     let mapped = cursors.mapped.clone();
@@ -2185,6 +2184,7 @@ pub(super) fn walk_function(
         .iter()
         .fold(0xcbf2_9ce4_8422_2325, |h, (_, r)| mix(h, r.shape));
     let conv = crate::analysis::decompile::abi::conv(program, bitness);
+    let calls = recorded.read_calls(program, bitness);
     let func = Function {
         entry,
         start,
@@ -2221,7 +2221,7 @@ pub(super) fn walk_function(
         data_refs,
         tables,
         indexed,
-        calls: recorded.read_calls(program, bitness),
+        calls,
         chkstk,
         frame_helper,
         followed,
