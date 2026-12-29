@@ -14,6 +14,7 @@ use super::guess::{
 };
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
+    replaces_return,
 };
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
@@ -715,10 +716,12 @@ impl WalkState<'_> {
     /// indirect jump that is not through a no-return import's slot: a
     /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
     /// handed does. A function whose own `catch` or `__except` may resume it
-    /// returns too, however its walked paths end. Each link may open with an `endbr`, as a procedure
-    /// linkage table built for indirect-branch tracking does (`endbr64;
-    /// bnd jmp [slot]`). What cannot be seen, a callee not walked or one
-    /// whose every way out is another call, is left to the evidence.
+    /// returns too, however its walked paths end. A retpoline thunk
+    /// ([`replaces_return`]) is such a dispatcher. Each link may open with an
+    /// `endbr`, as a procedure linkage table built for indirect-branch
+    /// tracking does (`endbr64; bnd jmp [slot]`). What cannot be seen, a callee
+    /// not walked or one whose every way out is another call, is left to the
+    /// evidence.
     ///
     /// # Arguments
     ///
@@ -745,6 +748,9 @@ impl WalkState<'_> {
                 }
                 FlowControl::IndirectBranch => {
                     return slot_jump(&i).is_none_or(|slot| !self.noreturn_slots.contains(&slot));
+                }
+                FlowControl::Call => {
+                    return near_target(&i).is_some_and(|t| replaces_return(program, bitness, t));
                 }
                 _ => return false,
             }

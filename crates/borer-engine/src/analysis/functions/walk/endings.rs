@@ -1,7 +1,7 @@
 //! Which walked code never goes on: functions that never return and calls
 //! that reach one.
 
-use super::super::helpers::{goes_through_fs, sets_nonzero_status};
+use super::super::helpers::{goes_through_fs, replaces_return, sets_nonzero_status};
 use super::*;
 
 impl WalkState<'_> {
@@ -17,13 +17,15 @@ impl WalkState<'_> {
     /// returns.
     ///
     /// A closed loop is proven only by direct branches between blocks with no
-    /// byte skipped. A call in it may hide the way out: a retpoline thunk is
-    /// a call whose callee rewrites the return address, then a loop only
-    /// speculation runs. So may a jump table read short, an instruction that
-    /// did not decode, and code the runtime resumes the function at after a
-    /// fault ([`Self::may_resume`]). None of these is taken as proof. A walk
-    /// the fuel cut has an edge to a block it lacks, so it is none either, nor
-    /// is a function no block was read of.
+    /// byte skipped. A call in it may hide the way out. So may a jump table
+    /// read short, an instruction that did not decode, and code the runtime
+    /// resumes the function at after a fault ([`Self::may_resume`]). None of
+    /// these is taken as proof. A walk the fuel cut has an edge to a block it
+    /// lacks, so it is none either, nor is a function no block was read of.
+    ///
+    /// A retpoline is a call whose callee puts a jump's target in place of the
+    /// return address ([`replaces_return`]), then a loop or a trap only
+    /// speculation runs. A function that holds one is never proven so.
     ///
     /// A function that catches is never proven so: the throw or fault its
     /// path ends in may be the one it catches, and it then goes on at code
@@ -62,7 +64,12 @@ impl WalkState<'_> {
                 }
             }
         }
-        ends || (closed && !self.may_resume(f))
+        let cursors = &self.worker.cursors;
+        (ends || (closed && !self.may_resume(f)))
+            && !f
+                .callees
+                .iter()
+                .any(|&t| replaces_return(cursors.program, cursors.bitness, t))
     }
 
     /// Tells whether the runtime may resume a function at code none of its
