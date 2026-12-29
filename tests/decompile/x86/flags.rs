@@ -1109,3 +1109,19 @@ fn an_unknown_carry_stays_unknown_past_inc_and_a_join() {
         assert!(!text.contains("flags_"), "{text}");
     }
 }
+
+/// A locked `adc` or `sbb` stays an instruction, since a read and a store of
+/// its own lose what the lock promises other threads.
+#[test]
+fn a_locked_add_with_a_known_carry_is_no_plain_store() {
+    for (kept, modrm) in [("asm: lock adc", 0x12), ("asm: lock sbb", 0x1a)] {
+        let code = [
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0xf0, 0x83, modrm, 0x01, // ASM: lock adc dword [edx], 1; lock sbb dword [edx], 1
+            0xc3, // ASM: ret
+        ];
+        let text = dc(&code);
+        assert!(text.contains(kept), "{kept}: {text}");
+        assert!(!text.contains("*(uint32_t*)"), "{kept}: {text}");
+    }
+}
