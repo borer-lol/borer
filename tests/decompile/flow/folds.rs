@@ -11,6 +11,8 @@
 
 use borer_engine::analysis::decompile::cleanup;
 
+use crate::{decompiled, program64};
+
 /// A `switch` whose `default` skips the tail its cases share takes the tail
 /// into each case.
 ///
@@ -307,4 +309,125 @@ fn a_rejoined_choice_is_negated_whole() {
         "return;\n",
     );
     assert_eq!(cleanup(text), want);
+}
+
+/// Code under construction, its jumps and calls naming labels by number in
+/// the order they are put.
+struct Layers {
+    /// The code.
+    code: Vec<u8>,
+    /// Offsets of the jumps' and calls' 32-bit displacements, each with the
+    /// label it goes to.
+    links: Vec<(usize, usize)>,
+    /// Each label's offset.
+    starts: Vec<usize>,
+    /// Tests written so far, each of a bit of its own.
+    tests: u32,
+}
+
+impl Layers {
+    /// Puts the next label here.
+    fn label(&mut self) {
+        self.starts.push(self.code.len());
+    }
+
+    /// Writes an instruction that ends in a displacement to a label.
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Its bytes before the displacement.
+    /// * `label` - The label.
+    fn link(&mut self, opcode: &[u8], label: usize) {
+        self.code.extend(opcode);
+        self.links.push((self.code.len(), label));
+        self.code.extend([0; 4]);
+    }
+
+    /// Writes a jump to a label, taken when a bit no other jump tests is
+    /// set in `ecx`, `edx` or `r8d`.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - The label.
+    fn jump_if(&mut self, label: usize) {
+        self.code.extend(match self.tests / 32 {
+            0 => &[0xf7, 0xc1][..],   // ASM: test ecx, imm32
+            1 => &[0xf7, 0xc2],       // ASM: test edx, imm32
+            _ => &[0x41, 0xf7, 0xc0], // ASM: test r8d, imm32
+        });
+        self.code.extend((1u32 << (self.tests % 32)).to_le_bytes());
+        self.tests += 1;
+        self.link(&[0x0f, 0x85], label); // ASM: jne label
+    }
+
+    /// Returns the code with every displacement filled in.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a fixture builder: its code is about a thousand bytes long"
+    )]
+    fn linked(mut self) -> Vec<u8> {
+        for (at, label) in self.links {
+            let to = i32::try_from(self.starts[label]).unwrap();
+            let next = i32::try_from(at + 4).unwrap();
+            self.code[at..at + 4].copy_from_slice(&(to - next).to_le_bytes());
+        }
+        self.code
+    }
+}
+
+/// Ten layers of short tails that each jump on keep their jumps, and every
+/// call stays in the text.
+///
+/// Each layer has three tails, `if (x) goto <next>; if (y) goto <next>;
+/// *a4 = a1; return;`, each reached by two of the layer before, so copying
+/// them doubles a layer's tails: 2,560 of the last one, with 5,120 calls
+/// and no jump. The bound stops that some layers in, and the copies are
+/// undone. The entry then jumps 4 times, its first test falling into the
+/// first tail, that tail jumps twice, the other two of its layer 4 times,
+/// and the 8 layers between 48 times. The last layer's jumps take the calls
+/// in place, two of each callee.
+#[test]
+fn layers_of_tails_that_jump_on_keep_their_jumps() {
+    const LAYERS: usize = 10;
+    const NEXT: [[usize; 2]; 3] = [[0, 1], [0, 2], [1, 2]];
+    let store = 3 * LAYERS + 3;
+    let mut l = Layers {
+        code: vec![0x48, 0x83, 0xec, 0x28], // ASM: sub rsp, 0x28
+        links: Vec::new(),
+        starts: Vec::new(),
+        tests: 0,
+    };
+    for label in [0, 1, 2, 1, 2] {
+        l.jump_if(label);
+    }
+    l.link(&[0xe9], store); // ASM: jmp the shared store
+    for node in 0..3 * LAYERS {
+        l.label();
+        for next in NEXT[node % 3] {
+            l.jump_if(3 * (node / 3 + 1) + next);
+        }
+        l.link(&[0xe9], store); // ASM: jmp the shared store
+    }
+    for callee in 1..=3 {
+        l.label();
+        l.code.extend([0x90; 9]); // ASM: nop, too many for a copied block
+        l.link(&[0xe8], store + callee); // ASM: call the callee
+        l.code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp, 0x28; ret
+    }
+    l.label();
+    l.code.extend([0x41, 0x89, 0x09]); // ASM: mov [r9], ecx
+    l.code.extend([0x90; 9]); // ASM: nop, too many for a copied block
+    l.code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp, 0x28; ret
+    for at in [4, 8, 12] {
+        l.label();
+        l.code.extend([0x41, 0x89, 0x49, at, 0xc3]); // ASM: mov [r9+at], ecx; ret
+    }
+    let callees = l.starts[store + 1..].to_vec();
+    let text = decompiled(&program64(&l.linked()), 0x1_4000_1000);
+    let calls = callees.iter().map(|at| {
+        text.matches(&format!("sub_{:x}(", 0x1_4000_1000 + at))
+            .count()
+    });
+    assert_eq!(calls.collect::<Vec<_>>(), [2, 2, 2], "{text}");
+    assert_eq!(text.matches("goto L_").count(), 58, "{text}");
 }
