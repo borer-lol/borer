@@ -1212,7 +1212,7 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
 
 /// How a function leaves for its caller.
 enum Leaving {
-    /// It never does: no path comes to a `ret` or to a jump out.
+    /// It never does, as discovery proved or its import's name says.
     Never,
     /// By a `ret`, or a jump to a function that returns for it.
     Through {
@@ -1221,8 +1221,9 @@ enum Leaving {
         /// The addresses it jumps out to.
         targets: Vec<u64>,
     },
-    /// By a jump that names no address in the program's flat code: one
-    /// through a register or memory, or a far one.
+    /// By a way the blocks do not show: a jump through a register or memory
+    /// or a far one, code that runs on past the last block, or a call that
+    /// may not come back to the loop after it.
     Unknown,
 }
 
@@ -1234,6 +1235,11 @@ enum Leaving {
 /// return. A thunk of an import that never returns (`ExitProcess`) is such a
 /// function itself.
 ///
+/// No way out seen is no proof that there is none. A retpoline thunk calls
+/// code that puts the jump's target in place of the return address, and the
+/// loop after the call only catches speculation. So where such a loop holds
+/// a call, the call may be the way out.
+///
 /// # Arguments
 ///
 /// * `body` - The function's body.
@@ -1241,18 +1247,24 @@ enum Leaving {
 fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
     let (f, index, preds) = (body.f, body.index(), body.preds());
     let named = f.name.as_deref().filter(|_| f.thunk.is_some());
-    if named.is_some_and(|name| is_noreturn_name(bare_name(name))) {
+    if analysis.noreturn.contains(&f.entry)
+        || named.is_some_and(|name| is_noreturn_name(bare_name(name)))
+    {
         return Leaving::Never;
     }
     let failure = body.cookie_failure();
     let mut targets: Vec<u64> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
+    let (mut exits, mut ends) = (Vec::new(), Vec::new());
     for (b, block) in f.blocks.iter().enumerate() {
         if failure == Some(block.start) {
+            ends.push(b);
             continue;
         }
-        if matches!(block.term, BlockTerm::Indirect | BlockTerm::Jmp) && block.successors.is_empty()
-        {
+        let unseen = match block.term {
+            BlockTerm::Indirect | BlockTerm::Jmp | BlockTerm::Fall => block.successors.is_empty(),
+            BlockTerm::Ret | BlockTerm::Cond | BlockTerm::Call | BlockTerm::Invalid => false,
+        };
+        if unseen {
             return Leaving::Unknown;
         }
         let known = targets.len();
@@ -1260,22 +1272,40 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
             !index.contains_key(s) && !analysis.noreturn.contains(s) && failure != Some(*s)
         }));
         if block.term == BlockTerm::Ret || targets.len() > known {
-            stack.push(b);
+            exits.push(b);
+        } else if !block.successors.iter().any(|s| index.contains_key(s)) {
+            ends.push(b);
         }
     }
-    if stack.is_empty() {
-        return Leaving::Never;
+    let (out, ended) = (reached(preds, exits), reached(preds, ends));
+    let mut looped = f.blocks.iter().enumerate();
+    let hides = looped.any(|(b, block)| {
+        block.term == BlockTerm::Call && !out.contains(&b) && !ended.contains(&b)
+    });
+    if out.is_empty() || hides {
+        return Leaving::Unknown;
     }
-    let mut blocks = BTreeSet::new();
+    Leaving::Through {
+        blocks: out.into_iter().collect(),
+        targets,
+    }
+}
+
+/// Returns the blocks some path leads from to one of the given blocks, those
+/// included.
+///
+/// # Arguments
+///
+/// * `preds` - The predecessor indices of every block.
+/// * `stack` - The blocks to reach.
+fn reached(preds: &[Vec<usize>], mut stack: Vec<usize>) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
     while let Some(b) = stack.pop() {
-        if blocks.insert(b) {
+        if found.insert(b) {
             stack.extend(preds.get(b).into_iter().flatten());
         }
     }
-    Leaving::Through {
-        blocks: blocks.into_iter().collect(),
-        targets,
-    }
+    found
 }
 
 /// Returns the functions whose every callee is one of them too: all of them

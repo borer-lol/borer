@@ -27,6 +27,17 @@ const SETS_EAX: [u8; 6] = [0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3]; // ASM: mov eax,
 /// `mov eax,[rcx]; call 0x20; ret`.
 const LOADS: [u8; 8] = [0x8b, 0x01, 0xe8, 0x19, 0x00, 0x00, 0x00, 0xc3]; // ASM: mov eax,[rcx]; call 0x20; ret
 
+/// `jmp rax` as a retpoline: the code it calls returns to rax, and the loop
+/// after the call catches speculation alone.
+const RETPOLINE: [u8; 17] = [
+    0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call +7, past the loop
+    0xf3, 0x90, // ASM: pause
+    0x0f, 0xae, 0xe8, // ASM: lfence
+    0xeb, 0xf9, // ASM: jmp back to the pause
+    0x48, 0x89, 0x04, 0x24, // ASM: mov [rsp],rax
+    0xc3, // ASM: ret
+];
+
 /// Lays functions out 16 bytes apart from the second on, which is at 0x20.
 ///
 /// # Arguments
@@ -47,14 +58,24 @@ fn laid_out(functions: &[&[u8]]) -> Vec<u8> {
 ///
 /// * `p` - The image.
 /// * `base` - Where its code starts.
-fn named(mut p: Program, base: u64) -> Program {
-    p.symbols = [("third", 0x30), ("fourth", 0x40)]
-        .map(|(name, at)| Symbol {
-            name: name.to_owned(),
-            addr: base + at,
-            kind: SymbolKind::Local,
-        })
-        .to_vec();
+fn named(p: Program, base: u64) -> Program {
+    named_at(p, base, &[0x30, 0x40])
+}
+
+/// Names a function at each offset, so each is known to start there.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `base` - Where its code starts.
+/// * `starts` - The offsets from there.
+fn named_at(mut p: Program, base: u64, starts: &[u64]) -> Program {
+    let symbols = starts.iter().map(|at| Symbol {
+        name: format!("at_{at:x}"),
+        addr: base + at,
+        kind: SymbolKind::Local,
+    });
+    p.symbols = symbols.collect();
     p
 }
 
@@ -346,4 +367,51 @@ fn an_x87_value_is_lost_at_a_call_that_pushes_before_a_jump_out() {
             .any(|l| l.trim_start().starts_with("*(float*)") && l.ends_with(" = 1.0f;"));
         assert_eq!(stored, kept, "{text}");
     }
+}
+
+/// A function that shows no way out may still have one, so a jump to it
+/// loses the register.
+///
+/// The first is a retpoline thunk, `jmp rax` by way of the return address.
+/// The second runs on into the function after it.
+#[test]
+fn a_jump_out_to_a_way_out_not_seen_loses_the_register() {
+    let runs_on = [0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3]; // ASM: mov eax,5; ret
+    for (third, starts) in [
+        (&RETPOLINE[..], &[0x30][..]),
+        (&runs_on[..], &[0x30, 0x35][..]),
+    ] {
+        let code = laid_out(&[&LOADS, &BRANCHES, third]);
+        let p = named_at(program64(&code), CALLER, starts);
+        assert!(!keeps_rax(&p, CALLER), "{third:x?}");
+        let text = decompiled(&p, CALLER);
+        assert!(!text.contains("return *(uint32_t*)a1"), "{text}");
+    }
+}
+
+/// A function that returns on one path and leaves by a retpoline of its own
+/// on the other may come back with any register written.
+#[test]
+fn a_retpoline_beside_a_ret_loses_the_register() {
+    let callee = [&[0x85, 0xc9, 0x75, 0x01, 0xc3], &RETPOLINE[..]].concat(); // ASM: test ecx,ecx; jne 0x25; ret
+    let p = named_at(program64(&laid_out(&[&LOADS, &callee])), CALLER, &[]);
+    assert!(!keeps_rax(&p, CALLER));
+}
+
+/// A callee that pushes on the x87 stack and runs on into the next function
+/// leaves another value on its top.
+#[test]
+fn an_x87_value_is_lost_at_a_call_that_runs_on_into_the_next_function() {
+    let caller = [
+        0xd9, 0xe8, // ASM: fld1
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x20
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xd9, 0x18, // ASM: fstp dword [eax]
+        0xc3, // ASM: ret
+    ];
+    let pushes = [0xd9, 0xee, 0xc3]; // ASM: fldz; ret
+    let code = laid_out(&[&caller, &pushes]);
+    let p = named_at(program32(&code), CALLER32, &[0x22]);
+    let text = decompiled(&p, CALLER32);
+    assert!(!text.contains(" = 1.0f;"), "{text}");
 }
