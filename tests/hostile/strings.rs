@@ -22,9 +22,8 @@ fn filtered(encoding: StringEncoding, a: &[u8], held: usize) -> Duration {
     let run = a.repeat(held << 14);
     let p = Program::raw(run, Arch::X86_64, 0, None, Vec::new());
     let analysis = Analysis::default();
-    let matches = |filter: &str| {
-        string_rows(&p, &analysis, encoding, WALK_MIN, Some(filter), 0, 1).total
-    };
+    let matches =
+        |filter: &str| string_rows(&p, &analysis, encoding, WALK_MIN, Some(filter), 0, 1).total;
     let there = "A".repeat(held);
     assert_eq!(matches(&there), 1);
     let nowhere = there + "b";

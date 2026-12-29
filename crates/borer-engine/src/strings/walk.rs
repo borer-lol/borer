@@ -418,6 +418,9 @@ pub fn row_matches(p: &Program, row: &StringRow, needle: Option<&Needle>) -> boo
     match row {
         StringRow::Span(s) if needle.text.is_ascii() => {
             let raw = s.raw_bytes(&p.bytes);
+            if raw.len() / s.encoding.unit() < needle.text.len() {
+                return false;
+            }
             if s.encoding == Encoding::Ascii {
                 needle.starts(raw.iter().copied()).next().is_some()
             } else {
