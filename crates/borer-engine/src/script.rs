@@ -262,6 +262,17 @@ impl Budget {
         })
     }
 
+    /// Returns the `query`, `rows`, `layout` and `help("query")` calls of a
+    /// run nothing spent of yet.
+    fn queries() -> Self {
+        Self {
+            used: Cell::new(0),
+            max: QUERIES_MAX,
+            what: "query",
+            per: "run",
+        }
+    }
+
     /// Counts one call, or refuses it once the budget is spent.
     ///
     /// # Errors
@@ -688,12 +699,7 @@ fn run_within(
         args: args.to_vec(),
         query,
         decompiles,
-        queries: Budget {
-            used: Cell::new(0),
-            max: QUERIES_MAX,
-            what: "query",
-            per: "run",
-        },
+        queries: Budget::queries(),
         lists: Rc::default(),
     });
     let ops = Rc::new(Cell::new(0u64));

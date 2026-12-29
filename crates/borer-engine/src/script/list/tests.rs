@@ -1,12 +1,12 @@
 //! Tests of script lists.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use rhai::{Dynamic, Engine, EvalAltResult, Scope};
 
-use super::super::{HELP, Host, ScriptRun, run_with};
+use super::super::{Budget, HELP, Host, ScriptRun, run_with};
 use super::{HELD_CELLS, Held, LIST_CELLS_MAX, List, Measure, Size, TEXT_MAX, Tally, register};
 use crate::analysis::Analysis;
 use crate::cancel::Cancel;
@@ -61,8 +61,8 @@ fn host(functions: u64) -> Rc<Host> {
         run: RefCell::default(),
         args: Vec::new(),
         query: None,
-        decompiles: Cell::new(0),
-        queries: Cell::new(0),
+        decompiles: Budget::decompiles("run"),
+        queries: Budget::queries(),
         lists: Rc::default(),
     })
 }
