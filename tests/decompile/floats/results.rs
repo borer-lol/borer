@@ -970,6 +970,96 @@ fn a_stack_word_takes_the_type_the_callee_reads() {
     assert!(integer.contains("*(uint64_t*)a1)"), "{integer}");
 }
 
+/// Decompiles a function that stores its fifth argument and calls a function that
+/// reads a `float` there, beside writable data at `0x140002000`.
+///
+/// # Arguments
+///
+/// * `store` - The code before the call.
+fn passed_to_a_float(store: &[u8]) -> String {
+    let mut code = vec![0x48, 0x83, 0xec, 0x38]; // ASM: sub rsp,0x38
+    code.extend_from_slice(store);
+    code.resize(0x30, 0x90);
+    code.extend([
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend([
+        0xf3, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movss xmm0,[rsp+0x28]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let mut p = program64_with_data(&code, &[0; 8]);
+    for section in &mut p.sections {
+        section.writable = !section.executable;
+    }
+    let callee = decompiled(&p, 0x1_4000_1040);
+    assert!(callee.contains("float a5)"), "{callee}");
+    decompiled(&p, 0x1_4000_1000)
+}
+
+/// A callee that reads a `float` from a word a `double` was stored to takes the
+/// low four bytes, never the number: of a loaded one, of a parameter, of a
+/// global and of a sum with a variable.
+#[test]
+fn a_double_on_the_stack_of_a_callee_that_reads_a_float_is_its_low_half() {
+    let loaded = [
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+    ];
+    let parameter = [
+        0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm1
+    ];
+    let global = [
+        0xf2, 0x0f, 0x10, 0x05, 0xf4, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+    ];
+    let sum = [
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x10, 0x51, 0x08, // ASM: movsd xmm2,[rcx+8]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x09, // ASM: je 0x14000101b
+        0xf2, 0x0f, 0x10, 0x02, // ASM: movsd xmm0,[rdx]
+        0xf2, 0x0f, 0x10, 0x52, 0x08, // ASM: movsd xmm2,[rdx+8]
+        0xf2, 0x0f, 0x58, 0xc2, // ASM: addsd xmm0,xmm2
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+    ];
+    for (store, passed) in [
+        (&loaded[..], "*(float*)a1)"),
+        (&parameter, "*(uint64_t*)&a2 & 0xffffffff"),
+        (&global, " & 0xffffffff"),
+        (&sum, " & 0xffffffff"),
+    ] {
+        let text = passed_to_a_float(store);
+        assert!(text.contains(passed), "{text}");
+    }
+}
+
+/// A single stored from a variable declared a `double` is passed as the number the
+/// variable holds, which C converts back to the `float`.
+#[test]
+fn a_single_a_double_variable_holds_is_passed_as_the_number() {
+    let text = passed_to_a_float(&[
+        0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+        0xf2, 0x0f, 0x11, 0x0a, // ASM: movsd [rdx],xmm1
+        0xf3, 0x41, 0x0f, 0x10, 0x08, // ASM: movss xmm1,[r8]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x0b, // ASM: je 0x140001021
+        0xf3, 0x41, 0x0f, 0x10, 0x48, 0x04, // ASM: movss xmm1,[r8+4]
+        0xf3, 0x0f, 0x11, 0x4a, 0x08, // ASM: movss [rdx+8],xmm1
+        0xf3, 0x0f, 0x11, 0x4c, 0x24, 0x20, // ASM: movss [rsp+0x20],xmm1
+    ]);
+    let double = text
+        .lines()
+        .find_map(|line| line.strip_prefix("double ")?.strip_suffix(';'))
+        .unwrap_or_default();
+    assert!(!double.is_empty(), "{text}");
+    assert!(text.contains(&format!(", {double})")), "{text}");
+    assert!(!text.contains(&format!("&{double}")), "{text}");
+}
+
 /// A constant is passed as the `double` its bits are to a callee that reads its
 /// word both as a `double` and as an integer, since its header says `double`.
 #[test]

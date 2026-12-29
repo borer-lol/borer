@@ -523,7 +523,7 @@ impl Exec<'_, '_> {
                     .get(&k)
                     .cloned()
                     .unwrap_or_else(|| self.env.get(k));
-                let v = self.stack_word(None, v);
+                let v = self.stack_word(None, None, v);
                 (ArgAt::Stack(word * n, bits), self.assumed(v, bits))
             })
             .collect()

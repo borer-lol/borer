@@ -450,7 +450,7 @@ impl Exec<'_, '_> {
                 }
                 _ => break,
             };
-            out.push(self.stack_word(self.word_taken(callee.as_deref(), prototype, (i, o)), e));
+            out.push(self.passed_word(callee.as_deref(), prototype, (i, o), e));
         }
         out
     }
