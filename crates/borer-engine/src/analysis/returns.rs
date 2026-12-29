@@ -220,7 +220,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     } else {
         x87_results(program, shared, &x87_kept(program, shared))
     };
-    let voids = recorded::voids(program, analysis, &called, &floats);
+    let voids = recorded::voids(program, analysis, &called, &handed, &floats);
     let nothing = produces_nothing(analysis, &entries.rax_kept, &handed, &read, &floats, &voids);
     let mut verdicts: Vec<Option<bool>> = called
         .iter()

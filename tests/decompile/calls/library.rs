@@ -283,35 +283,151 @@ fn a_recorded_void_a_caller_reads_keeps_its_result() {
     assert!(text.contains("return "), "{text}");
 }
 
-/// A caller that only hands a recorded `void`'s leftover on returns nothing
-/// either, unless it is itself recorded to return a value.
-#[test]
-fn a_recorded_void_is_no_result_to_its_caller() {
-    let code = [
-        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax, [rip+0xffa]
-        0xc3, // ASM: ret
-        0xe8, 0xf4, 0xff, 0xff, 0xff, // ASM: call get
-        0xc3, // ASM: ret
-    ];
-    let record = |low_pc: u64, name: &str, return_type: Option<&str>| Subprogram {
+/// A record that a function returns `return_type`, `None` for nothing.
+///
+/// # Arguments
+///
+/// * `name` - The function's name.
+/// * `low_pc` - Its address.
+/// * `return_type` - What it returns.
+fn returning(name: &str, low_pc: u64, return_type: Option<&str>) -> Subprogram {
+    Subprogram {
         low_pc,
         name: name.to_owned(),
         extent: Extent::Whole,
         parameters: Vec::new(),
         return_type: return_type.map(str::to_owned),
         locals: std::collections::BTreeMap::new(),
+    }
+}
+
+/// `get`, which leaves a value it loaded in eax, `middle`, which calls it
+/// and returns, and `outer`, which calls `middle` and returns.
+fn handed_on() -> Program {
+    let code = [
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax, [rip+0xffa]
+        0xc3, // ASM: ret
+        0xe8, 0xf4, 0xff, 0xff, 0xff, // ASM: call get
+        0xc3, // ASM: ret
+        0xe8, 0xf5, 0xff, 0xff, 0xff, // ASM: call middle
+        0xc3, // ASM: ret
+    ];
+    let names = [
+        ("get", T, Local),
+        ("middle", T + 7, Local),
+        ("outer", T + 13, Local),
+    ];
+    image(Arch::X86_64, BinaryFormat::Elf, &code, &names)
+}
+
+/// Callers that only hand a recorded `void`'s leftover on return nothing
+/// either.
+#[test]
+fn a_recorded_void_is_no_result_to_its_callers() {
+    let mut p = handed_on();
+    p.debug_functions = vec![returning("get", T, None)];
+    for (at, signature) in [
+        (T, "// signature: void get()\n"),
+        (T + 7, "// signature: void middle()\n"),
+        (T + 13, "// signature: void outer()\n"),
+    ] {
+        let text = render(&p, at, None);
+        assert!(text.contains(signature), "{text}");
+    }
+    let middle = render(&p, T + 7, None);
+    assert!(middle.contains("\nget();"), "{middle}");
+}
+
+/// A caller with a result of its own that hands the leftover back outweighs
+/// a record of `void`, past a function between them too.
+///
+/// A type states a result, and so may a return type that was not read, a
+/// constructor's.
+#[test]
+fn a_recorded_void_a_function_with_a_result_hands_back_keeps_its_own() {
+    let unread = |name: &str, at: u64| Subprogram {
+        extent: Extent::ReturnUnread,
+        ..returning(name, at, None)
     };
-    let names = [("get", T, Local), ("caller", T + 7, Local)];
+    for caller in [
+        returning("middle", T + 7, Some("int")),
+        returning("outer", T + 13, Some("int")),
+        unread("middle", T + 7),
+        unread("outer", T + 13),
+    ] {
+        let mut p = handed_on();
+        p.debug_functions = vec![returning("get", T, None), caller];
+        let get = render(&p, T, None);
+        assert!(get.contains("// signature: uint32_t get()\n"), "{get}");
+    }
+}
+
+/// A caller whose own signature string states a result outweighs a record of
+/// `void` as well, and one that states `void` does not.
+#[test]
+fn a_recorded_void_a_signature_hands_back_keeps_its_result() {
+    let code = [
+        0x48, 0x8d, 0x0d, 0xf9, 0x0f, 0x00, 0x00, // ASM: lea rcx, [rip+0xff9]
+        0xe8, 0x01, 0x00, 0x00, 0x00, // ASM: call get
+        0xc3, // ASM: ret
+        0x8b, 0x05, 0xed, 0x10, 0x00, 0x00, // ASM: mov eax, [rip+0x10ed]
+        0xc3, // ASM: ret
+    ];
+    let get = T + 13;
+    for (signature, header) in [
+        (
+            "int __cdecl ns::Run(int)\0",
+            "// signature: uint32_t get()\n",
+        ),
+        ("void __cdecl ns::Run(int)\0", "// signature: void get()\n"),
+    ] {
+        let mut p = raw::image(Arch::X86_64, &code, signature.as_bytes());
+        p.symbols = vec![Symbol {
+            name: "get".to_owned(),
+            addr: get,
+            kind: Local,
+        }];
+        p.debug_functions = vec![returning("get", get, None)];
+        let run = Analysis::compute(&p);
+        let named = run.function(T).is_some_and(|f| f.signature.is_some());
+        assert!(named, "{signature:?}");
+        let text = render(&p, get, None);
+        assert!(text.contains(header), "{text}");
+    }
+}
+
+/// A caller recorded to return an `int` hands back what it called for before
+/// its stack-cookie check, which leaves eax alone.
+#[test]
+fn a_recorded_void_before_a_cookie_check_is_still_the_callers_result() {
+    let code = [
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax, [rip+0xffa]
+        0xc3, // ASM: ret
+        0xe8, 0xf4, 0xff, 0xff, 0xff, // ASM: call get
+        0xe8, 0x01, 0x00, 0x00, 0x00, // ASM: call check
+        0xc3, // ASM: ret
+        0x48, 0x3b, 0x0d, 0xe7, 0x0f, 0x00, 0x00, // ASM: cmp rcx, [rip+0xfe7]
+        0x75, 0x01, // ASM: jne to the ud2
+        0xc3, // ASM: ret
+        0x0f, 0x0b, // ASM: ud2
+    ];
+    let names = [
+        ("get", T, Local),
+        ("caller", T + 7, Local),
+        ("check", T + 18, Local),
+    ];
     let mut p = image(Arch::X86_64, BinaryFormat::Elf, &code, &names);
-    p.debug_functions = vec![record(T, "get", None)];
-    let get = render(&p, T, None);
-    assert!(get.contains("// signature: void get()\n"), "{get}");
-    let caller = render(&p, T + 7, None);
-    assert!(caller.contains("// signature: void caller()\n"), "{caller}");
-    assert!(caller.contains("\nget();"), "{caller}");
-    p.debug_functions.push(record(T + 7, "caller", Some("int")));
-    let get = render(&p, T, None);
-    assert!(get.contains("// signature: uint32_t get()\n"), "{get}");
+    for (caller, signature) in [
+        (None, "// signature: void get()\n"),
+        (Some("int"), "// signature: uint32_t get()\n"),
+    ] {
+        p.debug_functions = vec![
+            returning("get", T, None),
+            returning("caller", T + 7, caller),
+        ];
+        let get = render(&p, T, None);
+        assert!(get.contains(signature), "{get}");
+    }
 }
 
 /// Microsoft x64 passes `log`'s `double` in `xmm0`; code reading `rcx`
