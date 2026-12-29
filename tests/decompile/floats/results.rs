@@ -1060,6 +1060,24 @@ fn a_single_a_double_variable_holds_is_passed_as_the_number() {
     assert!(!text.contains(&format!("&{double}")), "{text}");
 }
 
+/// A register loaded with a single and doubled on one path is a `float`, though
+/// the function also moves a `double` through it.
+#[test]
+fn a_single_doubled_in_a_reused_register_is_a_float() {
+    let text = passed_to_a_float(&[
+        0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+        0xf2, 0x0f, 0x11, 0x0a, // ASM: movsd [rdx],xmm1
+        0xf3, 0x41, 0x0f, 0x10, 0x08, // ASM: movss xmm1,[r8]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x04, // ASM: je 0x14000101a
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0xf3, 0x0f, 0x11, 0x4c, 0x24, 0x20, // ASM: movss [rsp+0x20],xmm1
+    ]);
+    assert!(text.lines().any(|line| line == "float var1;"), "{text}");
+    assert!(text.contains(", var1)"), "{text}");
+    assert!(!text.contains("0xffffffff"), "{text}");
+}
+
 /// `fld` of a single and `fstp` of a quadword leave the bits of the `double` in the
 /// slot, for a general register as for a callee that takes its two halves.
 #[test]

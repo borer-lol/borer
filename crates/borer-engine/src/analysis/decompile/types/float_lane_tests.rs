@@ -51,3 +51,62 @@ fn a_bit_read_keeps_the_merge() {
     assert!(out.contains("uint64_t var2;"), "{out}");
     assert!(out.contains("0xffffffff00000000"), "{out}");
 }
+
+/// A single loaded into the register and one read out of its low bits are the
+/// `float` too.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_loaded_single_is_a_float() {
+    let text = [
+        "// signature: uint64_t f(uint64_t a1, uint64_t a2)",
+        "uint64_t var1;",
+        "",
+        "var1 = *(float*)(a1 + 4);",
+        "if (a2 != 0) {",
+        "  var1 = (var1 & 0xffffffff00000000) | ((var1 + var1) & 0xffffffff);",
+        "}",
+        "g(((union { uint32_t from; float to; }){ .from = var1 & 0xffffffff }).to);",
+    ]
+    .join("\n");
+    let out = float_lanes(&text);
+    for line in [
+        "float var1;",
+        "var1 = *(float*)(a1 + 4);",
+        "  var1 = var1 + var1;",
+        "g(var1);",
+    ] {
+        assert!(out.lines().any(|l| l == line), "{line}: {out}");
+    }
+}
+
+/// A register whose bits are read holds the bits of the loaded float, and a sum
+/// reads them back as one.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_float_in_an_integer_is_its_bits() {
+    for (ty, bits) in [("float", "uint32_t"), ("double", "uint64_t")] {
+        let text = [
+            "// signature: uint64_t f(uint64_t a1, uint64_t a2)",
+            "uint64_t var1;",
+            "",
+            &format!("var1 = *({ty}*)a1;"),
+            "var1 = (var1 & 0xffffffff00000000) | ((var1 + *(float*)a2) & 0xffffffff);",
+            "return var1;",
+        ]
+        .join("\n");
+        let out = float_lanes(&text);
+        for line in [
+            "uint64_t var1;",
+            &format!("var1 = *({bits}*)a1;"),
+            "var1 = (var1 & 0xffffffff00000000) | ((*(float*)&var1 + *(float*)a2) & 0xffffffff);",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}: {out}");
+        }
+    }
+}
