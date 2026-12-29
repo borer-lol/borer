@@ -189,6 +189,28 @@ fn a_compare_nothing_reads_is_not_kept() {
     assert!(!text.contains("tmp_"), "{text}");
 }
 
+/// A compare no instruction of its block fetches is not copied for the next
+/// block, which could not read the copy: the text would call `fabs` for nothing.
+#[test]
+fn a_compare_its_block_does_not_read_is_not_kept() {
+    let code = [
+        0xdd, 0x01, // ASM: fld qword [rcx]
+        0xd9, 0xe1, // ASM: fabs
+        0xdc, 0x1a, // ASM: fcomp qword [rdx]
+        0x4c, 0x89, 0x01, // ASM: mov [rcx],r8
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x03, // ASM: je past the ret
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains(" = a3;"), "{text}");
+    assert!(!text.contains("tmp_"), "{text}");
+    assert!(!text.contains("fabs"), "{text}");
+}
+
 /// An x87 compare through a register the text writes out before the status
 /// word is read keeps what it read through the old one.
 #[test]
