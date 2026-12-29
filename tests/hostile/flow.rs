@@ -334,6 +334,7 @@ fn one_value_stored_to_many_slots_decompiles_in_linear_time() {
 /// Eight times the calls held 27 times the heap.
 #[test]
 fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time_and_memory() {
+    let _serial = super::serial();
     stores_before_calls_scale(&[0x0f, 0x11, 0x84, 0x24]); // ASM: movups [rsp+disp32], xmm0
 }
 
@@ -341,6 +342,7 @@ fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time_and_memo
 /// memory: the type last stored to a slot is dropped with the slot's value.
 #[test]
 fn doubles_each_stored_before_a_call_decompile_in_linear_time_and_memory() {
+    let _serial = super::serial();
     stores_before_calls_scale(&[0xf2, 0x0f, 0x11, 0x84, 0x24]); // ASM: movsd [rsp+disp32], xmm0
 }
 
@@ -351,7 +353,6 @@ fn doubles_each_stored_before_a_call_decompile_in_linear_time_and_memory() {
 ///
 /// * `store` - The store's bytes before the four of its displacement.
 fn stores_before_calls_scale(store: &[u8]) {
-    let _serial = super::serial();
     let decompile = decompiled(|rungs| {
         let rungs = wide(rungs);
         let (mut code, close) = frame_of(0x20 + 16 * rungs + 8);
