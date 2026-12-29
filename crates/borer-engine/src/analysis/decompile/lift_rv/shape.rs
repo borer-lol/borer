@@ -198,7 +198,6 @@ pub(super) fn exit(i: &Insn) -> Option<lift::Exit> {
 /// * `ctx` - The function's context.
 /// * `branch` - The branch.
 pub(super) fn tail_branch(ctx: &Ctx<'_>, branch: lift::Exit) -> bool {
-    let decode = |f: &Function| decode_blocks(ctx.program, f);
     let moved = |i: &Insn| match i.op {
         ROp::Imm {
             op: Alu::Add,
@@ -209,7 +208,14 @@ pub(super) fn tail_branch(ctx: &Ctx<'_>, branch: lift::Exit) -> bool {
         } => Some(imm),
         _ => (!i.registers().writes.contains(&SP)).then_some(0),
     };
-    lift::conditional_tail(ctx, ctx.entry, branch, decode, exit, moved)
+    lift::conditional_tail(
+        ctx,
+        ctx.entry,
+        branch,
+        |own, f| decode_blocks(own.program, f),
+        |_, i| exit(i),
+        |_, i| moved(i),
+    )
 }
 
 /// Returns the argument registers a call or a jump out hands on to

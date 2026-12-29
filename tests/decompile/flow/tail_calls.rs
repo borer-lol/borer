@@ -5,6 +5,7 @@
 //! `f`. A jump to a piece only jumps reach, or with the frame still up,
 //! stays a jump.
 
+use borer_engine::analysis::protos::Proto;
 use borer_engine::program::{Program, Symbol, SymbolKind};
 
 use crate::*;
@@ -231,4 +232,61 @@ fn a_conditional_jump_to_a_function_that_pops_otherwise_stays_a_jump() {
     let text = decompiled(&p, TEXT32);
     assert!(text.contains("goto *0x401020;"), "{text}");
     assert!(!text.contains("a2"), "{text}");
+}
+
+/// Stating how an import pops its argument, after the function was read
+/// without it, makes the jump past the call a tail call.
+///
+/// Until then nothing says where the stack pointer stands at the `jne`. The
+/// text read again on the same analysis is that of a fresh one.
+#[test]
+fn a_prototype_stated_for_a_call_before_the_jump_is_read_again() {
+    const SLOT: u64 = 0x40_2000;
+    let mut code = vec![
+        0xff, 0x74, 0x24, 0x04, // ASM: push dword [esp+4]
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x85, 0xc0, // ASM: test eax,eax
+        0x75, 0x12, // ASM: jne next
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x40, // ASM: inc eax
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ]);
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0xe9, 0xff, 0xff, 0xff, // ASM: call next
+        0xc3, // ASM: ret
+    ]);
+    let mut p = program32(&code);
+    p.symbols = [
+        ("caller", TEXT32, SymbolKind::Local),
+        ("next", TEXT32 + 0x20, SymbolKind::Local),
+        ("other", TEXT32 + 0x30, SymbolKind::Local),
+        ("own.dll!check", SLOT, SymbolKind::Import),
+    ]
+    .into_iter()
+    .map(|(name, addr, kind)| Symbol {
+        name: name.to_owned(),
+        addr,
+        kind,
+    })
+    .collect();
+    let a = Analysis::compute(&p);
+    let mut stated = Overlay::default();
+    let before = decompile(&p, &a, &stated, TEXT32).expect("decompiles");
+    assert!(before.contains("goto *0x401020;"), "{before}");
+    let plain = stated.clone();
+    let proto = Proto::parse("int __stdcall f(int)").expect("a prototype");
+    stated.prototypes.insert(SLOT, proto);
+    a.derived.moved(&a, &plain, &stated);
+    let after = decompile(&p, &a, &stated, TEXT32).expect("decompiles");
+    let fresh = decompile(&p, &Analysis::compute(&p), &stated, TEXT32);
+    assert_eq!(Some(&after), fresh.as_ref());
+    assert!(after.contains("return next("), "{after}");
+    assert!(!after.contains("goto"), "{after}");
 }

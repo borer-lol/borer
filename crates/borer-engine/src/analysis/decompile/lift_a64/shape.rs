@@ -286,8 +286,14 @@ pub(super) fn exit(i: &Insn) -> Option<lift::Exit> {
 /// * `entry` - The entry of the function the branch is in.
 /// * `branch` - The branch.
 pub(super) fn tail_branch(ctx: &Ctx<'_>, entry: u64, branch: lift::Exit) -> bool {
-    let decode = |f: &Function| decode_blocks(ctx.program, f);
-    lift::conditional_tail(ctx, entry, branch, decode, exit, sp_move)
+    lift::conditional_tail(
+        ctx,
+        entry,
+        branch,
+        |own, f| decode_blocks(own.program, f),
+        |_, i| exit(i),
+        |_, i| sp_move(i),
+    )
 }
 
 /// Returns the bytes an instruction adds to the stack pointer: a constant
