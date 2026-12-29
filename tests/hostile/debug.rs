@@ -265,6 +265,41 @@ fn a_refused_typedef_is_charged_for_its_spelling() {
     assert!(left_out(&p), "{:?}", p.headers.lenient);
 }
 
+/// A typedef stated over and over is compared with the first one only as often
+/// as the file's size pays for.
+///
+/// The first is a type of about 4,000 bytes of words and the 64,000 after it are
+/// one of a few letters that is the same type: by its encoding and size, or by
+/// its words. Splitting the first for each took a quarter of a gigabyte of text
+/// out of this 450 KB file.
+/// Abbreviations: 1 a base type with its encoding and size, 2 a typedef.
+#[test]
+fn a_repeated_typedef_is_charged_for_the_one_it_is_compared_with() {
+    let _one = serial();
+    /// Units in the file.
+    const UNITS: usize = 64;
+    /// Typedefs in each unit.
+    const TYPEDEFS: usize = 1000;
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x3e, 0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03,
+        0x08, 0x49, 0x11, 0x00, 0x00, 0x00,
+    ];
+    let base = |name: &str, size: u8| [&[0x01][..], name.as_bytes(), &[0, 0x07, size]].concat();
+    let integers = format!("{}unsigned", "int ".repeat(1000));
+    for (long, short, size) in [("n ".repeat(2047), "x", 8), (integers, "unsigned", 4)] {
+        let short = base(short, size);
+        let second = u8::try_from(11 + short.len()).expect("fits");
+        let first = [&[0x02][..], b"TTTT\0", &[second]].concat();
+        let repeats = [0x02, b'T', b'T', b'T', b'T', 0, 11].repeat(TYPEDEFS);
+        let with_long = [&*short, &base(&long, 8), &first, &repeats].concat();
+        let others = unit(&[&*short, &repeats].concat()).repeat(UNITS - 1);
+        let info = [unit(&with_long), others].concat();
+        let p = load_counted(debug_elf(&abbrev, info, &[]));
+        assert!(past_the_work(&p), "{:?}", p.headers.lenient);
+        assert_eq!(p.debug_typedefs.get("TTTT"), None);
+    }
+}
+
 /// A string that does not end is searched only as often as the file's size
 /// pays for.
 ///

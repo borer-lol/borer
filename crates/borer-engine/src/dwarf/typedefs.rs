@@ -8,6 +8,9 @@ use super::{
 use crate::analysis::utypes::{TypeExpr, UserType, is_ident};
 use std::collections::BTreeMap;
 
+/// The words C spells an integer type of beside `int`.
+const INTEGER_WORDS: [&str; 4] = ["unsigned", "signed", "short", "long"];
+
 /// What a type's name stands for by a program's debug information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Meaning<'a> {
@@ -179,7 +182,7 @@ impl Typedefs {
         let name = entry.name.as_deref();
         match tag {
             TAG_BASE if entry.name_unread => self.state_long(None),
-            TAG_BASE if name.is_some_and(|name| is_long(name)) => {
+            TAG_BASE if name.is_some_and(|name| text.works(name.len()) && is_long(name)) => {
                 self.state_long(entry.byte_size);
             }
             TAG_TYPEDEF if entry.name_unread => self.unread = true,
@@ -229,10 +232,13 @@ impl Typedefs {
 
 /// Resolves one compilation unit's `DW_TAG_typedef` entries into `typedefs`.
 ///
+/// A definition that repeats a name is compared with the one kept, so it is
+/// charged for that one's spelling too.
+///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
-/// * `text` - Budgets charged for the spellings kept and repeated.
+/// * `text` - Budgets charged for the spellings kept, repeated and compared.
 /// * `typedefs` - Output receiving resolved typedefs.
 pub(super) fn collect_typedefs(
     nodes: &BTreeMap<u64, TypeNode>,
@@ -246,21 +252,23 @@ pub(super) fn collect_typedefs(
         let Some(name) = node.name.as_deref().filter(|n| is_ident(n)) else {
             continue;
         };
-        let known = typedefs.types.get(name);
-        if matches!(known, Some(None)) {
-            continue;
-        }
-        let repeats = known.is_some();
+        let kept = match typedefs.types.get(name) {
+            Some(None) => continue,
+            Some(Some(known)) => Some(known.to.len()),
+            None => None,
+        };
         let room = text.has_copy() && !text.may_have_refused(name);
-        if !repeats && !(room && text.lists(typedefs.types.len(), TYPES_MAX)) {
+        if kept.is_none() && !(room && text.lists(typedefs.types.len(), TYPES_MAX)) {
             typedefs.leave_out(name, text);
             continue;
         }
-        let to = typedef_target(nodes, node.inner, name, text);
+        let to = text.works(kept.unwrap_or(0));
+        let to = to.then(|| typedef_target(nodes, node.inner, name, text));
+        let to = to.flatten();
         let len = name
             .len()
             .saturating_add(to.as_ref().map_or(0, String::len));
-        if repeats || text.copy(len) && text.spares(TYPEDEF_HEAP) {
+        if kept.is_some() || text.copy(len) && text.spares(TYPEDEF_HEAP) {
             let base = base_end(nodes, node.inner);
             typedefs.define(name, to.map(|to| Definition { to, base }));
         } else {
@@ -316,12 +324,11 @@ fn typedef_target(
         "struct" | "union" | "enum" => format!("{to} {name}"),
         _ => to,
     };
-    let words: Vec<&str> = to.split_whitespace().collect();
-    let tagged = words
-        .iter()
-        .zip(words.iter().skip(1))
-        .all(|(kw, next)| !matches!(*kw, "struct" | "union" | "enum") || is_ident(next))
-        && !matches!(words.last(), Some(&("struct" | "union" | "enum")));
+    let words = || to.split_whitespace();
+    let tagged = words()
+        .zip(words().skip(1))
+        .all(|(kw, next)| !matches!(kw, "struct" | "union" | "enum") || is_ident(next))
+        && !matches!(words().last(), Some("struct" | "union" | "enum"));
     (tagged && !to.contains(['(', '[', '&']) && to != name).then_some(to)
 }
 
@@ -354,7 +361,7 @@ fn base_end(nodes: &BTreeMap<u64, TypeNode>, mut at: Option<u64>) -> Option<Base
 ///
 /// * `word` - One word of a type.
 fn is_integer_word(word: &str) -> bool {
-    matches!(word, "unsigned" | "signed" | "short" | "long" | "int")
+    word == "int" || INTEGER_WORDS.contains(&word)
 }
 
 /// Tells whether a base type's name is a `long`, signed or not.
@@ -377,14 +384,12 @@ fn is_long(name: &str) -> bool {
 /// * `a` - One type, as [`type_name`](super::type_name) spells it.
 /// * `b` - The other.
 fn same_type(a: &str, b: &str) -> bool {
-    let read = |spelled| {
-        let words = str::split_whitespace(spelled);
-        let (mut integer, rest): (Vec<&str>, Vec<&str>) = words.partition(|w| is_integer_word(w));
-        if integer.len() > 1 {
-            integer.retain(|w| *w != "int");
-        }
-        integer.sort_unstable();
-        (integer, rest)
+    let words = str::split_whitespace;
+    let rest = |spelled| words(spelled).filter(|word| !is_integer_word(word));
+    let integer = |spelled| {
+        let count = |word: &str| words(spelled).filter(|w| *w == word).count();
+        let named = INTEGER_WORDS.map(count);
+        (named, if named == [0; 4] { count("int") } else { 0 })
     };
-    a == b || read(a) == read(b)
+    a == b || rest(a).eq(rest(b)) && integer(a) == integer(b)
 }

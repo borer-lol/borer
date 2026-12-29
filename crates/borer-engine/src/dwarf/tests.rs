@@ -433,7 +433,7 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
         (2000, 14, 2, true),
         (2000, 14, 10, false),
         (1, 14, 10, true),
-        (1, 14, 1000, false),
+        (100, 14, 40, false),
     ] {
         let long = "n".repeat(letters);
         let mut dies = vec![0x02];
@@ -450,10 +450,12 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
             named(&mut dies, "T");
             dies.extend_from_slice(&u32::to_le_bytes(to));
         }
-        let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
+        let debug = read_in(&unit(&dies), &abbrev, &strings);
         let spelled = format!("{}{long}", "const ".repeat(links));
         let expected = known.then_some(spelled.as_str());
-        assert_eq!(typedefs.get("T"), expected, "{letters} {links} {repeats}");
+        let row = format!("{letters} {links} {repeats}");
+        assert_eq!(debug.typedefs.get("T"), expected, "{row}");
+        assert_eq!(debug.skipped, 0, "{row}: the heap holds every entry");
     }
 }
 
@@ -464,22 +466,23 @@ fn a_repeated_typedef_of_an_unnamed_structure_is_charged_for_its_name() {
     let abbrev = [
         0x01, 0x16, 0x00, 0x03, 0x0e, 0x49, 0x13, 0x00, 0x00, 0x02, 0x13, 0x00, 0x00, 0x00, 0x00,
     ];
-    let name = "n".repeat(250);
+    let name = "n".repeat(2000);
     let text = format!("{name}\0");
     let strings = Strings {
         text: text.as_bytes(),
         lines: &[],
     };
     let spelled = format!("struct {name}");
-    for (repeats, expected) in [(1, Some(spelled.as_str())), (1000, None)] {
+    for (repeats, expected) in [(1, Some(spelled.as_str())), (40, None)] {
         let mut dies = vec![0x02];
         for _ in 0..repeats {
             dies.push(0x01);
             dies.extend_from_slice(&0u32.to_le_bytes());
             dies.extend_from_slice(&12u32.to_le_bytes());
         }
-        let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
-        assert_eq!(typedefs.get(&name), expected, "{repeats}");
+        let debug = read_in(&unit(&dies), &abbrev, &strings);
+        assert_eq!(debug.typedefs.get(&name), expected, "{repeats}");
+        assert_eq!(debug.skipped, 0, "{repeats}: the heap holds every entry");
     }
 }
 
