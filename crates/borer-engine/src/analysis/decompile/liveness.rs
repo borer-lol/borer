@@ -7,7 +7,7 @@ use super::lift::region::Escapes;
 use super::*;
 use handlers::eh_env;
 use readers::close_readers;
-use rounds::{Lifts, Ran, Round, Start};
+use rounds::{Lifts, Ran, Start};
 
 mod handlers;
 mod readers;
@@ -15,6 +15,7 @@ mod rounds;
 mod slots;
 
 pub(super) use handlers::settle_slots;
+pub(super) use rounds::Round;
 
 /// Per-block liveness: registers syntactically, slots from the recorded
 /// accesses of a first dataflow round.

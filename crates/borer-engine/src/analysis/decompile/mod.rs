@@ -48,6 +48,7 @@ mod fcmp;
 mod fields;
 mod finish;
 pub(crate) mod floats;
+mod flow;
 mod format;
 mod frame;
 mod globals;
@@ -1302,13 +1303,11 @@ fn decompile_in_run(
     }
     let done = match run.0.arch.isa()? {
         crate::isa::Isa::X86 { bits } => {
-            decompile_in::<arch::X86>(run, bits, cleanup, assume, kept, &[])
+            decompile_in::<arch::X86>(run, bits, cleanup, assume, kept)
         }
-        crate::isa::Isa::A64 => decompile_in::<arch::A64>(run, 64, cleanup, assume, kept, &[]),
-        crate::isa::Isa::A32 => decompile_in::<arch::A32>(run, 32, cleanup, assume, kept, &[]),
-        crate::isa::Isa::Rv(x) => {
-            decompile_in::<arch::Rv>(run, x.bits(), cleanup, assume, kept, &[])
-        }
+        crate::isa::Isa::A64 => decompile_in::<arch::A64>(run, 64, cleanup, assume, kept),
+        crate::isa::Isa::A32 => decompile_in::<arch::A32>(run, 32, cleanup, assume, kept),
+        crate::isa::Isa::Rv(x) => decompile_in::<arch::Rv>(run, x.bits(), cleanup, assume, kept),
     };
     if crate::cancel::Cancel::raised() {
         return run.1.function(run.3).map(|_| Decompiled::stopped(run.3));
@@ -1332,8 +1331,6 @@ fn decompile_in_run(
 /// * `cleanup` - Run [`cleanup_text`] on the body.
 /// * `assume` - Parameter slots a scenario fixes, and their values.
 /// * `kept` - What to keep beside the text ([`Kept`]).
-/// * `missed` - The edges the run before found missing, each a block's index
-///   and the address it jumps to; empty for the first.
 ///
 /// # Returns
 ///
@@ -1347,146 +1344,34 @@ fn decompile_in<L: Lifter>(
     cleanup: bool,
     assume: &[(u8, u64)],
     kept: Kept,
-    missed: &[(usize, u64)],
 ) -> Option<Decompiled> {
     let (program, analysis, overlay, entry) = run;
+    let traced = kept.has(Kept::ORIGINS);
+    let mut flow = flow::lifted::<L>(run, bitness, assume, traced, &[])?;
+    let missed = flow.missed();
+    if !missed.is_empty() {
+        flow = flow::lifted::<L>(run, bitness, assume, traced, &missed)?;
+    }
     let mut lap = crate::timing::Lap::new();
-    let f = analysis.function(entry)?;
-    let (blocks, n) = (&f.blocks, f.blocks.len());
-
-    let idx = lift::block_starts(f);
-    let mut succs = lift::successors(f, &idx);
-    for (b, target) in missed {
-        succs[*b].extend(idx.get(target));
-    }
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            preds[s].push(i);
-        }
-    }
-    let mut ctx = new_ctx(
-        program,
-        analysis,
-        overlay,
+    let flow::Flow {
         f,
-        bitness,
-        idx.keys().copied().collect(),
-        assume,
-    );
-    ctx.spelled = kept.has(Kept::ORIGINS).then(Spelled::new);
-    let code = L::decode_blocks(&ctx, f);
-    let twins = twin_tests::<L>(&code, &preds);
-    for (&d, &o) in &twins {
-        for p in std::mem::take(&mut preds[d]) {
-            for s in &mut succs[p] {
-                if *s == d {
-                    *s = o;
-                }
-            }
-            preds[o].push(p);
-        }
-    }
-    let at = |va: &u64| idx.get(va).map(|&i| twins.get(&i).copied().unwrap_or(i));
-    ctx.seh_frame = L::seh_frame(&ctx, &code);
-    ctx.go_check = L::go_check(&ctx, f.entry, &code, &idx);
+        mut ctx,
+        idx,
+        twins,
+        code,
+        succs,
+        preds,
+        shape,
+        returns: (stated_returns, declared_returns),
+        params,
+        plan,
+        live,
+        round,
+    } = flow;
+    let (blocks, n) = (&f.blocks, f.blocks.len());
     let entry_block = ctx.entry_block;
-    let shape = L::shape(&mut ctx, f, &code, &succs, entry_block);
-    ctx.conv = shape.conv;
-    ctx.params.clone_from(&shape.params);
-    ctx.variadic = shape.variadic;
-    ctx.this_param = shape.this_param;
-    ctx.result_param = shape.result_param;
-    ctx.stack_params = shape.stack;
-    ctx.arg_count = shape.count;
-    ctx.arg_floats = shape.floats();
-    let (stated_returns, declared_returns) = header::returns(&mut ctx, f, &shape);
-    ctx.rax_written = L::writes_result(&ctx, &code)
-        || matches!(
-            ctx.library.as_ref().map(|l| l.returns),
-            Some(lift::Returns::Int(_))
-        );
     let word = u8::try_from(bitness).unwrap_or(64);
-    ctx.ret_lane = match stated_returns {
-        Some(lift::Returns::Int(bits @ (8 | 16))) => bits,
-        Some(_) => 64,
-        None => L::ret_lane(
-            &code,
-            &succs,
-            f.signature.as_ref().map(|s| s.ret.as_str()),
-            analysis,
-            bitness,
-        ),
-    };
-    ctx.ret_float = match declared_returns {
-        Some(r) => matches!(r, lift::Returns::Float(_)),
-        None => f
-            .signature
-            .as_ref()
-            .map_or(f.ret_float.is_some(), |s| float_return(&s.ret)),
-    };
-    ctx.ret_sse = bitness == 32
-        && matches!(program.arch.isa(), Some(crate::isa::Isa::X86 { .. }))
-        && ctx.stated.is_none()
-        && f.signature.is_none()
-        && f.ret_float.is_none()
-        && ctx.library.is_none()
-        && lift::sse_callee(&ctx, Some(f.entry)).returns;
-    if ctx.ret_sse {
-        ctx.ret_float = true;
-        ctx.unused_result = false;
-    }
-    ctx.rax_written |= ctx.ret_float && (bitness == 64 || ctx.ret_sse);
-    let ret_width = match declared_returns {
-        Some(lift::Returns::Float(w)) => Some(w),
-        Some(lift::Returns::Nothing | lift::Returns::Int(_)) => None,
-        None => ctx.ret_float.then(|| {
-            let single = f.signature.as_ref().is_some_and(|s| s.ret == "float");
-            f.ret_float.unwrap_or(if single { 32 } else { 64 })
-        }),
-    }
-    .filter(|_| bitness == 64 || ctx.ret_sse);
-    ctx.lanes = L::lanes(&code, ret_width, ctx.conv);
-    ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
-    if let Some(sig) = &f.signature {
-        let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());
-        let stated = header::stated_lead(overlay, f);
-        if (ctx.this_param || stated.is_some())
-            && let Some(c) = classes::class_of(&sig.name)
-        {
-            ctx.param_class.insert(0, c.to_owned());
-        }
-        let lead = stated.unwrap_or(usize::from(ctx.this_param) + hidden);
-        for (j, ty) in shape.placement.types(sig) {
-            if let (Some(c), Ok(i)) = (pointee_class(ty), u8::try_from(lead + j)) {
-                ctx.param_class.insert(i, c.to_owned());
-            }
-        }
-    }
-    for (i, c) in &f.param_hints {
-        ctx.param_class.entry(*i).or_insert_with(|| c.clone());
-    }
-    let plan = guarded::plan(program, analysis, overlay, f, &succs, ctx.entry_block);
-    ctx.eh_roots = plan.roots.as_slice().into();
-    ctx.flag_readers = flag_readers::<L>(&code);
-    ctx.rebase_flags = std::sync::Arc::new(vec![None; code.len()]);
-    let mut live = Live::of::<L>(&ctx, &code, &succs)?;
-    lap.end(crate::timing::Step::Decode);
-    let (mut first, lifts) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[], None);
-    let params = header::params::<L>(&ctx, f, &shape, &code, &succs);
-    ctx.float_params = params.floats.clone();
-    ctx.frame.solve(&ctx.overlay.choices);
-    ctx.sites.extend(ctx.frame.floats().map(Site::Slot));
-    settle_slots(&mut ctx, &mut live, &mut first.recorded, &succs, &plan)?;
-    let edges = block_assumptions::<L>(&ctx, &code, &preds, &first.recorded);
-    let earlier = Some((first, lifts));
-    let (round, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges, earlier);
-    lap.end(crate::timing::Step::Lift);
-    (!crate::cancel::Cancel::raised()).then_some(())?;
-    let found = round.missed(analysis, blocks, &succs, at);
-    if missed.is_empty() && !found.is_empty() {
-        return decompile_in::<L>(run, bitness, cleanup, assume, kept, &found);
-    }
+    let at = |va: &u64| flow::block_at(&idx, &twins, va);
 
     let vector_saves =
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
