@@ -2,7 +2,8 @@
 //! of the function makes.
 
 use super::*;
-use crate::analysis::{Analysis, RefKind};
+use crate::analysis::decompile::params::{decode_blocks, sp_move};
+use crate::analysis::{Analysis, Function, RefKind};
 
 /// Returns the near-branch target when operand 0 is a near branch.
 ///
@@ -57,7 +58,7 @@ const SITES_READ_MAX: usize = 256;
 ///
 /// `false` as well when no call is among its first [`SITES_READ_MAX`]
 /// sites.
-pub(in crate::analysis::decompile) fn called(analysis: &Analysis, target: u64) -> bool {
+fn called(analysis: &Analysis, target: u64) -> bool {
     analysis.function(target).is_some()
         && analysis
             .xrefs_to(target)
@@ -66,26 +67,154 @@ pub(in crate::analysis::decompile) fn called(analysis: &Analysis, target: u64) -
             .any(|site| site.kind == RefKind::Call)
 }
 
-/// Tells whether a conditional branch to an address is a tail call: it
-/// leaves the function for one something calls ([`called`]).
+/// A conditional branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Exit {
+    /// Its address.
+    pub(in crate::analysis::decompile) at: u64,
+    /// Where it goes when it is taken.
+    pub(in crate::analysis::decompile) target: u64,
+}
+
+/// Tells whether a conditional branch is a tail call.
+///
+/// It is one when it leaves the function for one something calls
+/// ([`called`]) with the stack pointer back where it stood at the entry.
+/// The parameters, the result's width, what a callee is read to take and
+/// the text all ask this, so none of them lists what another leaves out.
+/// The function is walked once, and only when a branch of it may be one.
 ///
 /// # Arguments
 ///
-/// * `ctx` - The function's block starts, and the analysis.
-/// * `target` - Where the branch goes.
-pub(in crate::analysis::decompile) fn conditional_tail(ctx: &Ctx<'_>, target: u64) -> bool {
-    !ctx.block_starts.contains(&target) && called(ctx.analysis, target)
+/// * `ctx` - The program, its analysis and the overlay.
+/// * `entry` - The entry of the function the branch is in.
+/// * `exit` - The branch.
+/// * `decode` - Decodes the function's blocks.
+/// * `read` - Reads a conditional branch that may be a tail call.
+/// * `moved` - The bytes an instruction adds to the stack pointer, `None`
+///   when nothing says.
+pub(in crate::analysis::decompile) fn conditional_tail<I>(
+    ctx: &Ctx<'_>,
+    entry: u64,
+    exit: Exit,
+    decode: impl FnOnce(&Function) -> Vec<Vec<I>>,
+    read: impl Fn(&I) -> Option<Exit>,
+    mut moved: impl FnMut(&I) -> Option<i64>,
+) -> bool {
+    let find = || {
+        let Some(f) = ctx.analysis.function(entry) else {
+            return BTreeSet::new();
+        };
+        let starts: BTreeSet<u64> = f.blocks.iter().map(|b| b.start).collect();
+        let code = decode(f);
+        let (succs, first) = edges(f);
+        let depths = depths(&code, &succs, first, &mut moved);
+        code.iter()
+            .zip(depths)
+            .filter_map(|(instrs, depth)| {
+                let exit = read(instrs.last()?).filter(|e| !starts.contains(&e.target))?;
+                let end = instrs
+                    .iter()
+                    .try_fold(depth?, |sp, i| Some(sp + moved(i)?))?;
+                (end == 0 && called(ctx.analysis, exit.target)).then_some(exit.at)
+            })
+            .collect()
+    };
+    called(ctx.analysis, exit.target)
+        && ctx
+            .analysis
+            .derived
+            .get_or_build_item(
+                "conditional_tails",
+                ctx.overlay_key,
+                entry,
+                find,
+                |tails: &BTreeSet<u64>| tails.len() * size_of::<u64>(),
+            )
+            .contains(&exit.at)
 }
 
 /// Tells whether an x86 instruction is a conditional jump that is a tail
 /// call ([`conditional_tail`]).
 ///
+/// One whose target pops other argument bytes than the function itself is
+/// none: whoever called the function would find its stack moved.
+///
 /// # Arguments
 ///
-/// * `ctx` - The function's block starts, and the analysis.
+/// * `ctx` - The program, its analysis and the overlay.
+/// * `entry` - The entry of the function the instruction is in.
 /// * `instr` - The instruction.
-pub(in crate::analysis::decompile) fn tail_branch(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
-    instr.is_jcc_short_or_near() && conditional_tail(ctx, instr.near_branch_target())
+pub(in crate::analysis::decompile) fn tail_branch(
+    ctx: &Ctx<'_>,
+    entry: u64,
+    instr: &Instruction,
+) -> bool {
+    let exit = |i: &Instruction| {
+        i.is_jcc_short_or_near().then(|| Exit {
+            at: i.ip(),
+            target: i.near_branch_target(),
+        })
+    };
+    let pop = |t: u64| stated_pop(ctx, Some(t), None);
+    let pops_alike = |e: &Exit| pop(entry).zip(pop(e.target)).is_none_or(|(a, b)| a == b);
+    let mut factory = None;
+    exit(instr).is_some_and(|e| {
+        conditional_tail(
+            ctx,
+            entry,
+            e,
+            |f| decode_blocks(ctx, f),
+            |i| exit(i).filter(pops_alike),
+            |i| {
+                let factory = factory.get_or_insert_with(InstructionInfoFactory::new);
+                sp_move(ctx, factory, i)
+            },
+        )
+    })
+}
+
+/// Returns the tail call an x86 function's entry block ends in on a
+/// condition ([`tail_branch`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the decoder.
+/// * `info` - Register-access facts.
+/// * `entry` - The function's entry.
+///
+/// # Returns
+///
+/// Its target and the registers the block writes before it; `None` when
+/// the block ends otherwise, calls, or is longer than a prologue.
+pub(super) fn entry_tail(
+    ctx: &Ctx<'_>,
+    info: &mut InstructionInfoFactory,
+    entry: u64,
+) -> Option<(u64, BTreeSet<Register>)> {
+    /// Longest entry block read.
+    const INSTRS_MAX: usize = 64;
+    let blocks = &ctx.analysis.function(entry)?.blocks;
+    let block = blocks.iter().find(|b| b.start == entry)?;
+    let mut written = BTreeSet::new();
+    let mut va = block.start;
+    for _ in 0..INSTRS_MAX {
+        let i = ctx.decode(va).filter(|_| va < block.end)?;
+        match i.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::ConditionalBranch if tail_branch(ctx, entry, &i) => {
+                return Some((i.near_branch_target(), written));
+            }
+            _ => return None,
+        }
+        let used = info.info(&i).used_registers().iter();
+        written.extend(
+            used.filter(|u| access_writes(u.access()))
+                .map(|u| canon(u.register(), ctx.bitness)),
+        );
+        va = i.next_ip();
+    }
+    None
 }
 
 /// What a block held before the tail call its branch makes was read
@@ -104,21 +233,6 @@ pub(in crate::analysis::decompile) struct BeforeTail {
 }
 
 impl Exec<'_, '_> {
-    /// Starts reading the tail call a conditional branch makes, when it
-    /// makes one ([`conditional_tail`]) and the frame is torn down there.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - Where the branch goes.
-    ///
-    /// # Returns
-    ///
-    /// The state to hand to [`Exec::after_tail`]; `None` for a branch that
-    /// is no tail call.
-    pub(in crate::analysis::decompile) fn open_tail(&self, target: u64) -> Option<BeforeTail> {
-        (self.env.sp == Some(0) && conditional_tail(self.ctx, target)).then(|| self.before_tail())
-    }
-
     /// Notes what the block holds before a conditional branch's tail call
     /// is lifted, which the path that falls through goes on from.
     pub(in crate::analysis::decompile) fn before_tail(&self) -> BeforeTail {
@@ -165,16 +279,19 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `target` - Where the branch goes.
+    /// * `instr` - The block's last instruction.
     ///
     /// # Returns
     ///
-    /// The statements; `None` for a branch that is no tail call.
-    pub(super) fn branch_tail(&mut self, target: u64) -> Option<Vec<String>> {
-        let before = self.open_tail(target)?;
+    /// The statements; `None` for one that is no such tail call.
+    pub(super) fn branch_tail(&mut self, instr: &Instruction) -> Option<Vec<String>> {
+        if !tail_branch(self.ctx, self.ctx.entry, instr) {
+            return None;
+        }
+        let before = self.before_tail();
         self.regs_needed = Some(Needed::NOTHING);
         self.flags = Flags::Unknown;
-        self.tail_call(target);
+        self.tail_call(instr.near_branch_target());
         self.after_tail(before)
     }
 }

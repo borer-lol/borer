@@ -427,7 +427,7 @@ fn reads_unnamed(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
     matches!(
         instr.flow_control(),
         FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-    ) || lift::tail_branch(ctx, instr)
+    ) || lift::tail_branch(ctx, ctx.entry, instr)
         || !lift::implicit_reads(ctx, instr).is_empty()
 }
 
@@ -1157,7 +1157,7 @@ pub(super) fn forwarded_stack(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> u32 {
             matches!(
                 i.flow_control(),
                 FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-            ) || lift::tail_branch(ctx, i)
+            ) || lift::tail_branch(ctx, ctx.entry, i)
         })
         .filter_map(lift::static_target)
         .filter(|t| !ctx.block_starts.contains(t))
@@ -1189,11 +1189,10 @@ pub(super) const STACK_PARAMS_MAX: u32 = 32;
 
 /// Follows the stack pointer from the entry to the start of every block.
 ///
-/// Every move of it is followed while it is known: a push or a pop, an
-/// `add`, `sub` or `lea` of a constant, a call whose callee states what it
-/// pops ([`lift::stated_pop`]). A block reached at two depths, or after a
-/// move nothing states (`and esp, -16`, `mov esp, ebp`, a call through a
-/// pointer on a 32-bit target), has no depth.
+/// Every move of it is followed while it is known ([`sp_move`]). A block
+/// reached at two depths, or after a move nothing states (`and esp, -16`,
+/// `mov esp, ebp`, a call through a pointer on a 32-bit target), has no
+/// depth ([`lift::depths`]).
 ///
 /// # Arguments
 ///
@@ -1212,48 +1211,8 @@ pub(super) fn block_depths(
     succs: &[Vec<usize>],
     entry: usize,
 ) -> Vec<Option<i64>> {
-    /// Where the stack pointer stands at a block's start.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Depth {
-        /// No path from the entry reached the block yet.
-        Unreached,
-        /// This many bytes from where it stood at the entry.
-        At(i64),
-        /// Paths disagree, or a move nothing states came first.
-        Unknown,
-    }
     let mut factory = InstructionInfoFactory::new();
-    let mut depth = vec![Depth::Unreached; code.len()];
-    if let Some(start) = depth.get_mut(entry) {
-        *start = Depth::At(0);
-    }
-    let mut work = vec![entry];
-    while let Some(b) = work.pop() {
-        let mut sp = match depth.get(b) {
-            Some(Depth::At(sp)) => Some(*sp),
-            _ => None,
-        };
-        for i in code.get(b).into_iter().flatten() {
-            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
-        }
-        for &s in succs.get(b).into_iter().flatten() {
-            let Some(d) = depth.get_mut(s) else { continue };
-            *d = match (*d, sp) {
-                (Depth::Unreached, Some(sp)) => Depth::At(sp),
-                (Depth::At(at), Some(sp)) if at == sp => continue,
-                (Depth::Unknown, _) => continue,
-                _ => Depth::Unknown,
-            };
-            work.push(s);
-        }
-    }
-    depth
-        .into_iter()
-        .map(|d| match d {
-            Depth::At(sp) => Some(sp),
-            Depth::Unreached | Depth::Unknown => None,
-        })
-        .collect()
+    lift::depths(code, succs, entry, |i| sp_move(ctx, &mut factory, i))
 }
 
 /// Returns how far a System V function's frame pointer stands from where the
@@ -1391,7 +1350,11 @@ pub(super) fn stack_params_read(
 /// # Returns
 ///
 /// The bytes added to the stack pointer, or `None` when nothing says.
-fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<i64> {
+pub(super) fn sp_move(
+    ctx: &Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+) -> Option<i64> {
     /// Largest constant an `add` or `sub` is believed to move it by.
     const ADJUST_MAX: i64 = 0x10_0000;
     match i.flow_control() {

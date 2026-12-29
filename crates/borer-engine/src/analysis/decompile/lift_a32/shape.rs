@@ -1035,16 +1035,6 @@ pub(in crate::analysis::decompile) fn built(
     shape(&ctx, f, &code, &succs, entry)
 }
 
-/// The entry of the function a context is for: the start of its entry
-/// block.
-///
-/// # Arguments
-///
-/// * `ctx` - The function's context.
-pub(in crate::analysis::decompile) fn entry_of(ctx: &Ctx<'_>) -> Option<u64> {
-    ctx.block_starts.iter().nth(ctx.entry_block).copied()
-}
-
 /// Returns the state at a function's entry: each parameter in its
 /// register.
 ///
@@ -1053,9 +1043,7 @@ pub(in crate::analysis::decompile) fn entry_of(ctx: &Ctx<'_>) -> Option<u64> {
 /// * `ctx` - The function's context.
 pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
     let mut env = Env::entry();
-    let regs = entry_of(ctx)
-        .and_then(|e| arg_regs(ctx, e))
-        .map_or_default(|a| a.to_vec());
+    let regs = arg_regs(ctx, ctx.entry).map_or_default(|a| a.to_vec());
     for (p, r) in regs.iter().enumerate().take(ctx.arg_count) {
         if let Ok(i) = u8::try_from(p) {
             env.vals.insert(Key::A32(*r), Expr::Var(Key::Param(i)));
@@ -1115,9 +1103,7 @@ pub(in crate::analysis::decompile) fn param_types(
     code: &[Vec<Insn>],
     entry: usize,
 ) -> BTreeMap<usize, String> {
-    let regs = entry_of(ctx)
-        .and_then(|e| arg_regs(ctx, e))
-        .map_or_default(|a| a.to_vec());
+    let regs = arg_regs(ctx, ctx.entry).map_or_default(|a| a.to_vec());
     let mut typed: BTreeMap<usize, String> = BTreeMap::new();
     let mut holds: BTreeMap<Reg, usize> = BTreeMap::new();
     for (p, r) in regs.iter().enumerate().take(ctx.arg_count) {

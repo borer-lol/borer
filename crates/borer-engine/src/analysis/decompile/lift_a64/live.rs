@@ -18,8 +18,9 @@
 use super::super::Ctx;
 use super::super::abi::a64 as a64_abi;
 use super::super::expr::Key;
-use super::super::lift::{self, Effects, Lanes};
+use super::super::lift::{Effects, Lanes};
 use super::shape::{FLOAT_ARGS, INT_ARGS, RESULT_REG};
+use super::shape::{exit, tail_branch};
 use crate::isa::a64::{self, Insn, Mnemonic, Opnd, Reg};
 
 /// The lane an `x` register write covers: all of it.
@@ -123,7 +124,7 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
             arguments(&mut reads);
         }
         a64::Op::BCond(_) | a64::Op::Cbz | a64::Op::Cbnz | a64::Op::Tbz | a64::Op::Tbnz
-            if i.target().is_some_and(|t| lift::conditional_tail(ctx, t)) =>
+            if exit(i).is_some_and(|e| tail_branch(ctx, ctx.entry, e)) =>
         {
             arguments(&mut reads);
         }

@@ -49,7 +49,7 @@ use super::expr::{
 };
 use super::lift::region::Touch;
 use super::lift::{
-    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
+    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, Exit, LiveFn, Pass, PhiFn,
 };
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Shift};
 use crate::isa::x86::ConditionCode;
@@ -677,7 +677,12 @@ impl Lift<'_, '_> {
             let cond = self.branch_cond(test, tested);
             self.ex
                 .record_branch(&mut out, Branch { cond, target, fall });
-            if let Some(before) = self.ex.open_tail(target) {
+            let exit = Exit {
+                at: self.ex.at,
+                target,
+            };
+            if shape::tail_branch(self.ex.ctx, self.ex.ctx.entry, exit) {
+                let before = self.ex.before_tail();
                 self.tail_call(Callee::Direct(target), target);
                 out.branch_tail = self.ex.after_tail(before);
             }

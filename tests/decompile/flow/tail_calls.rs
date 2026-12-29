@@ -139,7 +139,8 @@ fn a_conditional_tail_call_of_a_void_function_is_a_statement() {
 ///
 /// Nothing calls the first one's target, which another jump alone reaches,
 /// as the cold part of a split function is. The second one's frame is
-/// still up, so its target runs on that frame.
+/// still up, so its target runs on that frame. Neither header lists the
+/// parameter only the target reads, or widens the result to the target's.
 #[test]
 fn a_conditional_jump_to_a_piece_or_from_a_live_frame_stays_a_jump() {
     let torn_down = [
@@ -168,5 +169,66 @@ fn a_conditional_jump_to_a_piece_or_from_a_live_frame_stays_a_jump() {
         let text = decompiled(&p, TEXT64);
         assert!(text.contains("goto *0x140001020;"), "{text}");
         assert!(!text.contains("target("), "{text}");
+        assert!(!text.contains("a2"), "{text}");
+        assert!(text.contains("uint32_t caller("), "{text}");
     }
+}
+
+/// A caller passes a function that starts with a conditional tail call what
+/// the tail call's target takes.
+///
+/// `outer` jumps to `caller`, whose `jne add2` alone reads `rdx`: both take
+/// two parameters.
+#[test]
+fn a_caller_of_a_conditional_tail_call_passes_its_arguments_on() {
+    let caller = [
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x75, 0x1b, // ASM: jne add2
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let other = [
+        0xba, 0x03, 0x00, 0x00, 0x00, // ASM: mov edx,3
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call add2
+        0x48, 0xff, 0xc0, // ASM: inc rax
+        0xc3, // ASM: ret
+    ];
+    let mut code = spaced([&caller, &other, &ADD2]);
+    code.extend([0xeb, 0xce]); // ASM: jmp caller
+    let mut p = named(program64(&code), TEXT64, "add2");
+    p.symbols.push(Symbol {
+        name: "outer".to_owned(),
+        addr: TEXT64 + 0x30,
+        kind: SymbolKind::Local,
+    });
+    let text = decompiled(&p, TEXT64 + 0x30);
+    assert!(text.contains("return caller(a1, a2);"), "{text}");
+}
+
+/// A 32-bit conditional jump to a function that pops other argument bytes
+/// than its own stays a jump: whoever called would find its stack moved.
+#[test]
+fn a_conditional_jump_to_a_function_that_pops_otherwise_stays_a_jump() {
+    let caller = [
+        0x83, 0x7c, 0x24, 0x04, 0x00, // ASM: cmp dword [esp+4],0
+        0x75, 0x19, // ASM: jne add2
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ];
+    let other = [
+        0x6a, 0x02, // ASM: push 2
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call add2
+        0x40, // ASM: inc eax
+        0xc3, // ASM: ret
+    ];
+    let add2 = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0xc2, 0x08, 0x00, // ASM: ret 8
+    ];
+    let p = named(program32(&spaced([&caller, &other, &add2])), TEXT32, "add2");
+    let text = decompiled(&p, TEXT32);
+    assert!(text.contains("goto *0x401020;"), "{text}");
+    assert!(!text.contains("a2"), "{text}");
 }

@@ -122,7 +122,8 @@ pub(super) fn standalone_names<'a>(
 /// left unknown, which the text names by itself) holds `?`. Library
 /// routines the text names for a
 /// string instruction (`memset` for `rep stos`) are not calls to anything
-/// and are left out.
+/// and are left out, and so is a tail call a conditional branch makes, whose
+/// block goes on without it.
 ///
 /// # Arguments
 ///

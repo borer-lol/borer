@@ -744,7 +744,8 @@ pub(in crate::analysis::decompile) struct Leading {
 /// reads: `this` reaches a method's wrapper through `ecx` the wrapper
 /// never names. An import's prototype says what it reads; a function in
 /// the image is scanned ([`leading_reads`]), and a chain of such wrappers
-/// is followed up to four links.
+/// is followed up to four links, one that hands on when its first test
+/// holds ([`entry_tail`]) included.
 ///
 /// # Arguments
 ///
@@ -800,12 +801,14 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     } else {
         ctx.conv
     };
-    let mut at = t;
+    let mut todo = vec![(t, BTreeSet::new())];
     let mut seen: BTreeSet<u64> = BTreeSet::from([t]);
-    let mut shadow: BTreeSet<Register> = BTreeSet::new();
     let mut out: BTreeMap<Register, ReadAs> = BTreeMap::new();
     let deep = ctx.bitness == 64;
-    while seen.len() <= FORWARD_MAX {
+    for _ in 0..FORWARD_MAX {
+        let Some((at, mut shadow)) = todo.pop() else {
+            break;
+        };
         if at != t
             && let Some(p) = import_prototype(ctx, Some(at))
         {
@@ -818,7 +821,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
                     }
                 }
             }
-            break;
+            continue;
         }
         let Some(Leading {
             read,
@@ -827,7 +830,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
             ..
         }) = leading_reads(ctx, info, conv, at)
         else {
-            break;
+            continue;
         };
         for (r, how) in read.into_iter().filter(|(r, _)| !shadow.contains(r)) {
             let held = out.entry(r).or_insert(how);
@@ -836,10 +839,14 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         if !deep && !out.is_empty() {
             break;
         }
-        shadow.extend(written);
-        match onward {
-            Some(n) if seen.insert(n) => at = n,
-            _ => break,
+        if let Some((n, set)) = entry_tail(ctx, info, at)
+            && seen.insert(n)
+        {
+            todo.push((n, &shadow | &set));
+        }
+        if let Some(n) = onward.filter(|n| seen.insert(*n)) {
+            shadow.extend(written);
+            todo.push((n, shadow));
         }
     }
     Forwarded {
@@ -1389,11 +1396,9 @@ pub(super) fn reg_effects(
                     .map(|r| (Key::Reg(canon(r, 32)), 64u8)),
             );
             let rax = canon(Register::RAX, ctx.bitness);
-            let keeps_rax = instr.flow_control() == FlowControl::Call
-                && ctx
-                    .analysis
-                    .function(instr.near_branch_target())
-                    .is_some_and(|f| f.preserves_rax);
+            let keeps_rax = near_target(instr)
+                .and_then(|t| ctx.analysis.function(t))
+                .is_some_and(|f| f.preserves_rax);
             let kept = near_target(instr).map(|t| preserved_volatiles(ctx, t));
             writes.extend(
                 ctx.conv
@@ -1421,7 +1426,9 @@ pub(super) fn reg_effects(
                 reads.extend(args());
             }
         }
-        FlowControl::ConditionalBranch if tail_branch(ctx, instr) => reads.extend(args()),
+        FlowControl::ConditionalBranch if tail_branch(ctx, ctx.entry, instr) => {
+            reads.extend(args());
+        }
         FlowControl::Next
         | FlowControl::ConditionalBranch
         | FlowControl::IndirectBranch
@@ -1468,24 +1475,25 @@ pub(in crate::analysis::decompile) fn declared_bits(declared: &str) -> u8 {
 /// back untouched (a cookie check before the `ret`) writes nothing, and the
 /// write before it decides. Anything else is the whole register. A jump out
 /// of the function hands back what the function it enters returns the same
-/// way, a conditional one into a function something calls ([`called`])
-/// too, so a 32-bit lane holds only when that is no wider.
+/// way, a conditional tail call ([`tail_branch`]) too, so a 32-bit lane
+/// holds only when that is no wider.
 ///
 /// # Arguments
 ///
+/// * `ctx` - The function's context.
 /// * `code` - Decoded instructions per block.
 /// * `succs` - Successor block indices per block.
 /// * `declared` - The signature's return type when one is known.
-/// * `analysis` - The functions a jump out of the function may enter.
 pub(in crate::analysis::decompile) fn ret_lane(
+    ctx: &Ctx<'_>,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
     declared: Option<&str>,
-    analysis: &crate::analysis::Analysis,
 ) -> u8 {
     if let Some(d) = declared {
         return declared_bits(d);
     }
+    let analysis = ctx.analysis;
     let preds = predecessors(succs);
     let handed_by = |i: &Instruction| match near_target(i)
         .and_then(|t| analysis.function(t))
@@ -1536,9 +1544,7 @@ pub(in crate::analysis::decompile) fn ret_lane(
                 false
             }
             FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => inside == 0,
-            FlowControl::ConditionalBranch => {
-                inside < 2 && near_target(last).is_some_and(|t| called(analysis, t))
-            }
+            FlowControl::ConditionalBranch => tail_branch(ctx, ctx.entry, last),
             _ => false,
         };
         if leaves {

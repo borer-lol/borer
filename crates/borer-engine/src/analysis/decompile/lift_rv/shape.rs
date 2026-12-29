@@ -19,7 +19,7 @@ use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
 use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
-use crate::isa::rv::{Alu, Flow, Fmt, Insn, Op as ROp, Reg, Xlen, ZERO};
+use crate::isa::rv::{Alu, Flow, Fmt, Insn, Op as ROp, Reg, SP, Xlen, ZERO};
 use crate::program::Program;
 
 /// Most functions [`forwarded`] follows down a chain of wrappers.
@@ -128,7 +128,7 @@ fn walk(
             let out = match i.flow() {
                 Flow::Call => true,
                 Flow::Jump => target.is_none_or(|t| !starts.contains(&t)),
-                Flow::CondJump => target.is_some_and(|t| lift::conditional_tail(ctx, t)),
+                Flow::CondJump => exit(i).is_some_and(|e| tail_branch(ctx, e)),
                 Flow::Next | Flow::Return | Flow::Invalid => false,
             };
             if out && follow {
@@ -180,6 +180,38 @@ fn walk(
     found
 }
 
+/// Returns a conditional branch's address and target.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+pub(super) fn exit(i: &Insn) -> Option<lift::Exit> {
+    let target = i.target().filter(|_| i.flow() == Flow::CondJump)?;
+    Some(lift::Exit { at: i.va, target })
+}
+
+/// Tells whether a conditional branch of the function a context is for is a
+/// tail call ([`lift::conditional_tail`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context.
+/// * `branch` - The branch.
+pub(super) fn tail_branch(ctx: &Ctx<'_>, branch: lift::Exit) -> bool {
+    let decode = |f: &Function| decode_blocks(ctx.program, f);
+    let moved = |i: &Insn| match i.op {
+        ROp::Imm {
+            op: Alu::Add,
+            rd: SP,
+            rs1: SP,
+            imm,
+            word: false,
+        } => Some(imm),
+        _ => (!i.registers().writes.contains(&SP)).then_some(0),
+    };
+    lift::conditional_tail(ctx, ctx.entry, branch, decode, exit, moved)
+}
+
 /// Returns the argument registers a call or a jump out hands on to
 /// `target`.
 ///
@@ -224,7 +256,11 @@ fn forwarded(ctx: &Ctx<'_>, target: Option<u64>) -> Vec<Reg> {
         let prev = first.len().checked_sub(2).and_then(|k| first.get(k));
         at = first
             .last()
-            .filter(|i| untouched && matches!(i.flow(), Flow::Call | Flow::Jump))
+            .filter(|i| {
+                untouched
+                    && (matches!(i.flow(), Flow::Call | Flow::Jump)
+                        || exit(i).is_some_and(|e| tail_branch(&fctx, e)))
+            })
             .and_then(|i| super::transfer_target(prev, i, super::xlen(ctx.program)))
             .filter(|n| !starts.contains(n));
     }
@@ -411,11 +447,7 @@ pub(in crate::analysis::decompile) fn built(
 ///
 /// * `ctx` - The function's context.
 fn params_of(ctx: &Ctx<'_>) -> Vec<Reg> {
-    ctx.block_starts
-        .iter()
-        .nth(ctx.entry_block)
-        .and_then(|e| arg_regs(ctx, *e))
-        .map_or_default(|a| a.to_vec())
+    arg_regs(ctx, ctx.entry).map_or_default(|a| a.to_vec())
 }
 
 /// Returns the state at a function's entry: each parameter in its

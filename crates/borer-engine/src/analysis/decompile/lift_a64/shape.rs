@@ -206,7 +206,7 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
                     continue;
                 }
                 Flow::CondJump
-                    if follow && i.target().is_some_and(|t| lift::conditional_tail(ctx, t)) =>
+                    if follow && exit(i).is_some_and(|e| tail_branch(ctx, ctx.entry, e)) =>
                 {
                     for r in forwarded(ctx, i.target()) {
                         take(&mut found, written, r);
@@ -267,6 +267,58 @@ fn kernel_reads(ctx: &Ctx<'_>, i: &Insn) -> Vec<Reg> {
         .collect()
 }
 
+/// Returns a conditional branch's address and target.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+pub(super) fn exit(i: &Insn) -> Option<lift::Exit> {
+    let target = i.target().filter(|_| i.flow == Flow::CondJump)?;
+    Some(lift::Exit { at: i.va, target })
+}
+
+/// Tells whether a conditional branch is a tail call
+/// ([`lift::conditional_tail`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the overlay.
+/// * `entry` - The entry of the function the branch is in.
+/// * `branch` - The branch.
+pub(super) fn tail_branch(ctx: &Ctx<'_>, entry: u64, branch: lift::Exit) -> bool {
+    let decode = |f: &Function| decode_blocks(ctx.program, f);
+    lift::conditional_tail(ctx, entry, branch, decode, exit, sp_move)
+}
+
+/// Returns the bytes an instruction adds to the stack pointer: a constant
+/// `add` or `sub`, or an access that writes its address back.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+///
+/// # Returns
+///
+/// The bytes, 0 for one that leaves it alone, `None` when nothing says.
+fn sp_move(i: &Insn) -> Option<i64> {
+    if !i.registers().writes.contains(&Reg::Sp) {
+        return Some(0);
+    }
+    let sp = |o: &Opnd| matches!(o, Opnd::Reg { reg: Reg::Sp, .. });
+    match (i.mnemonic, &i.operands[..]) {
+        (Mnemonic::Add, [to, from, Opnd::Imm(n), ..]) if sp(to) && sp(from) => {
+            i64::try_from(*n).ok()
+        }
+        (Mnemonic::Sub, [to, from, Opnd::Imm(n), ..]) if sp(to) && sp(from) => {
+            i64::try_from(*n).ok().map(|n| -n)
+        }
+        (_, operands) => operands.iter().find_map(|o| match o {
+            Opnd::Mem(m) if m.base == Reg::Sp && m.index.is_none() => Some(m.disp),
+            _ => None,
+        }),
+    }
+}
+
 /// The argument registers a call or jump to `target` hands on to it.
 ///
 /// They are what a declaration says the callee takes
@@ -314,7 +366,10 @@ pub(in crate::analysis::decompile) fn forwarded(ctx: &Ctx<'_>, target: Option<u6
             .collect();
         let onward = first.last().and_then(|i| match i.flow {
             Flow::Call | Flow::Jump => i.target().filter(|n| !g.starts.contains(n)),
-            Flow::Next | Flow::CondJump | Flow::Return | Flow::Invalid => None,
+            Flow::CondJump => exit(i)
+                .filter(|e| tail_branch(ctx, at, *e))
+                .map(|e| e.target),
+            Flow::Next | Flow::Return | Flow::Invalid => None,
         });
         shadow.extend(written);
         match onward {

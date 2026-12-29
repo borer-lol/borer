@@ -304,17 +304,15 @@ pub(super) trait Lifter {
     ///
     /// # Arguments
     ///
+    /// * `ctx` - The function's context.
     /// * `code` - Each block's instructions.
     /// * `succs` - Successor block indices per block.
     /// * `declared` - The signature's return type when one is known.
-    /// * `analysis` - The functions a jump out of the function may enter.
-    /// * `bitness` - The register width: 32 or 64.
     fn ret_lane(
+        ctx: &Ctx<'_>,
         code: &[Vec<Self::Insn>],
         succs: &[Vec<usize>],
         declared: Option<&str>,
-        analysis: &Analysis,
-        bitness: u32,
     ) -> u8;
 
     /// Infers the pointer and floating-point parameters from how the body
@@ -468,13 +466,12 @@ impl Lifter for X86 {
     }
 
     fn ret_lane(
+        ctx: &Ctx<'_>,
         code: &[Vec<Instruction>],
         succs: &[Vec<usize>],
         declared: Option<&str>,
-        analysis: &Analysis,
-        _bitness: u32,
     ) -> u8 {
-        lift::ret_lane(code, succs, declared, analysis)
+        lift::ret_lane(ctx, code, succs, declared)
     }
 
     fn param_types(
@@ -595,11 +592,10 @@ impl Lifter for A64 {
     }
 
     fn ret_lane(
+        _ctx: &Ctx<'_>,
         code: &[Vec<a64::Insn>],
         succs: &[Vec<usize>],
         declared: Option<&str>,
-        _analysis: &Analysis,
-        _bitness: u32,
     ) -> u8 {
         lift_a64::ret_lane(code, succs, declared)
     }
@@ -721,11 +717,10 @@ impl Lifter for A32 {
     }
 
     fn ret_lane(
+        _ctx: &Ctx<'_>,
         code: &[Vec<a32::Insn>],
         _succs: &[Vec<usize>],
         declared: Option<&str>,
-        _analysis: &Analysis,
-        _bitness: u32,
     ) -> u8 {
         lift_a32::ret_lane(code, declared)
     }
@@ -848,13 +843,12 @@ impl Lifter for Rv {
     }
 
     fn ret_lane(
+        ctx: &Ctx<'_>,
         _code: &[Vec<rv::Insn>],
         _succs: &[Vec<usize>],
         declared: Option<&str>,
-        _analysis: &Analysis,
-        bitness: u32,
     ) -> u8 {
-        lift_rv::ret_lane(declared, bitness)
+        lift_rv::ret_lane(declared, ctx.bitness)
     }
 
     fn param_types(

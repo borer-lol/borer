@@ -1329,8 +1329,7 @@ pub(super) fn exec_block(
         ex.record(EffectKind::Switch(idx.clone()));
     }
     out.flag_src = ex.flag_src;
-    let target = out.branch.as_ref().map(|b| b.target);
-    out.branch_tail = target.and_then(|t| ex.branch_tail(t));
+    out.branch_tail = instrs.last().and_then(|i| ex.branch_tail(i));
     ex.close(out, instrs.first().map(Instruction::ip))
 }
 

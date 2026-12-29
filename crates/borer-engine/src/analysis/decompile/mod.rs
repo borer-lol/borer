@@ -200,6 +200,8 @@ struct Ctx<'a> {
     analysis: &'a Analysis,
     /// User names and comments.
     overlay: &'a Overlay,
+    /// The function's entry.
+    entry: u64,
     /// [`Overlay::fingerprint`] of `overlay`: what a result derived under
     /// these names is memoized by ([`callee_shape`]).
     overlay_key: u64,
@@ -729,6 +731,7 @@ fn new_ctx<'a>(
         program,
         analysis,
         overlay,
+        entry: f.entry,
         overlay_key: overlay.fingerprint(),
         bitness,
         conv,
@@ -1409,11 +1412,10 @@ fn decompile_in<L: Lifter>(
         Some(lift::Returns::Int(bits @ (8 | 16))) => bits,
         Some(_) => 64,
         None => L::ret_lane(
+            &ctx,
             &code,
             &succs,
             f.signature.as_ref().map(|s| s.ret.as_str()),
-            analysis,
-            bitness,
         ),
     };
     ctx.ret_float = match declared_returns {

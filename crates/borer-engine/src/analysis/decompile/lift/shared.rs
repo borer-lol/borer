@@ -165,6 +165,71 @@ pub(in crate::analysis::decompile) fn edges(f: &Function) -> (Vec<Vec<usize>>, u
     (succs, idx.get(&f.entry).copied().unwrap_or(0))
 }
 
+/// Follows the stack pointer from a function's entry to the start of every
+/// block, while every move of it is known.
+///
+/// # Arguments
+///
+/// * `code` - Each block's instructions.
+/// * `succs` - Successor block indices per block.
+/// * `entry` - Index of the entry block.
+/// * `moved` - The bytes an instruction adds to the stack pointer, `None`
+///   when nothing says.
+///
+/// # Returns
+///
+/// Per block, how many bytes the stack pointer stands from where it stood
+/// at the entry when the block starts; `None` for a block reached at two
+/// depths, after a move nothing says, or not at all.
+pub(in crate::analysis::decompile) fn depths<I>(
+    code: &[Vec<I>],
+    succs: &[Vec<usize>],
+    entry: usize,
+    mut moved: impl FnMut(&I) -> Option<i64>,
+) -> Vec<Option<i64>> {
+    /// Where the stack pointer stands at a block's start.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Depth {
+        /// No path from the entry reached the block yet.
+        Unreached,
+        /// This many bytes from where it stood at the entry.
+        At(i64),
+        /// Paths disagree, or a move nothing states came first.
+        Unknown,
+    }
+    let mut depth = vec![Depth::Unreached; code.len()];
+    if let Some(start) = depth.get_mut(entry) {
+        *start = Depth::At(0);
+    }
+    let mut work = vec![entry];
+    while let Some(b) = work.pop() {
+        let mut sp = match depth.get(b) {
+            Some(Depth::At(sp)) => Some(*sp),
+            _ => None,
+        };
+        for i in code.get(b).into_iter().flatten() {
+            sp = sp.and_then(|sp| Some(sp + moved(i)?));
+        }
+        for &s in succs.get(b).into_iter().flatten() {
+            let Some(d) = depth.get_mut(s) else { continue };
+            *d = match (*d, sp) {
+                (Depth::Unreached, Some(sp)) => Depth::At(sp),
+                (Depth::At(at), Some(sp)) if at == sp => continue,
+                (Depth::Unknown, _) => continue,
+                _ => Depth::Unknown,
+            };
+            work.push(s);
+        }
+    }
+    depth
+        .into_iter()
+        .map(|d| match d {
+            Depth::At(sp) => Some(sp),
+            Depth::Unreached | Depth::Unknown => None,
+        })
+        .collect()
+}
+
 /// Fewest leading words of a table that must start functions for a jump
 /// read from it to be a tail call ([`Exec::function_table`]).
 const FN_TABLE_MIN: usize = 2;
