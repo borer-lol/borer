@@ -153,7 +153,7 @@ impl Decoded {
 ///
 /// The scan follows the return address, jumps within the caller, both
 /// ways of a conditional branch, and calls to functions that hand xmm0
-/// back untouched ([`preserves`]), [`SCAN_MAX`] instructions down each
+/// back untouched ([`kept`]), [`SCAN_MAX`] instructions down each
 /// path. A read of xmm0 on any path takes the result: xmm0 is volatile
 /// across a call, so code reads it after one only for the result
 /// (`test ebx, ebx; je; xorps xmm0, xmm5` negates it on one path). A call

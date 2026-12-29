@@ -61,7 +61,6 @@ pub(super) fn scan(
         if !is_call(i) {
             let wrote = match reg {
                 ResultReg::Rax => rax_write(factory, i).map(|_| Writer::Own(None)),
-                ResultReg::Rdx => None,
                 ResultReg::Xmm0 => writes_xmm0(factory, i)
                     .then(|| Writer::Own(float_bits(i).or_else(|| copied_bits(whole, i)))),
             };
