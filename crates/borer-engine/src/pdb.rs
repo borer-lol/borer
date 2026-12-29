@@ -471,7 +471,11 @@ pub(crate) fn apply(
         subs.push(crate::dwarf::Subprogram {
             low_pc,
             name: name.clone(),
-            extent: crate::dwarf::Extent::Whole,
+            extent: if sig.ret.is_some() {
+                crate::dwarf::Extent::Whole
+            } else {
+                crate::dwarf::Extent::ReturnUnread
+            },
             parameters: sig
                 .params
                 .iter()
@@ -971,7 +975,8 @@ const TYPE_DEPTH: u32 = 16;
 /// The signature one procedure's type states.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Signature {
-    /// The return type as C source; `None` for `void` or unresolved.
+    /// The return type as C source, `void` included; `None` for one that is not
+    /// read.
     ret: Option<String>,
     /// Each parameter's type as C source, in order; `this` leads the list
     /// for a member function, the way a DWARF method's `self` is a formal
