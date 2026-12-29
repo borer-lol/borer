@@ -46,6 +46,7 @@ pub(crate) mod stated;
 mod step;
 mod strings;
 mod switch;
+mod x87;
 
 pub(in crate::analysis::decompile) use again::lifted_again;
 pub(in crate::analysis::decompile) use classes::Edge;
