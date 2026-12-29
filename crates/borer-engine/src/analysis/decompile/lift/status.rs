@@ -21,14 +21,16 @@ pub(in crate::analysis::decompile) enum StatusUse {
     Reads,
     /// Leaves an outcome of its own there.
     Sets,
-    /// Leaves the function, for good or for a callee that compares too.
-    Ends,
     /// Nothing.
     Keeps,
 }
 
-/// Tells for each instruction of a block whether it or a later one may fetch
-/// the outcome in the status word once it has run. Past the block one may.
+/// Tells for each instruction of a block whether it or a later one fetches the
+/// outcome in the status word once it has run.
+///
+/// Only the block counts. The copy of an operand is a temporary the next block
+/// cannot read ([`BLOCK_TMP`]): a compare still current at the end crosses to
+/// that block as it is, and a stale one is lost there with or without a copy.
 ///
 /// # Arguments
 ///
@@ -38,7 +40,7 @@ pub(in crate::analysis::decompile) fn status_needed<I>(
     instrs: &[I],
     used: impl Fn(&I) -> StatusUse,
 ) -> Vec<bool> {
-    let mut later = true;
+    let mut later = false;
     let mut needed: Vec<bool> = instrs
         .iter()
         .rev()
@@ -48,10 +50,6 @@ pub(in crate::analysis::decompile) fn status_needed<I>(
                 true
             }
             StatusUse::Sets => std::mem::replace(&mut later, false),
-            StatusUse::Ends => {
-                later = false;
-                false
-            }
             StatusUse::Keeps => later,
         })
         .collect();
@@ -61,25 +59,18 @@ pub(in crate::analysis::decompile) fn status_needed<I>(
 
 /// Returns what an x86 instruction does with the outcome in the status word.
 ///
-/// Every call ends the outcome's use, one the text leaves out
-/// ([`Shown::Elided`]) too, though the compare outlives it: a call ends its
-/// block, and the copy of an operand is a temporary the next block cannot
-/// read ([`BLOCK_TMP`]). A compare still current crosses to that block as it
-/// is, and one a store makes stale is lost there with or without a copy.
-///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
 pub(super) fn status_use(instr: &Instruction) -> StatusUse {
-    match instr.flow_control() {
-        FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => StatusUse::Ends,
-        _ if matches!(instr.mnemonic(), Mnemonic::Fnstsw | Mnemonic::Fstsw)
-            && instr.op0_register() == Register::AX =>
-        {
-            StatusUse::Reads
-        }
-        _ if writes_status(instr) => StatusUse::Sets,
-        _ => StatusUse::Keeps,
+    if matches!(instr.mnemonic(), Mnemonic::Fnstsw | Mnemonic::Fstsw)
+        && instr.op0_register() == Register::AX
+    {
+        StatusUse::Reads
+    } else if writes_status(instr) {
+        StatusUse::Sets
+    } else {
+        StatusUse::Keeps
     }
 }
 
