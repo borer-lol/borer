@@ -1,9 +1,9 @@
 //! The types parameters and locals take from hand-written text.
 
 use super::{
-    Casts, Declared, Slot, Text, Typing, api_pointer, declared_scalar, global_words,
+    Casts, DECLARATIONS_READ, Declared, Slot, Text, Typing, api_pointer, declaration, global_words,
     inferred_type_on, integer_bits, is_declaration, known_slot, parameter_typing, pointed_at,
-    refine_locals, retype, rewrites, signature_result, slot_at, var_reads_are_byte,
+    refine_locals, retype, rewrites, scalar_width, signature_result, slot_at, var_reads_are_byte,
     without_field_zero,
 };
 use crate::analysis::decompile::asserts::assigned_values;
@@ -371,6 +371,20 @@ fn the_word_index_finds_the_lines_a_scan_finds() {
     }
 }
 
+/// Returns the narrow integer the first line to give `name` one declares it,
+/// a search of every line.
+///
+/// # Arguments
+///
+/// * `lines` - The function, declarations included.
+/// * `name` - The variable.
+fn declared_scalar(lines: &[String], name: &str) -> Option<&'static str> {
+    lines.iter().find_map(|l| {
+        let (ty, mut names) = declaration(l)?;
+        names.any(|n| n == name).then(|| scalar_width(ty)).flatten()
+    })
+}
+
 /// The narrow declarations read once give each name what a search of
 /// every line for its first narrow declaration gives.
 ///
@@ -409,6 +423,73 @@ fn declared_widths_read_once_agree_with_a_search() {
             );
         }
     }
+}
+
+/// The names set to zero, read once, are those a search of every line for a
+/// name finds set to zero.
+///
+/// # Panics
+///
+/// When the two disagree on a name.
+#[test]
+fn zeroed_names_read_once_agree_with_a_search() {
+    let pool = [
+        "var1",
+        "var10",
+        " = ",
+        " = 0;",
+        "for (",
+        "  ",
+        "(",
+        " + 1",
+        "0;",
+        "// ",
+        "; var2 < 4; var2++) {",
+        "var2",
+    ];
+    for seed in [3, 0x51_7cc1_b727_220a] {
+        for lines in drawn_lines(&pool, seed, 400).iter().map(|l| vec![l.clone()]) {
+            let casts = Casts::of(&lines);
+            for index in ["var1", "var10", "var2", "var"] {
+                let searched = lines.iter().any(|l| {
+                    let t = l.trim();
+                    (t.ends_with(" = 0;") && t.split(" = ").any(|lhs| lhs == index))
+                        || t.starts_with(&format!("for ({index} = 0;"))
+                });
+                let zeroed = casts.words().zeroed.contains(index);
+                assert_eq!(zeroed, searched, "{index} in {lines:?}");
+            }
+        }
+    }
+    let chain = lines("var1 = var10 = 0;\nfor (var2 = 0; var2 < 4; var2++) {");
+    let casts = Casts::of(&chain);
+    let zeroed = |name: &str| casts.words().zeroed.contains(name);
+    assert!(zeroed("var1") && zeroed("var10") && zeroed("var2") && !zeroed("var"));
+}
+
+/// Twice the stores past the last field offset read the declarations of
+/// twice the lines, not of every line for each store.
+///
+/// Each such store asks whether its offset is a narrow variable added to the
+/// parameter. A search of every line answered it, so the 4,096 such stores of
+/// a 168 KB function read 100 million lines.
+///
+/// # Panics
+///
+/// When the reads grow faster than the stores.
+#[test]
+fn stores_past_the_field_offsets_read_the_declarations_once() {
+    let read = |stores: usize| {
+        let mut text = lines("// signature: void f(uint64_t a1, uint64_t a2)\nuint32_t var1;\n");
+        text.extend(
+            (0..stores).map(|k| format!("*(uint32_t*)(a1 + {:#x}) = a2;", 0x1_0000 + 4 * k)),
+        );
+        DECLARATIONS_READ.with(|c| c.set(0));
+        assert_eq!(pointed_at(&Casts::of(&text), "a1"), None);
+        DECLARATIONS_READ.with(std::cell::Cell::get)
+    };
+    let (once, twice) = (read(100), read(200));
+    assert!((100..=2 * once).contains(&twice), "{once} and {twice} lines");
 }
 
 /// A copy read only as a byte reads as one, and a longer name that
@@ -777,10 +858,7 @@ fn callee_notes_type_parameters() {
 #[test]
 fn copies_type_the_parameter_they_hold() {
     let text = lines("local_10 = a1;\nwhile (*(uint8_t*)local_10 != 0) {\n  local_10 += 1;\n}");
-    assert_eq!(
-        pointed_at(&IndexedLines::new(&text), "a1"),
-        Some("uint8_t *")
-    );
+    assert_eq!(pointed_at(&Casts::of(&text), "a1"), Some("uint8_t *"));
     let text = lines("local_10 = a1;\nputs(local_10);");
     assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
     let text = lines("local_10 = a1;\nlocal_10 = 0;\nputs(local_10);");

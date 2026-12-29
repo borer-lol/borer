@@ -251,7 +251,7 @@ fn parameter_typing(
     let stack_copy_ptr = declared != word
         && untyped_word
         && copies(text, param).iter().any(|c| c.starts_with("local_"));
-    if let Some(typing) = pointer_typing(text, declared, param, stack_copy_ptr) {
+    if let Some(typing) = pointer_typing(casts, declared, param, stack_copy_ptr) {
         return Some(typing);
     }
     let inferred = (!shown_wide)
@@ -270,7 +270,7 @@ fn parameter_typing(
         declared
     } else if let Some(found) = inferred.filter(|&t| t != word) {
         found
-    } else if let Some(pointer) = pointed_at(text, param) {
+    } else if let Some(pointer) = pointed_at(casts, param) {
         return Some(Typing::Retyped(pointer.to_owned()));
     } else if let Some(found) = inferred {
         found
@@ -332,17 +332,17 @@ fn rewrites(
 ///
 /// # Arguments
 ///
-/// * `text` - The function, header lines included.
+/// * `casts` - The function's lines and declarations.
 /// * `declared` - The type the signature declares the parameter.
 /// * `param` - The parameter name.
 /// * `stack_copy_ptr` - The parameter is a word with a stack copy.
 fn pointer_typing(
-    text: &IndexedLines<'_>,
+    casts: &Casts<'_>,
     declared: &str,
     param: &str,
     stack_copy_ptr: bool,
 ) -> Option<Typing> {
-    let lines = text.lines();
+    let lines = casts.text.indexed.lines();
     if matches!(declared, "void *" | "uint64_t" | "uint32_t") {
         if locals::single_field_int_ptr(lines, param) {
             return Some(Typing::Dereferenced("uint32_t *"));
@@ -351,10 +351,10 @@ fn pointer_typing(
             return Some(Typing::Dereferenced("char **"));
         }
     }
-    let to = if declared == "void *" && pointed_at(text, param) == Some("uint8_t *") {
+    let to = if declared == "void *" && pointed_at(casts, param) == Some("uint8_t *") {
         Some("uint8_t *")
     } else if stack_copy_ptr {
-        pointed_at(text, param)
+        pointed_at(casts, param)
             .filter(|&p| matches!(p, "uint8_t *" | "float *" | "double *" | "void *"))
     } else {
         None
@@ -782,18 +782,11 @@ fn var_reads_are_byte(casts: &Casts<'_>, dest: &str, depth: u8) -> bool {
     reads > 0
 }
 
-/// The narrow integer a declaration line gives a variable, as
-/// [`inferred_type_on`] spells it.
-///
-/// # Arguments
-///
-/// * `lines` - The function, declarations included.
-/// * `name` - The variable.
-fn declared_scalar(lines: &[String], name: &str) -> Option<&'static str> {
-    lines.iter().find_map(|l| {
-        let (ty, mut names) = declaration(l)?;
-        names.any(|n| n == name).then(|| scalar_width(ty)).flatten()
-    })
+#[cfg(test)]
+thread_local! {
+    /// How many lines [`declaration`] read on this thread: a test's evidence
+    /// of how often a function's declarations are searched.
+    static DECLARATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The type and names of a declaration line with no initializer, call or
@@ -803,6 +796,8 @@ fn declared_scalar(lines: &[String], name: &str) -> Option<&'static str> {
 ///
 /// * `line` - A line of the function.
 fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
+    #[cfg(test)]
+    DECLARATIONS_READ.with(|c| c.set(c.get() + 1));
     let code = line
         .split(" //")
         .next()
