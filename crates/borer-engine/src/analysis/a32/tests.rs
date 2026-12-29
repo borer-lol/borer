@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{GUESS_MAX, Walks, walk};
+use crate::cancel::Cancel;
 use crate::isa::a32::{Mode, Modes};
 use crate::num::from_usize;
 use crate::program::{Arch, Program, Section};
@@ -22,6 +23,26 @@ fn thumb(code: &[u16]) -> Program {
     let mut p = Program::raw(bytes, Arch::Arm, 0, Some(BASE), vec![text]);
     p.modes = Modes(vec![(BASE, Mode::Thumb)]);
     p
+}
+
+/// A walk under a raised cancel flag ends at its next look at it, marked as cut.
+///
+/// # Panics
+///
+/// When it runs on, or is not marked.
+#[test]
+fn a_raised_flag_ends_a_walk_under_way() {
+    let mut code = vec![0xbf00; 5_000]; // ASM: nop
+    code.push(0x4770); // ASM: bx lr
+    let p = thumb(&code);
+    let none = BTreeSet::new();
+    let walked = || walk(&p, BASE, &none, &none, None);
+    let flag = Cancel::new();
+    let whole = flag.within(walked);
+    assert_eq!((whole.seen.len(), whole.cut), (5_001, false));
+    flag.raise();
+    let cut = flag.within(walked);
+    assert_eq!((cut.seen.len(), cut.cut), (0, true));
 }
 
 /// A guess of few instructions whose switches hold more cases than a guess may

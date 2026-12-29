@@ -38,7 +38,7 @@ mod returns;
 mod tests;
 
 use super::functions::helpers::{exits_on_status_name, is_noreturn_name};
-use super::functions::room::{CASE_COST, Room};
+use super::functions::room::{CASE_COST, Room, stopped};
 use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, seeds};
 use crate::isa::a32::{
@@ -787,6 +787,10 @@ fn walk_until(
     while let Some((va, mut it)) = pending.pop() {
         if w.seen.contains_key(&va) || (guess.is_some() && (w.bad || !w.into.is_empty())) {
             continue;
+        }
+        if stopped(from_usize(w.seen.len())) {
+            w.cut = true;
+            break;
         }
         if w.full(limit) {
             w.cut |= !stops.contains(&va);
@@ -1574,7 +1578,8 @@ struct Walks<'a> {
 
 impl Walks<'_> {
     /// Walks every queued entry not yet walked and every function those
-    /// walks call.
+    /// walks call, until the fuel runs out or the cancel flag in force is raised,
+    /// which drops the walk under way.
     ///
     /// # Arguments
     ///
@@ -1585,17 +1590,19 @@ impl Walks<'_> {
             if self.walked.contains_key(&e) {
                 continue;
             }
-            if self.fuel == 0 || crate::cancel::Cancel::raised() {
-                self.incomplete = true;
-                break;
-            }
             if let Some(slot) = stub_slot(program, e)
                 && self.imports.get(&slot).is_some_and(|n| noreturn_name(n))
             {
                 self.named.insert(e);
                 self.noreturn.insert(e);
             }
-            let w = walk(program, e, &self.starts, &self.noreturn, None);
+            let w = (self.fuel > 0)
+                .then(|| walk(program, e, &self.starts, &self.noreturn, None))
+                .filter(|_| !crate::cancel::Cancel::raised());
+            let Some(w) = w else {
+                self.incomplete = true;
+                break;
+            };
             self.keep(e, w, &mut queue);
         }
     }

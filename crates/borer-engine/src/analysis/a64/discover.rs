@@ -558,8 +558,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut found_noreturn: BTreeSet<u64> = BTreeSet::new();
     let mut unless_reached: Vec<u64> = Vec::new();
     let mut ends: Vec<(u64, Vec<u64>)> = Vec::new();
-    let (mut junk, mut terminated, mut fell_into_start, mut bad_entry, mut overlong) =
-        (false, false, false, false, false);
+    let (mut junk, mut terminated, mut fell_into_start, mut bad_entry) =
+        (false, false, false, false);
     let (mut enters_covered, mut rounds, mut left) = (false, 0, Fuel::new(cap));
     let (mut dispatches, mut tables) = (Vec::new(), Vec::new());
     loop {
@@ -567,8 +567,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             if seen.contains(&va) {
                 continue;
             }
-            if left.left == 0 || guess && from_usize(insns.len()) >= GUESS_WALK_MAX {
-                overlong = true;
+            if guess && from_usize(insns.len()) >= GUESS_WALK_MAX {
+                left.short = true;
                 break;
             }
             let insn = known
@@ -582,25 +582,19 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                 bad_entry |= insns.is_empty();
                 continue;
             };
+            if !left.step() {
+                break;
+            }
             seen.insert(va);
             insns.push(insn);
-            left.left -= 1;
             let next = va.wrapping_add(STEP);
             if prologue::tears_down(insn.word) {
                 torn_down.insert(next);
             }
             let falls_into_start = next != entry && known.starts.contains(&next);
-            let falls_into_covered = guess && known.covers(next);
+            let falls_into_covered = guess && !falls_into_start && known.covers(next);
             match insn.flow {
-                Flow::Next => {
-                    if falls_into_start {
-                        fell_into_start = true;
-                    } else if falls_into_covered {
-                        enters_covered = true;
-                    } else {
-                        pending.push((next, Via::Fall));
-                    }
-                }
+                Flow::Next => {}
                 Flow::CondJump => {
                     if let Some(t) = insn.target() {
                         if t == entry {
@@ -613,13 +607,6 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                             followed.insert(t);
                             pending.push((t, Via::Branch));
                         }
-                    }
-                    if falls_into_start {
-                        fell_into_start = true;
-                    } else if falls_into_covered {
-                        enters_covered = true;
-                    } else {
-                        pending.push((next, Via::Fall));
                     }
                 }
                 Flow::Jump => match insn.target() {
@@ -664,8 +651,15 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                 }
                 Flow::Return | Flow::Invalid => terminated = true,
             }
+            if matches!(insn.flow, Flow::Next | Flow::CondJump) {
+                fell_into_start |= falls_into_start;
+                enters_covered |= falls_into_covered;
+                if !falls_into_start && !falls_into_covered {
+                    pending.push((next, Via::Fall));
+                }
+            }
         }
-        if dispatches.is_empty() || overlong || rounds == TABLE_ROUNDS_MAX {
+        if dispatches.is_empty() || left.short || rounds == TABLE_ROUNDS_MAX {
             break;
         }
         rounds += 1;
@@ -715,7 +709,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         fell_into_start,
         enters_covered,
         bad_entry,
-        overlong: overlong || left.short,
+        overlong: left.short,
     }
 }
 
@@ -1115,9 +1109,9 @@ impl Discovery<'_> {
 
     /// Walks every queued entry once, wave after wave, queueing the callees
     /// each kept walk finds, until the fuel runs out or the cancel flag in
-    /// force is raised. All batches see the same starts and exits. New
-    /// starts become visible together at the end of their wave, and exits
-    /// change only when the caller promotes them.
+    /// force is raised, which drops the walks under way. All batches see the
+    /// same starts and exits. New starts become visible together at the end of
+    /// their wave, and exits change only when the caller promotes them.
     ///
     /// # Arguments
     ///
@@ -1156,6 +1150,9 @@ impl Discovery<'_> {
                     } else {
                         w
                     };
+                    if crate::cancel::Cancel::raised() {
+                        break;
+                    }
                     self.fuel = self.fuel.saturating_sub(w.spent);
                     self.commit(e, w);
                     if self.fuel == 0 {
@@ -1538,4 +1535,51 @@ pub(crate) fn discover(program: &Program) -> Analysis {
 /// * `insn` - The instruction.
 pub(super) fn falls_through(insn: &Insn) -> bool {
     matches!(insn.flow, Flow::Next | Flow::CondJump | Flow::Call)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Known, Text, walk};
+    use crate::cancel::Cancel;
+    use crate::fxmap::FxHashSet;
+    use crate::program::{Arch, Program, Section};
+
+    /// A walk under a raised cancel flag ends at its next look at it, marked as
+    /// cut.
+    ///
+    /// It looks whenever what it may still cost is a multiple of 4,096.
+    #[test]
+    fn a_raised_flag_ends_a_walk_under_way() {
+        let mut code = 0xd503_201fu32.to_le_bytes().repeat(5_000); // ASM: nop
+        code.extend(0xd65f_03c0u32.to_le_bytes()); // ASM: ret
+        let section = Section::mapped(".text", 0x1000, 0, 20_004, false, true);
+        let p = Program::raw(code, Arch::Arm64, 0, Some(0x1000), vec![section]);
+        let (text, none) = (Text::new(&p), FxHashSet::default());
+        let known = Known {
+            program: &p,
+            text: &text,
+            import_slots: &none,
+            noreturn_slots: &none,
+            status_exits: &none,
+            starts: &none,
+            noreturn: &none,
+            declared: &[],
+            fragments: &[],
+            covered: &[],
+            throw_sites: &BTreeMap::new(),
+        };
+        let flag = Cancel::new();
+        let walked = || walk(&known, 0x1000, 8_192 + 100, false);
+        let whole = flag.within(walked);
+        assert_eq!((whole.func.instr_count, whole.overlong), (5_001, false));
+        flag.raise();
+        let cut = flag.within(walked);
+        assert_eq!((cut.func.instr_count, cut.overlong), (100, true));
+    }
 }

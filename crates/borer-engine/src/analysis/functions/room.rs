@@ -180,18 +180,27 @@ impl Fuel {
     }
 
     /// Takes one instruction from the budget, and the whole budget once the
-    /// cancel flag is raised, which it reads every [`CANCEL_STEPS`]
-    /// instructions.
+    /// request is stopped ([`stopped`]).
     ///
     /// # Returns
     ///
     /// Whether there was one to take.
-    pub(super) fn step(&mut self) -> bool {
-        if self.left.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised() {
+    pub(in crate::analysis) fn step(&mut self) -> bool {
+        if stopped(self.left) {
             self.left = 0;
         }
         self.take(1)
     }
+}
+
+/// Tells whether the cancel flag is raised, which a walk reads every
+/// [`CANCEL_STEPS`] instructions.
+///
+/// # Arguments
+///
+/// * `count` - The instructions the walk holds or may still take.
+pub(in crate::analysis) fn stopped(count: u64) -> bool {
+    count.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised()
 }
 
 /// What ended a walk that left something out.

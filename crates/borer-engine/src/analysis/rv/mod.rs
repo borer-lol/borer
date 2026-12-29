@@ -29,7 +29,7 @@ mod switch;
 pub(crate) use returns::infer as infer_returns;
 
 use super::functions::helpers::is_noreturn_name;
-use super::functions::room::Room;
+use super::functions::room::{Room, stopped};
 use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
@@ -349,7 +349,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         if w.seen.contains_key(&va) {
             continue;
         }
-        if from_usize(w.cost()) >= WALK_MAX {
+        if from_usize(w.cost()) >= WALK_MAX || stopped(from_usize(w.seen.len())) {
             w.capped = true;
             break;
         }
@@ -709,7 +709,8 @@ struct Walks {
 
 impl Walks {
     /// Walks every queued entry not yet walked and every function those
-    /// walks call.
+    /// walks call, until the fuel runs out or the cancel flag in force is raised,
+    /// which drops the walk under way.
     ///
     /// # Arguments
     ///
@@ -720,11 +721,13 @@ impl Walks {
             if self.walked.contains_key(&e) {
                 continue;
             }
-            if self.fuel == 0 || crate::cancel::Cancel::raised() {
+            let w = (self.fuel > 0)
+                .then(|| walk(cx, e))
+                .filter(|_| !crate::cancel::Cancel::raised());
+            let Some(w) = w else {
                 self.incomplete = true;
                 break;
-            }
-            let w = walk(cx, e);
+            };
             self.fuel = self.fuel.saturating_sub(from_usize(w.spent));
             let cases: usize = w.tables.values().map(|t| t.targets.len()).sum();
             if !self.room.keep(e, w.seen.len() + cases, w.capped) {
@@ -942,4 +945,41 @@ pub(crate) fn discover(program: &Program, xlen: Xlen) -> Analysis {
     analysis.functions = functions;
     analysis.finish_index(program);
     analysis
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{Ctx, walk};
+    use crate::cancel::Cancel;
+    use crate::isa::rv::Xlen;
+    use crate::program::{Arch, Program, Section};
+
+    /// A walk under a raised cancel flag ends at its next look at it, marked as
+    /// cut.
+    #[test]
+    fn a_raised_flag_ends_a_walk_under_way() {
+        let mut code = 0x0000_0013u32.to_le_bytes().repeat(5_000); // ASM: nop
+        code.extend(0x0000_8067u32.to_le_bytes()); // ASM: ret
+        let text = Section::mapped(".text", 0x1000, 0, 20_004, false, true);
+        let p = Program::raw(code, Arch::RiscV64, 0, Some(0x1000), vec![text]);
+        let cx = Ctx {
+            program: &p,
+            xlen: Xlen::X64,
+            starts: BTreeSet::new(),
+            noreturn: BTreeSet::new(),
+            imports: BTreeMap::new(),
+        };
+        let flag = Cancel::new();
+        let whole = flag.within(|| walk(&cx, 0x1000));
+        assert_eq!((whole.seen.len(), whole.capped), (5_001, false));
+        flag.raise();
+        let cut = flag.within(|| walk(&cx, 0x1000));
+        assert_eq!((cut.seen.len(), cut.capped), (0, true));
+    }
 }
