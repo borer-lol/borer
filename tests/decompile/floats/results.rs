@@ -1164,9 +1164,8 @@ fn with_a_typed_fifth_under(
     declaration: &str,
     entry: u64,
 ) -> String {
-    let stated = Var::parse(declaration).expect("a declaration");
-    let vars = overlay.vars.entry(callee).or_default();
-    vars.insert(VarKey::Param(4), stated);
+    let stated = Var::parse(declaration).map(|var| (VarKey::Param(4), var));
+    overlay.vars.entry(callee).or_default().extend(stated);
     decompile(p, &Analysis::compute(p), &overlay, entry).unwrap_or_default()
 }
 
