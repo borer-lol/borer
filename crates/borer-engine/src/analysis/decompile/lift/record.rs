@@ -11,7 +11,7 @@
 use crate::isa::x86::{Instruction, OpKind, Register};
 
 use super::super::expr::{Cond, Expr, Key, Ty};
-use super::Exec;
+use super::{BlockOut, Branch, Exec};
 
 /// One statement the emission pass wrote, as a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -194,16 +194,25 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Records the block's conditional branch, whose condition is copied in
-    /// the emission pass only.
+    /// Ends the block on its conditional branch, whose condition is recorded
+    /// as an effect too in the emission pass only.
     ///
     /// # Arguments
     ///
-    /// * `cond` - What it tests.
-    pub(in crate::analysis::decompile) fn record_branch(&mut self, cond: &Cond) {
+    /// * `out` - What the block hands back: the branch, and where it goes
+    ///   when its condition is a constant.
+    /// * `branch` - The branch.
+    pub(in crate::analysis::decompile) fn record_branch(
+        &mut self,
+        out: &mut BlockOut,
+        branch: Branch,
+    ) {
+        let taken = branch.cond.eval();
+        out.branch_const = taken.map(|taken| (taken, branch.target, branch.fall));
         if self.emit {
-            self.record(EffectKind::Branch(cond.clone()));
+            self.record(EffectKind::Branch(branch.cond.clone()));
         }
+        out.branch = Some(branch);
     }
 
     /// Records a call, in the emission pass only.

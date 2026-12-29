@@ -641,16 +641,11 @@ impl Lift<'_, '_> {
                 self.ex.materialize_phi(k, live);
             }
         }
-        let tested = if holds {
-            self.ex.switch_idx.take()
-        } else {
-            None
-        };
+        let tested = holds.then(|| self.ex.switch_idx.take()).flatten();
         if let Some((test, target, fall)) = jcc {
             let cond = self.branch_cond(test, tested);
-            out.branch_const = cond.eval().map(|taken| (taken, target, fall));
-            self.ex.record_branch(&cond);
-            out.branch = Some(Branch { cond, target, fall });
+            self.ex
+                .record_branch(&mut out, Branch { cond, target, fall });
             out.branch_tail = self.tail_text(target);
         }
         let mut ex = self.ex;

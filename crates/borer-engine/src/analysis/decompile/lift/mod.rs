@@ -1321,9 +1321,7 @@ pub(super) fn exec_block(
             _ => ex.flags.clone(),
         };
         let cond = Cond { cc, flags };
-        out.branch_const = cond.eval().map(|taken| (taken, target, fall));
-        ex.record_branch(&cond);
-        out.branch = Some(Branch { cond, target, fall });
+        ex.record_branch(&mut out, Branch { cond, target, fall });
     }
     out.local_flags = ex.leave_flags(flags_out);
     out.switch_idx = ex.switch_idx.take();
