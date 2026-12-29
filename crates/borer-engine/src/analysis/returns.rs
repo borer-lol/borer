@@ -1310,6 +1310,28 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
     }
 }
 
+/// Tells whether a function may leave for its caller by a way its blocks do
+/// not show ([`Leaving::Unknown`]), so that code nobody read runs before the
+/// caller goes on.
+///
+/// # Arguments
+///
+/// * `program` - The image.
+/// * `analysis` - The functions known never to return.
+/// * `bitness` - 32 or 64.
+/// * `f` - The function.
+pub(crate) fn leaves_unseen(
+    program: &Program,
+    analysis: &Analysis,
+    bitness: u32,
+    f: &Function,
+) -> bool {
+    matches!(
+        leaving(&Body::new(program, bitness, f), analysis),
+        Leaving::Unknown
+    )
+}
+
 /// Returns the blocks reached from some blocks along the edges given, those
 /// included.
 ///

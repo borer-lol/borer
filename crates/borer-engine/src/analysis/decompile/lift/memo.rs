@@ -460,6 +460,29 @@ mod tests {
         });
     }
 
+    /// A retpoline thunk jumps to where a register points, so a call to it
+    /// keeps no register, though no instruction of the thunk writes one.
+    #[test]
+    fn a_retpoline_thunk_keeps_no_register() {
+        let code = [
+            0xe8, 0x01, 0x00, 0x00, 0x00, // ASM: call 0x1006
+            0xc3, // ASM: ret
+            0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call 0x1012
+            0xf3, 0x90, // ASM: pause
+            0x0f, 0xae, 0xe8, // ASM: lfence
+            0xeb, 0xf9, // ASM: jmp 0x100b
+            0x48, 0x89, 0x04, 0x24, // ASM: mov [rsp], rax
+            0xc3, // ASM: ret
+        ];
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let overlay = Overlay::default();
+        let entry = a.function(0x1000).expect("the entry is a function");
+        let starts = entry.blocks.iter().map(|b| b.start).collect();
+        let ctx = new_ctx(&p, &a, &overlay, entry, 64, starts, &[]);
+        assert!(preserved_volatiles(&ctx, 0x1006).is_empty());
+    }
+
     /// The one ask of what a callee takes notes what the answer read, and a
     /// later ask in the same decompile hands the same shape back and notes
     /// nothing more. A copy of the context asks the store again.
