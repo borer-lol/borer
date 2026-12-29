@@ -66,7 +66,8 @@ impl Exec<'_, '_> {
 
     /// Writes the truth of a join's condition to the temporary its blocks
     /// share ([`Rebase::Truth`]) and leaves flags that say so. Unknown flags
-    /// write nothing.
+    /// write nothing, nor do flags that leave the carry a join asks for
+    /// undecided: the join would take their guess for a known carry.
     ///
     /// Whatever still reads the temporary's old value, a pending register or
     /// the branch's own condition, is written out first.
@@ -79,7 +80,8 @@ impl Exec<'_, '_> {
     ///   as they are. It reads the saved values after, where the temporary
     ///   does not answer it.
     pub(super) fn share_truth(&mut self, cc: Cc, id: u32, asked: Option<&mut Cond>) {
-        if self.flags == Flags::Unknown {
+        let carry_asked = matches!(cc.0, ConditionCode::b | ConditionCode::ae);
+        if self.flags == Flags::Unknown || carry_asked && self.carry().is_none() {
             return;
         }
         let cond = self.condition(cc);

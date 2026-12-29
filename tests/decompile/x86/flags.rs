@@ -1029,3 +1029,59 @@ fn a_locked_inc_keeps_the_carry() {
     ];
     never_disagrees_with_the_emulator(&image(&block));
 }
+
+/// `adc` and `sbb` stay instructions where nothing says what the carry is:
+/// `inc` keeps an unknown carry unknown, and so does a join one of whose
+/// blocks leaves it so.
+#[test]
+fn an_unknown_carry_stays_unknown_past_inc_and_a_join() {
+    for (kept, code) in [
+        (
+            "asm: adc",
+            &[
+                0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx, 4
+                0xf3, 0xa6, // ASM: repe cmpsb
+                0x41, // ASM: inc ecx
+                0x83, 0xd0, 0x00, // ASM: adc eax, 0
+                0xc3, // ASM: ret
+            ][..],
+        ),
+        (
+            "asm: adc",
+            &[
+                0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx, 4
+                0xf3, 0xa6, // ASM: repe cmpsb
+                0x41, 0x43, // ASM: inc ecx; inc ebx
+                0x83, 0xd0, 0x00, // ASM: adc eax, 0
+                0xc3, // ASM: ret
+            ][..],
+        ),
+        (
+            "asm: sbb",
+            &[
+                0x0f, 0xbc, 0xc2, // ASM: bsf eax, edx
+                0x41, // ASM: inc ecx
+                0x19, 0xc0, // ASM: sbb eax, eax
+                0xc3, // ASM: ret
+            ][..],
+        ),
+        (
+            "asm: adc",
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+                0x85, 0xc0, // ASM: test eax, eax
+                0x74, 0x04, // ASM: je 0x40100c
+                0x39, 0xd0, // ASM: cmp eax, edx
+                0xeb, 0x07, // ASM: jmp 0x401013
+                0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx, 4
+                0xf3, 0xa6, // ASM: repe cmpsb
+                0x83, 0xd0, 0x00, // ASM: adc eax, 0
+                0xc3, // ASM: ret
+            ][..],
+        ),
+    ] {
+        let text = dc(code);
+        assert!(text.contains(kept), "{text}");
+        assert!(!text.contains("flags_"), "{text}");
+    }
+}
