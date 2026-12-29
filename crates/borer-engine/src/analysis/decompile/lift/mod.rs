@@ -1509,27 +1509,6 @@ fn call_through(target: &Expr, n: &Names<'_>) -> String {
     }
 }
 
-/// Finds the register compared by the last `cmp reg, ...` in a block.
-///
-/// # Arguments
-///
-/// * `list` - The block's instructions.
-fn last_cmp_register(list: &[Instruction]) -> Option<Register> {
-    list.iter()
-        .rev()
-        .find(|i| is_register_cmp(i))
-        .map(Instruction::op0_register)
-}
-
-/// Tells whether an instruction is a `cmp` of a register.
-///
-/// # Arguments
-///
-/// * `i` - The instruction.
-fn is_register_cmp(i: &Instruction) -> bool {
-    i.mnemonic() == Mnemonic::Cmp && i.op0_kind() == OpKind::Register
-}
-
 /// A numbered slot name as a call spells it: `vfunc_3_627`, the 627th
 /// function named for slot 3, is the slot's method `vfunc_3` at a call
 /// through the class; any other name is kept.
