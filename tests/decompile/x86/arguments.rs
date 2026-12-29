@@ -1463,3 +1463,29 @@ fn an_or_with_minus_one_sets_the_register_without_reading_it() {
         "{callee}"
     );
 }
+
+/// The first of two words a `double` is stored over is its low 32 bits, where C
+/// would convert the number to the integer the callee takes.
+#[test]
+fn a_double_stored_over_two_words_is_passed_as_its_low_word() {
+    let mut code = vec![
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xf2, 0x0f, 0x10, 0x00, // ASM: movsd xmm0,[eax]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x51, // ASM: push ecx
+        0x51, // ASM: push ecx
+        0xf2, 0x0f, 0x11, 0x04, 0x24, // ASM: movsd [esp],xmm0
+        0xe8, 0x28, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0xc3, // ASM: ret
+    ]);
+    let text = dc(&code);
+    let low = "uint64_t to; }){ .from = *(double*)a1 + *(double*)a1 }).to & 0xffffffff, ";
+    assert!(text.contains(low), "{text}");
+}

@@ -1260,8 +1260,8 @@ impl Exec<'_, '_> {
     }
 
     /// Reads a value at the type its reader takes: a float as its bits, an
-    /// integer as the float they are, or a `double` as the `float` its low half
-    /// is ([`low_half`]).
+    /// integer as the float they are, or a `double` as its low half, the `float`
+    /// it is ([`low_half`]) or the bits.
     ///
     /// A value whose own type is not certain ([`Exec::text_ty`]) is itself.
     ///
@@ -1276,7 +1276,13 @@ impl Exec<'_, '_> {
                 bitcast(mask(e, mask_bits(ty.bits())), ty)
             }
             Some(from) if from.is_float() && !ty.is_float() => bitcast(e, ty),
-            None if ty == Ty::F32 && self.text_ty(&e, 64) == Some(Ty::F64) => low_half(e),
+            None if ty.bits() == 32 && self.text_ty(&e, 64) == Some(Ty::F64) => {
+                if ty.is_float() {
+                    low_half(e)
+                } else {
+                    self.float_as_bits(e, ty)
+                }
+            }
             Some(_) | None => e,
         }
     }
