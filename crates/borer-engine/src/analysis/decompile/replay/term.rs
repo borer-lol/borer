@@ -1196,19 +1196,21 @@ fn const_of(e: &Expr) -> Option<u64> {
     }
 }
 
-/// How many states a term is evaluated in at once: one per bit of the words
-/// that say which of them take part.
+/// Most states a term is evaluated in at once: one per bit of the words that
+/// say which of them take part.
 pub(super) const LANES: usize = 64;
 
 /// The states a term is evaluated in: the variables' values, and the bytes
 /// of memory drawn from a seed per state.
 #[derive(Debug)]
 pub(super) struct Points<'a> {
-    /// The values of the variables where the block starts, a state each,
-    /// sorted by variable; one absent has no value.
+    /// The values of the variables where the block starts, a state each and
+    /// any past the last state unread, sorted by variable; one absent has no
+    /// value.
     pub(super) ins: &'a [(Key, [u64; LANES])],
-    /// The seed of each state's memory.
-    pub(super) seeds: &'a [u64; LANES],
+    /// The seed of each state's memory: as many states as there are seeds, at
+    /// most [`LANES`].
+    pub(super) seeds: &'a [u64],
     /// The register width, 32 or 64, an address wraps at.
     pub(super) width: u8,
     /// The states that take part, a bit each: no other is given a value.
@@ -1224,10 +1226,18 @@ impl Points<'_> {
     fn input(&self, k: Key) -> Column {
         match self.ins.binary_search_by_key(&k, |(key, _)| *key) {
             Ok(i) => Column {
-                values: self.ins[i].1.to_vec(),
+                values: self.ins[i].1[..self.seeds.len()].to_vec(),
                 known: self.lanes,
             },
-            Err(_) => Column::unknown(),
+            Err(_) => self.unknown(),
+        }
+    }
+
+    /// Returns a column with no value in any state.
+    fn unknown(&self) -> Column {
+        Column {
+            values: vec![0; self.seeds.len()],
+            known: 0,
         }
     }
 
@@ -1238,7 +1248,7 @@ impl Points<'_> {
     /// * `v` - The constant.
     fn constant(&self, v: u64) -> Column {
         Column {
-            values: vec![v; LANES],
+            values: vec![v; self.seeds.len()],
             known: self.lanes,
         }
     }
@@ -1259,7 +1269,7 @@ impl Points<'_> {
         let mask = low(self.width);
         let past = u64::from(bytes.saturating_sub(1));
         let mut written: FxHashMap<usize, Column> = FxHashMap::default();
-        let mut out = Column::unknown();
+        let mut out = self.unknown();
         for (lane, seed) in self.seeds.iter().enumerate() {
             let Some(from) = address.lane(lane).filter(|a| past <= mask - (a & mask)) else {
                 continue;
@@ -1284,29 +1294,21 @@ impl Points<'_> {
     }
 }
 
-/// A term's value in each of [`LANES`] states.
+/// A term's value in each of the states it is evaluated in.
 #[derive(Debug)]
 pub(super) struct Column {
-    /// The values, one for each of the [`LANES`] states.
+    /// The values, one for each state.
     values: Vec<u64>,
     /// The states with a value, a bit each: the rest hold anything.
     known: u64,
 }
 
 impl Column {
-    /// Returns a column with no value in any state.
-    fn unknown() -> Self {
-        Self {
-            values: vec![0; LANES],
-            known: 0,
-        }
-    }
-
     /// Returns the value in one state, `None` where it has none.
     ///
     /// # Arguments
     ///
-    /// * `lane` - The state, below [`LANES`].
+    /// * `lane` - The state.
     fn lane(&self, lane: usize) -> Option<u64> {
         (self.known >> lane & 1 == 1).then(|| self.values[lane])
     }
@@ -1403,7 +1405,7 @@ impl Column {
     }
 }
 
-/// A predicate in each of [`LANES`] states.
+/// A predicate in each of the states it is decided in.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Truths {
     /// The states it holds in, a bit each; anything where it has no answer.
@@ -1424,8 +1426,12 @@ impl Truths {
     }
 
     /// Returns 1 in the states the predicate holds in, else 0.
-    fn column(self) -> Column {
-        let mut out = Column::unknown();
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The states.
+    fn column(self, at: &Points<'_>) -> Column {
+        let mut out = at.unknown();
         for (lane, v) in out.values.iter_mut().enumerate() {
             *v = self.holds >> lane & 1;
         }
@@ -1463,7 +1469,7 @@ pub(super) fn values(t: &Term, at: &Points<'_>) -> Column {
         Term::Const(v) => at.constant(*v),
         Term::In(k, b) => at.input(*k).cut(*b),
         Term::Mem(a, n, held) => at.read(&of(a), *n, held),
-        Term::Undef => Column::unknown(),
+        Term::Undef => at.unknown(),
         Term::Poly(w, p) => p
             .iter()
             .map(|(atoms, k)| {
@@ -1495,12 +1501,12 @@ pub(super) fn values(t: &Term, at: &Points<'_>) -> Column {
         }),
         Term::Un(op, w, a) => of(a).try_map(|v| const_of(&unary(*op, Expr::Const(v), *w))),
         Term::Sext(a, b) => of(a).try_map(|v| sext(v, *b)),
-        Term::Truth(p) => truths(p, at).column(),
+        Term::Truth(p) => truths(p, at).column(at),
         Term::Ite(p, a, b) => {
             let p = truths(p, at);
             let side = |t: &Term, lanes: u64| {
                 if lanes == 0 {
-                    Column::unknown()
+                    at.unknown()
                 } else {
                     values(t, &Points { lanes, ..*at })
                 }

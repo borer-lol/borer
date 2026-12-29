@@ -10,9 +10,13 @@ use super::Claimed;
 use crate::fxmap::FxHashMap;
 use crate::num::{from_usize, saturating_usize};
 
-/// States tried per claim whose two sides differ, looking for one that
-/// tells them apart: whole batches of [`LANES`].
-const SEARCH_POINTS: u64 = 192;
+/// The states tried per claim whose two sides differ, looking for one that
+/// tells them apart, by the batches of at most [`LANES`] they are evaluated
+/// in.
+///
+/// The first two go alone, so sides that differ in one of them cost no
+/// evaluation of the rest.
+const BATCHES: [std::ops::Range<u64>; 4] = [0..2, 2..64, 64..128, 128..192];
 
 /// What the search adds to a value it starts from: nothing, or the sign
 /// bit of a byte, a word, a doubleword or a quadword, so a value that
@@ -113,14 +117,15 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
     near.sort_unstable();
     near.dedup();
     let mut ins: Vec<(Key, [u64; LANES])> = inputs.keys().map(|&k| (k, [0; LANES])).collect();
-    for start in (0..SEARCH_POINTS).step_by(LANES) {
+    for batch in BATCHES {
+        let states = saturating_usize(batch.end - batch.start);
         let mut seeds = [0; LANES];
-        for (seed, p) in seeds.iter_mut().zip(start..) {
+        for (seed, p) in seeds.iter_mut().zip(batch.clone()) {
             *seed = splitmix(p);
         }
-        let mut lanes = u64::MAX;
+        let mut lanes = u64::MAX >> (LANES - states);
         for (((_, values), &bits), j) in ins.iter_mut().zip(inputs.values()).zip(0..) {
-            for (lane, (value, p)) in values.iter_mut().zip(start..).enumerate() {
+            for (lane, (value, p)) in values.iter_mut().zip(batch.clone()).enumerate() {
                 match draw(p, j, &near, low(bits), owned) {
                     Some(v) => *value = v,
                     None => lanes &= !(1 << lane),
@@ -129,7 +134,7 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
         }
         let at = Points {
             ins: &ins,
-            seeds: &seeds,
+            seeds: &seeds[..states],
             width,
             lanes,
         };
@@ -182,6 +187,22 @@ fn splitmix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// The batches hold every state from the first to the 192nd once, in order,
+/// and none more than are evaluated at once.
+///
+/// # Panics
+///
+/// When a state is left out, tried twice or out of order.
+#[test]
+fn the_batches_try_each_state_once_in_order() {
+    assert!(
+        BATCHES
+            .iter()
+            .all(|b| saturating_usize(b.end - b.start) <= LANES)
+    );
+    assert!(BATCHES.into_iter().flatten().eq(0..192));
 }
 
 /// Near draws at zero and the sign boundaries all fall inside the frame.
