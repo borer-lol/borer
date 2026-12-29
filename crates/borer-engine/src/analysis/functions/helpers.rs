@@ -2,6 +2,8 @@
 //! frame, epilog, cookie-check, refcount, assert-banner and panic helpers,
 //! and the names of functions that never return.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::guess::{slot_jump, thunk_slot};
 use super::walk::Via;
 use super::{
@@ -324,19 +326,15 @@ pub(super) fn exits_with_status(
         recorded.enters(va)
     });
     if ends {
-        recorded.status_ends.push((call.ip(), call.next_ip(), ways));
+        recorded.status_ends.hold(call.ip(), call.next_ip(), ways);
     }
     ends
 }
 
 impl Recorded {
     /// Takes back the first call ended for its status that a way in found
-    /// since now enters, between the status and the call: a branch, a jump
+    /// since enters, between the status and the call: a branch, a jump
     /// table's case or a handler ([`Recorded::enters`]).
-    ///
-    /// The walk asks each time its queue runs dry, so the calls still ended
-    /// when it finishes were checked against every branch of the function;
-    /// each call is taken back at most once, so the asking ends.
     ///
     /// # Arguments
     ///
@@ -347,14 +345,72 @@ impl Recorded {
     ///
     /// The address after the call taken back, for the walk to follow, or
     /// `None` when every such call still holds.
-    pub(super) fn reopen(&mut self, ended: &mut Vec<u64>) -> Option<(u64, Via)> {
-        let at = self.status_ends.iter().position(|(_, _, ways)| {
-            ways.iter()
-                .any(|w| self.enters(*w) || self.by_next.get(w).is_some_and(|f| f.count > 1))
-        })?;
-        let (call, next, _) = self.status_ends.remove(at);
-        ended.retain(|&e| e != call);
+    pub(super) fn reopen(&mut self, ended: &mut BTreeSet<u64>) -> Option<(u64, Via)> {
+        let (call, next) = self.status_ends.reopen()?;
+        ended.remove(&call);
         Some((next, Via::Fall))
+    }
+}
+
+/// The calls one walk ended for the status they pass glibc's `error`, each
+/// held until a way in between the status and the call is found.
+///
+/// The calls are kept by the addresses a way in breaks them at, so finding
+/// one costs a look-up and not a pass over every call still held.
+#[derive(Default)]
+pub(crate) struct StatusEnds {
+    /// Each call with the address after it, in the order the walk ended
+    /// them; `None` once taken back.
+    calls: Vec<Option<(u64, u64)>>,
+    /// The indices in `calls` of the calls a way in at an address breaks.
+    ways: BTreeMap<u64, Vec<usize>>,
+    /// The indices in `calls` of the calls a way in was found for.
+    entered: BTreeSet<usize>,
+}
+
+impl StatusEnds {
+    /// Holds a call the walk ended.
+    ///
+    /// # Arguments
+    ///
+    /// * `call` - The call's address.
+    /// * `next` - The address after it.
+    /// * `ways` - The addresses a way in breaks it at, none found so far.
+    pub(crate) fn hold(&mut self, call: u64, next: u64, ways: Vec<u64>) {
+        for way in ways {
+            self.ways.entry(way).or_default().push(self.calls.len());
+        }
+        self.calls.push(Some((call, next)));
+    }
+
+    /// Notes a way in the walk found.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - The address it enters at.
+    pub(crate) fn enter(&mut self, va: u64) {
+        self.entered
+            .extend(self.ways.remove(&va).unwrap_or_default());
+    }
+
+    /// Takes back the call ended first of those a way in was found for.
+    ///
+    /// The walk asks each time its queue runs dry, so the calls still held
+    /// when it finishes were checked against every way in; each call is
+    /// taken back at most once, so the asking ends.
+    ///
+    /// # Returns
+    ///
+    /// The call and the address after it, or `None` when every call still
+    /// holds.
+    pub(crate) fn reopen(&mut self) -> Option<(u64, u64)> {
+        while let Some(first) = self.entered.pop_first() {
+            let call = self.calls.get_mut(first).and_then(Option::take);
+            if call.is_some() {
+                return call;
+            }
+        }
+        None
     }
 }
 
