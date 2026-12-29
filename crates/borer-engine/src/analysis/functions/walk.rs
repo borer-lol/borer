@@ -814,27 +814,44 @@ impl WalkState<'_> {
     /// `guess_gaps`, each aligned first instruction of a gap between
     /// functions.
     ///
+    /// The sections scanned together hold at most as many bytes as the file:
+    /// sound sections back disjoint file bytes, so that cuts none of theirs,
+    /// and a table that maps the same bytes over and over is not scanned
+    /// once per row. A raised cancel flag stops the scan at the next gap.
+    ///
     /// # Arguments
     ///
     /// * `guess_gaps` - Whether a bare gap start is a seed: the file
     ///   declared too little of its code to say where its functions are.
+    /// * `incomplete` - Set when a section was not scanned whole.
     ///
     /// # Returns
     ///
     /// The padding seeds and the gap seeds, each sorted and unique, at most
     /// [`SEEDS_MAX`] between them.
-    pub(super) fn gap_seeds(&mut self, guess_gaps: bool) -> (Vec<u64>, Vec<u64>) {
+    pub(super) fn gap_seeds(
+        &mut self,
+        guess_gaps: bool,
+        incomplete: &mut bool,
+    ) -> (Vec<u64>, Vec<u64>) {
         let program = self.worker.cursors.program;
         let bitness = self.worker.cursors.bitness;
         let blocks = self.take_covered();
         let ranges = Covered::ranges(program, &self.functions);
         let mut pad_seeds: Vec<u64> = Vec::new();
         let mut gap_seeds: Vec<u64> = Vec::new();
+        let mut room = from_usize(program.bytes.len());
         'sec: for s in &program.sections {
             if !s.executable || s.file_size == 0 {
                 continue;
             }
-            for gap in blocks.uncovered(s.va.0, s.va.0 + s.file_size) {
+            let size = s.file_size.min(room);
+            room -= size;
+            *incomplete |= size < s.file_size;
+            for gap in blocks.uncovered(s.va.0, s.va.0 + size) {
+                if crate::cancel::Cancel::raised() {
+                    break 'sec;
+                }
                 let between_functions = !ranges.contains(gap.start);
                 let mut va = gap.start;
                 let hi = gap.end;

@@ -634,7 +634,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         .fold(0u64, |n, s| n.saturating_add(s.file_size));
     let guess_gaps = declared.saturating_mul(4) < code;
     for round in 0..GAP_ROUNDS_MAX {
-        let (pad_seeds, gap_seeds) = st.gap_seeds(guess_gaps);
+        let (pad_seeds, gap_seeds) = st.gap_seeds(guess_gaps, &mut incomplete);
         if pad_seeds.is_empty() && gap_seeds.is_empty() {
             break;
         }

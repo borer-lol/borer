@@ -1321,6 +1321,11 @@ impl Discovery<'_> {
     /// guessed at: the unreached blocks of a function never found open that
     /// way too.
     ///
+    /// The sections swept together hold at most as many bytes as the file:
+    /// sound sections back disjoint file bytes, so that cuts none of theirs,
+    /// and a table that maps the same bytes over and over is not swept once
+    /// per row. A cut leaves discovery incomplete.
+    ///
     /// # Arguments
     ///
     /// * `text` - The code.
@@ -1328,11 +1333,16 @@ impl Discovery<'_> {
     /// # Returns
     ///
     /// The guesses in address order, at most [`SEEDS_MAX`].
-    fn gap_seeds(&self, text: &Text<'_>) -> Vec<u64> {
+    fn gap_seeds(&mut self, text: &Text<'_>) -> Vec<u64> {
         let covered = self.covered();
         let mut seeds = Vec::new();
+        let mut room = from_usize(self.program.bytes.len());
         for &(start, bytes) in &text.sections {
-            let end = start.saturating_add(from_usize(bytes.len()));
+            let held = from_usize(bytes.len());
+            let size = held.min(room);
+            room -= size;
+            self.incomplete |= size < held;
+            let end = start.saturating_add(size);
             let mut cursor = start;
             let first = covered.partition_point(|c| c.1 <= start);
             for &(lo, hi) in covered.get(first..).unwrap_or_default() {
@@ -1355,7 +1365,8 @@ impl Discovery<'_> {
         seeds
     }
 
-    /// Sweeps one gap for guesses ([`Discovery::gap_seeds`]).
+    /// Sweeps one gap for guesses ([`Discovery::gap_seeds`]), none once the
+    /// cancel flag is raised.
     ///
     /// # Arguments
     ///
@@ -1364,6 +1375,9 @@ impl Discovery<'_> {
     /// * `hi` - Its end (exclusive).
     /// * `seeds` - Collects the guesses.
     fn sweep_gap(&self, text: &Text<'_>, lo: u64, hi: u64, seeds: &mut Vec<u64>) {
+        if crate::cancel::Cancel::raised() {
+            return;
+        }
         let Some(first) = lo.checked_next_multiple_of(STEP) else {
             return;
         };

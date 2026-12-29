@@ -14,7 +14,8 @@
 //!
 //! The address bits discovery keeps are sized by the code the file holds:
 //! not per walker thread, not by a section's stated memory size, and not
-//! once per section that maps the same file bytes. A base relocation table
+//! once per section that maps the same file bytes. The scan of the code no
+//! function covers reads no more than that either. A base relocation table
 //! of more than a million entries is read to its last word, a block whose
 //! stated size runs past the table keeps what the table holds on any host,
 //! and a table of millions of distinct words costs discovery less than four
@@ -24,12 +25,13 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::Program;
+use borer_engine::num::from_usize;
+use borer_engine::program::{Arch, Program, Section};
 use borer_engine::progress::Workers;
 
 use super::{
-    BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, comparable, elfgen,
-    load, pe, pe32, put16, put32, put64, serial, text,
+    BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, assert_scales,
+    comparable, elfgen, load, pe, pe32, put16, put32, put64, serial, text, timed,
 };
 
 /// The exception directory's slot.
@@ -504,6 +506,78 @@ fn a_section_table_that_overstates_code_sizes_no_bits() {
         vast < base + 4 * len,
         "a vast section held {vast} bytes, the sound image {base}"
     );
+}
+
+/// Returns an image with no entry whose `count` code sections each map all of
+/// `code`, at addresses of their own.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `code` - The file.
+/// * `count` - The sections.
+fn overlaid(arch: Arch, code: Vec<u8>, count: usize) -> Program {
+    let size = from_usize(code.len());
+    let sections = (1..=from_usize(count))
+        .map(|k| Section::mapped(".text", k * (size + 0x1000), 0, size, false, true))
+        .collect();
+    Program::raw(code, arch, 0, None, sections)
+}
+
+/// Code sections over the same file bytes are scanned for functions in the
+/// time one of them takes.
+///
+/// No byte of the file is an instruction, so each is a decode of its own,
+/// and each was decoded again for every section that maps it. Eight times
+/// the sections may take four times as long.
+#[test]
+fn code_sections_over_the_same_bytes_are_scanned_once() {
+    let _serial = serial();
+    assert_scales("overlaid sections", 2, 8, 4, |count| {
+        let p = overlaid(Arch::X86_64, vec![0x06; 1 << 20], count); // ASM: no x64 instruction
+        let (a, took) = timed(|| Analysis::compute(&p));
+        assert!(a.functions.is_empty(), "{count}");
+        took
+    });
+}
+
+/// The scan for functions nothing names stops once it read as many bytes as
+/// the file holds, and says so; sections that share no bytes are scanned to
+/// their ends.
+///
+/// The file is 256 functions of 16 bytes, padding first, so the last one ends
+/// with the file. Two sections that halve it, one mapped past its file bytes,
+/// and a third that holds none in the file leave every function found. Eight
+/// sections over the same bytes found each function eight times.
+#[test]
+fn the_scan_of_the_gaps_reads_no_more_than_the_file_holds() {
+    let _serial = serial();
+    let mut x64 = vec![0xcc; 11]; // ASM: int3
+    x64.extend([0x53, 0x31, 0xc0, 0x5b, 0xc3]); // ASM: push rbx; xor eax, eax; pop rbx; ret
+    let arm64 = [
+        0xd503_201f_u32, // ASM: nop
+        0xa9bf_7bfd,     // ASM: stp x29, x30, [sp, #-16]!
+        0xa8c1_7bfd,     // ASM: ldp x29, x30, [sp], #16
+        0xd65f_03c0,     // ASM: ret
+    ];
+    let arm64 = arm64.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for (arch, unit) in [(Arch::X86_64, x64), (Arch::Arm64, arm64)] {
+        let code = unit.repeat(256);
+        let found = |p: &Program| {
+            let a = Analysis::compute(p);
+            (a.functions.len(), a.incomplete)
+        };
+        let mut padded = Section::mapped(".text", 0x1000, 0, 0x800, false, true);
+        padded.vsize = 0x1000;
+        let mut unbacked = Section::mapped(".bss", 0x3000, 0, 0x1000, true, true);
+        unbacked.file_size = 0;
+        let rest = Section::mapped(".rest", 0x2000, 0x800, 0x800, false, true);
+        let sound = vec![padded, unbacked, rest];
+        let sound = Program::raw(code.clone(), arch, 0, None, sound);
+        assert_eq!(found(&sound), (256, false), "{arch:?}");
+        assert_eq!(found(&overlaid(arch, code.clone(), 1)), (256, false));
+        assert_eq!(found(&overlaid(arch, code, 8)), (256, true), "{arch:?}");
+    }
 }
 
 /// A base relocation table of more than a million entries in one page
