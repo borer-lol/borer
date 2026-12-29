@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use super::super::super::expr::Key;
 use super::super::super::verify::{FRAME_SPAN, low};
 use super::super::Witness;
-use super::super::term::{self, LANES, Points};
+#[cfg(test)]
+use super::super::term;
+use super::super::term::{LANES, Points, SHARED_MAX, Shared};
 use super::Claimed;
 use crate::fxmap::FxHashMap;
 use crate::num::{from_usize, saturating_usize};
@@ -117,6 +119,7 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
     near.sort_unstable();
     near.dedup();
     let mut ins: Vec<(Key, [u64; LANES])> = inputs.keys().map(|&k| (k, [0; LANES])).collect();
+    let mut shared = Shared::new(SHARED_MAX);
     for batch in BATCHES {
         let states = saturating_usize(batch.end - batch.start);
         let mut seeds = [0; LANES];
@@ -138,11 +141,7 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
             width,
             lanes,
         };
-        let differ = term::values(&c.text, &at)
-            .compare(&term::values(&c.machine, &at), |x, y| {
-                (x ^ y) & low(c.bits) != 0
-            })
-            .holding();
+        let differ = shared.differing(&c.text, &c.machine, c.bits, &at);
         if let Some(lane) = (0..LANES).find(|lane| differ >> lane & 1 == 1) {
             return Some(ins.iter().map(|(k, values)| (*k, values[lane])).collect());
         }

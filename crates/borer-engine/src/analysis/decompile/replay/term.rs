@@ -22,8 +22,8 @@
 //! agree in every state exactly when their sets do.
 //!
 //! Equal normal forms prove two values equal wherever both are defined.
-//! Different ones prove nothing; [`values`] then evaluates both in concrete
-//! states to look for one that tells them apart.
+//! Different ones prove nothing; [`Shared::differing`] then evaluates both in
+//! concrete states to look for one that tells them apart.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -31,7 +31,7 @@ use std::rc::Rc;
 use super::super::expr::{Expr, Key, Op, UnOp, fold, unary};
 use super::super::floats::{float_arith, float_of, float_to_int, float_un};
 use super::super::verify::{bin_width, low, sext};
-use crate::fxmap::FxHashMap;
+use crate::fxmap::{FxHashMap, FxHashSet};
 
 /// Most monomials a product of two sums keeps before the product stays an
 /// opaque multiply.
@@ -1260,12 +1260,19 @@ impl Points<'_> {
     /// * `address` - The first byte's address.
     /// * `bytes` - How many bytes.
     /// * `held` - The bytes written over memory, by address in order.
+    /// * `values` - Evaluates one of them in these states.
     ///
     /// # Returns
     ///
     /// The word, no value in a state where the bytes run past the top of
     /// the address space or one of them has none.
-    fn read(&self, address: &Column, bytes: u8, held: &[(u64, Term)]) -> Column {
+    fn read(
+        &self,
+        address: &Column,
+        bytes: u8,
+        held: &[(u64, Term)],
+        mut values: impl FnMut(&Term) -> Column,
+    ) -> Column {
         let mask = low(self.width);
         let past = u64::from(bytes.saturating_sub(1));
         let mut written: FxHashMap<usize, Column> = FxHashMap::default();
@@ -1279,7 +1286,7 @@ impl Points<'_> {
                 let byte = match held.binary_search_by_key(&x, |(k, _)| *k) {
                     Ok(j) => written
                         .entry(j)
-                        .or_insert_with(|| values(&held[j].1, self))
+                        .or_insert_with(|| values(&held[j].1))
                         .lane(lane)?,
                     Err(_) => mix(seed.rotate_left(29) ^ x),
                 };
@@ -1296,7 +1303,7 @@ impl Points<'_> {
 
 /// A term's value in each of the states it is evaluated in.
 #[derive(Debug)]
-pub(super) struct Column {
+struct Column {
     /// The values, one for each state.
     values: Vec<u64>,
     /// The states with a value, a bit each: the rest hold anything.
@@ -1304,6 +1311,18 @@ pub(super) struct Column {
 }
 
 impl Column {
+    /// Returns a copy with values in some of the states alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `lanes` - The states that keep theirs, a bit each.
+    fn within(&self, lanes: u64) -> Self {
+        Self {
+            values: self.values.clone(),
+            known: self.known & lanes,
+        }
+    }
+
     /// Returns the value in one state, `None` where it has none.
     ///
     /// # Arguments
@@ -1394,7 +1413,7 @@ impl Column {
     ///
     /// * `other` - The other column.
     /// * `test` - The comparison.
-    pub(super) fn compare(&self, other: &Self, test: impl Fn(u64, u64) -> bool) -> Truths {
+    fn compare(&self, other: &Self, test: impl Fn(u64, u64) -> bool) -> Truths {
         let pairs = self.values.iter().zip(other.values.iter()).enumerate();
         Truths {
             holds: pairs.fold(0, |holds, (lane, (v, o))| {
@@ -1407,7 +1426,7 @@ impl Column {
 
 /// A predicate in each of the states it is decided in.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Truths {
+struct Truths {
     /// The states it holds in, a bit each; anything where it has no answer.
     holds: u64,
     /// The states it has an answer in, a bit each.
@@ -1416,7 +1435,7 @@ pub(super) struct Truths {
 
 impl Truths {
     /// Returns the states the predicate holds in, a bit each.
-    pub(super) fn holding(self) -> u64 {
+    fn holding(self) -> u64 {
         self.known & self.holds
     }
 
@@ -1453,116 +1472,228 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 32)
 }
 
-/// Evaluates a term in many states, walking it once for all of them.
+/// Most values [`Shared`] holds at once, of at most [`LANES`] states each.
+pub(super) const SHARED_MAX: usize = 1024;
+
+/// The values of a claim's nodes that several places of it read, so that
+/// each is evaluated once per batch of states and not once per place.
 ///
-/// # Arguments
-///
-/// * `t` - The term.
-/// * `at` - The states.
-///
-/// # Returns
-///
-/// The values, none in a state where the replay's evaluation has none.
-pub(super) fn values(t: &Term, at: &Points<'_>) -> Column {
-    let of = |t: &Term| values(t, at);
-    match t {
-        Term::Const(v) => at.constant(*v),
-        Term::In(k, b) => at.input(*k).cut(*b),
-        Term::Mem(a, n, held) => at.read(&of(a), *n, held),
-        Term::Undef => at.unknown(),
-        Term::Poly(w, p) => p
-            .iter()
-            .map(|(atoms, k)| {
-                atoms.iter().fold(at.constant(*k), |product, a| {
-                    product.join(&of(a), u64::wrapping_mul)
-                })
-            })
-            .fold(at.constant(0), |sum, product| {
-                sum.join(&product, u64::wrapping_add)
-            })
-            .cut(*w),
-        Term::Logic(op, w, xs) => {
-            let start = match op {
-                Logic::And => u64::MAX,
-                Logic::Or | Logic::Xor => 0,
-            };
-            xs.iter()
-                .fold(at.constant(start), |acc, x| {
-                    acc.join(&of(x), |l, r| match op {
-                        Logic::And => l & r,
-                        Logic::Or => l | r,
-                        Logic::Xor => l ^ r,
-                    })
-                })
-                .cut(*w)
-        }
-        Term::Bin(op, w, a, b) => of(a).try_join(&of(b), |l, r| {
-            const_of(&fold(*op, Expr::Const(l), Expr::Const(r), *w))
-        }),
-        Term::Un(op, w, a) => of(a).try_map(|v| const_of(&unary(*op, Expr::Const(v), *w))),
-        Term::Sext(a, b) => of(a).try_map(|v| sext(v, *b)),
-        Term::Truth(p) => truths(p, at).column(at),
-        Term::Ite(p, a, b) => {
-            let p = truths(p, at);
-            let side = |t: &Term, lanes: u64| {
-                if lanes == 0 {
-                    at.unknown()
-                } else {
-                    values(t, &Points { lanes, ..*at })
-                }
-            };
-            let mut out = side(a, p.holding());
-            let other = side(b, p.failing());
-            for (lane, (v, o)) in out.values.iter_mut().zip(other.values.iter()).enumerate() {
-                if other.known >> lane & 1 == 1 {
-                    *v = *o;
-                }
-            }
-            out.known |= other.known;
-            out
-        }
-        Term::Float(op, fa, fb, a, b) => of(a).try_join(&of(b), |l, r| {
-            float_arith(*op, float_of(l, *fa), float_of(r, *fb), (*fa).max(*fb))
-        }),
-        Term::FloatUn(op, fb, a) => of(a).try_map(|v| float_un(*op, v, *fb)),
-        Term::ToInt(fb, bits, a) => of(a).try_map(|v| Some(float_to_int(v, *fb, *bits))),
-    }
+/// A node is known by its address, so one instance serves the terms of one
+/// claim, all alive while it does.
+#[derive(Debug)]
+pub(super) struct Shared {
+    /// Most values held at once.
+    room: usize,
+    /// The nodes a batch before read in one place alone: their values are
+    /// not held again.
+    once: FxHashSet<*const Term>,
+    /// The values of the batch being evaluated.
+    held: FxHashMap<*const Term, Held>,
 }
 
-/// Decides a predicate in many states, walking it once for all of them.
-///
-/// # Arguments
-///
-/// * `p` - The predicate.
-/// * `at` - The states.
-///
-/// # Returns
-///
-/// Where it holds, no answer in a state where the replay's evaluation has
-/// none.
-fn truths(p: &Pred, at: &Points<'_>) -> Truths {
-    let of = |t: &Term| values(t, at);
-    match p {
-        Pred::Is(b) => Truths {
-            holds: if *b { u64::MAX } else { 0 },
-            known: at.lanes,
-        },
-        Pred::Zero(t) => of(t).test(|v| v == 0),
-        Pred::Ult(a, b) => of(a).compare(&of(b), |l, r| l < r),
-        Pred::Slt(w, a, b) => {
-            let signed = |t: &Term| of(t).try_map(|v| sext(v, *w));
-            signed(a).compare(&signed(b), |l, r| l.cast_signed() < r.cast_signed())
+/// A node's value in a batch of states.
+#[derive(Debug)]
+struct Held {
+    /// The value.
+    column: Column,
+    /// The states that took part, a bit each.
+    lanes: u64,
+    /// Whether another place read it.
+    again: bool,
+}
+
+impl Shared {
+    /// Returns one that holds nothing yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `room` - Most values it holds at once, [`SHARED_MAX`] but in a test.
+    pub(super) fn new(room: usize) -> Self {
+        Self {
+            room,
+            once: FxHashSet::default(),
+            held: FxHashMap::default(),
         }
-        Pred::Bit(i, t) => of(t).test(|v| v >> i & 1 == 1),
-        Pred::Float(set, fb, a, b) => of(a).compare(&of(b), |l, r| set & outcome(l, r, *fb) != 0),
-        Pred::Not(q) => {
-            let q = truths(q, at);
-            Truths {
-                holds: !q.holds,
-                ..q
+    }
+
+    /// Returns the states in which two terms of the claim differ in their low
+    /// bits, a bit each.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - One term.
+    /// * `b` - The other.
+    /// * `bits` - The bits compared.
+    /// * `at` - The states.
+    pub(super) fn differing(&mut self, a: &Term, b: &Term, bits: u8, at: &Points<'_>) -> u64 {
+        self.next_batch();
+        self.values(a, at)
+            .compare(&self.values(b, at), |x, y| (x ^ y) & low(bits) != 0)
+            .holding()
+    }
+
+    /// Drops the values held, and keeps which nodes one place alone read.
+    fn next_batch(&mut self) {
+        let read_once = self.held.drain().filter(|(_, held)| !held.again);
+        self.once.extend(read_once.map(|(node, _)| node));
+    }
+
+    /// Evaluates a node of the claim, or gives its value again where another
+    /// place read it in all these states.
+    ///
+    /// A state's value depends on no other state, so a value in more states
+    /// gives the one in fewer.
+    ///
+    /// # Arguments
+    ///
+    /// * `t` - The node.
+    /// * `at` - The states.
+    fn of(&mut self, t: &Rc<Term>, at: &Points<'_>) -> Column {
+        let node = Rc::as_ptr(t);
+        let leaf = matches!(**t, Term::Const(_) | Term::In(..) | Term::Undef);
+        if leaf || Rc::strong_count(t) == 1 || self.once.contains(&node) {
+            return self.values(t, at);
+        }
+        if let Some(held) = self.held.get_mut(&node)
+            && at.lanes & !held.lanes == 0
+        {
+            held.again = true;
+            return held.column.within(at.lanes);
+        }
+        let column = self.values(t, at);
+        if let Some(held) = self.held.get_mut(&node) {
+            (held.column, held.lanes) = (column.within(at.lanes), at.lanes);
+        } else if self.held.len() < self.room {
+            let held = Held {
+                column: column.within(at.lanes),
+                lanes: at.lanes,
+                again: false,
+            };
+            self.held.insert(node, held);
+        }
+        column
+    }
+
+    /// Evaluates a term in many states, walking it once for all of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `t` - The term.
+    /// * `at` - The states.
+    ///
+    /// # Returns
+    ///
+    /// The values, none in a state where the replay's evaluation has none.
+    fn values(&mut self, t: &Term, at: &Points<'_>) -> Column {
+        match t {
+            Term::Const(v) => at.constant(*v),
+            Term::In(k, b) => at.input(*k).cut(*b),
+            Term::Mem(a, n, held) => {
+                let address = self.of(a, at);
+                at.read(&address, *n, held, |byte| self.values(byte, at))
             }
+            Term::Undef => at.unknown(),
+            Term::Poly(w, p) => p
+                .iter()
+                .map(|(atoms, k)| {
+                    atoms.iter().fold(at.constant(*k), |product, a| {
+                        product.join(&self.values(a, at), u64::wrapping_mul)
+                    })
+                })
+                .fold(at.constant(0), |sum, product| {
+                    sum.join(&product, u64::wrapping_add)
+                })
+                .cut(*w),
+            Term::Logic(op, w, xs) => {
+                let start = match op {
+                    Logic::And => u64::MAX,
+                    Logic::Or | Logic::Xor => 0,
+                };
+                xs.iter()
+                    .fold(at.constant(start), |acc, x| {
+                        acc.join(&self.values(x, at), |l, r| match op {
+                            Logic::And => l & r,
+                            Logic::Or => l | r,
+                            Logic::Xor => l ^ r,
+                        })
+                    })
+                    .cut(*w)
+            }
+            Term::Bin(op, w, a, b) => self.of(a, at).try_join(&self.of(b, at), |l, r| {
+                const_of(&fold(*op, Expr::Const(l), Expr::Const(r), *w))
+            }),
+            Term::Un(op, w, a) => self
+                .of(a, at)
+                .try_map(|v| const_of(&unary(*op, Expr::Const(v), *w))),
+            Term::Sext(a, b) => self.of(a, at).try_map(|v| sext(v, *b)),
+            Term::Truth(p) => self.truths(p, at).column(at),
+            Term::Ite(p, a, b) => {
+                let p = self.truths(p, at);
+                let mut side = |t: &Rc<Term>, lanes: u64| {
+                    if lanes == 0 {
+                        at.unknown()
+                    } else {
+                        self.of(t, &Points { lanes, ..*at })
+                    }
+                };
+                let mut out = side(a, p.holding());
+                let other = side(b, p.failing());
+                for (lane, (v, o)) in out.values.iter_mut().zip(other.values.iter()).enumerate() {
+                    if other.known >> lane & 1 == 1 {
+                        *v = *o;
+                    }
+                }
+                out.known |= other.known;
+                out
+            }
+            Term::Float(op, fa, fb, a, b) => self.of(a, at).try_join(&self.of(b, at), |l, r| {
+                float_arith(*op, float_of(l, *fa), float_of(r, *fb), (*fa).max(*fb))
+            }),
+            Term::FloatUn(op, fb, a) => self.of(a, at).try_map(|v| float_un(*op, v, *fb)),
+            Term::ToInt(fb, bits, a) => self
+                .of(a, at)
+                .try_map(|v| Some(float_to_int(v, *fb, *bits))),
         }
-        Pred::Undef => Truths { holds: 0, known: 0 },
+    }
+
+    /// Decides a predicate in many states, walking it once for all of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The predicate.
+    /// * `at` - The states.
+    ///
+    /// # Returns
+    ///
+    /// Where it holds, no answer in a state where the replay's evaluation has
+    /// none.
+    fn truths(&mut self, p: &Pred, at: &Points<'_>) -> Truths {
+        match p {
+            Pred::Is(b) => Truths {
+                holds: if *b { u64::MAX } else { 0 },
+                known: at.lanes,
+            },
+            Pred::Zero(t) => self.values(t, at).test(|v| v == 0),
+            Pred::Ult(a, b) => self
+                .values(a, at)
+                .compare(&self.values(b, at), |l, r| l < r),
+            Pred::Slt(w, a, b) => {
+                let mut signed = |t: &Term| self.values(t, at).try_map(|v| sext(v, *w));
+                signed(a).compare(&signed(b), |l, r| l.cast_signed() < r.cast_signed())
+            }
+            Pred::Bit(i, t) => self.values(t, at).test(|v| v >> i & 1 == 1),
+            Pred::Float(set, fb, a, b) => self
+                .values(a, at)
+                .compare(&self.values(b, at), |l, r| set & outcome(l, r, *fb) != 0),
+            Pred::Not(q) => {
+                let q = self.truths(q, at);
+                Truths {
+                    holds: !q.holds,
+                    ..q
+                }
+            }
+            Pred::Undef => Truths { holds: 0, known: 0 },
+        }
     }
 }
 
@@ -1597,6 +1728,18 @@ impl Point<'_> {
     }
 }
 
+/// Evaluates a term in many states, each place of it on its own
+/// ([`Shared::values`]).
+///
+/// # Arguments
+///
+/// * `t` - The term.
+/// * `at` - The states.
+#[cfg(test)]
+fn values(t: &Term, at: &Points<'_>) -> Column {
+    Shared::new(0).values(t, at)
+}
+
 /// Evaluates a term in one state ([`values`]).
 ///
 /// # Arguments
@@ -1608,7 +1751,7 @@ fn value(t: &Term, at: &Point<'_>) -> Option<u64> {
     at.alone(|at| values(t, at).lane(0))
 }
 
-/// Decides a predicate in one state ([`truths`]).
+/// Decides a predicate in one state ([`Shared::truths`]).
 ///
 /// # Arguments
 ///
@@ -1616,7 +1759,7 @@ fn value(t: &Term, at: &Point<'_>) -> Option<u64> {
 /// * `at` - The state.
 #[cfg(test)]
 pub(super) fn holds(p: &Pred, at: &Point<'_>) -> Option<bool> {
-    let p = at.alone(|at| truths(p, at));
+    let p = at.alone(|at| Shared::new(0).truths(p, at));
     (p.known & 1 == 1).then_some(p.holds & 1 == 1)
 }
 
@@ -1627,13 +1770,15 @@ pub(super) fn holds(p: &Pred, at: &Point<'_>) -> Option<bool> {
 )]
 mod tests {
     use super::{
-        EQ, GT, LANES, LT, Point, Points, Pred, Term, UN, add, bin, const_of, float_rel, int_bin,
-        ite, mul, narrow, sign_extend, sub, un, value, values, zero,
+        EQ, GT, LANES, LT, Logic, Point, Points, Pred, SHARED_MAX, Shared, Term, UN, add, bin,
+        const_of, float_rel, int_bin, ite, mul, narrow, sign_extend, sub, un, value, values, zero,
     };
     use crate::analysis::decompile::expr::{Expr, Key, Op, Ty, UnOp, fold, unary};
     use crate::analysis::decompile::verify::{low, sext};
     use crate::fxmap::FxHashMap;
     use crate::isa::x86::Register;
+    use crate::num::from_usize;
+    use std::rc::Rc;
 
     /// A small expression over two variables, built once as a term and
     /// evaluated once with bits.
@@ -1827,6 +1972,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Draws a value whose nodes read one another in several places: twelve
+    /// operators, each over nodes drawn from all those before it.
+    ///
+    /// # Arguments
+    ///
+    /// * `d` - Where the draws come from.
+    fn woven(d: &mut Draw) -> Rc<Term> {
+        let mut nodes: Vec<Rc<Term>> = KEYS.map(|k| Rc::new(Term::In(k, 64))).into();
+        nodes.push(Rc::new(Term::Const(3)));
+        for _ in 0..12 {
+            let mut one = || Rc::clone(&nodes[d.below(from_usize(nodes.len()))]);
+            let (a, b, c) = (one(), one(), one());
+            let own = |t: &Rc<Term>| Term::clone(t);
+            let node = match d.below(5) {
+                0 => Term::Bin(Op::Div, 64, a, b),
+                1 => Term::Ite(Rc::new(Pred::Ult(own(&a), own(&b))), b, c),
+                2 => Term::Mem(a, 2, [(0, own(&b)), (1, own(&c))].into()),
+                3 => Term::Sext(a, 16),
+                _ => Term::Logic(Logic::Xor, 64, vec![own(&a), own(&b)]),
+            };
+            nodes.push(Rc::new(node));
+        }
+        Rc::clone(&nodes[nodes.len() - 1])
+    }
+
+    /// A value held for the places that read it is the one each would
+    /// evaluate, in every state of one batch after another, wherever a choice
+    /// leaves states out.
+    #[test]
+    fn a_held_value_is_the_one_each_place_evaluates() {
+        let mut d = Draw(13);
+        let mut read_again = 0;
+        for _ in 0..500 {
+            let t = woven(&mut d);
+            let mut shared = Shared::new(SHARED_MAX);
+            for states in [2, 62, LANES] {
+                let mut ins = KEYS.map(|k| (k, [0u64; LANES]));
+                ins.sort_unstable();
+                for v in ins.iter_mut().flat_map(|(_, column)| column) {
+                    *v = d.next() >> d.below(64);
+                }
+                let seeds = [1; LANES];
+                let at = Points {
+                    ins: &ins,
+                    seeds: &seeds[..states],
+                    width: 64,
+                    lanes: u64::MAX >> (LANES - states) & !2,
+                };
+                shared.next_batch();
+                let (held, plain) = (shared.values(&t, &at), values(&t, &at));
+                let lanes = |c: &super::Column| (0..states).map(|l| c.lane(l)).collect::<Vec<_>>();
+                assert_eq!(lanes(&held), lanes(&plain), "{t:?}");
+                read_again += shared.held.values().filter(|h| h.again).count();
+            }
+        }
+        assert!(read_again > 0, "no value was held for another place");
+    }
+
+    /// A value two places read is evaluated once per batch, however often the
+    /// places above it repeat, and one a single place reads is held in the
+    /// first batch alone.
+    #[test]
+    fn only_a_value_read_again_is_held_past_the_first_batch() {
+        let single = Rc::new(Term::Sext(Rc::new(Term::In(KEYS[0], 64)), 8));
+        let mut t = Rc::new(Term::Sext(Rc::clone(&single), 32));
+        for _ in 0..16 {
+            t = Rc::new(Term::Bin(Op::Xor, 64, Rc::clone(&t), Rc::clone(&t)));
+        }
+        let ins = [(KEYS[0], [5; LANES])];
+        let at = Points {
+            ins: &ins,
+            seeds: &[1; LANES],
+            width: 64,
+            lanes: u64::MAX,
+        };
+        let mut shared = Shared::new(SHARED_MAX);
+        for held in [17, 16, 16] {
+            assert_eq!(shared.differing(&t, &Term::Const(0), 64, &at), 0);
+            assert_eq!(shared.held.len(), held);
+            assert_eq!(shared.held.values().filter(|h| h.again).count(), 16);
+        }
+        assert!(shared.once.contains(&Rc::as_ptr(&single)));
     }
 
     /// A state lacks a value only for what it reads itself: a choice takes
