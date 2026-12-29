@@ -60,7 +60,7 @@ pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
 use kernel::possible_reads;
 pub(in crate::analysis::decompile) use kernel::{
-    KernelArity, implicit_reads, is_fast_fail, passed_reads, stack_passed,
+    KernelArity, SystemCalls, implicit_reads, is_fast_fail, passed_reads, stack_passed,
 };
 pub(in crate::analysis::decompile) use memo::*;
 use needs::Walk;

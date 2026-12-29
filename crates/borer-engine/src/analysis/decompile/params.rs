@@ -426,7 +426,7 @@ fn reads_unnamed(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
     matches!(
         instr.flow_control(),
         FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-    ) || !lift::implicit_reads(ctx, instr).is_empty()
+    ) || !lift::implicit_reads(ctx, &ctx.system_calls, instr).is_empty()
 }
 
 /// Tells whether `instrs` reads `canon` before overwriting it or calling.

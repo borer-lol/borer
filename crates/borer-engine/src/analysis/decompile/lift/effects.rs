@@ -549,7 +549,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
     let (mut read, mut written) = (BTreeMap::new(), BTreeSet::new());
     let mut pushed: Vec<Option<(Register, bool)>> = Vec::new();
     let (mut seen, mut forward) = (0usize, None);
-    let mut homes = Homes::new(ctx.bitness, conv);
+    let (mut homes, calls) = (Homes::new(ctx.bitness, conv), SystemCalls::of(f.entry));
     'blocks: for b in &f.blocks {
         let mut va = b.start;
         while va < b.end {
@@ -612,7 +612,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 continue;
             }
             let coded = is_fast_fail(ctx, &i);
-            for &r in implicit_reads(ctx, &i) {
+            for &r in implicit_reads(ctx, &calls, &i) {
                 let r = canon(r, ctx.bitness);
                 if conv.slot(r).is_some() && !written.contains(&r) {
                     read.entry(r)
@@ -769,7 +769,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     /// Most wrappers followed to the function that reads the arguments.
     const FORWARD_MAX: usize = 4;
     let Some(t) = static_target(instr).filter(|&t| t != 0) else {
-        let read: Vec<Register> = implicit_reads(ctx, instr)
+        let read: Vec<Register> = implicit_reads(ctx, &ctx.system_calls, instr)
             .iter()
             .map(|&r| canon(r, ctx.bitness))
             .collect();

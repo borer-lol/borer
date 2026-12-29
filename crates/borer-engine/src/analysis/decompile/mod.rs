@@ -295,6 +295,8 @@ struct Ctx<'a> {
     /// Bare name of the function, so its own `__FUNCSIG__` literal renders
     /// as the macro.
     own_name: std::sync::Arc<str>,
+    /// The system calls the function makes.
+    system_calls: lift::SystemCalls,
     /// The prototype an agent stated for the function
     /// ([`Overlay::prototypes`]), which the signature, the parameters and
     /// the return shape follow ahead of debug information and inference.
@@ -765,6 +767,7 @@ fn new_ctx<'a>(
         ret_rdx: false,
         param_class: BTreeMap::new(),
         own_name: std::sync::Arc::from(expr::bare(&name_of(analysis, overlay, f.entry))),
+        system_calls: lift::SystemCalls::of(f.entry),
         stated,
         debug_ret: match stated {
             Some(p) => p.ret.as_ref().map(crate::analysis::protos::CType::spell),
