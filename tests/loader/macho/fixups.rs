@@ -22,6 +22,8 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Program, SymbolKind};
 use borer_engine::reloc::{Key, Signing};
 
+mod tables;
+
 /// Where `__TEXT` is mapped: the image base.
 const TEXT: u64 = 0x1_0000_0000;
 /// The entry: `xor eax, eax; ret` (x86-64) or `ret` (arm64).
