@@ -35,7 +35,7 @@ use super::{
     read_word, seeds,
 };
 use crate::isa::rv::{self, Alu, FOp, Flow, Insn, Op, RA, Reg, T0, Xlen, ZERO};
-use crate::program::{Program, SymbolKind};
+use crate::program::{Program, Spans, SymbolKind};
 
 /// Most instructions one walk decodes.
 const WALK_MAX: usize = 1 << 18;
@@ -726,17 +726,16 @@ fn walk_named(cx: &mut Ctx<'_>, walks: &mut Walks, seeds: Vec<u64>) {
     let pointed = pointed(cx.program, walks);
     walks.drain(cx, pointed.clone());
     let named: BTreeSet<u64> = pointed.iter().copied().collect();
-    let named = &named;
-    let inner: BTreeSet<u64> = pointed
-        .iter()
-        .filter_map(|e| walks.walked.get(e).map(|w| (e, w)))
-        .flat_map(|(e, w)| {
-            w.seen
-                .keys()
-                .filter(move |&a| a != e && named.contains(a) && local_label(w, *a))
-        })
-        .copied()
-        .collect();
+    let mut inner: BTreeSet<u64> = BTreeSet::new();
+    for e in &pointed {
+        if crate::cancel::Cancel::raised() {
+            walks.incomplete = true;
+            break;
+        }
+        if let Some(w) = walks.walked.get(e) {
+            inner.extend(local_labels(w).filter(|a| a != e && named.contains(a)));
+        }
+    }
     for e in pointed.iter().filter(|e| inner.contains(e)) {
         walks.walked.remove(e);
     }
@@ -744,28 +743,25 @@ fn walk_named(cx: &mut Ctx<'_>, walks: &mut Walks, seeds: Vec<u64>) {
         .extend(pointed.into_iter().filter(|e| walks.walked.contains_key(e)));
 }
 
-/// Tells whether a walk reaches an address as one of its own labels.
+/// Returns the addresses a walk reaches as its own labels, one more than once when
+/// it is reached so.
 ///
-/// It falls through into it, a conditional branch goes there, or a jump
-/// table of its own names it as a case. One reached only by unconditional
-/// jumps is a tail call's callee, as a callback that jumps on to another
-/// is.
+/// The walk falls through into one, a conditional branch goes there, or a jump
+/// table of its own names it as a case. One reached only by unconditional jumps is
+/// a tail call's callee, as a callback that jumps on to another is.
 ///
 /// # Arguments
 ///
 /// * `w` - The walk.
-/// * `at` - The address it reaches.
-fn local_label(w: &Walked, at: u64) -> bool {
-    let falls = w
-        .seen
-        .values()
-        .any(|i| i.next() == at && matches!(i.flow(), Flow::Next | Flow::CondJump | Flow::Call));
-    let branched = w.sources.get(&at).is_some_and(|s| {
-        s.iter()
-            .any(|src| w.seen.get(src).is_some_and(|i| i.flow() == Flow::CondJump))
+fn local_labels(w: &Walked) -> impl Iterator<Item = u64> + '_ {
+    let flows = w.seen.values().flat_map(|i| match i.flow() {
+        Flow::Next | Flow::Call => [Some(i.next()), None],
+        Flow::CondJump => [Some(i.next()), i.target()],
+        Flow::Jump | Flow::Return | Flow::Invalid => [None, None],
     });
-    let cased = w.tables.values().any(|t| t.targets.contains(&at));
-    falls || branched || cased
+    let cases = w.tables.values().flat_map(|t| &t.targets).copied();
+    let labels = flows.flatten().chain(cases);
+    labels.filter(|a| w.seen.contains_key(a))
 }
 
 /// The code addresses the relocated words of the data sections hold that
@@ -773,9 +769,10 @@ fn local_label(w: &Walked, at: u64) -> bool {
 ///
 /// Only in an image that relocates, where such a word is surely a pointer,
 /// and only a target no walked instruction sits at and no walk jumps to: a
-/// label inside a function, a computed `goto`'s, is no function. The walk
-/// of one that is another target's own label ([`local_label`]) is dropped
-/// for the same reason.
+/// label inside a function, a computed `goto`'s, is no function, and neither
+/// is any other inside an extent the file declares, whose start is walked
+/// before. The walk of one that is another target's own label
+/// ([`local_labels`]) is dropped for the same reason.
 ///
 /// # Arguments
 ///
@@ -792,12 +789,14 @@ fn pointed(program: &Program, walks: &Walks) -> Vec<u64> {
         .flat_map(|w| w.seen.keys().chain(&w.followed))
         .copied()
         .collect();
+    let declared = Spans::of(program.function_ranges.iter().copied());
     let mut out: Vec<u64> = program
         .relocated_words()
         .into_iter()
         .filter(|&site| !super::is_executable_va(program, site))
         .filter_map(|site| read_word(program, site))
-        .filter(|&t| t % 2 == 0 && super::is_executable_va(program, t) && !reached.contains(&t))
+        .filter(|&t| t % 2 == 0 && super::is_executable_va(program, t))
+        .filter(|t| !reached.contains(t) && !declared.holds(*t))
         .collect();
     dedup_sorted(&mut out);
     out

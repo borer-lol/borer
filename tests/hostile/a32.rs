@@ -6,7 +6,7 @@ use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
-use super::heap::{comparable, measured, serial};
+use super::heap::{assert_scales, comparable, measured, serial, timed};
 use super::shapes::{ENTRY, image};
 
 /// Where `.text` is mapped.
@@ -207,6 +207,44 @@ fn many_walks_holding_one_tail_stay_bounded() {
     let (found, count) = analyze_bounded("holders.elf", &halves, entry);
     assert!(found, "the entry is a function");
     assert!(count >= CALLERS, "{count} functions");
+}
+
+/// Functions that each jump back over every guessed function do not make looking
+/// for guesses inside them quadratic.
+///
+/// Each caller's walk holds itself and the body at the start of the code, and each
+/// guess between the two was looked up in it.
+#[test]
+fn many_walks_spanning_many_guesses_stay_linear() {
+    let _serial = serial();
+    assert_scales("spanned guesses", 8_000, 8, 24, |count| {
+        let mut halves: Vec<u16> = vec![
+            0x4770, // ASM: bx lr
+            0xb000, // ASM: add sp, #0
+            0x4770, // ASM: bx lr
+        ];
+        for _ in 0..count {
+            halves.extend([
+                0xb500, // ASM: push {lr}
+                0xbd00, // ASM: pop {pc}
+            ]);
+        }
+        let entry = 2 * halves.len();
+        let first = entry + 2 + 4 * (count + 1) + 2;
+        halves.push(0xb508); // ASM: push {r3, lr}
+        halves.extend(branch(entry + 2, 0, true));
+        for k in 0..count {
+            halves.extend(branch(entry + 6 + 4 * k, first + 4 * k, true));
+        }
+        halves.push(0xbd08); // ASM: pop {r3, pc}
+        for k in 0..count {
+            halves.extend(branch(first + 4 * k, 2, false));
+        }
+        let ((found, functions), took) = timed(|| analyze_bounded("spans.elf", &halves, entry));
+        assert!(found, "the entry is a function");
+        assert!(functions > 2 * count, "{functions} functions");
+        took
+    });
 }
 
 /// A walk dense in jump tables does not look each table up by scanning

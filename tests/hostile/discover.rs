@@ -19,7 +19,8 @@
 //! of more than a million entries is read to its last word, a block whose
 //! stated size runs past the table keeps what the table holds on any host,
 //! and a table of millions of distinct words costs discovery less than four
-//! bytes of heap per byte of file.
+//! bytes of heap per byte of file. A chain of RISC-V jumps whose every link a
+//! relocated word names is searched for labels once per walk.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -748,4 +749,66 @@ fn a_relocated_operand_in_a_data_entry_section_names_its_target() {
     let a = Analysis::compute(&p);
     let sites: Vec<u64> = a.xrefs_to(0x40_3000).iter().map(|r| r.va).collect();
     assert_eq!(sites, vec![0x40_1000]);
+}
+
+/// Returns a RISC-V position-independent image whose entry returns, with `links`
+/// jumps after it, each to the next, and a packed relocation table that makes a
+/// pointer to each.
+fn chained_jumps(links: usize) -> Program {
+    /// `EM_RISCV`.
+    const EM_RISCV: u16 = 243;
+    /// Where the pointers, their packed table and the dynamic table lie.
+    const POINTERS: u64 = 0x1_0000;
+    const PACKED: u64 = 0x2_0000;
+    const DYNAMIC: u64 = 0x2_1000;
+    let mut code = vec![0x8082u16]; // ASM: ret
+    code.extend(std::iter::repeat_n(0xa009, links)); // ASM: c.j .+2
+    code.push(0x8082); // ASM: ret
+    let code = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let bitmaps = links.div_ceil(63);
+    let mut packed = vec![POINTERS];
+    packed.resize(1 + bitmaps, u64::MAX);
+    let mut pointers: Vec<u64> = (0x1002..).step_by(2).take(links).collect();
+    pointers.resize(1 + 63 * bitmaps, 0);
+    let words = |w: &[u64]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let size = u64::try_from(8 * packed.len()).expect("fits");
+    let dynamic = elfgen::dynamic(&[(36, PACKED), (35, size), (37, 8)]);
+    let section = |name, kind, flags, at, data| elfgen::Sec::new(name, kind, flags, at, data);
+    let bytes = elfgen::build(
+        elfgen::ET_DYN,
+        EM_RISCV,
+        0x1000,
+        &[
+            section(".text", elfgen::PROGBITS, elfgen::AX, 0x1000, code),
+            section(
+                ".data",
+                elfgen::PROGBITS,
+                elfgen::WA,
+                POINTERS,
+                words(&pointers),
+            ),
+            section(".relr.dyn", elfgen::RELR, elfgen::A, PACKED, words(&packed)),
+            section(".dynamic", elfgen::DYNAMIC, elfgen::WA, DYNAMIC, dynamic),
+        ],
+    );
+    Program::from_bytes(PathBuf::from("chain.so"), bytes).expect("the image loads")
+}
+
+/// Telling a function a pointer names from a label inside another reads each walk
+/// once.
+///
+/// Every link of the chain is walked to the chain's end, and each walk was searched
+/// from its start for each link it holds, which grows with the cube of the links.
+/// The walks alone grow with their square.
+#[test]
+fn a_chain_of_pointed_jumps_is_searched_once_per_walk() {
+    let _serial = serial();
+    assert_scales("chained jumps", 150, 8, 80, |links| {
+        let p = chained_jumps(links);
+        assert_eq!(p.relocated_words().len(), 1 + 63 * links.div_ceil(63));
+        let (a, took) = timed(|| Analysis::compute(&p));
+        assert!(!a.incomplete, "{links}");
+        assert_eq!(a.functions.len(), links + 1);
+        took
+    });
 }

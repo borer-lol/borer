@@ -225,7 +225,8 @@ const BR_X3: u32 = 0xd61f_0060;
 ///
 /// `return ops[k](a, b);` on arm64 loads the entry and branches to it with
 /// `br`; the callee takes the arguments the table's functions take, the
-/// most any of them reads, and its result is the function's.
+/// most any of them reads, and its result is the function's. It stays a
+/// computed `goto` when the function has not given its stack back.
 #[test]
 fn a_jump_through_a_function_table_is_a_tail_call() {
     let mut head = LOAD_ENTRY.to_vec();
@@ -247,6 +248,42 @@ fn a_jump_through_a_function_table_is_a_tail_call() {
         "{text}"
     );
     assert!(text.contains("(a2, a3);"), "{text}");
+    head.insert(5, 0xd100_43ff); // ASM: sub sp, sp, #16
+    let text = table_jump(&head, &ops);
+    assert!(text.contains("goto *"), "{text}");
+}
+
+/// A stack pointer the lifter lost does not turn a tail call through a table into
+/// a `goto`.
+///
+/// Windows on Arm takes a frame of a page or more by `x15` after a call of
+/// `__chkstk`, and a call may write `x15`, so the size is not known.
+#[test]
+fn a_table_tail_call_after_a_large_frame_is_kept() {
+    let head = [
+        0xd280_200f, // ASM: mov x15, #0x100
+        0x9400_0009, // ASM: bl 0x401028
+        0xcb2f_73ff, // ASM: sub sp, sp, x15, lsl #4
+        0x9140_07ff, // ASM: add sp, sp, #0x1000
+        LOAD_ENTRY[0],
+        LOAD_ENTRY[1],
+        LOAD_ENTRY[2],
+        0xd280_0020, // ASM: mov x0, #1
+        0xd280_0041, // ASM: mov x1, #2
+        BR_X3,
+    ];
+    let ops = [
+        0x9100_0400, // ASM: add x0, x0, #1    (0x401028)
+        0xd65f_03c0, // ASM: ret
+        0xcb01_0000, // ASM: sub x0, x0, x1
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = table_jump(&head, &ops);
+    assert!(!text.contains("goto"), "{text}");
+    assert!(
+        text.contains("return ((uint64_t (*)(uint64_t, uint64_t))"),
+        "{text}"
+    );
 }
 
 /// A jump through a table entry the lifter wrote out early, as an index

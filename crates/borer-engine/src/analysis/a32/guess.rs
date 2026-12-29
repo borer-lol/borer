@@ -276,6 +276,9 @@ pub(super) fn drop_inner(program: &Program, walks: &mut Walks<'_>) {
 /// Drops the guesses [`drop_inner`] names once, and walks again the
 /// functions that jumped to them.
 ///
+/// A walk and the guesses are stepped through together, so a walk of a few
+/// instructions far apart does not pay for each guess between them.
+///
 /// # Arguments
 ///
 /// * `program` - The image.
@@ -288,16 +291,14 @@ fn drop_once(program: &Program, walks: &mut Walks<'_>) -> bool {
     let mut held: BTreeMap<u64, usize> = BTreeMap::new();
     let mut owners: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (&e, w) in &walks.walked {
-        if let (Some((&lo, _)), Some((&hi, _))) =
-            (w.seen.first_key_value(), w.seen.last_key_value())
+        let mut at = 0;
+        while let Some(&g) = walks.guessed.range(at..).next()
+            && let Some((&insn, _)) = w.seen.range(g..).next()
         {
-            for g in walks
-                .guessed
-                .range(lo..=hi)
-                .filter(|g| w.seen.contains_key(g))
-            {
-                *held.entry(*g).or_default() += 1;
+            if insn == g {
+                *held.entry(g).or_default() += 1;
             }
+            at = insn.max(g + 1);
         }
         let end = w.seen.values().next_back().map_or(e, |i| i.next());
         for &t in w.tails.iter().filter(|t| (e + 1..=end).contains(*t)) {

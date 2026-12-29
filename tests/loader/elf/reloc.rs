@@ -16,6 +16,7 @@
 use crate::elfgen::{
     self, A, AX, DYNAMIC, DYNSYM, EM_X86_64, ET_DYN, PROGBITS, RELA, RELR, STRTAB, Sec, WA,
 };
+use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::xrefs_tsv;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Program, SymbolKind};
@@ -247,6 +248,31 @@ fn a_hostile_table_is_refused_cleanly() {
     Analysis::compute(&absurd);
 }
 
+/// Builds an RV64 PIE whose table at `0x2000` holds four relocated words.
+///
+/// # Arguments
+///
+/// * `text` - The code, at [`ENTRY`].
+/// * `table` - The addresses the words hold.
+fn riscv_pie(text: Vec<u8>, table: [u64; 4]) -> Program {
+    let table: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let relr: Vec<u8> = [0x2000u64, 0b1111]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let dynamic = elfgen::dynamic(&[(36, 0x3100), (35, 16), (37, 8)]);
+    let mut secs = vec![
+        Sec::new(".text", PROGBITS, AX, 0x1000, text),
+        Sec::new(".data.rel.ro", PROGBITS, WA, 0x2000, table),
+        Sec::new(".relr.dyn", RELR, A, 0x3100, relr),
+        Sec::new(".dynamic", DYNAMIC, WA, 0x3400, dynamic),
+    ];
+    secs[2].entsize = 8;
+    secs[3].entsize = 16;
+    let bytes = elfgen::build(ET_DYN, 243, ENTRY, &secs);
+    Program::from_bytes(std::path::PathBuf::from("rv.so"), bytes).expect("the PIE loads")
+}
+
 /// A RISC-V PIE's functions that only a relocated table names are found.
 ///
 /// A label the table names inside one leaves that one whole, and one that
@@ -266,25 +292,7 @@ fn riscv_functions_only_a_relocated_table_names_are_found() {
     ] {
         text[at..at + 4].copy_from_slice(&u32::to_le_bytes(word));
     }
-    let table: Vec<u8> = [0x1010u64, 0x1020, 0x1024, 0x1028]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let relr: Vec<u8> = [0x2000u64, 0b1111]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let dynamic = elfgen::dynamic(&[(36, 0x3100), (35, 16), (37, 8)]);
-    let mut secs = vec![
-        Sec::new(".text", PROGBITS, AX, 0x1000, text),
-        Sec::new(".data.rel.ro", PROGBITS, WA, 0x2000, table),
-        Sec::new(".relr.dyn", RELR, A, 0x3100, relr),
-        Sec::new(".dynamic", DYNAMIC, WA, 0x3400, dynamic),
-    ];
-    secs[2].entsize = 8;
-    secs[3].entsize = 16;
-    let bytes = elfgen::build(ET_DYN, 243, ENTRY, &secs);
-    let p = Program::from_bytes(std::path::PathBuf::from("rv.so"), bytes).expect("the PIE loads");
+    let p = riscv_pie(text, [0x1010, 0x1020, 0x1024, 0x1028]);
     assert_eq!(p.relocated_words(), vec![0x2000, 0x2008, 0x2010, 0x2018]);
     let a = Analysis::compute(&p);
     for entry in [0x1010, 0x1020, 0x1028] {
@@ -325,25 +333,7 @@ fn a_riscv_callback_keeps_the_cases_of_its_relocated_switch() {
         text[at..at + 2].copy_from_slice(&half.to_le_bytes());
     }
     text[0x12..0x16].copy_from_slice(&u32::to_le_bytes(0x00a5_ed63)); // ASM: bltu a1, a0, 0x102c
-    let table: Vec<u8> = [0x1020u64, 0x1024, 0x1028, 0x1010]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let relr: Vec<u8> = [0x2000u64, 0b1111]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    let dynamic = elfgen::dynamic(&[(36, 0x3100), (35, 16), (37, 8)]);
-    let mut secs = vec![
-        Sec::new(".text", PROGBITS, AX, 0x1000, text),
-        Sec::new(".data.rel.ro", PROGBITS, WA, 0x2000, table),
-        Sec::new(".relr.dyn", RELR, A, 0x3100, relr),
-        Sec::new(".dynamic", DYNAMIC, WA, 0x3400, dynamic),
-    ];
-    secs[2].entsize = 8;
-    secs[3].entsize = 16;
-    let bytes = elfgen::build(ET_DYN, 243, ENTRY, &secs);
-    let p = Program::from_bytes(std::path::PathBuf::from("rv.so"), bytes).expect("the PIE loads");
+    let p = riscv_pie(text, [0x1020, 0x1024, 0x1028, 0x1010]);
     let a = Analysis::compute(&p);
     assert!(a.jump_tables.contains_key(&0x101e), "{:x?}", a.jump_tables);
     for case in [0x1020, 0x1024, 0x1028] {
@@ -353,6 +343,76 @@ fn a_riscv_callback_keeps_the_cases_of_its_relocated_switch() {
             a.functions.iter().map(|f| f.entry).collect::<Vec<_>>()
         );
     }
+}
+
+/// The labels of a computed `goto` no walk resolves are no functions when the
+/// file declares the extent they lie in.
+///
+/// Clang's `-O2 -fPIE` code of an interpreter, `goto *op[*pc++]` after each of
+/// its operations: add a byte, double, call a function, and return.
+#[test]
+fn riscv_labels_inside_a_declared_function_are_no_functions() {
+    let text: Vec<u8> = [
+        (0x1101u32, 2),   // ASM: addi sp, sp, -0x20
+        (0xec06, 2),      // ASM: sd ra, 0x18(sp)
+        (0xe822, 2),      // ASM: sd s0, 0x10(sp)
+        (0xe426, 2),      // ASM: sd s1, 0x8(sp)
+        (0xe04a, 2),      // ASM: sd s2, 0x0(sp)
+        (0x8432, 2),      // ASM: mv s0, a2
+        (0x0000_1617, 4), // ASM: auipc a2, 0x1
+        (0x0005_4683, 4), // ASM: lbu a3, 0x0(a0)
+        (0x068e, 2),      // ASM: slli a3, a3, 0x3
+        (0xff46_0493, 4), // ASM: addi s1, a2, -0xc
+        (0x96a6, 2),      // ASM: add a3, a3, s1
+        (0x6290, 2),      // ASM: ld a2, 0x0(a3)
+        (0x0015_0913, 4), // ASM: addi s2, a0, 0x1
+        (0x8602, 2),      // ASM: jr a2
+        (0x0019_4503, 4), // ASM: lbu a0, 0x1(s2)     (0x1024)
+        (0x050e, 2),      // ASM: slli a0, a0, 0x3
+        (0x9526, 2),      // ASM: add a0, a0, s1
+        (0x0009_4603, 4), // ASM: lbu a2, 0x0(s2)
+        (0x6108, 2),      // ASM: ld a0, 0x0(a0)
+        (0x4689, 2),      // ASM: li a3, 0x2
+        (0x9936, 2),      // ASM: add s2, s2, a3
+        (0x95b2, 2),      // ASM: add a1, a1, a2
+        (0x8502, 2),      // ASM: jr a0
+        (0x0009_4503, 4), // ASM: lbu a0, 0x0(s2)     (0x103a)
+        (0x050e, 2),      // ASM: slli a0, a0, 0x3
+        (0x9526, 2),      // ASM: add a0, a0, s1
+        (0x6108, 2),      // ASM: ld a0, 0x0(a0)
+        (0x4605, 2),      // ASM: li a2, 0x1
+        (0x9932, 2),      // ASM: add s2, s2, a2
+        (0x0586, 2),      // ASM: slli a1, a1, 0x1
+        (0x8502, 2),      // ASM: jr a0
+        (0x852e, 2),      // ASM: mv a0, a1           (0x104c)
+        (0x9402, 2),      // ASM: jalr s0
+        (0x85aa, 2),      // ASM: mv a1, a0
+        (0x0009_4503, 4), // ASM: lbu a0, 0x0(s2)
+        (0x050e, 2),      // ASM: slli a0, a0, 0x3
+        (0x9526, 2),      // ASM: add a0, a0, s1
+        (0x6108, 2),      // ASM: ld a0, 0x0(a0)
+        (0x4605, 2),      // ASM: li a2, 0x1
+        (0x9932, 2),      // ASM: add s2, s2, a2
+        (0x8502, 2),      // ASM: jr a0
+        (0x852e, 2),      // ASM: mv a0, a1           (0x1062)
+        (0x60e2, 2),      // ASM: ld ra, 0x18(sp)
+        (0x6442, 2),      // ASM: ld s0, 0x10(sp)
+        (0x64a2, 2),      // ASM: ld s1, 0x8(sp)
+        (0x6902, 2),      // ASM: ld s2, 0x0(sp)
+        (0x6105, 2),      // ASM: addi sp, sp, 0x20
+        (0x8082, 2),      // ASM: ret
+    ]
+    .iter()
+    .flat_map(|&(word, len)| word.to_le_bytes().into_iter().take(len))
+    .collect();
+    assert_eq!(text.len(), 0x70);
+    let mut p = riscv_pie(text, [0x1024, 0x103a, 0x104c, 0x1062]);
+    p.function_ranges = vec![(ENTRY, ENTRY + 0x70)];
+    let a = Analysis::compute(&p);
+    let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
+    assert_eq!(entries, vec![ENTRY], "{entries:#x?}");
+    let out = decompile(&p, &a, &Overlay::default(), ENTRY).expect("decompiles");
+    assert!(out.contains("goto *"), "{out}");
 }
 
 /// A value search reads data words from the image as relocated: the
