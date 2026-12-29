@@ -3,9 +3,8 @@
 use borer_engine::headers::{ExportsUnread, TableAllowance};
 use borer_engine::program::{Program, SymbolKind};
 
-use super::tables::{
-    RDATA, entangled_tls, exports_then_delay, of_kind, shared, within_the_heap_bar,
-};
+use super::heap::within_the_heap_bar;
+use super::tables::{RDATA, entangled_tls, exports_then_delay, of_kind, shared};
 use super::{
     CODE, DATA, EXCEPTION_DIR, EXPORT_DIR, IMAGE_BASE, IMPORT_DIR, OPTIONAL, PE_AT, Sec,
     descriptor, load, pe, pe32, put16, put32, put64, serial, text,

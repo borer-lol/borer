@@ -3,7 +3,7 @@
 
 use borer_engine::program::BinaryFormat;
 
-use super::tables::within_the_heap_bar;
+use super::heap::within_the_heap_bar;
 use super::{put16, put32, serial};
 
 /// A COFF object of 200 section rows, each named `/4`, whose string table
