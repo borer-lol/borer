@@ -511,6 +511,27 @@ fn a_system_call_of_a_set_command_takes_only_what_is_declared() {
     }
 }
 
+/// So does one that loads the command, into the second register of a pair or
+/// as what an atomic read.
+#[test]
+fn a_system_call_of_a_loaded_command_takes_only_what_is_declared() {
+    let loads = [
+        0xa940_0400, // ASM: ldp x0, x1, [x0]
+        0xf820_0001, // ASM: ldadd x0, x1, [x0]
+    ];
+    for load in loads {
+        let code = code_of(&[
+            load,
+            0x5280_03a8, // ASM: mov w8, #29
+            0xd400_0001, // ASM: svc #0
+            0xd65f_03c0, // ASM: ret
+        ]);
+        let text = lifted_linux(Arch::Arm64, &code);
+        assert!(text.contains("ioctl("), "{text}");
+        assert!(!text.contains("a2") && !text.contains("a3"), "{text}");
+    }
+}
+
 /// What the flags say the kernel leaves unread is no parameter, though a
 /// `movk` sets half of them.
 #[test]

@@ -534,7 +534,8 @@ pub(crate) fn constant_in(insns: &[Insn], reg: usize) -> Option<u64> {
 ///
 /// * `held` - The registers written, by number, each with the constant it
 ///   holds or `None` for another value, changed in place. One written only
-///   from itself (`sxtw x1, w1`) is not added.
+///   from itself (`sxtw x1, w1`) is not added. Each one a memory
+///   instruction writes is, so both of `ldp x0, x1, [x0]`.
 /// * `insn` - The instruction.
 pub(crate) fn follow_constants(held: &mut BTreeMap<usize, Option<u64>>, insn: &Insn) {
     let shift = ((insn.word >> 21) & 3) * 16;
@@ -554,9 +555,10 @@ pub(crate) fn follow_constants(held: &mut BTreeMap<usize, Option<u64>>, insn: &I
         None
     };
     let written = writes(insn);
+    let accesses_memory = mem(insn).is_some();
     let read = |r: usize| insn.operands.iter().skip(1).any(|o| any_reg(o) == Some(r));
     for r in (0..32).filter(|r| written & (1u32 << r) != 0) {
-        if held.contains_key(&r) || !read(r) {
+        if held.contains_key(&r) || accesses_memory || !read(r) {
             held.insert(r, None);
         }
     }
