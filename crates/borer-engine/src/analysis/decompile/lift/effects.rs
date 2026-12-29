@@ -897,8 +897,8 @@ pub(in crate::analysis::decompile) struct OwnWrites {
     leaves: bool,
     /// The registers its instructions write, as canonical keys.
     written: BTreeSet<Key>,
-    /// The function entries it calls or jumps out to, on a condition too,
-    /// but for one a condition enters and that never returns.
+    /// The function entries it calls, jumps out to or runs on into, on a
+    /// condition too, but for one a condition enters and that never returns.
     callees: BTreeSet<u64>,
 }
 
@@ -934,6 +934,8 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
             let mut factory = InstructionInfoFactory::new();
             let mut out = OwnWrites::default();
             for b in &f.blocks {
+                out.callees
+                    .extend(crate::analysis::returns::runs_on_to(ctx.analysis, b));
                 let mut va = b.start;
                 while va < b.end {
                     let Some(i) = ctx.decode(va) else {

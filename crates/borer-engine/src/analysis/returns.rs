@@ -396,7 +396,8 @@ enum Writer {
 /// writes nothing. A call writes it with its callee's result, except a call
 /// to a callee that hands the register back untouched ([`kept`]),
 /// which the walk looks past. A jump out of the function hands over to its
-/// target, whose result is then the function's. The frame idiom `mov rax,
+/// target, whose result is then the function's, and so does code that runs
+/// on into the next function ([`runs_on_to`]). The frame idiom `mov rax,
 /// rsp` as the first instruction, rax standing in for the entry stack
 /// pointer while the callee-saved registers are stored to their home slots,
 /// is no write of a result. A lone `ret` is a stub that says nothing. The
@@ -438,9 +439,11 @@ fn handed_back(
             BlockTerm::Ret => stack.push((b, false)),
             BlockTerm::Jmp | BlockTerm::Cond | BlockTerm::Fall => {
                 out.unknown |= blk.term == BlockTerm::Jmp && blk.successors.is_empty();
-                for s in blk.successors.iter().filter(|s| !idx.contains_key(s)) {
-                    if analysis.function(*s).is_some() {
-                        out.calls.push(*s);
+                let onward = blk.successors.iter().copied();
+                let onward = onward.chain(runs_on_to(analysis, blk));
+                for s in onward.filter(|s| !idx.contains_key(s)) {
+                    if analysis.function(s).is_some() {
+                        out.calls.push(s);
                     } else {
                         out.unknown = true;
                     }
@@ -1221,16 +1224,17 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
 enum Leaving {
     /// It never does, as discovery proved or its import's name says.
     Never,
-    /// By a `ret`, or a jump to a function that returns for it.
+    /// By a `ret`, or a jump to a function that returns for it, or by running
+    /// on into one.
     Through {
-        /// The blocks on a path to a `ret` or to a jump out, in order.
+        /// The blocks on a path to a `ret` or to one of the targets, in order.
         blocks: Vec<usize>,
-        /// The addresses it jumps out to.
+        /// The addresses it jumps out to or runs on into.
         targets: Vec<u64>,
     },
     /// By a way the blocks do not show: a jump through a register or memory
-    /// or a far one, code that runs on past the last block, or a retpoline
-    /// ([`Body::replaces_return`]).
+    /// or a far one, code that runs on to where no function is known to
+    /// start, or a retpoline ([`Body::replaces_return`]).
     Unknown,
 }
 
@@ -1279,15 +1283,18 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
         if failing.contains(&b) {
             continue;
         }
+        let next = runs_on_to(analysis, block);
         let unseen = match block.term {
-            BlockTerm::Indirect | BlockTerm::Jmp | BlockTerm::Fall => block.successors.is_empty(),
+            BlockTerm::Indirect | BlockTerm::Jmp | BlockTerm::Fall => {
+                block.successors.is_empty() && next.is_none()
+            }
             BlockTerm::Ret | BlockTerm::Cond | BlockTerm::Call | BlockTerm::Invalid => false,
         };
         if unseen {
             return Leaving::Unknown;
         }
         let known = targets.len();
-        targets.extend(block.successors.iter().filter(|&s| {
+        targets.extend(block.successors.iter().copied().chain(next).filter(|s| {
             !index.contains_key(s) && !analysis.noreturn.contains(s) && failure != Some(*s)
         }));
         if block.term == BlockTerm::Ret || targets.len() > known {
@@ -1301,6 +1308,18 @@ fn leaving(body: &Body<'_>, analysis: &Analysis) -> Leaving {
         blocks: reached(preds, exits).into_iter().collect(),
         targets,
     }
+}
+
+/// Returns the function a block runs on into: the one that starts where the
+/// block ends, when nothing in the block leads elsewhere.
+///
+/// # Arguments
+///
+/// * `analysis` - The functions.
+/// * `block` - The block.
+pub(crate) fn runs_on_to(analysis: &Analysis, block: &BasicBlock) -> Option<u64> {
+    let onward = block.term == BlockTerm::Fall && block.successors.is_empty();
+    (onward && analysis.function(block.end).is_some()).then_some(block.end)
 }
 
 /// Tells whether a function may leave for its caller by a way its blocks do

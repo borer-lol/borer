@@ -440,6 +440,25 @@ fn a_jump_out_to_a_way_out_not_seen_loses_the_register() {
     }
 }
 
+/// A function that runs on into the next one hands back what that one does,
+/// so the register survives only where the next leaves it alone.
+#[test]
+fn a_result_survives_a_run_on_into_a_function_that_keeps_it() {
+    let runs_on = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x75, 0x01, // ASM: jne 0x25
+        0xc3, // ASM: ret
+        0x90, // ASM: nop, and on into the function at 0x26
+    ];
+    for (next, keeps) in [(&STORES[..], true), (&SETS_EAX[..], false)] {
+        let code = laid_out(&[&LOADS, &[&runs_on[..], next].concat()]);
+        let p = named_at(program64(&code), CALLER, &[0x26]);
+        assert_eq!(keeps_rax(&p, CALLER), keeps, "{next:x?}");
+        let text = decompiled(&p, CALLER);
+        assert_eq!(text.contains("return sub_140001020("), !keeps, "{text}");
+    }
+}
+
 /// A function that returns on one path and leaves by a retpoline of its own
 /// on the other may come back with any register written.
 #[test]
