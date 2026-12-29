@@ -42,6 +42,10 @@ pub(super) const SUBPROGRAM_HEAP: usize = 192;
 /// Heap bytes one type costs a unit's map: 137 for a map filled in order.
 pub(super) const NODE_HEAP: usize = 144;
 
+/// Heap bytes a name costs beside its text where no other entry shares it: the
+/// shared string's two counts, and what rounds its text up to a word.
+const OWN_NAME_HEAP: usize = 24;
+
 /// Heap bytes that hold any type of a unit, whatever its name.
 const TYPE_ROOM: usize = NODE_HEAP + STRING_HEAP + STRING_MAX;
 
@@ -787,6 +791,21 @@ impl Missed {
     pub(super) fn starts_at(&self, at: u64) -> bool {
         let place = self.place(at);
         place.is_some_and(|(byte, bit)| self.starts.get(byte).is_some_and(|b| b & bit != 0))
+    }
+}
+
+/// Returns the heap bytes a type's name costs the unit's map: none for one the
+/// walk shares, which is charged where it is read ([`Text::at`]).
+///
+/// # Arguments
+///
+/// * `name` - The name, held by the type's entry and by no other place but
+///   [`Text::interned`].
+pub(super) fn own_name_heap(name: &Arc<str>) -> usize {
+    if Arc::strong_count(name) > 1 {
+        0
+    } else {
+        OWN_NAME_HEAP + name.len()
     }
 }
 

@@ -471,7 +471,7 @@ fn a_reference_into_an_entry_names_no_type() {
 /// none into it. One past the entry the walk stops at is named by neither.
 ///
 /// The heap is 11,648 bytes, the least of any file. The functions take 576, the
-/// enum 4936 once it ends, and the pointers what is left, so the type after them
+/// enum 4961 once it ends, and the pointers what is left, so the type after them
 /// is refused. The enum's 95 values give back 4560, enough to read it. The bytes
 /// from its third on read as a type named `b`. Abbreviations: 1 a base type, 2 a
 /// function, 3 an enum with children, 4 a value, 5 a pointer to nothing.
@@ -514,7 +514,7 @@ fn a_type_without_room_is_named_only_by_its_start() {
 /// A struct whose member's type had no room is kept with that member when there
 /// is room at the unit's end, and left out whole when there is not.
 ///
-/// The heap is 50,004 bytes. An enum of 200 values takes 9976 of them until the
+/// The heap is 50,004 bytes. An enum of 200 values takes 10,002 of them until the
 /// unit ends and 6544 after, the 400 pointers take the rest, and the last of
 /// them, which the struct has, is refused. One enum gives back 3288, too little
 /// to read any type, and two give back enough. Abbreviations: 1 a base type, 2 an

@@ -481,12 +481,12 @@ fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
     const LINKS: u8 = 15;
     /// Structs kept.
     ///
-    /// One takes 424 bytes while its unit is read, so 6 bytes of
-    /// heap per byte of the file read 1708. Their 144 each in the map of types
-    /// still stand when the rest pays for the kept ones, 776 each.
-    const STRUCTS: RangeInclusive<usize> = 600..=640;
-    /// Enums kept: all that are read, at 616 bytes each and 304 when kept.
-    const ENUMS: RangeInclusive<usize> = 2300..=2400;
+    /// One takes 453 bytes while its unit is read, 29 of them for its name, so 6
+    /// bytes of heap per byte of the file read 1598. Their 173 each in the map of
+    /// types still stand when the rest pays for the kept ones, 776 each.
+    const STRUCTS: RangeInclusive<usize> = 560..=600;
+    /// Enums kept: all that are read, at 645 bytes each and 304 when kept.
+    const ENUMS: RangeInclusive<usize> = 2190..=2290;
     let base = b"\x01i\0\x04\x07";
     let first = 11u8;
     let structs = (0..8000u32).flat_map(|k| {
@@ -546,4 +546,47 @@ fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
         functions[1] > 0 && globals[2] > 0,
         "{functions:?} {globals:?}"
     );
+}
+
+/// The names a unit's types hold themselves are held to the bar beside those
+/// the functions copy, and the load says some types were left out.
+///
+/// The parameters name a string of 4095 bytes in `.debug_str` until the names
+/// have the two bytes per byte of the file they may take. The typedefs after them
+/// have 20 letters each, which cost 40 bytes of heap beside the entry's 137. The
+/// two together took 9.4 bytes per byte of the file. Abbreviations: 1 a function
+/// with children, 2 a parameter, 3 a base type, 4 a typedef.
+#[test]
+fn names_types_hold_themselves_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Units of functions. Each may copy three quarters of what is left.
+    const UNITS: u16 = 4;
+    /// Functions in each, of two parameters.
+    const FUNCTIONS: u16 = 60;
+    let abbrev = [
+        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x05, 0x00, 0x00, 0x02, 0x05, 0x00, 0x03, 0x0e, 0x00,
+        0x00, 0x03, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x04, 0x16, 0x00, 0x03, 0x08, 0x49, 0x11,
+        0x00, 0x00, 0x00,
+    ];
+    let functions = (0..UNITS).flat_map(|k| {
+        let dies: Vec<u8> = (0..FUNCTIONS)
+            .flat_map(|f| {
+                let [low, high] = (0x1000 + k * FUNCTIONS + f).to_le_bytes();
+                [
+                    &[0x01, b'f', 0, low, high][..],
+                    &[0x02, 0, 0, 0, 0].repeat(2),
+                    &[0],
+                ]
+                .concat()
+            })
+            .collect();
+        unit(&dies)
+    });
+    let typedefs =
+        (0..20_000).flat_map(|k| [&[0x04][..], format!("t{k:019}\0").as_bytes(), &[11]].concat());
+    let types: Vec<u8> = b"\x03int\0".iter().copied().chain(typedefs).collect();
+    let info = functions.chain(unit(&types)).collect();
+    let strings = [&[b'n'; 4095][..], &[0]].concat();
+    let p = load_measured(debug_elf(&abbrev, info, &strings));
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
 }

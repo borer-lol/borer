@@ -417,6 +417,7 @@ fn a_typedef_of_two_names_for_one_integer_keeps_the_first() {
 /// the file's size, and past it the name stands for nothing.
 ///
 /// Each `const` before the name spells it once more, and adds words of its own.
+/// A file of 8 KB has the least work of any and the heap for every entry.
 #[test]
 fn a_typedef_repeated_past_the_budget_stands_for_none() {
     let abbrev = [
@@ -433,7 +434,7 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
         (2000, 14, 2, true),
         (2000, 14, 10, false),
         (1, 14, 10, true),
-        (100, 14, 40, false),
+        (100, 14, 36, false),
     ] {
         let long = "n".repeat(letters);
         let mut dies = vec![0x02];
@@ -450,7 +451,8 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
             named(&mut dies, "T");
             dies.extend_from_slice(&u32::to_le_bytes(to));
         }
-        let debug = read_in(&unit(&dies), &abbrev, &strings);
+        let mut text = super::Text::new(&strings, 1 << 13);
+        let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
         let spelled = format!("{}{long}", "const ".repeat(links));
         let expected = known.then_some(spelled.as_str());
         let row = format!("{letters} {links} {repeats}");
@@ -461,26 +463,31 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
 
 /// A repeated typedef of an unnamed structure is charged for its own name,
 /// which its spelling takes.
+///
+/// Of the 65,536 bytes of work a file of 8 KB has, the walk over 200 typedefs
+/// takes about 51,000, their spelling 6,400, and the names compared 51,143.
 #[test]
 fn a_repeated_typedef_of_an_unnamed_structure_is_charged_for_its_name() {
     let abbrev = [
         0x01, 0x16, 0x00, 0x03, 0x0e, 0x49, 0x13, 0x00, 0x00, 0x02, 0x13, 0x00, 0x00, 0x00, 0x00,
     ];
-    let name = "n".repeat(2000);
-    let text = format!("{name}\0");
+    let name = "n".repeat(250);
+    let section = format!("{name}\0");
     let strings = Strings {
-        text: text.as_bytes(),
+        text: section.as_bytes(),
         lines: &[],
     };
     let spelled = format!("struct {name}");
-    for (repeats, expected) in [(1, Some(spelled.as_str())), (40, None)] {
+    for (repeats, expected) in [(1, Some(spelled.as_str())), (200, None)] {
         let mut dies = vec![0x02];
         for _ in 0..repeats {
             dies.push(0x01);
             dies.extend_from_slice(&0u32.to_le_bytes());
             dies.extend_from_slice(&12u32.to_le_bytes());
         }
-        let debug = read_in(&unit(&dies), &abbrev, &strings);
+        let mut text = super::Text::new(&strings, 1 << 13);
+        let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        assert!(repeats > 1 || !debug.unread, "the walk reads every entry");
         assert_eq!(debug.typedefs.get(&name), expected, "{repeats}");
         assert_eq!(debug.skipped, 0, "{repeats}: the heap holds every entry");
     }

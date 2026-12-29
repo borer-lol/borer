@@ -32,7 +32,7 @@ use crate::text::OUTSIDE_MAX;
 use budget::{
     ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, MEMBER_HEAP, Missed, NODE_HEAP,
     PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, Text, UNPARSED_HEAP,
-    boxes_heap, keep,
+    boxes_heap, keep, own_name_heap,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -1234,7 +1234,8 @@ struct TypeNode {
 }
 
 /// Inserts a type-bearing DIE into `nodes` while skipping non-type tags and
-/// holding the unit's type map within [`Text::maps`].
+/// holding the unit's type map, with the names only it has, within
+/// [`Text::maps`].
 ///
 /// A type whose name is not read is left out, so what refers to it does not
 /// resolve, rather than naming a type without a name.
@@ -1253,7 +1254,8 @@ fn record_type_node(
     tag: u64,
     entry: &Entry<'_>,
 ) {
-    if is_type(tag) && !entry.name_unread && text.maps(NODE_HEAP) {
+    let name_heap = entry.name.as_ref().map_or(0, own_name_heap);
+    if is_type(tag) && !entry.name_unread && text.maps(NODE_HEAP + name_heap) {
         nodes.insert(
             here,
             TypeNode {
