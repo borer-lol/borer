@@ -241,11 +241,17 @@ fn a_partial_write_of_rdx_hands_it_back() {
         0x0f, 0x44, 0xd1, // ASM: cmove edx,ecx
         0xc3, // ASM: ret
     ];
+    let extends = [0x8b, 0xc1, 0x99, 0xc3]; // ASM: mov eax,ecx; cdq; ret
+    let swaps = [0x8b, 0xc1, 0x87, 0xd1, 0xc3]; // ASM: mov eax,ecx; xchg ecx,edx; ret
+    let pops = [0x8b, 0xc1, 0x51, 0x5a, 0xc3]; // ASM: mov eax,ecx; push rcx; pop rdx; ret
     let compares = [0x8b, 0xc1, 0x80, 0xfa, 0x01, 0xc3]; // ASM: mov eax,ecx; cmp dl,1; ret
     for (callee, handed_back) in [
         (&flag[..], true),
         (&word[..], true),
         (&chosen[..], true),
+        (&extends[..], true),
+        (&swaps[..], true),
+        (&pops[..], true),
         (&compares[..], false),
     ] {
         let a = Analysis::compute(&program64(&laid_out(&[&caller, callee])));
