@@ -117,27 +117,46 @@ pub(super) const GATHERED_TOTAL: Size = Size {
 
 /// What one answer read of the callers of its callees: each caller once,
 /// for all of them, however many it calls.
-#[derive(Debug, Default)]
-pub(super) struct Spent<'r> {
+///
+/// `S` is what is kept of a call: an answer over many callees holds the
+/// calls of all of them at once, so it keeps no more than it uses.
+#[derive(Debug)]
+pub(super) struct Spent<'r, S> {
     /// The callees the answer gathers for.
     wanted: &'r [Reach],
+    /// Takes what is kept out of a call.
+    keep: fn(CallSite) -> S,
     /// Each caller read, with its calls that reach one of them, in the
     /// order its text records them; `None` when it gave no text.
-    sites: BTreeMap<u64, Option<Vec<CallSite>>>,
+    sites: BTreeMap<u64, Option<Vec<Kept<S>>>>,
     /// What the callers read hold together.
     size: Size,
 }
 
-impl<'r> Spent<'r> {
+/// A call an answer read.
+#[derive(Debug)]
+struct Kept<S> {
+    /// The call instruction.
+    at: u64,
+    /// What it reaches ([`CallSite::target`]).
+    target: u64,
+    /// What is kept of it.
+    site: S,
+}
+
+impl<'r, S> Spent<'r, S> {
     /// Returns an answer's reading before its first caller.
     ///
     /// # Arguments
     ///
     /// * `wanted` - Every callee it gathers for.
-    pub(super) fn on(wanted: &'r [Reach]) -> Self {
+    /// * `keep` - Takes what is kept out of a call.
+    pub(super) fn on(wanted: &'r [Reach], keep: fn(CallSite) -> S) -> Self {
         Spent {
             wanted,
-            ..Spent::default()
+            keep,
+            sites: BTreeMap::new(),
+            size: Size::default(),
         }
     }
 }
@@ -161,17 +180,24 @@ struct Picked {
 /// * `callers` - The callers' entries, in the order the bounds are spent.
 /// * `cap` - Most callers picked.
 /// * `most` - The most the picked ones and those before them hold together.
-/// * `spent` - What the answer read before; the size of those picked is
-///   added.
-fn pick(a: &Analysis, callers: &[u64], cap: usize, most: Size, spent: &mut Spent<'_>) -> Picked {
+/// * `spent` - What the callers read before hold, those picked added.
+/// * `known` - Tells whether a caller is one of those read before.
+fn pick(
+    a: &Analysis,
+    callers: &[u64],
+    cap: usize,
+    most: Size,
+    spent: &mut Size,
+    known: impl Fn(u64) -> bool,
+) -> Picked {
     let mut read = Vec::new();
     let mut left = BTreeMap::new();
     for &caller in callers {
         let size = Size::of(a, caller);
-        let after = if spent.sites.contains_key(&caller) {
-            spent.size
+        let after = if known(caller) {
+            *spent
         } else {
-            spent.size.plus(size)
+            spent.plus(size)
         };
         let outcome = if size.too_large() {
             Outcome::TooLarge
@@ -180,7 +206,7 @@ fn pick(a: &Analysis, callers: &[u64], cap: usize, most: Size, spent: &mut Spent
         } else if after.passes(most) {
             Outcome::PastTotal(most)
         } else {
-            spent.size = after;
+            *spent = after;
             read.push(caller);
             continue;
         };
@@ -224,7 +250,8 @@ pub(super) fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverag
         instructions: BOUNDED_INSTRUCTIONS_TOTAL,
         blocks: BOUNDED_BLOCKS_TOTAL,
     };
-    let picked = pick(a, callers, BOUNDED_CALLERS_MAX, most, &mut Spent::default());
+    let mut spent = Size::default();
+    let picked = pick(a, callers, BOUNDED_CALLERS_MAX, most, &mut spent, |_| false);
     (picked.read, picked.coverage)
 }
 
@@ -304,9 +331,10 @@ impl Reach {
         self.thunk_slot(a, target)
     }
 
-    /// Returns the reading of an answer that gathers for this callee alone.
-    pub(super) fn alone(&self) -> Spent<'_> {
-        Spent::on(std::slice::from_ref(self))
+    /// Returns the reading of an answer that gathers for this callee alone,
+    /// each call kept whole.
+    pub(super) fn alone(&self) -> Spent<'_, CallSite> {
+        Spent::on(std::slice::from_ref(self), std::convert::identity)
     }
 
     /// Tells whether a call reaching `target` reaches the callee.
@@ -460,14 +488,14 @@ pub(super) fn reach_of(p: &Program, a: &Analysis, o: &Overlay, va: u64) -> Resul
 
 /// One call site found for a callee.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Found {
+pub(super) struct Found<'s, S> {
     /// The calling function's entry.
     pub(super) caller: u64,
     /// The call instruction.
     pub(super) at: u64,
-    /// The call as the decompiler recorded it, or why a call the
-    /// cross-references list is not in the decompiled text.
-    pub(super) site: Result<CallSite, Missing>,
+    /// What was kept of the call as the decompiler recorded it, or why a
+    /// call the cross-references list is not in the decompiled text.
+    pub(super) site: Result<&'s S, Missing>,
 }
 
 /// Why a call the cross-references list is not in the decompiled text.
@@ -496,10 +524,10 @@ impl fmt::Display for Missing {
 const DECOMPILE_PAR_MIN: usize = 8;
 
 /// The call sites of a callee, as many as the decompiled callers make.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct Gathered {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gathered<'s, S> {
     /// The sites, in address order.
-    pub(super) found: Vec<Found>,
+    pub(super) found: Vec<Found<'s, S>>,
     /// The functions calling the callee or reading its slot: how many were
     /// decompiled, and what each bound left.
     pub(super) callers: Coverage<Caller>,
@@ -629,15 +657,15 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// * `spent` - What this answer read before, this call's callers added;
 ///   `reach` is one of the callees it was made for ([`Spent::on`]).
 /// * `rank` - A caller's place in the order the bounds are spent in.
-pub(super) fn gather(
+pub(super) fn gather<'s, S: Send>(
     p: &Program,
     a: &Analysis,
     o: &Overlay,
     reach: &Reach,
     cap: usize,
-    spent: &mut Spent<'_>,
+    spent: &'s mut Spent<'_, S>,
     rank: impl Fn(u64) -> usize,
-) -> Gathered {
+) -> Gathered<'s, S> {
     let XrefCallers {
         functions: callers,
         mut branches,
@@ -648,21 +676,31 @@ pub(super) fn gather(
         read: read_list,
         left: mut outcomes,
         mut coverage,
-    } = pick(a, &callers, cap, GATHERED_TOTAL, spent);
+    } = pick(a, &callers, cap, GATHERED_TOTAL, &mut spent.size, |c| {
+        spent.sites.contains_key(&c)
+    });
     let unread: Vec<u64> = read_list
         .iter()
         .copied()
         .filter(|c| !spent.sites.contains_key(c))
         .collect();
-    let wanted = spent.wanted;
+    let (wanted, keep) = (spent.wanted, spent.keep);
     let decompiled = crate::analysis::striped_with(
         &unread,
         DECOMPILE_PAR_MIN,
         || (),
-        |(), &c| call_sites(p, a, o, c, |t| wanted.iter().any(|r| r.reaches(t))),
+        |(), &c| {
+            let sites = call_sites(p, a, o, c, |t| wanted.iter().any(|r| r.reaches(t)))?;
+            let kept = sites.into_iter().map(|s| Kept {
+                at: s.at,
+                target: s.target,
+                site: keep(s),
+            });
+            Some(kept.collect::<Vec<_>>())
+        },
     );
     spent.sites.extend(unread.into_iter().zip(decompiled));
-    let mut found: Vec<Found> = Vec::new();
+    let mut found: Vec<Found<'s, S>> = Vec::new();
     let mut failed = 0usize;
     for &caller in &read_list {
         let Some(Some(sites)) = spent.sites.get(&caller) else {
@@ -671,12 +709,12 @@ pub(super) fn gather(
             continue;
         };
         outcomes.insert(caller, Outcome::Read);
-        for site in sites.iter().filter(|s| reach.reaches(s.target)) {
-            branches.remove(&site.at);
+        for kept in sites.iter().filter(|s| reach.reaches(s.target)) {
+            branches.remove(&kept.at);
             found.push(Found {
                 caller,
-                at: site.at,
-                site: Ok(site.clone()),
+                at: kept.at,
+                site: Ok(&kept.site),
             });
         }
     }
@@ -969,19 +1007,17 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
-    let gathered = gather(p, a, o, &reach, CALLERS_MAX, &mut reach.alone(), |_| 0);
+    let mut spent = reach.alone();
+    let gathered = gather(p, a, o, &reach, CALLERS_MAX, &mut spent, |_| 0);
     let imports = (import_tables(p, a), ImportsStated::default());
     let named = reach.import.is_some();
     let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;
-    let rows: Vec<(&Found, Vec<CallArg>)> = gathered
+    let rows: Vec<(&Found<'_, CallSite>, Vec<CallArg>)> = gathered
         .found
         .iter()
         .map(|f| {
-            let args = f
-                .site
-                .as_ref()
-                .map_or_else(|_| Vec::new(), |s| listed_args(s, declared(s)));
-            (f, args)
+            let args = |s| listed_args(s, declared(s));
+            (f, f.site.map_or_else(|_| Vec::new(), args))
         })
         .filter(|(f, args)| {
             filters.is_empty() || (f.site.is_ok() && filters.iter().all(|w| w.keeps(args)))
@@ -1039,7 +1075,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     out.push_str("# site          caller                        call\n");
     for (f, args) in page {
         let caller = short_name(a, o, f.caller);
-        let call = match &f.site {
+        let call = match f.site {
             Ok(site) => {
                 let texts: Vec<&str> = args.iter().map(|a| a.text.as_str()).collect();
                 format!(

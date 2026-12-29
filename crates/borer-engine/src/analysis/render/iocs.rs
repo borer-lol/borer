@@ -523,7 +523,7 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
         ranks.get(&caller).copied().unwrap_or(usize::MAX)
     });
     for f in &gathered.found {
-        let Ok(site) = &f.site else {
+        let Ok(site) = f.site else {
             continue;
         };
         let args = listed_args(site, None);
