@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use borer_engine::analysis::find::{HitKind, KIND_MAX, NEEDLE_MAX, Query, everywhere};
 use borer_engine::analysis::{Analysis, Overlay, referenced_signatures};
 use borer_engine::num::from_usize;
-use borer_engine::program::{Arch, Program, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
+use super::heap::within_the_heap_bar;
 use super::{
     CODE, DATA, FILE_ALIGN, IMPORT_DIR, LOAD_HEAP_PER_BYTE, OPTIONAL, PE_AT, Sec, comparable,
     descriptor, elfgen, machogen, measured, pe, put16, put32, put64, serial, text,
@@ -474,6 +475,148 @@ fn elf_dense_non_utf8_shstrtab_stays_within_the_heap_bar() {
     assert!(
         extra <= LOAD_HEAP_PER_BYTE * size,
         "a {size} byte file took {extra} bytes of heap to load"
+    );
+}
+
+/// Returns the notes of `p` that say a string table was not read.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+fn unread_tables(p: &Program) -> Vec<&str> {
+    let notes = p.headers.lenient.iter().map(String::as_str);
+    notes.filter(|n| n.contains("string table holds")).collect()
+}
+
+/// An image whose `.strtab` is wiped to zeros runs, so it loads within the
+/// heap bar with everything but the names that table held, and says so.
+#[test]
+fn an_elf_with_a_wiped_symbol_string_table_loads_and_says_so() {
+    /// Where the dynamic string table sits.
+    const DYNSTR_AT: u64 = 0x1400;
+    /// Zero bytes the symbol string table was wiped to.
+    const WIPED: usize = 110_592;
+    let _one = serial();
+    let names = b"\0libm.so.6\0".to_vec();
+    let dynamic = elfgen::dynamic(&[(1, 1), (5, DYNSTR_AT), (10, from_usize(names.len()))]);
+    let symbols = [elfgen::sym(0, 0, 0, 0), elfgen::sym(7, 0x12, 1, 0x1000)].concat();
+    let mut symtab = elfgen::Sec::new(".symtab", elfgen::SYMTAB, 0, 0x1100, symbols);
+    symtab.link = 5;
+    symtab.entsize = 24;
+    let mut bytes = elfgen::build(
+        elfgen::ET_EXEC,
+        elfgen::EM_X86_64,
+        0x1000,
+        &[
+            elfgen::Sec::new(
+                ".text",
+                elfgen::PROGBITS,
+                elfgen::AX,
+                0x1000,
+                vec![0xc3; 16],
+            ),
+            symtab,
+            elfgen::Sec::new(".dynamic", elfgen::DYNAMIC, elfgen::WA, 0x1200, dynamic),
+            elfgen::Sec::new(".dynstr", elfgen::STRTAB, elfgen::A, DYNSTR_AT, names),
+            elfgen::Sec::new(".strtab", elfgen::STRTAB, 0, 0x2000, vec![0; WIPED]),
+        ],
+    );
+    bytes.resize(1 << 20, 0);
+    let p = within_the_heap_bar(bytes.clone());
+    assert_eq!(
+        unread_tables(&p),
+        [
+            "the symbol string table holds 110593 names, too many for a file of 1048576 bytes; it is not read, and what it names has no name"
+        ]
+    );
+    let sections: Vec<&str> = p.sections.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(sections, [".text", ".dynamic", ".dynstr"]);
+    assert_eq!(p.headers.libraries, ["libm.so.6"]);
+    assert_eq!(p.entry, Some(0x1000));
+    assert!(p.bytes == bytes, "the load left the file changed");
+}
+
+/// A mebibyte of NULs that three headers name as their string table loads
+/// within the heap bar with none of the three read.
+///
+/// `e_shstrndx`, `.symtab`'s link and `DT_STRTAB` name the one range. The
+/// parser keeps a 24-byte entry per NUL for each, 72 bytes for every byte of
+/// the file.
+#[test]
+fn a_string_table_of_nuls_named_three_times_stays_within_the_heap_bar() {
+    /// Where `.dynamic` sits.
+    const DYNAMIC_AT: u64 = 0x1800;
+    /// Where the string table sits.
+    const NAMES_AT: u64 = 0x2000;
+    /// NUL bytes in the string table.
+    const NULS: usize = 1 << 20;
+    let _one = serial();
+    let dynamic = elfgen::dynamic(&[(5, NAMES_AT), (10, from_usize(NULS))]);
+    let code = vec![0xc3; 16];
+    let mut symtab = elfgen::Sec::new(".symtab", elfgen::SYMTAB, 0, 0x1100, vec![0; 24]);
+    symtab.link = 4;
+    symtab.entsize = 24;
+    let mut bytes = elfgen::build(
+        elfgen::ET_DYN,
+        elfgen::EM_X86_64,
+        0x1000,
+        &[
+            elfgen::Sec::new(".text", elfgen::PROGBITS, elfgen::AX, 0x1000, code),
+            symtab,
+            elfgen::Sec::new(".dynamic", elfgen::DYNAMIC, elfgen::WA, DYNAMIC_AT, dynamic),
+            elfgen::Sec::new(".nul", elfgen::STRTAB, 0, NAMES_AT, vec![0; NULS]),
+        ],
+    );
+    put16(&mut bytes, 62, 4);
+    let p = within_the_heap_bar(bytes.clone());
+    assert_eq!(unread_tables(&p).len(), 3, "{:?}", p.headers.lenient);
+    assert!(p.bytes == bytes, "the load left the file changed");
+}
+
+/// A string table with the most names a file its size may hold loads within
+/// the heap bar.
+///
+/// The names end just past a power of two, where the parser's list of them
+/// has just moved to twice the room.
+#[test]
+fn a_string_table_at_its_budget_loads_within_the_heap_bar() {
+    /// NUL bytes in the string table, each an empty name.
+    const NULS: usize = (64 << 10) + 1;
+    let _one = serial();
+    let mut bytes = shstrtab_elf(vec![0; NULS]);
+    bytes.resize((NULS + 1) * 10, 0);
+    let p = within_the_heap_bar(bytes);
+    assert_eq!(p.format, BinaryFormat::Elf);
+}
+
+/// An archive whose symbol index is a mebibyte of NULs loads within the heap
+/// bar, its members unread.
+///
+/// A parser of the index keeps each NUL as an empty name, twice.
+#[test]
+fn an_archive_index_of_nuls_loads_within_the_heap_bar() {
+    /// NUL bytes in the index, past its count of symbols.
+    const NULS: usize = 1 << 20;
+    let _one = serial();
+    let size = 4 + NULS;
+    let mut bytes = format!("!<arch>\n{:<48}{size:<10}`\n", "/").into_bytes();
+    bytes.resize(bytes.len() + size, 0);
+    let p = within_the_heap_bar(bytes);
+    assert_eq!(p.format, BinaryFormat::Archive);
+}
+
+/// An archive cut inside its first member loads empty, and a note says no
+/// member was read or checked.
+#[test]
+fn a_truncated_archive_says_its_members_are_unread() {
+    let _one = serial();
+    let bytes = format!("!<arch>\n{:<48}{:<10}`\ncut", "a.o/", 4096).into_bytes();
+    let p = Program::from_bytes(PathBuf::from("cut.a"), bytes).expect("the archive loads");
+    assert_eq!(p.format, BinaryFormat::Archive);
+    let notes = &p.headers.lenient;
+    assert!(
+        notes.iter().any(|n| n.contains("not read or checked")),
+        "{notes:?}"
     );
 }
 

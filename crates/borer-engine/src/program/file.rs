@@ -56,6 +56,56 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
     options
 }
 
+/// The note of an archive, whose members the load leaves alone.
+const ARCHIVE_UNREAD: &str = "the archive's members are not read or checked, so a truncated archive loads the same; extract a member to analyze it";
+
+/// Loosens a file's headers for the length of a parse: a PE's as
+/// [`loosen_pe`](super::pe::loosen_pe) does, and an ELF's so that no header
+/// names a string table past the file's budget.
+///
+/// A wiped `.strtab` is one empty name per byte, which goblin would hold 24
+/// bytes of heap for each, and the image runs without it. The tables spend
+/// the budget ([`strtab_entries_max`]) in turn, and one that does not fit in
+/// what is left is left out of the parse.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file, patched in place.
+///
+/// # Returns
+///
+/// What was changed, and a note for each thing not read.
+///
+/// # Errors
+///
+/// When inspecting the ELF headers panics inside the underlying parser.
+pub(super) fn loosen(bytes: &mut [u8]) -> anyhow::Result<(super::pe::Loosened, Vec<String>)> {
+    let (mut loosened, mut notes) = super::pe::loosen_pe(bytes);
+    if bytes.starts_with(goblin::archive::MAGIC) {
+        notes.push(ARCHIVE_UNREAD.to_owned());
+    }
+    if bytes.starts_with(goblin::elf::header::ELFMAG) {
+        let len = bytes.len();
+        let mut left = strtab_entries_max(len);
+        let mut writes = Vec::new();
+        for table in elf_string_tables(bytes)? {
+            let names = table.names();
+            if let Some(rest) = left.checked_sub(names) {
+                left = rest;
+                continue;
+            }
+            notes.push(format!(
+                "the {} string table holds {names} names, too many for a file of {len} bytes; it is not read, and what it names has no name",
+                table.what
+            ));
+            writes.extend(table.unnamed);
+        }
+        writes.sort_unstable();
+        loosened.patch(bytes, &writes);
+    }
+    Ok((loosened, notes))
+}
+
 /// Parses a byte image into a goblin object, retrying a damaged one leniently.
 ///
 /// A protector rewrites the section table and data directories so a strict
@@ -85,7 +135,7 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
 /// * `bytes` - The file image.
 /// * `original` - The file as it was before
 ///   [`loosen_pe`](super::pe::loosen_pe) changed it.
-/// * `loosened` - What [`loosen_pe`](super::pe::loosen_pe) changed.
+/// * `loosened` - What [`loosen`] changed.
 ///
 /// # Returns
 ///
@@ -94,12 +144,15 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
 /// [`goblin::Object::Unknown`], however short, and so is a COFF object or a
 /// TE image, never parsed: borer reads nothing from either, and goblin
 /// copies each long section name of theirs from its offset to the next NUL
-/// or the end of the file, a copy of the file's rest per row.
+/// or the end of the file, a copy of the file's rest per row. An archive
+/// comes back with no members, since borer reads its format alone and
+/// goblin holds 40 bytes for each NUL byte of its symbol index.
 ///
 /// # Errors
 ///
 /// When a file whose magic names a format fails both parses, with what
-/// each said.
+/// each said, and when an ELF image names string tables past its budget
+/// even as [`loosen`] left it ([`strict_elf_affordable`]).
 pub(super) fn parse_object<'b>(
     bytes: &'b [u8],
     original: &[u8],
@@ -124,6 +177,18 @@ pub(super) fn parse_object<'b>(
         bytes.first_chunk::<16>().map(goblin::peek_bytes)
     {
         return Ok((goblin::Object::Unknown(0), None));
+    }
+    if bytes.starts_with(goblin::archive::MAGIC) {
+        let unread = goblin::archive::Archive::parse(goblin::archive::MAGIC)?;
+        return Ok((goblin::Object::Archive(unread), None));
+    }
+    if bytes.starts_with(goblin::elf::header::ELFMAG)
+        && loosened.is_patched()
+        && !strict_elf_affordable(bytes)?
+    {
+        return Err(anyhow!(
+            "its string tables hold more than one name per {STRTAB_BYTES_PER_ENTRY} bytes of the file"
+        ));
     }
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {
         Ok(obj) => return Ok((obj, None)),
@@ -150,18 +215,54 @@ pub(super) fn parse_object<'b>(
 
 /// Most scan steps goblin's permissive ELF string-table preparse may take.
 const PERMISSIVE_STRTAB_STEPS_MAX: u128 = 64 << 20;
-/// File bytes per `(offset, &str)` entry goblin's permissive preparses hold.
+/// File bytes per `(offset, &str)` entry goblin's preparsed ELF string
+/// tables may hold.
 ///
-/// An entry takes 24 bytes and its vector up to twice that while it grows,
-/// so one per 8 file bytes keeps the preparse under 6 bytes of heap per
-/// file byte, inside the load's 8.
-const PERMISSIVE_STRTAB_BYTES_PER_ENTRY: usize = 8;
-/// Entries the permissive preparse may hold however small the file, so a
-/// tiny damaged file with a few short names still reads.
-const PERMISSIVE_STRTAB_ENTRIES_MIN: usize = 4096;
+/// An entry takes 24 bytes and its vector up to three times that while it
+/// moves to twice the room, so one per 10 file bytes keeps the tables under
+/// 7.2 bytes of heap per file byte, inside the load's 8. A named symbol
+/// takes 16 bytes or more beside its name, which keeps a linked image
+/// inside it, and an object whose one table names its sections too.
+const STRTAB_BYTES_PER_ENTRY: usize = 10;
+/// Entries the preparse may hold however small the file, so a tiny file
+/// with a few short names still reads.
+const STRTAB_ENTRIES_MIN: usize = 4096;
+
+/// Returns the most entries goblin's preparsed string tables may hold
+/// together for a file of `len` bytes.
+fn strtab_entries_max(len: usize) -> usize {
+    (len / STRTAB_BYTES_PER_ENTRY).max(STRTAB_ENTRIES_MIN)
+}
+
+/// Checks whether goblin's strict ELF parse stays within the entry budget
+/// ([`strtab_entries_max`]) across the string tables it splits.
+///
+/// goblin keeps an entry per NUL of a table, an empty name included, and
+/// splits a range again for each header that names it. A table that is not
+/// UTF-8 ends the strict parse, and the permissive one has a check of its
+/// own ([`permissive_elf_affordable`]).
+///
+/// # Arguments
+///
+/// * `bytes` - Whole ELF file image.
+///
+/// # Returns
+///
+/// `true` when the tables together hold no more names than the budget.
+///
+/// # Errors
+///
+/// When inspecting the ELF headers panics inside the underlying parser.
+pub(crate) fn strict_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
+    let names: usize = elf_string_tables(bytes)?
+        .iter()
+        .map(StringTable::names)
+        .sum();
+    Ok(names <= strtab_entries_max(bytes.len()))
+}
 
 /// Counts the byte-scan steps and entries goblin's permissive `Strtab` loop
-/// takes on `bytes[offset..offset + len]`, stopping past the permissive caps.
+/// takes on `table`, stopping past the permissive caps.
 ///
 /// On invalid UTF-8 goblin records `""` and advances by one byte, rescanning
 /// to the same NUL on every invalid prefix of a chunk. The first starting
@@ -170,25 +271,19 @@ const PERMISSIVE_STRTAB_ENTRIES_MIN: usize = 4096;
 ///
 /// # Arguments
 ///
-/// * `bytes` - Whole ELF file image.
-/// * `offset` - String table file offset.
-/// * `len` - Stated string table byte length.
+/// * `table` - The string table.
 /// * `entries_max` - Most entries the preparse may hold, past which the
 ///   count stops.
 ///
 /// # Returns
 ///
 /// `(steps, entries)` consumed before finishing or exceeding a permissive cap.
-fn strtab_cost(bytes: &[u8], offset: usize, len: usize, entries_max: u128) -> (u128, u128) {
-    let Some(avail) = bytes.get(offset..) else {
-        return (0, 0);
-    };
-    let slice = &avail[..avail.len().min(len)];
+fn strtab_cost(table: &[u8], entries_max: u128) -> (u128, u128) {
     let mut pos = 0usize;
     let mut steps: u128 = 0;
     let mut entries: u128 = 0;
-    while pos < slice.len() {
-        let rest = &slice[pos..];
+    while pos < table.len() {
+        let rest = &table[pos..];
         let nul = rest.iter().position(|&b| b == 0);
         let chunk_len = nul.unwrap_or(rest.len());
         let has_nul = nul.is_some();
@@ -215,11 +310,11 @@ fn strtab_cost(bytes: &[u8], offset: usize, len: usize, entries_max: u128) -> (u
 }
 
 /// Checks whether goblin's permissive ELF retry stays within the string-table
-/// scan and entry budgets across `e_shstrndx`, `.symtab`'s linked table, and
-/// `DT_STRTAB`.
+/// scan and entry budgets across the tables it splits
+/// ([`elf_string_tables`]).
 ///
-/// The entries the three tables hold together are capped by the file's
-/// length ([`PERMISSIVE_STRTAB_BYTES_PER_ENTRY`]).
+/// The entries the tables hold together are capped by the file's length
+/// ([`strtab_entries_max`]).
 ///
 /// # Arguments
 ///
@@ -233,15 +328,66 @@ fn strtab_cost(bytes: &[u8], offset: usize, len: usize, entries_max: u128) -> (u
 ///
 /// When inspecting the ELF headers panics inside the underlying parser.
 fn permissive_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
+    let entries_max = u128::try_from(strtab_entries_max(bytes.len())).unwrap_or(u128::MAX);
+    let mut steps: u128 = 0;
+    let mut entries: u128 = 0;
+    for table in elf_string_tables(bytes)? {
+        let (s, e) = strtab_cost(table.bytes, entries_max);
+        steps = steps.saturating_add(s);
+        entries = entries.saturating_add(e);
+        if steps > PERMISSIVE_STRTAB_STEPS_MAX || entries > entries_max {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A string table goblin splits into names while it parses an ELF image.
+struct StringTable<'b> {
+    /// What it names, as a note says it.
+    what: &'static str,
+    /// Its bytes, as far as the file holds them.
+    bytes: &'b [u8],
+    /// The writes, by file offset, after which the headers name no table in
+    /// its place.
+    unnamed: Vec<(usize, [u8; 4])>,
+}
+
+impl StringTable<'_> {
+    /// Returns how many names goblin keeps of it, an empty one included.
+    fn names(&self) -> usize {
+        self.bytes.iter().filter(|&&b| b == 0).count() + 1
+    }
+}
+
+/// Returns the string tables goblin splits into names while it parses an ELF
+/// image: the one `e_shstrndx` names, `DT_STRTAB` and the one `.symtab`
+/// links.
+///
+/// # Arguments
+///
+/// * `bytes` - Whole ELF file image.
+///
+/// # Returns
+///
+/// The tables, one range as often as it is named, or none when the headers
+/// do not parse.
+///
+/// # Errors
+///
+/// When inspecting the ELF headers panics inside the underlying parser.
+fn elf_string_tables(bytes: &[u8]) -> anyhow::Result<Vec<StringTable<'_>>> {
     use goblin::container::{Container, Ctx, Endian};
+    use goblin::elf::dynamic::DT_STRSZ;
+    use goblin::elf::program_header::PT_DYNAMIC;
     use goblin::elf::section_header::{SHN_XINDEX, SHT_SYMTAB, SectionHeader};
     use goblin::elf::{Dynamic, Elf, ProgramHeader};
     caught(|| {
         let Ok(header) = Elf::parse_header(bytes) else {
-            return true;
+            return Vec::new();
         };
         let Ok(lazy) = Elf::lazy_parse(header) else {
-            return true;
+            return Vec::new();
         };
         let container = if lazy.is_64 {
             Container::Big
@@ -255,7 +401,7 @@ fn permissive_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
             usize::from(header.e_phnum),
             ctx,
         ) else {
-            return true;
+            return Vec::new();
         };
         let shdrs = SectionHeader::parse(
             bytes,
@@ -271,33 +417,50 @@ fn permissive_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
             let sh = shdrs.get(idx)?;
             Some((saturating_usize(sh.sh_offset), saturating_usize(sh.sh_size)))
         };
-        let sym_str = shdrs
-            .iter()
-            .rfind(|s| s.sh_type == SHT_SYMTAB)
-            .and_then(|s| usize::try_from(s.sh_link).ok())
-            .and_then(sec_range);
-        let dyn_str = Dynamic::parse(bytes, &phdrs, ctx)
+        let table = |what, (off, len): (usize, usize), unnamed| {
+            let rest = bytes.get(off..)?;
+            let bytes = rest.get(..len).unwrap_or(rest);
+            Some(StringTable {
+                what,
+                bytes,
+                unnamed,
+            })
+        };
+        let sections = sec_range(usize::from(header.e_shstrndx)).and_then(|range| {
+            let count_at = if lazy.is_64 { 60 } else { 48 };
+            let &[lo, hi] = bytes.get(count_at..)?.first_chunk()?;
+            table("section", range, vec![(count_at, [lo, hi, 0, 0])])
+        });
+        let dynamic = Dynamic::parse(bytes, &phdrs, ctx)
             .ok()
             .flatten()
-            .map(|d| (d.info.strtab, d.info.strsz));
-        let entries_max = u128::try_from(
-            (bytes.len() / PERMISSIVE_STRTAB_BYTES_PER_ENTRY).max(PERMISSIVE_STRTAB_ENTRIES_MIN),
-        )
-        .unwrap_or(u128::MAX);
-        let mut steps: u128 = 0;
-        let mut entries: u128 = 0;
-        for (off, len) in [sec_range(usize::from(header.e_shstrndx)), sym_str, dyn_str]
-            .into_iter()
-            .flatten()
-        {
-            let (s, e) = strtab_cost(bytes, off, len, entries_max);
-            steps = steps.saturating_add(s);
-            entries = entries.saturating_add(e);
-            if steps > PERMISSIVE_STRTAB_STEPS_MAX || entries > entries_max {
-                return false;
-            }
-        }
-        true
+            .and_then(|d| {
+                let at = phdrs.iter().find(|p| p.p_type == PT_DYNAMIC)?.p_offset;
+                let word = if lazy.is_64 { 8 } else { 4 };
+                let sizes = d.dyns.iter().enumerate();
+                let sizes = sizes.filter(|(_, entry)| entry.d_tag == DT_STRSZ);
+                let unnamed = sizes.flat_map(|(i, _)| {
+                    let value = saturating_usize(at).saturating_add((2 * i + 1) * word);
+                    (value..value.saturating_add(word))
+                        .step_by(4)
+                        .map(|at| (at, [0; 4]))
+                });
+                table(
+                    "dynamic symbol",
+                    (d.info.strtab, d.info.strsz),
+                    unnamed.collect(),
+                )
+            });
+        let symbols = shdrs
+            .iter()
+            .rposition(|s| s.sh_type == SHT_SYMTAB)
+            .and_then(|i| {
+                let range = sec_range(usize::try_from(shdrs.get(i)?.sh_link).ok()?)?;
+                let link = i * SectionHeader::size(ctx) + if lazy.is_64 { 40 } else { 24 };
+                let link = saturating_usize(header.e_shoff).saturating_add(link);
+                table("symbol", range, vec![(link, [0; 4])])
+            });
+        [sections, dynamic, symbols].into_iter().flatten().collect()
     })
 }
 

@@ -747,8 +747,9 @@ fn section_functions(
 ///
 /// # Errors
 ///
-/// When the headers do not parse or the file is not a relocatable object;
-/// an object of another machine is passed over without one.
+/// When the headers do not parse, the string tables hold more names than
+/// the object's size allows or the file is not a relocatable object; an
+/// object of another machine is passed over without one.
 fn elf_functions(
     bytes: &[u8],
     budget: &mut usize,
@@ -758,6 +759,12 @@ fn elf_functions(
     use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FUNC, STT_SECTION};
     /// `SHN_LORESERVE`: section indexes from here up are special.
     const SHN_LORESERVE: usize = 0xff00;
+    if matches!(
+        crate::program::file::strict_elf_affordable(bytes),
+        Ok(false)
+    ) {
+        return Err("an ELF file whose string tables hold more names than its size allows");
+    }
     let elf = crate::program::caught(|| goblin::elf::Elf::parse(bytes))
         .ok()
         .and_then(Result::ok)
