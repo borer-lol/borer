@@ -48,6 +48,7 @@ mod args;
 mod body;
 mod calls;
 mod exits;
+mod recorded;
 mod tails;
 mod uses;
 
@@ -219,7 +220,8 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     } else {
         x87_results(program, shared, &x87_kept(program, shared))
     };
-    let nothing = produces_nothing(analysis, &entries.rax_kept, &handed, &read, &floats);
+    let voids = recorded::voids(program, analysis, &called, &floats);
+    let nothing = produces_nothing(analysis, &entries.rax_kept, &handed, &read, &floats, &voids);
     let mut verdicts: Vec<Option<bool>> = called
         .iter()
         .zip(&read)
@@ -262,12 +264,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .iter()
         .map(|f| (f.body_write <= 16).then_some(f.body_write))
         .collect();
-    let tails = called.iter().map(|c| {
-        c.rax.iter().filter_map(|site| match site {
-            Site::Tail(caller) => Some(analysis.entry_index.get(caller).copied()),
-            Site::Used(_) | Site::Dead | Site::Unknown => None,
-        })
-    });
+    let tails = tails::callers(analysis, &called);
     tails::hand_on(tails, &nothing, &floats, &mut verdicts);
     for (i, ((((f, verdict), width), partial), float)) in analysis
         .functions
@@ -1027,7 +1024,8 @@ fn x87_results(program: &Program, analysis: &Analysis, kept: &BTreeSet<u64>) -> 
 /// Tells, per function, whether its body returns nothing.
 ///
 /// A function returns nothing when it reaches a `ret` without writing rax
-/// ([`Handed::nothing`]), or when some exit hands back what a callee left
+/// ([`Handed::nothing`]), when debug information says so
+/// ([`recorded::voids`]), or when some exit hands back what a callee left
 /// in rax and that callee leaves nothing there itself, by its declared
 /// signature or by these rules without a signature saying otherwise: a
 /// call or a jump to a function that produces no value, or hands a float
@@ -1048,6 +1046,7 @@ fn x87_results(program: &Program, analysis: &Analysis, kept: &BTreeSet<u64>) -> 
 /// * `handed` - What their exits hand back ([`handed_back`]).
 /// * `read` - Whether some caller reads each one's result.
 /// * `floats` - The float result each hands back ([`float_results`]).
+/// * `voids` - Whether each is recorded to return nothing.
 ///
 /// # Returns
 ///
@@ -1058,6 +1057,7 @@ fn produces_nothing(
     handed: &[Handed],
     read: &[bool],
     floats: &[Option<u8>],
+    voids: &[bool],
 ) -> Vec<bool> {
     let declared = |j: usize| {
         analysis
@@ -1073,7 +1073,8 @@ fn produces_nothing(
     let mut nothing: Vec<bool> = open
         .iter()
         .zip(handed)
-        .map(|(&open, h)| open && h.nothing)
+        .zip(voids)
+        .map(|((&open, h), &void)| open && (h.nothing || void))
         .collect();
     for _ in 0..PASS_ROUNDS_MAX {
         let mut changed = false;

@@ -283,6 +283,37 @@ fn a_recorded_void_a_caller_reads_keeps_its_result() {
     assert!(text.contains("return "), "{text}");
 }
 
+/// A caller that only hands a recorded `void`'s leftover on returns nothing
+/// either, unless it is itself recorded to return a value.
+#[test]
+fn a_recorded_void_is_no_result_to_its_caller() {
+    let code = [
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax, [rip+0xffa]
+        0xc3, // ASM: ret
+        0xe8, 0xf4, 0xff, 0xff, 0xff, // ASM: call get
+        0xc3, // ASM: ret
+    ];
+    let record = |low_pc: u64, name: &str, return_type: Option<&str>| Subprogram {
+        low_pc,
+        name: name.to_owned(),
+        extent: Extent::Whole,
+        parameters: Vec::new(),
+        return_type: return_type.map(str::to_owned),
+        locals: std::collections::BTreeMap::new(),
+    };
+    let names = [("get", T, Local), ("caller", T + 7, Local)];
+    let mut p = image(Arch::X86_64, BinaryFormat::Elf, &code, &names);
+    p.debug_functions = vec![record(T, "get", None)];
+    let get = render(&p, T, None);
+    assert!(get.contains("// signature: void get()\n"), "{get}");
+    let caller = render(&p, T + 7, None);
+    assert!(caller.contains("// signature: void caller()\n"), "{caller}");
+    assert!(caller.contains("\nget();"), "{caller}");
+    p.debug_functions.push(record(T + 7, "caller", Some("int")));
+    let get = render(&p, T, None);
+    assert!(get.contains("// signature: uint32_t get()\n"), "{get}");
+}
+
 /// Microsoft x64 passes `log`'s `double` in `xmm0`; code reading `rcx`
 /// is no `log`.
 #[test]

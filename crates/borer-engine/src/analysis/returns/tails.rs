@@ -1,6 +1,28 @@
 //! The hand-on rule over tail calls, run to its fixpoint.
 
+use super::Site;
+use super::calls::Called;
+use crate::analysis::Analysis;
 use crate::fxmap::FxHashMap;
+
+/// Returns the callers of each function's tail calls, as [`hand_on`] takes
+/// them.
+///
+/// # Arguments
+///
+/// * `analysis` - The functions, for a caller's index.
+/// * `called` - What the calls of each function say about its result.
+pub(super) fn callers(
+    analysis: &Analysis,
+    called: &[Called],
+) -> impl Iterator<Item = impl Iterator<Item = Option<usize>>> {
+    called.iter().map(move |c| {
+        c.rax.iter().filter_map(move |site| match site {
+            Site::Tail(caller) => Some(analysis.entry_index.get(caller).copied()),
+            Site::Used(_) | Site::Dead | Site::Unknown => None,
+        })
+    })
+}
 
 /// Marks as returning a value every function whose result a tail call
 /// hands on to a caller that may use it, until no verdict changes.
