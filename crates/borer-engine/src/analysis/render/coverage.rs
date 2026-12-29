@@ -192,20 +192,22 @@ impl<N> Coverage<N> {
         self.total.saturating_sub(left)
     }
 
-    /// Tells whether a count cap left some, so what was read is the first
-    /// ones in the read's order.
+    /// Tells whether only a count cap left some, so what was read is the
+    /// first ones in the read's order. Past a total a smaller later one may
+    /// still be read.
     #[must_use]
     pub(super) fn capped(&self) -> bool {
-        self.cuts.iter().any(|(cause, _)| match cause {
-            Cause::PastFirst(_)
-            | Cause::PastFirstOfEach(_)
-            | Cause::PastTotal { .. }
-            | Cause::RunsSpent(_) => true,
+        let first_ones = |cause: &Cause| match cause {
+            Cause::PastFirst(_) | Cause::PastFirstOfEach(_) | Cause::RunsSpent(_) => Some(true),
+            Cause::PastTotal { .. } => Some(false),
             Cause::TooLarge { .. }
             | Cause::NotDecompiled
             | Cause::InCallersNotRead
-            | Cause::NotInText => false,
-        })
+            | Cause::NotInText => None,
+        };
+        let mut caps = self.cuts.iter().filter_map(|(cause, _)| first_ones(cause));
+        caps.next()
+            .is_some_and(|first| first && caps.all(|next| next))
     }
 }
 
@@ -269,6 +271,14 @@ mod tests {
             Some("8 of 12 callers read (3 callers past the first 256, 1 caller not decompiled)")
         );
         assert!(coverage.capped());
+        coverage.cut(
+            Cause::PastTotal {
+                instructions: 9,
+                blocks: 9,
+            },
+            1,
+        );
+        assert!(!coverage.capped());
         assert_eq!(Coverage::<Caller>::new(1).note(), None);
     }
 }

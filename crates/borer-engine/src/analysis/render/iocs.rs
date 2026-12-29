@@ -5,7 +5,7 @@
 //! indicator no code references is listed low and counted apart from the
 //! ones the program uses.
 
-use super::calls::{Reach, gather, imported_at, listed_args, xref_callers};
+use super::calls::{Reach, Spent, gather, imported_at, listed_args, xref_callers};
 use super::coverage::{Caller, Coverage};
 use super::triage::{call_sites, import_calls};
 use super::*;
@@ -518,7 +518,8 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
         }
     }
     let reach = Reach::imports(p, a, slots.keys().copied(), "naming APIs".to_owned());
-    let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX, |caller| {
+    let mut spent = Spent::on(std::slice::from_ref(&reach));
+    let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX, &mut spent, |caller| {
         ranks.get(&caller).copied().unwrap_or(usize::MAX)
     });
     for f in &gathered.found {
@@ -1028,6 +1029,16 @@ mod tests {
                     "or",
                     crate::analysis::decompile::export::BUDGET_BLOCKS,
                     "blocks"
+                ),
+                (
+                    "would hold over",
+                    crate::analysis::render::calls::GATHERED_TOTAL.instructions,
+                    "instructions"
+                ),
+                (
+                    "or",
+                    crate::analysis::render::calls::GATHERED_TOTAL.blocks,
+                    "blocks together"
                 ),
                 ("at most", IOCS_MAX, "indicators"),
             ]

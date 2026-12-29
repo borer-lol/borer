@@ -44,7 +44,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://decoded",
-        "Strings a decoder function produces, recovered by running it at each of its call sites with that site's arguments (ciphertext pointer, length): a row per recovered string with its decoder and call site; a function that only copies yields nothing; examines at most 24 candidates, decompiling 200 callers of each, none over 32768 instructions or 4096 blocks, and running 32 call sites of each and 160 in all, and its first line counts what each bound left unread; borer://decoded/<filter> narrows by text",
+        "Strings a decoder function produces, recovered by running it at each of its call sites with that site's arguments (ciphertext pointer, length): a row per recovered string with its decoder and call site; a function that only copies yields nothing; examines at most 24 candidates, decompiling 200 callers of each, none over 32768 instructions or 4096 blocks, and running 32 call sites of each and 160 in all, and its first line counts what each bound left unread; callers are also left once those read, each counted once, would hold over 2097152 instructions or 524288 blocks together; borer://decoded/<filter> narrows by text",
     ),
     (
         "borer://stackstrings",
@@ -116,7 +116,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://iocs",
-        "Indicators to block or hunt: URLs, domains, IP and e-mail addresses, registry keys, file paths, pipe, mutex and kernel object names, user agents, each with where it came from (a stored string's address, a stack string, a generated string, decoded base64, an emulated API or syscall argument, an API call's argument), the function using it, the region its bytes sit in (referenced, unreferenced, unmapped, appended, or code for a string code builds or passes) and a confidence, an indicator no code references reading low and counted apart, benign-common marking what every program carries; the API call arguments are read from at most 100 calling functions in all, none over 32768 instructions or 4096 blocks, and a header line counts the callers left unread; it keeps at most 5000 indicators; 200 rows a page, borer://iocs/<filter> narrows by type or text",
+        "Indicators to block or hunt: URLs, domains, IP and e-mail addresses, registry keys, file paths, pipe, mutex and kernel object names, user agents, each with where it came from (a stored string's address, a stack string, a generated string, decoded base64, an emulated API or syscall argument, an API call's argument), the function using it, the region its bytes sit in (referenced, unreferenced, unmapped, appended, or code for a string code builds or passes) and a confidence, an indicator no code references reading low and counted apart, benign-common marking what every program carries; the API call arguments are read from at most 100 calling functions in all, none over 32768 instructions or 4096 blocks, and a header line counts the callers left unread; callers are also left once those read, each counted once, would hold over 2097152 instructions or 524288 blocks together; it keeps at most 5000 indicators; 200 rows a page, borer://iocs/<filter> narrows by type or text",
     ),
     (
         "borer://fingerprint",
@@ -281,7 +281,7 @@ pub const RESOURCE_TEMPLATES: &[(&str, &str, &str)] = &[
     ),
     (
         "borer://calls/{callee}",
-        "Every call site of a function or import (direct, through its slot or a thunk) with the arguments the decompiler resolves at each: a constant in hex, a string quoted, a global by name, else the expression, ? where the lifter saw none (an import is padded to its declared parameters). <callee>[,aN=<value>]...: aN=0x40 keeps the calls whose argument aN is that number, aN=text the ones whose argument or string contains it, aN=? the unseen ones; aN!=, aN> and aN< too; offset=<n> for the next page (200 rows a page, 500 callers decompiled at most, none over 32768 instructions or 4096 blocks)",
+        "Every call site of a function or import (direct, through its slot or a thunk) with the arguments the decompiler resolves at each: a constant in hex, a string quoted, a global by name, else the expression, ? where the lifter saw none (an import is padded to its declared parameters). <callee>[,aN=<value>]...: aN=0x40 keeps the calls whose argument aN is that number, aN=text the ones whose argument or string contains it, aN=? the unseen ones; aN!=, aN> and aN< too; offset=<n> for the next page (200 rows a page, 500 callers decompiled at most, none over 32768 instructions or 4096 blocks); callers are also left once those read, each counted once, would hold over 2097152 instructions or 524288 blocks together, and a header line counts them",
         "borer://calls/{entry}",
     ),
     (
