@@ -248,7 +248,7 @@ fn a_slot_read_between_two_system_calls_given_it_is_saved() {
         0xc3, // ASM: ret
     ]);
     let text = lifted_linux(Arch::X86_64, &code);
-    let (call, saved) = ("read(0, &local_10, 8);", "rbx = local_10;");
+    let (call, saved) = ("read(0, &local_8, 8);", "rbx = local_8;");
     ordered(&text, call, saved);
     ordered(&text, saved, call);
     ordered(&text, saved, "return rbx;");
@@ -360,7 +360,7 @@ fn a_call_reaches_a_slot_whose_address_went_through_an_unmodeled_instruction() {
         0x0000_8067, // ASM: ret
     ]);
     let calls = [
-        (Arch::X86_64, x64.to_vec(), "local_18"),
+        (Arch::X86_64, x64.to_vec(), "local_10"),
         (Arch::Arm64, arm64, "local_20"),
         (Arch::RiscV64, riscv, "local_8"),
     ];
@@ -436,8 +436,8 @@ fn a_repeated_compare_leaks_the_address_it_moves_only_to_a_later_reader() {
     assert!(!dropped.contains("escapes"), "{dropped}");
     assert!(dropped.contains("return a1;"), "{dropped}");
     let passed = compared(&[0x89, 0xf2]); // ASM: mov edx,esi
-    assert!(passed.contains("&local_14 escapes"), "{passed}");
-    ordered(&passed, "local_4 = a1;", "sub_401029(");
+    assert!(passed.contains("&local_10 escapes"), "{passed}");
+    ordered(&passed, "local_0 = a1;", "sub_401029(");
 }
 
 /// A kernel other than Linux's may read arguments from the stack, so what
@@ -495,7 +495,7 @@ fn a_stack_argument_is_stored_before_a_windows_system_call() {
             0xc3, // ASM: ret
         ]);
         let text = lifted(&program64(&code), 0x1_4000_1000);
-        ordered(&text, "local_10 = 5;", call);
+        ordered(&text, "local_8 = 5;", call);
     }
     let through_edx = program32(&[
         0x6a, 0x05, // ASM: push 5
@@ -505,7 +505,7 @@ fn a_stack_argument_is_stored_before_a_windows_system_call() {
         0xcd, 0x2e, // ASM: int 0x2e
     ]);
     let text = lifted(&through_edx, 0x40_1000);
-    for store in ["local_8 = 7;", "local_4 = 5;"] {
+    for store in ["local_4 = 7;", "local_0 = 5;"] {
         ordered(&text, store, "__interrupt(46);");
     }
 }
@@ -545,9 +545,9 @@ fn a_pushed_argument_is_stored_before_a_bsd_system_call() {
     let mut bsd = raw::image(Arch::X86, &code, &[]);
     bsd.format = BinaryFormat::Elf;
     bsd.headers.system = ElfSystem::Other("FreeBSD (OSABI 9)".to_owned());
-    ordered(&lifted(&bsd, 0x40_1000), "local_4 = 5;", "syscall(20);");
+    ordered(&lifted(&bsd, 0x40_1000), "local_0 = 5;", "syscall(20);");
     let linux = lifted_linux(Arch::X86, &code);
-    assert!(!linux.contains("local_4"), "{linux}");
+    assert!(!linux.contains("local_0"), "{linux}");
     let over_the_return_address = [
         0x59, // ASM: pop ecx
         0x6a, 0x05, // ASM: push 5
@@ -812,7 +812,7 @@ fn a_store_is_written_out_before_a_call_once_a_packed_difference_leaked_its_addr
         0x8b, 0x01, // ASM: mov eax,[ecx]
         0xc3, // ASM: ret
     ]);
-    ordered(&lifted(&p, 0x40_1000), "local_c = a1;", "sub_401032(");
+    ordered(&lifted(&p, 0x40_1000), "local_8 = a1;", "sub_401032(");
 }
 
 /// So does a push onto a stack that is not the frame.
