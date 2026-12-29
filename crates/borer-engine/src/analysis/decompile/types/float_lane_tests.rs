@@ -1,5 +1,8 @@
 use super::float_lanes;
 
+/// The low single of `var1` as the lifter reads it.
+const LOW: &str = "((union { uint32_t from; float to; }){ .from = var1 & 0xffffffff }).to";
+
 /// A register only scalar singles replace the low lane of is a `float`,
 /// and a `float` function's merged `return` returns the lane.
 #[test]
@@ -64,11 +67,13 @@ fn a_loaded_single_is_a_float() {
         "// signature: uint64_t f(uint64_t a1, uint64_t a2)",
         "uint64_t var1;",
         "",
-        "var1 = *(float*)(a1 + 4);",
+        "var1 = *(uint32_t*)(a1 + 4);",
         "if (a2 != 0) {",
-        "  var1 = (var1 & 0xffffffff00000000) | ((var1 + var1) & 0xffffffff);",
+        &format!("  var1 = (var1 & 0xffffffff00000000) | (({LOW} + {LOW}) & 0xffffffff);"),
         "}",
-        "g(((union { uint32_t from; float to; }){ .from = var1 & 0xffffffff }).to);",
+        &format!("g({LOW});"),
+        "var1 = 0x3f800000;",
+        "*(uint32_t*)(a1 + 8) = var1;",
     ]
     .join("\n");
     let out = float_lanes(&text);
@@ -77,36 +82,38 @@ fn a_loaded_single_is_a_float() {
         "var1 = *(float*)(a1 + 4);",
         "  var1 = var1 + var1;",
         "g(var1);",
+        "var1 = 1.0f;",
+        "*(float*)(a1 + 8) = var1;",
     ] {
         assert!(out.lines().any(|l| l == line), "{line}: {out}");
     }
 }
 
-/// A register whose bits are read holds the bits of the loaded float, and a sum
-/// reads them back as one.
+/// A register whose upper half another merge keeps is a `float` only where that
+/// merge's register is one too.
 #[test]
 #[expect(
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
-fn a_float_in_an_integer_is_its_bits() {
-    for (ty, bits) in [("float", "uint32_t"), ("double", "uint64_t")] {
+fn a_kept_half_is_read_where_its_merge_is() {
+    for (read, float) in [
+        ("return (uint32_t)var2;", false),
+        ("return *(uint64_t*)&var2;", false),
+        ("return 0;", true),
+    ] {
         let text = [
             "// signature: uint64_t f(uint64_t a1, uint64_t a2)",
-            "uint64_t var1;",
+            "uint64_t var1, var2;",
             "",
-            &format!("var1 = *({ty}*)a1;"),
-            "var1 = (var1 & 0xffffffff00000000) | ((var1 + *(float*)a2) & 0xffffffff);",
-            "return var1;",
+            "var1 = *(uint32_t*)a1;",
+            &format!("var2 = (var1 & 0xffffffff00000000) | (({LOW} + *(float*)a2) & 0xffffffff);"),
+            read,
         ]
         .join("\n");
         let out = float_lanes(&text);
-        for line in [
-            "uint64_t var1;",
-            &format!("var1 = *({bits}*)a1;"),
-            "var1 = (var1 & 0xffffffff00000000) | ((*(float*)&var1 + *(float*)a2) & 0xffffffff);",
-        ] {
-            assert!(out.lines().any(|l| l == line), "{line}: {out}");
-        }
+        assert_eq!(out.contains("float var1, var2;"), float, "{out}");
+        assert_eq!(out.contains("var2 = var1 + *(float*)a2;"), float, "{out}");
+        assert_eq!(out.contains("uint64_t var1, var2;"), !float, "{out}");
     }
 }

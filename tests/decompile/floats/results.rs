@@ -1078,6 +1078,102 @@ fn a_single_doubled_in_a_reused_register_is_a_float() {
     assert!(!text.contains("0xffffffff"), "{text}");
 }
 
+/// Runs the text of a function that computes in `xmm0` and `xmm1`, which it
+/// reads and writes at one type for each, against its machine code.
+///
+/// # Arguments
+///
+/// * `code` - The function.
+fn merged_runs_agree(code: &[u8]) -> String {
+    runs_agree(&program64(code), 0x1_4000_1000)
+}
+
+/// A single a register held before a branch and one it doubled past it are the
+/// `float` the text declares, whether it was loaded, summed or converted.
+#[test]
+fn a_single_in_a_register_that_moved_a_double_is_a_float() {
+    let loaded = [0xf3, 0x41, 0x0f, 0x10, 0x08]; // ASM: movss xmm1,[r8]
+    let summed = [
+        0xf3, 0x41, 0x0f, 0x10, 0x08, // ASM: movss xmm1,[r8]
+        0xf3, 0x41, 0x0f, 0x58, 0x48, 0x04, // ASM: addss xmm1,[r8+4]
+    ];
+    let converted = [
+        0x0f, 0x57, 0xc9, // ASM: xorps xmm1,xmm1
+        0xf3, 0x41, 0x0f, 0x2a, 0xc9, // ASM: cvtsi2ss xmm1,r9d
+    ];
+    for single in [&loaded[..], &summed, &converted] {
+        let mut code = vec![
+            0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+            0xf2, 0x0f, 0x11, 0x0a, // ASM: movsd [rdx],xmm1
+        ];
+        code.extend_from_slice(single);
+        code.extend([
+            0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+            0x74, 0x04, // ASM: je over the next
+            0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+            0xf3, 0x0f, 0x11, 0x4a, 0x08, // ASM: movss [rdx+8],xmm1
+            0xc3, // ASM: ret
+        ]);
+        let text = merged_runs_agree(&code);
+        assert!(text.contains("float var1;"), "{text}");
+    }
+}
+
+/// A register a double sum and a conversion to a single write is read as the
+/// double it held, never as a single or a converted integer.
+#[test]
+fn a_double_in_a_register_of_bits_is_read_as_a_double() {
+    let text = merged_runs_agree(&[
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x09, // ASM: je 0x11
+        0xf2, 0x41, 0x0f, 0x59, 0x00, // ASM: mulsd xmm0,[r8]
+        0xf2, 0x0f, 0x5a, 0xc0, // ASM: cvtsd2ss xmm0,xmm0
+        0xf2, 0x41, 0x0f, 0x11, 0x01, // ASM: movsd [r9],xmm0
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("*(double*)&var1"), "{text}");
+}
+
+/// A computed single is written as its bits to a register whose upper half a
+/// later store reads.
+#[test]
+fn a_sum_in_a_register_of_bits_is_written_as_its_bits() {
+    let text = merged_runs_agree(&[
+        0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+        0xf2, 0x0f, 0x11, 0x0a, // ASM: movsd [rdx],xmm1
+        0xf3, 0x41, 0x0f, 0x10, 0x08, // ASM: movss xmm1,[r8]
+        0xf3, 0x41, 0x0f, 0x58, 0x48, 0x04, // ASM: addss xmm1,[r8+4]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x04, // ASM: je 0x1c
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0xf2, 0x0f, 0x11, 0x4a, 0x08, // ASM: movsd [rdx+8],xmm1
+        0xc3, // ASM: ret
+    ]);
+    assert!(!text.contains("float var"), "{text}");
+}
+
+/// A register whose upper half a merge keeps for another register, which is then
+/// stored whole, stays an integer.
+#[test]
+fn a_register_whose_upper_half_another_keeps_is_no_float() {
+    let text = merged_runs_agree(&[
+        0xf3, 0x0f, 0x10, 0x01, // ASM: movss xmm0,[rcx]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x04, // ASM: je 0xd
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+        0xf3, 0x41, 0x0f, 0x58, 0x08, // ASM: addss xmm1,[r8]
+        0x45, 0x85, 0xc9, // ASM: test r9d,r9d
+        0x74, 0x04, // ASM: je 0x1e
+        0xf3, 0x0f, 0x58, 0xc9, // ASM: addss xmm1,xmm1
+        0xf3, 0x0f, 0x11, 0x02, // ASM: movss [rdx],xmm0
+        0xf2, 0x0f, 0x11, 0x4a, 0x08, // ASM: movsd [rdx+8],xmm1
+        0xc3, // ASM: ret
+    ]);
+    assert!(!text.contains("float var"), "{text}");
+}
+
 /// `fld` of a single and `fstp` of a quadword leave the bits of the `double` in the
 /// slot, for a general register as for a callee that takes its two halves.
 #[test]

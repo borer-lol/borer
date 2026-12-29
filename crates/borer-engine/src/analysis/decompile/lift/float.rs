@@ -718,11 +718,13 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// The value written to a variable declared a float, an integer read as the
-    /// float its bits are ([`Exec::float_read`]): the write moves the bits, as
-    /// `local_30 = local_18;` does. A slot takes only a load of its width so,
-    /// since it may be stored in part and its store is spelled at the value's
-    /// type ([`Exec::slot_write_ty`]).
+    /// The value written to a variable, at the type the text declares it: the
+    /// write moves the bits, as `local_30 = local_18;` does. A `float` takes an
+    /// integer as the float its bits are ([`Exec::float_read`]), and a vector
+    /// register declared an integer takes a float as its bits
+    /// ([`Exec::own_bits`]). A slot takes only a load of its width so, since it
+    /// may be stored in part and its store is spelled at the value's type
+    /// ([`Exec::slot_write_ty`]).
     ///
     /// Any other value is itself, and so is one written to a stack parameter,
     /// whose declaration is the signature's.
@@ -734,7 +736,11 @@ impl Exec<'_, '_> {
     pub(super) fn written_float(&self, key: Key, val: Expr) -> Expr {
         let ty = self.declared_ty(key);
         if !ty.is_float() {
-            return val;
+            return if self.holds_bits(key) {
+                self.own_bits(val)
+            } else {
+                val
+            };
         }
         match key {
             Key::Slot(o) if self.names().stack_param(o).is_some() => val,
@@ -746,6 +752,31 @@ impl Exec<'_, '_> {
             | Key::A64(_)
             | Key::A32(_)
             | Key::Rv(_) => self.float_read(val, ty),
+        }
+    }
+
+    /// Tells whether a variable is a vector register the text declares a
+    /// `uint64_t`: one a merge or a mask left bits in ([`Exec::stamp_reg_ty`]).
+    /// It holds the bits of every float written to it.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    fn holds_bits(&self, key: Key) -> bool {
+        matches!(key, Key::Reg(r) if r.is_vector_register()) && self.declared_ty(key) == Ty::U64
+    }
+
+    /// The bits of a float, zero-extended by C where a wider variable takes
+    /// them. An integer, and a float no operand says the width of, is itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn own_bits(&self, v: Expr) -> Expr {
+        match self.float_width(&v).map(Ty::from_bits) {
+            Some(ty) if v.load_ty().is_some() => v.load_as(ty),
+            Some(ty) => bitcast(v, ty),
+            None => v,
         }
     }
 
@@ -810,7 +841,9 @@ impl Exec<'_, '_> {
     /// the float the callee's header prints ([`Exec::float_read`]). A header calls a
     /// float of unknown width a `float`, so a value that may be wider than the type
     /// is not cut to it: a load is then the float of its own width
-    /// ([`Expr::float_load`]), as where the type is not known.
+    /// ([`Expr::float_load`]), as where the type is not known. A register that
+    /// holds bits ([`Exec::holds_bits`]) is read at the type printed all the same,
+    /// since C would convert the integer.
     ///
     /// # Arguments
     ///
@@ -831,7 +864,8 @@ impl Exec<'_, '_> {
             e => known_bits(e),
         };
         let fits = |ty: &Ty| held <= mask_bits(ty.bits());
-        match taken.filter(|ty| ty.is_float() && fits(ty)) {
+        let bits = matches!(&e, Expr::Var(key) if self.holds_bits(*key));
+        match taken.filter(|ty| ty.is_float() && (bits || fits(ty))) {
             Some(ty) => self.float_read(e, ty),
             None => e.float_load(),
         }
@@ -1002,7 +1036,8 @@ impl Exec<'_, '_> {
 
     /// Tells whether a value is certainly an integer in the text, with no float
     /// among the operands of its operations: `movss` merges one into the bits it
-    /// keeps, and a register or a temporary no declaration types may hold one.
+    /// keeps, and a temporary no declaration types may hold one. A register
+    /// declared an integer holds the bits ([`Exec::holds_bits`]).
     ///
     /// # Arguments
     ///
@@ -1013,6 +1048,7 @@ impl Exec<'_, '_> {
                 let own = !matches!(key, Key::Slot(o) if self.names().stack_param(*o).is_some());
                 own && self.ctx.declared.get(key).is_some_and(|ty| !ty.is_float())
             }
+            Expr::Var(key) if self.holds_bits(*key) => true,
             Expr::Un(_, x) => !v.is_float() && self.integer_text(x),
             Expr::Ternary(_, a, b) => self.integer_text(a) && self.integer_text(b),
             Expr::Bin(op, l, r) => {
