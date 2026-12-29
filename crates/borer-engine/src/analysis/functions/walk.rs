@@ -1232,14 +1232,16 @@ impl WalkState<'_> {
     ///
     /// A walk the spent fuel never let start decoded nothing and records
     /// nothing: its entry is not done, so a first walk held for it stays. So
-    /// it is with one there is no room for, which spends the fuel left.
+    /// it is with one there is no room for, which spends the fuel left, and with
+    /// one the budget cuts where the first walk was whole.
     ///
     /// # Arguments
     ///
     /// * `entry` - The function's entry.
     /// * `walked` - What its walk produced.
     pub(super) fn commit(&mut self, entry: u64, walked: Walked) {
-        if walked.func.instr_count == 0 && !walked.bad_entry {
+        let starved = walked.func.instr_count == 0 && !walked.bad_entry;
+        if starved || walked.cut == Some(Cut::Budget) && self.holds_whole(entry) {
             return;
         }
         if let Some(why) = self.why_rejected(&walked) {
@@ -1309,12 +1311,8 @@ impl WalkState<'_> {
         for t in found_noreturn_weak {
             *self.learned_noreturn.entry(t).or_default() += 1;
         }
-        if let Some(c) = chkstk {
-            self.chkstk.insert(c);
-        }
-        if let Some(h) = frame_helper {
-            self.frame_helpers.insert(h);
-        }
+        self.chkstk.extend(chkstk);
+        self.frame_helpers.extend(frame_helper);
 
         for (va, rec) in &recs {
             let Some(target) = rec.target else { continue };
@@ -1350,6 +1348,15 @@ impl WalkState<'_> {
 
         self.queue.extend(func.callees.iter().copied());
         self.functions.push(func);
+    }
+
+    /// Tells whether a function held for a second walk was walked whole before.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    fn holds_whole(&self, entry: u64) -> bool {
+        !self.room.cut.contains(&entry) && self.held.0.iter().any(|(_, f)| f.entry == entry)
     }
 
     /// Takes back each guess kept at one of a function's own handlers, made

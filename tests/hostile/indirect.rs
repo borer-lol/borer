@@ -978,6 +978,45 @@ fn a_function_that_just_fits_the_walk_cap_is_not_cut() {
     }
 }
 
+/// A function whose first walk was whole keeps it when the budget cuts the second
+/// one, which a function found inside it asks for.
+///
+/// Ten sections map one run of 100,000 `nop`s, so the code is short and the budget
+/// of all walks is the least one, 2,000,000 instructions.
+#[test]
+fn a_whole_first_walk_outlives_a_cut_second_one() {
+    const NOPS: u64 = 100_000;
+    const TAIL: u64 = 0x1006 + 10 * NOPS;
+    let _held = serial();
+    let mut code = vec![0x0f, 0x84]; // ASM: je TAIL + 1
+    code.extend(1_000_001u32.to_le_bytes());
+    code.resize(100_006, 0x90); // ASM: nop
+    code.extend([
+        0xc3, // ASM: ret
+        0xb8, 1, 0, 0, 0, 0xc3, // ASM: mov eax, 1; ret
+        0xe8, 0xf5, 0xff, 0xff, 0xff, 0xc3, // ASM: call TAIL + 1; ret
+    ]);
+    let mut sections = vec![Section::mapped(".head", 0x1000, 0, 6, false, true)];
+    sections
+        .extend((0..10).map(|k| Section::mapped(".nops", 0x1006 + k * NOPS, 6, NOPS, false, true)));
+    sections.push(Section::mapped(".tail", TAIL, 6 + NOPS, 13, false, true));
+    let mut p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), sections);
+    p.symbols.push(Symbol {
+        name: "caller".to_owned(),
+        addr: TAIL + 7,
+        kind: SymbolKind::Export,
+    });
+    let a = Analysis::compute(&p);
+    assert!(a.incomplete, "the budget ran out");
+    assert!(a.function(TAIL + 1).is_some(), "the function found inside");
+    assert_eq!(
+        a.function(0x1000).map(|f| f.instr_count),
+        Some(1_000_004),
+        "je, the nops, ret, mov, ret"
+    );
+    assert!(!a.cut_walks.contains(&0x1000));
+}
+
 /// A function cut short may still return past the cut, though another function's
 /// start follows a call of it, so its other callers go on after theirs.
 ///
