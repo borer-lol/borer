@@ -4,7 +4,8 @@
 use borer_engine::headers::ExportsUnread;
 use borer_engine::program::Program;
 
-use super::tables::{entangled_exports, with_rdata, within_the_heap_bar};
+use super::heap::within_the_heap_bar;
+use super::tables::{entangled_exports, with_rdata};
 use super::{load, pe, serial};
 
 /// The certificate directory's slot; its address is a file offset.
