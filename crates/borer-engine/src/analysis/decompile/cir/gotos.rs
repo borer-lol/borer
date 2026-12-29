@@ -151,8 +151,9 @@ struct Copies {
 enum Onward {
     /// It is copied, and none was yet.
     Watched,
-    /// It is copied. The statements as they were before the first copy.
-    Copied(Vec<Stmt>),
+    /// It is copied. The statements as they were before the first copy, and
+    /// the copies left then ([`Copies::left`]).
+    Copied(Vec<Stmt>, usize),
     /// It stays where it is.
     Stays,
 }
@@ -172,8 +173,9 @@ impl Copies {
         }
     }
 
-    /// Puts the statements back to before the first copy of a tail that
-    /// jumps on, when they hold more jumps now, and copies no more of them.
+    /// Puts the statements and the copies left back to before the first copy
+    /// of a tail that jumps on, when they hold more jumps now, and copies no
+    /// more of them.
     ///
     /// # Arguments
     ///
@@ -184,8 +186,9 @@ impl Copies {
     /// Whether they were put back.
     fn undo(&mut self, list: &mut Vec<Stmt>) -> bool {
         match std::mem::replace(&mut self.onward, Onward::Stays) {
-            Onward::Copied(before) if goto_count(&before) < goto_count(list) => {
+            Onward::Copied(before, left) if goto_count(&before) < goto_count(list) => {
                 *list = before;
+                self.left = left;
                 true
             }
             kept => {

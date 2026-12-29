@@ -217,7 +217,7 @@ pub(super) fn relocate(
         let before =
             (value && matches!(valued, Valued::Watched)).then(|| (list.clone(), copies.clone()));
         if spot.onward > 1 && matches!(copies.onward, Onward::Watched) {
-            copies.onward = Onward::Copied(list.clone());
+            copies.onward = Onward::Copied(list.clone(), copies.left);
         }
         if place(list, *l, &block) {
             copies.left = copies.left.saturating_sub(at.len());

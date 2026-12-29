@@ -713,17 +713,18 @@ fn drawn_run(draw: &mut crate::analysis::decompile::verify::Rng, depth: usize, o
     }
 }
 
-/// Returns a `switch` whose six cases jump to the first of `levels` tails,
-/// each such a `switch` to the next, the last one `f(a1); return 0;`.
+/// Returns a `switch` whose cases jump to the first of `levels` tails, each
+/// a `switch` of six cases to the next, the last one `f(a1); return 0;`.
 ///
 /// # Arguments
 ///
 /// * `levels` - How many tails there are.
-fn tail_chain(levels: usize) -> String {
+/// * `first` - The cases of the first `switch`.
+fn tail_chain(levels: usize, first: usize) -> String {
     let mut text = String::new();
     for level in 1..=levels {
         text.push_str("switch (a1) {\n");
-        for case in 1..=6 {
+        for case in 1..=(if level == 1 { first } else { 6 }) {
             text.push_str(&format!("case {case}: goto L_{level}0;\n"));
         }
         text.push_str(&format!("}}\nreturn 0;\nL_{level}0:\n"));
@@ -741,18 +742,24 @@ fn tail_chain(levels: usize) -> String {
 /// the third level's 216 copies would leave 1,296 jumps. So the fold goes
 /// back to the 24 and copies only the last level, which does not jump on,
 /// to its 6 places, and 18 jumps stay.
+///
+/// With 20 cases in the first `switch` the four levels are 38 jumps, and
+/// three of them take 860 of the 864 copies the body may get. The last
+/// level needs 6, which it has once those are undone.
 #[test]
 fn a_chain_of_tails_is_copied_within_a_bound() {
-    let three = folded(&tail_chain(3));
+    let three = folded(&tail_chain(3, 6));
     assert!(!three.contains("goto"), "{three}");
     assert_eq!(three.matches("f(a1);").count(), 216);
-    let four = folded(&tail_chain(4));
-    let held = |what: &str| four.matches(what).count();
-    assert_eq!(
-        [held("goto"), held("f(a1);"), held("switch")],
-        [18, 6, 4],
-        "{four}"
-    );
+    for (first, stay) in [(6, 18), (20, 32)] {
+        let four = folded(&tail_chain(4, first));
+        let held = |what: &str| four.matches(what).count();
+        assert_eq!(
+            [held("goto"), held("f(a1);"), held("switch")],
+            [stay, 6, 4],
+            "{four}"
+        );
+    }
 }
 
 /// Writing tails once from the tree the first copy forks at gives what
