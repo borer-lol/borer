@@ -2,10 +2,11 @@
 //! changes while the dataflow runs, beside the block's own state.
 
 use super::{Fact, Live, SlotRec, block_facts, carry_flags};
-use crate::analysis::decompile::Ctx;
 use crate::analysis::decompile::arch::Lifter;
 use crate::analysis::decompile::lift::region::Asked;
 use crate::analysis::decompile::lift::{self, Env};
+use crate::analysis::decompile::{Ctx, table_target};
+use crate::analysis::{Analysis, BasicBlock};
 
 #[cfg(test)]
 thread_local! {
@@ -42,6 +43,36 @@ pub(in crate::analysis::decompile) struct Lifts {
 }
 
 impl Round {
+    /// Returns the edges the graph lacks: each block whose table jump lands
+    /// on a block that is none of its successors, with that block.
+    ///
+    /// Discovery ends a table no check bounds at its first entry that is no
+    /// code, and an index folded to a constant can pick one past it.
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - The jump tables.
+    /// * `blocks` - The function's blocks.
+    /// * `succs` - Successor block indices per block.
+    /// * `at` - The block an address starts.
+    pub(in crate::analysis::decompile) fn missed(
+        &self,
+        analysis: &Analysis,
+        blocks: &[BasicBlock],
+        succs: &[Vec<usize>],
+        at: impl Fn(&u64) -> Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        self.recorded
+            .iter()
+            .zip(blocks.iter().zip(succs))
+            .enumerate()
+            .filter_map(|(b, (rec, (block, known)))| {
+                let to = rec.lands(analysis, block, &at)?;
+                (!known.contains(&to)).then_some((b, to))
+            })
+            .collect()
+    }
+
     /// Tells whether a round's lifts may hold in the next: nothing was
     /// settled between the two that a lift reads without saying so.
     ///
@@ -236,6 +267,24 @@ impl<L: Lifter> Start<'_, L> {
 }
 
 impl SlotRec {
+    /// Returns the block the block's table jump lands on, when its target
+    /// folds to one of the function.
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - The jump tables.
+    /// * `block` - The block recorded.
+    /// * `at` - The block an address starts.
+    pub(in crate::analysis::decompile) fn lands(
+        &self,
+        analysis: &Analysis,
+        block: &BasicBlock,
+        at: impl Fn(&u64) -> Option<usize>,
+    ) -> Option<usize> {
+        let listed = || at(&table_target(analysis, block, self.switch_const?)?);
+        self.switch_dest.as_ref().and_then(&at).or_else(listed)
+    }
+
     /// Tells whether two runs of a block recorded the same.
     ///
     /// The slots in `uses` and `defs` are those of `reads` and `stores`,

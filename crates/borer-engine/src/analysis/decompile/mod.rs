@@ -1302,11 +1302,13 @@ fn decompile_in_run(
     }
     let done = match run.0.arch.isa()? {
         crate::isa::Isa::X86 { bits } => {
-            decompile_in::<arch::X86>(run, bits, cleanup, assume, kept)
+            decompile_in::<arch::X86>(run, bits, cleanup, assume, kept, &[])
         }
-        crate::isa::Isa::A64 => decompile_in::<arch::A64>(run, 64, cleanup, assume, kept),
-        crate::isa::Isa::A32 => decompile_in::<arch::A32>(run, 32, cleanup, assume, kept),
-        crate::isa::Isa::Rv(x) => decompile_in::<arch::Rv>(run, x.bits(), cleanup, assume, kept),
+        crate::isa::Isa::A64 => decompile_in::<arch::A64>(run, 64, cleanup, assume, kept, &[]),
+        crate::isa::Isa::A32 => decompile_in::<arch::A32>(run, 32, cleanup, assume, kept, &[]),
+        crate::isa::Isa::Rv(x) => {
+            decompile_in::<arch::Rv>(run, x.bits(), cleanup, assume, kept, &[])
+        }
     };
     if crate::cancel::Cancel::raised() {
         return run.1.function(run.3).map(|_| Decompiled::stopped(run.3));
@@ -1316,6 +1318,12 @@ fn decompile_in_run(
 
 /// [`decompile_with`] for one instruction set's lifter.
 ///
+/// A table jump whose target folds to a block discovery gave it no edge to
+/// (`Round::missed`) enters that block with values the dataflow never
+/// joined, so the function is done again with the edge. Once is enough:
+/// every block ran the first time, and one more way in only takes facts
+/// away.
+///
 /// # Arguments
 ///
 /// * `run` - The loaded image, its discovery results, the user names and
@@ -1324,6 +1332,8 @@ fn decompile_in_run(
 /// * `cleanup` - Run [`cleanup_text`] on the body.
 /// * `assume` - Parameter slots a scenario fixes, and their values.
 /// * `kept` - What to keep beside the text ([`Kept`]).
+/// * `missed` - The edges the run before found missing, by block index;
+///   empty for the first.
 ///
 /// # Returns
 ///
@@ -1337,6 +1347,7 @@ fn decompile_in<L: Lifter>(
     cleanup: bool,
     assume: &[(u8, u64)],
     kept: Kept,
+    missed: &[(usize, usize)],
 ) -> Option<Decompiled> {
     let (program, analysis, overlay, entry) = run;
     let mut lap = crate::timing::Lap::new();
@@ -1348,15 +1359,10 @@ fn decompile_in<L: Lifter>(
         .enumerate()
         .map(|(i, b)| (b.start, i))
         .collect();
-    let mut succs: Vec<Vec<usize>> = blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
+    let mut succs = lift::edges(f).0;
+    for &(b, to) in missed {
+        succs[b].push(to);
+    }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, ss) in succs.iter().enumerate() {
         for &s in ss {
@@ -1481,6 +1487,10 @@ fn decompile_in<L: Lifter>(
     let (round, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges, earlier);
     lap.end(crate::timing::Step::Lift);
     (!crate::cancel::Cancel::raised()).then_some(())?;
+    let found = round.missed(analysis, blocks, &succs, at);
+    if missed.is_empty() && !found.is_empty() {
+        return decompile_in::<L>(run, bitness, cleanup, assume, kept, &found);
+    }
 
     let vector_saves =
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {

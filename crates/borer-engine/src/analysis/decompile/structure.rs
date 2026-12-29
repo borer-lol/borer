@@ -2343,16 +2343,8 @@ pub(super) fn live_edges(
         succs[b].retain(|s| *s != d);
         preds[d].retain(|p| *p != b);
     }
-    for (b, rec) in recorded.iter().enumerate() {
-        let Some(live) = rec
-            .switch_dest
-            .filter(|t| at(t).is_some())
-            .or_else(|| {
-                rec.switch_const
-                    .and_then(|k| blocks.get(b).and_then(|blk| table_target(analysis, blk, k)))
-            })
-            .and_then(|t| at(&t))
-        else {
+    for (b, (rec, block)) in recorded.iter().zip(blocks).enumerate() {
+        let Some(live) = rec.lands(analysis, block, &at) else {
             continue;
         };
         for d in std::mem::replace(&mut succs[b], vec![live]) {

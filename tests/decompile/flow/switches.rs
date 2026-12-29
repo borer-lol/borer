@@ -525,6 +525,103 @@ fn an_unbounded_rel32_table_ends_where_the_next_table_begins() {
     replays_clean(&p, &a, &[F]);
 }
 
+/// Builds a function that jumps through a table at an index it sets to 3:
+/// entries 0 and 1 go to `out`, 2 to no code, so the table ends there for
+/// discovery, and 3 to `to`.
+///
+/// # Arguments
+///
+/// * `code` - The function, its table the start of the data page.
+/// * `out` - The offset its first two entries go to.
+/// * `to` - The offset the entry at the index goes to.
+fn past_its_table(code: &[u8], out: u64, to: u64) -> borer_engine::program::Program {
+    const F: u64 = 0x1_4000_1000;
+    const T: u64 = 0x1_4000_2000;
+    let p = program64_with_data(code, &rel32_entries(T, &[F + out, F + out, T, F + to]));
+    let a = Analysis::compute(&p);
+    let read: Vec<_> = a.jump_tables.values().map(Vec::as_slice).collect();
+    assert_eq!(read, [[F + out, F + out]]);
+    p
+}
+
+/// A loop closed by a constant table index past the entries that read as
+/// cases steps the value it stores.
+///
+/// The loop never ends, so its text is not run.
+#[test]
+fn a_loop_closed_past_a_tables_cases_steps_its_value() {
+    let code = [
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x85, 0xff, // ASM: test edi,edi
+        0x74, 0x19, // ASM: je 0x1f
+        0x89, 0x0e, // ASM: mov [rsi],ecx
+        0xff, 0xc1, // ASM: inc ecx
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+        0x48, 0x8d, 0x15, 0xea, 0x0f, 0x00, 0x00, // ASM: lea rdx,[rip+0xfea]
+        0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xff, 0xe0, // ASM: jmp rax
+        0xc3, // ASM: ret
+    ];
+    let mut p = past_its_table(&code, 0x1f, 0x06);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    let stores_zero = |l: &str| l.contains("a2") && l.ends_with("= 0;");
+    assert!(text.contains("a2") && !text.lines().any(stores_zero), "{text}");
+}
+
+/// Such a loop with a way out leaves after the passes the binary makes.
+#[test]
+fn a_loop_closed_past_a_tables_cases_ends_as_the_binary_does() {
+    let code = [
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x22, // ASM: je 0x29
+        0x46, 0x89, 0x04, 0x82, // ASM: mov [rdx+r8*4],r8d
+        0x41, 0xff, 0xc0, // ASM: inc r8d
+        0x41, 0x83, 0xf8, 0x03, // ASM: cmp r8d,3
+        0x74, 0x15, // ASM: je 0x29
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+        0x4c, 0x8d, 0x0d, 0xe0, 0x0f, 0x00, 0x00, // ASM: lea r9,[rip+0xfe0]
+        0x49, 0x63, 0x04, 0x81, // ASM: movsxd rax,dword [r9+rax*4]
+        0x4c, 0x01, 0xc8, // ASM: add rax,r9
+        0xff, 0xe0, // ASM: jmp rax
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&past_its_table(&code, 0x29, 0x07), 0x1_4000_1000);
+}
+
+/// A jump past a table's cases back to a test makes a loop of the two with
+/// no label, inside a loop whose other tests all go round again.
+///
+/// The test's block starts at `inc dword [rcx]`, which only the test before
+/// it enters otherwise.
+#[test]
+fn a_jump_past_a_tables_cases_back_to_a_test_is_a_loop() {
+    let code = [
+        0xf7, 0xc2, 0x01, 0x00, 0x00, 0x00, // ASM: test edx,1
+        0x75, 0x2a, // ASM: jne 0x32
+        0xf7, 0xc2, 0x02, 0x00, 0x00, 0x00, // ASM: test edx,2
+        0x75, 0xf0, // ASM: jne 0x00
+        0xff, 0x01, // ASM: inc dword [rcx]
+        0xf7, 0xc2, 0x04, 0x00, 0x00, 0x00, // ASM: test edx,4
+        0x75, 0xe6, // ASM: jne 0x00
+        0x41, 0xff, 0x00, // ASM: inc dword [r8]
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+        0x48, 0x8d, 0x15, 0xd7, 0x0f, 0x00, 0x00, // ASM: lea rdx,[rip+0xfd7]
+        0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xff, 0xe0, // ASM: jmp rax
+        0xff, 0xca, // ASM: dec edx
+        0xeb, 0xca, // ASM: jmp 0x00
+        0xc3, // ASM: ret
+    ];
+    let text = decompiled(&past_its_table(&code, 0x36, 0x10), 0x1_4000_1000);
+    assert!(!text.contains("goto L_140001010"), "{text}");
+    assert!(text.contains("while ("), "{text}");
+}
+
 /// A conditional case value keeps its whole arm available to loop recovery.
 #[test]
 fn a_conditional_case_value_keeps_its_loop() {
