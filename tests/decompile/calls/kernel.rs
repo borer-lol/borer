@@ -76,6 +76,71 @@ fn a_load_only_a_system_call_reads_stays_in_its_line() {
     ordered(&text, "local_10 = ", "write(1, &local_10, ");
 }
 
+/// An argument a 32-bit write left is cut to its low half in the call's line.
+#[test]
+fn a_load_cut_to_a_word_is_cut_in_a_system_call() {
+    let code = code_of(&[
+        0xf940_0422, // ASM: ldr x2, [x1, #0x8]
+        0x2a02_03e2, // ASM: mov w2, w2
+        0xd280_0020, // ASM: mov x0, #0x1
+        0xd280_0808, // ASM: mov x8, #0x40
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::Arm64, &code);
+    let line = text.lines().find(|l| l.contains("write(1, ")).expect(&text);
+    let cut = ["uint32_t", "0xffffffff"].iter().any(|c| line.contains(c));
+    assert!(cut, "{text}");
+}
+
+/// The register a system call's arguments are read through is reloaded from a
+/// slot the kernel may write: they are read before it changes.
+#[test]
+fn a_system_call_reads_through_a_register_before_it_is_reloaded() {
+    let arm64 = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_0bfe, // ASM: str x30, [sp, #0x10]
+        0xaa00_03f3, // ASM: mov x19, x0
+        0x9100_23e0, // ASM: add x0, sp, #0x8
+        0x9400_000b, // ASM: bl f
+        0xf940_0a62, // ASM: ldr x2, [x19, #0x10] (loop)
+        0xf940_0661, // ASM: ldr x1, [x19, #0x8]
+        0xf940_07f3, // ASM: ldr x19, [sp, #0x8]
+        0xd280_0020, // ASM: mov x0, #0x1
+        0xd280_0808, // ASM: mov x8, #0x40
+        0xd400_0001, // ASM: svc #0
+        0xb5ff_ff53, // ASM: cbnz x19, loop
+        0xf940_0bfe, // ASM: ldr x30, [sp, #0x10]
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+        0xd65f_03c0, // ASM: ret (f)
+    ];
+    let riscv = [
+        0xfe01_0113, // ASM: addi sp, sp, -0x20
+        0x0011_3823, // ASM: sd ra, 0x10(sp)
+        0x0005_0493, // ASM: mv s1, a0
+        0x0081_0513, // ASM: addi a0, sp, 0x8
+        0x02c0_00ef, // ASM: jal f
+        0x0104_b603, // ASM: ld a2, 0x10(s1) (loop)
+        0x0084_b583, // ASM: ld a1, 0x8(s1)
+        0x0081_3483, // ASM: ld s1, 0x8(sp)
+        0x0010_0513, // ASM: li a0, 1
+        0x0400_0893, // ASM: li a7, 64
+        0x0000_0073, // ASM: ecall
+        0xfe04_94e3, // ASM: bnez s1, loop
+        0x0101_3083, // ASM: ld ra, 0x10(sp)
+        0x0201_0113, // ASM: addi sp, sp, 0x20
+        0x0000_8067, // ASM: ret
+        0x0000_8067, // ASM: ret (f)
+    ];
+    for (arch, words, base) in [(Arch::Arm64, arm64, "x19"), (Arch::RiscV64, riscv, "s1")] {
+        let text = lifted_linux(arch, &code_of(&words));
+        ordered(&text, &format!("{base} = local_18;"), "write(1, ");
+        let line = text.lines().find(|l| l.contains("write(1, ")).expect(&text);
+        assert!(!line.contains(base), "{text}");
+    }
+}
+
 /// A system call with a variable argument list is shown with no more
 /// arguments than the kernel's own function takes, however many registers
 /// were set.
