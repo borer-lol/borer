@@ -325,7 +325,8 @@ fn a_store_is_written_out_before_a_variadic_system_call_given_its_address() {
 
 /// An instruction the text shows as its assembly may leave a frame address in
 /// the register it writes: the kernel, or a callee, handed that register
-/// reads and writes the slot.
+/// reads and writes the slot. The RISC-V call stays its assembly, since
+/// nothing says what that register passes.
 #[test]
 fn a_call_reaches_a_slot_whose_address_went_through_an_unmodeled_instruction() {
     let x64 = [
@@ -360,14 +361,14 @@ fn a_call_reaches_a_slot_whose_address_went_through_an_unmodeled_instruction() {
         0x0000_8067, // ASM: ret
     ]);
     let calls = [
-        (Arch::X86_64, x64.to_vec(), "local_10"),
-        (Arch::Arm64, arm64, "local_20"),
-        (Arch::RiscV64, riscv, "local_8"),
+        (Arch::X86_64, x64.to_vec(), "local_10", "read("),
+        (Arch::Arm64, arm64, "local_20", "read("),
+        (Arch::RiscV64, riscv, "local_8", "asm: ecall"),
     ];
-    for (arch, code, slot) in calls {
+    for (arch, code, slot, call) in calls {
         let text = lifted_linux(arch, &code);
-        ordered(&text, &format!("{slot} = a1;"), "read(");
-        ordered(&text, "read(", &format!("return {slot};"));
+        ordered(&text, &format!("{slot} = a1;"), call);
+        ordered(&text, call, &format!("return {slot};"));
     }
     let arm = [
         0xe92d_4010, // ASM: push {r4, lr}
