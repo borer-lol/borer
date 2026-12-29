@@ -25,6 +25,9 @@ pub(in crate::analysis::decompile) struct Memo {
     /// What each direct callee asked about so far may write, as the store
     /// answered (`effects::call_writes`).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
+    /// The conditional tail calls of each function asked about so far, by
+    /// its entry, as the store answered ([`conditional_tail`]).
+    pub(super) conditional_tails: std::cell::RefCell<BTreeMap<u64, std::sync::Arc<BTreeSet<u64>>>>,
     /// What each callee asked about so far takes, by its entry
     /// ([`abi::callee`]).
     pub(in crate::analysis::decompile) shapes:

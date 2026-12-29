@@ -104,6 +104,9 @@ pub(in crate::analysis::decompile) fn conditional_tail<I>(
     read: impl Fn(&Ctx<'_>, &I) -> Option<Exit>,
     mut moved: impl FnMut(&Ctx<'_>, &I) -> Option<i64>,
 ) -> bool {
+    if let Some(known) = ctx.memo.conditional_tails.borrow().get(&entry) {
+        return known.contains(&exit.at);
+    }
     if !called(ctx.analysis, exit.target) {
         return false;
     }
@@ -142,7 +145,9 @@ pub(in crate::analysis::decompile) fn conditional_tail<I>(
         find,
         |tails: &BTreeSet<u64>| tails.len() * size_of::<u64>(),
     );
-    tails.contains(&exit.at)
+    let is_tail = tails.contains(&exit.at);
+    ctx.memo.conditional_tails.borrow_mut().insert(entry, tails);
+    is_tail
 }
 
 /// Tells whether an x86 instruction is a conditional jump that is a tail
@@ -208,7 +213,8 @@ pub(super) fn entry_tail(
     /// Longest entry block read.
     const INSTRS_MAX: usize = 64;
     let blocks = &ctx.analysis.function(entry)?.blocks;
-    let block = blocks.iter().find(|b| b.start == entry)?;
+    let at = blocks.binary_search_by_key(&entry, |b| b.start).ok()?;
+    let block = blocks.get(at)?;
     let mut written = BTreeSet::new();
     let mut va = block.start;
     for _ in 0..INSTRS_MAX {
