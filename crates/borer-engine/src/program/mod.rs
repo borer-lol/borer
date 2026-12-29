@@ -30,10 +30,10 @@ pub(crate) use arm::{exception_vectors, vector_table};
 pub use file::{
     FileShown, Parent, TooLarge, checked_metadata, open_regular, read_regular, unusable_path,
 };
-use file::{Take, magic_name, parse_object, read_program_bytes};
+use file::{Take, loosen, magic_name, parse_object, read_program_bytes};
 pub(crate) use owners::Owners;
 use pe::{
-    SANE_MAX, base_reloc_blocks, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va,
+    SANE_MAX, base_reloc_blocks, directory_entry, name_imports, pe_symbols, rva_to_va,
     sound_section_table,
 };
 
@@ -1247,7 +1247,7 @@ impl Program {
             })?;
             return Ok(dump);
         }
-        let (loosened, mut lenient) = loosen_pe(&mut bytes);
+        let (loosened, mut lenient) = loosen(&mut bytes)?;
         let mut own = loosened.original(&bytes);
         let (obj, strict) = parse_object(&bytes, &own, &loosened).map_err(|e| {
             match magic_name(&bytes) {

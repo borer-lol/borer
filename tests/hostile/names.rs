@@ -478,8 +478,66 @@ fn elf_dense_non_utf8_shstrtab_stays_within_the_heap_bar() {
     );
 }
 
-/// A mebibyte of NULs that three headers name as their string table is
-/// refused within the heap bar.
+/// Returns the notes of `p` that say a string table was not read.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+fn unread_tables(p: &Program) -> Vec<&str> {
+    let notes = p.headers.lenient.iter().map(String::as_str);
+    notes.filter(|n| n.contains("string table holds")).collect()
+}
+
+/// An image whose `.strtab` is wiped to zeros runs, so it loads within the
+/// heap bar with everything but the names that table held, and says so.
+#[test]
+fn an_elf_with_a_wiped_symbol_string_table_loads_and_says_so() {
+    /// Where the dynamic string table sits.
+    const DYNSTR_AT: u64 = 0x1400;
+    /// Zero bytes the symbol string table was wiped to.
+    const WIPED: usize = 110_592;
+    let _one = serial();
+    let names = b"\0libm.so.6\0".to_vec();
+    let dynamic = elfgen::dynamic(&[(1, 1), (5, DYNSTR_AT), (10, from_usize(names.len()))]);
+    let symbols = [elfgen::sym(0, 0, 0, 0), elfgen::sym(7, 0x12, 1, 0x1000)].concat();
+    let mut symtab = elfgen::Sec::new(".symtab", elfgen::SYMTAB, 0, 0x1100, symbols);
+    symtab.link = 5;
+    symtab.entsize = 24;
+    let mut bytes = elfgen::build(
+        elfgen::ET_EXEC,
+        elfgen::EM_X86_64,
+        0x1000,
+        &[
+            elfgen::Sec::new(
+                ".text",
+                elfgen::PROGBITS,
+                elfgen::AX,
+                0x1000,
+                vec![0xc3; 16],
+            ),
+            symtab,
+            elfgen::Sec::new(".dynamic", elfgen::DYNAMIC, elfgen::WA, 0x1200, dynamic),
+            elfgen::Sec::new(".dynstr", elfgen::STRTAB, elfgen::A, DYNSTR_AT, names),
+            elfgen::Sec::new(".strtab", elfgen::STRTAB, 0, 0x2000, vec![0; WIPED]),
+        ],
+    );
+    bytes.resize(1 << 20, 0);
+    let p = within_the_heap_bar(bytes.clone());
+    assert_eq!(
+        unread_tables(&p),
+        [
+            "the symbol string table holds 110593 names, too many for a file of 1048576 bytes; it is not read, and what it names has no name"
+        ]
+    );
+    let sections: Vec<&str> = p.sections.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(sections, [".text", ".dynamic", ".dynstr"]);
+    assert_eq!(p.headers.libraries, ["libm.so.6"]);
+    assert_eq!(p.entry, Some(0x1000));
+    assert!(p.bytes == bytes, "the load left the file changed");
+}
+
+/// A mebibyte of NULs that three headers name as their string table loads
+/// within the heap bar with none of the three read.
 ///
 /// `e_shstrndx`, `.symtab`'s link and `DT_STRTAB` name the one range. The
 /// parser keeps a 24-byte entry per NUL for each, 72 bytes for every byte of
@@ -510,14 +568,9 @@ fn a_string_table_of_nuls_named_three_times_stays_within_the_heap_bar() {
         ],
     );
     put16(&mut bytes, 62, 4);
-    let size = bytes.len();
-    let (loaded, extra) = measured(|| Program::from_bytes(PathBuf::from("nuls.elf"), bytes));
-    let why = format!("{:#}", loaded.expect_err("the names pass the budget"));
-    assert!(why.contains("its string tables hold more than"), "{why}");
-    assert!(
-        extra <= LOAD_HEAP_PER_BYTE * size,
-        "a {size} byte file took {extra} bytes of heap to load"
-    );
+    let p = within_the_heap_bar(bytes.clone());
+    assert_eq!(unread_tables(&p).len(), 3, "{:?}", p.headers.lenient);
+    assert!(p.bytes == bytes, "the load left the file changed");
 }
 
 /// A string table with the most names a file its size may hold loads within

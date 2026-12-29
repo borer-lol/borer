@@ -759,7 +759,10 @@ fn elf_functions(
     use goblin::elf::sym::{STB_GLOBAL, STB_WEAK, STT_FUNC, STT_SECTION};
     /// `SHN_LORESERVE`: section indexes from here up are special.
     const SHN_LORESERVE: usize = 0xff00;
-    if matches!(crate::program::file::strict_elf_affordable(bytes), Ok(false)) {
+    if matches!(
+        crate::program::file::strict_elf_affordable(bytes),
+        Ok(false)
+    ) {
         return Err("an ELF file whose string tables hold more names than its size allows");
     }
     let elf = crate::program::caught(|| goblin::elf::Elf::parse(bytes))

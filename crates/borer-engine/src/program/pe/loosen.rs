@@ -42,16 +42,7 @@ pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>)
         copy = true;
         (writes, notes) = loosening(bytes, copy);
     }
-    let mut patches = Vec::with_capacity(writes.len());
-    patches.extend(writes.iter().filter_map(|&(at, _)| {
-        let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        Some(Patch { at, saved })
-    }));
-    for (at, value) in writes {
-        if let Some(slot) = bytes.get_mut(at..at.saturating_add(4)) {
-            slot.copy_from_slice(&value);
-        }
-    }
+    let patches = patched(bytes, &writes);
     for h in entries.iter().flatten().filter(|h| h.fate.zeroed()) {
         if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
             slot.fill(0);
@@ -319,7 +310,33 @@ pub(in crate::program) struct Patch {
     pub(super) saved: [u8; 4],
 }
 
-/// What [`loosen_pe`] changed in the file for the length of a parse, each
+/// Makes the four-byte `writes`, every range saved before any is written.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file, patched in place.
+/// * `writes` - File offsets and what goes there; one the file does not hold
+///   is passed over.
+///
+/// # Returns
+///
+/// What each range held, in the order of `writes`.
+fn patched(bytes: &mut [u8], writes: &[(usize, [u8; 4])]) -> Vec<Patch> {
+    let mut patches = Vec::with_capacity(writes.len());
+    patches.extend(writes.iter().filter_map(|&(at, _)| {
+        let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(Patch { at, saved })
+    }));
+    for &(at, value) in writes {
+        if let Some(slot) = bytes.get_mut(at..at.saturating_add(4)) {
+            slot.copy_from_slice(&value);
+        }
+    }
+    patches
+}
+
+/// What [`loosen_pe`] and [`Loosened::patch`] changed in the file for the
+/// length of a parse, each
 /// range saved from the file as it was before any change, and what
 /// [`disarm`] decided for each data directory entry of [`HIDDEN`].
 #[must_use]
@@ -335,6 +352,21 @@ pub(in crate::program) struct Loosened {
 }
 
 impl Loosened {
+    /// Changes more of the file for the length of the parse.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole file, which nothing else was changed in.
+    /// * `writes` - File offsets and what goes there, ascending.
+    pub(in crate::program) fn patch(&mut self, bytes: &mut [u8], writes: &[(usize, [u8; 4])]) {
+        self.patches.extend(patched(bytes, writes));
+    }
+
+    /// Returns whether a four-byte range of the file was changed.
+    pub(in crate::program) fn is_patched(&self) -> bool {
+        !self.patches.is_empty()
+    }
+
     /// Returns the data directory entries zeroed for the parse, in slot
     /// order.
     pub(super) fn hidden(&self) -> impl Iterator<Item = &Entry> {
