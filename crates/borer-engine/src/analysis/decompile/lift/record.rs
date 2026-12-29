@@ -126,6 +126,9 @@ pub(in crate::analysis::decompile) enum ArgAt {
     /// ([`Env::rooms`](super::Env::rooms)): the text passes a variable
     /// nothing sets and claims nothing of the value.
     Room(i64),
+    /// In a register the text passes by its name without knowing what it
+    /// holds, which claims nothing either.
+    Unset,
     /// Nowhere in particular: the operand of a routine the text names for
     /// an instruction.
     Operand,
@@ -157,6 +160,7 @@ impl ArgAt {
             Self::Reg(_) if lane == 32 => width,
             Self::Reg(_)
             | Self::Room(_)
+            | Self::Unset
             | Self::Operand
             | Self::A64(_)
             | Self::A32(_)

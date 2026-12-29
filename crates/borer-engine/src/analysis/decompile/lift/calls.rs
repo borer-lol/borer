@@ -138,14 +138,10 @@ impl Exec<'_, '_> {
                             values.push((ArgAt::Reg(*r), e));
                         }
                     }
-                    None if passed && self.names_register(k) => {
-                        out.push(name(k));
-                        if emit {
-                            values.push((ArgAt::Reg(*r), Expr::Var(k)));
+                    None if passed && self.names_register(k) || known && follows => {
+                        if !self.names_register(k) {
+                            self.declare(k, self.word_ty());
                         }
-                    }
-                    None if known && follows => {
-                        self.declare(k, self.word_ty());
                         out.push(name(k));
                         if emit {
                             values.push((ArgAt::Reg(*r), Expr::Var(k)));
@@ -213,6 +209,9 @@ impl Exec<'_, '_> {
                     out.push(name(k));
                 }
                 None => open = false,
+            }
+            if emit && values.len() < out.len() {
+                values.push((ArgAt::Unset, Expr::Var(k)));
             }
         }
         for word in words.filter(|_| open) {

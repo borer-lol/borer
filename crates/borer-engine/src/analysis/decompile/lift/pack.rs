@@ -635,6 +635,7 @@ impl Writer<'_> {
                     self.byte(6);
                     self.signed(*o);
                 }
+                ArgAt::Unset => self.byte(7),
             }
             self.expr(e);
         }
@@ -943,6 +944,7 @@ impl Reader<'_> {
                 4 => ArgAt::A32(crate::isa::a32::from_code(self.byte()?)?),
                 5 => ArgAt::Rv(crate::isa::rv::from_code(self.byte()?)?),
                 6 => ArgAt::Room(self.signed()?),
+                7 => ArgAt::Unset,
                 _ => return None,
             };
             args.push((at, self.expr()?));
@@ -1256,6 +1258,7 @@ mod tests {
                 args: vec![
                     (ArgAt::Stack(0, 32), Expr::Const(5)),
                     (ArgAt::Room(4), Expr::Var(Key::Tmp(1))),
+                    (ArgAt::Unset, Expr::Var(Key::Reg(Register::R8))),
                 ],
                 result: None,
                 result2: None,

@@ -14,7 +14,7 @@
 
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::protos::Proto;
-use borer_engine::analysis::render::{Verdict, check_generated_iso};
+use borer_engine::analysis::render::{Verdict, calls_tsv, check_generated_iso};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, BinaryFormat, Program};
 
@@ -722,6 +722,38 @@ fn a_ninth_double_is_the_first_stack_word() {
     p.format = BinaryFormat::Elf;
     let text = crate::decompiled::runs_agree(&p, 0x1_4000_1000);
     assert!(text.contains("a14 + a15"), "{text}");
+}
+
+/// The ninth of nine doubles is on the stack, and a call's row lists it right
+/// after the eight in registers.
+#[test]
+fn a_row_lists_a_ninth_double_after_the_eighth() {
+    let mut code = FOURTEEN.to_vec();
+    code.extend([
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0xf2, 0x0f, 0x11, 0x3c, 0x24, // ASM: movsd [rsp],xmm7
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x80, 0xcc);
+    code.extend([
+        0xf2, 0x0f, 0x58, 0x7c, 0x24, 0x08, // ASM: addsd xmm7,[rsp+8]
+        0x0f, 0x28, 0xc7, // ASM: movaps xmm0,xmm7
+        0xc3, // ASM: ret
+    ]);
+    let p = with_doubles(&code);
+    let mut o = Overlay::default();
+    let declared = "double f(double a, double b, double c, double d, double e, double g, \
+                    double h, double i, double j)";
+    let proto = Proto::parse(declared).expect("a prototype");
+    o.prototypes.insert(0x1_4000_1080, proto);
+    let rows = calls_tsv(&p, &Analysis::compute(&p), &o, "0x140001080").expect("calls");
+    assert!(
+        rows.contains("(1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, "),
+        "{rows}"
+    );
+    assert!(!rows.contains("8.5, ?"), "{rows}");
 }
 
 /// Doubles on the stack take no register from the ones after them, so a run

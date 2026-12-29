@@ -629,9 +629,9 @@ impl Replay for arch::X86 {
     fn register_value(emu: &Emulator<'_>, at: ArgAt, width: u8) -> Option<u64> {
         match at {
             ArgAt::Reg(r) if r.is_gpr() => reg_value(emu, r, width),
+            ArgAt::Room(_) | ArgAt::Unset => None,
             ArgAt::Reg(_)
             | ArgAt::Stack(..)
-            | ArgAt::Room(_)
             | ArgAt::Operand
             | ArgAt::A64(_)
             | ArgAt::A32(_)

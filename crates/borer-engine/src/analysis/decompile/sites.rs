@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use super::abi::{self, Conv};
+use super::abi;
 use super::expr::{Expr, Key, Names, negative_magnitude};
 use super::lift::{
     ArgAt, Call, Callee, Declared, EffectKind, ImportsStated, Shown, arg_value, declared_at,
@@ -23,8 +23,7 @@ use crate::strings::{cstr_text_at, wstr_text_at};
 /// Longest string argument read whole, in characters.
 const TEXT_MAX: usize = 512;
 
-/// Most argument positions a call is laid out over; a stack word further
-/// up is not an argument any callee declares.
+/// Most arguments listed for a call.
 const ARGS_MAX: usize = 32;
 
 /// One argument a call passes, as the decompiler resolves it at the site.
@@ -40,7 +39,7 @@ pub(crate) struct CallArg {
 }
 
 impl CallArg {
-    /// The argument of a position the lifter recorded no value for.
+    /// An argument the lifter knows no value of.
     fn unseen() -> CallArg {
         CallArg {
             text: "?".to_owned(),
@@ -116,11 +115,9 @@ pub(super) fn standalone_names<'a>(
 ///
 /// The calls come from the effects the emission recorded
 /// ([`EffectKind::Call`]), so they are exactly the calls the pseudo-C
-/// shows, and each argument is the value the text passes. An argument
-/// keeps the position its callee reads it from: a register's slot in the
-/// calling convention, a stack word's distance above the return address.
-/// A position the lifter recorded no value for (a register an earlier call
-/// left unknown, which the text names by itself) holds `?`. Library
+/// shows, and each argument is the value the text passes, in its order. One
+/// the lifter knows no value of (a register an earlier call left unknown,
+/// which the text names by itself) reads `?`. Library
 /// routines the text names for a
 /// string instruction (`memset` for `rep stos`) are not calls to anything
 /// and are left out.
@@ -152,7 +149,6 @@ pub(crate) fn call_sites(
     let f = analysis.function(caller)?;
     let memo = decompiled_cached(program, analysis, overlay, overlay.fingerprint(), caller);
     let d = memo.as_ref().as_ref()?;
-    let conv = abi::conv_at(program, caller, bitness);
     let names = standalone_names(program, analysis, overlay, caller);
     let imports = import_tables(program, analysis);
     let stated = ImportsStated::default();
@@ -175,7 +171,7 @@ pub(crate) fn call_sites(
             let Some(target) = target.filter(|&t| wanted(t)) else {
                 continue;
             };
-            let mut args = positioned(&c, conv, bitness, &names);
+            let mut args = listed(&c, &names);
             let decl = declared_at(program, analysis, overlay, &imports, &stated, target);
             spell_guids(program, analysis, overlay, (decl, bitness), &mut args);
             out.push(CallSite {
@@ -190,91 +186,25 @@ pub(crate) fn call_sites(
     Some(out)
 }
 
-/// Lays a call's recorded arguments out by the position the callee reads
-/// each from, `?` filling a position nothing was recorded for and a stack
-/// word the caller only made room in.
-///
-/// A register argument takes its slot in the convention; on a 32-bit
-/// target the registers (`this`, a `__fastcall` pair) come first in the
-/// order recorded. A stack word takes the position after the register
-/// slots, counted from the first word above the return address (and the
-/// shadow space). A floating register on a convention that numbers its
-/// floats apart (System V) follows the position before it, and each one moves
-/// the integers and stack words recorded after it up by one.
+/// Renders a call's recorded arguments, in the order its text lists them: `?`
+/// for one the text passes by name without knowing what it holds and for a
+/// stack word the caller only made room in.
 ///
 /// # Arguments
 ///
 /// * `c` - The recorded call.
-/// * `conv` - The caller's calling convention.
-/// * `bitness` - `32` or `64`.
 /// * `n` - Names for rendering the values.
-fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg> {
-    let word = conv.word.max(1);
-    let regs32 = c
-        .args
-        .iter()
-        .filter(|(at, _)| matches!(at, ArgAt::Reg(_)))
-        .count();
-    let regs_a64 = c
-        .args
-        .iter()
-        .filter(|(at, _)| matches!(at, ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_)))
-        .count();
-    let base = conv.shadow
-        + if c.shown == Shown::Tail && regs_a64 == 0 {
-            word
-        } else {
-            0
-        };
-    let mut placed: Vec<Option<CallArg>> = Vec::new();
-    let mut regs_seen = 0usize;
-    let mut floats_seen = 0usize;
-    for (at, e) in &c.args {
-        let next = placed.len();
-        let pos = match *at {
-            ArgAt::Reg(_) if bitness == 32 => {
-                regs_seen += 1;
-                regs_seen - 1
-            }
-            ArgAt::Reg(r) if conv.args.contains(&r) || !conv.float_seq => {
-                conv.slot(r).map_or(next, |s| s + floats_seen)
-            }
-            ArgAt::Reg(_) => {
-                floats_seen += 1;
-                next
-            }
-            ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => {
-                regs_seen += 1;
-                next
-            }
-            ArgAt::Operand => next,
-            ArgAt::Stack(off, _) | ArgAt::Room(off) => {
-                let first = if regs_a64 > 0 {
-                    regs_seen
-                } else if bitness == 32 {
-                    regs32
-                } else {
-                    conv.args.len() + floats_seen
-                };
-                usize::try_from((off - base) / word)
-                    .ok()
-                    .filter(|_| off >= base && (off - base) % word == 0)
-                    .map_or(next, |k| first + k)
-            }
-        };
-        if pos >= ARGS_MAX {
-            continue;
-        }
-        if placed.len() <= pos {
-            placed.resize(pos + 1, None);
-        }
-        if let Some(slot) = placed.get_mut(pos) {
-            *slot = (!matches!(at, ArgAt::Room(_))).then(|| argument(e, n));
-        }
-    }
-    placed
-        .into_iter()
-        .map(|a| a.unwrap_or_else(CallArg::unseen))
+fn listed(c: &Call, n: &Names<'_>) -> Vec<CallArg> {
+    (c.args.iter().take(ARGS_MAX))
+        .map(|(at, e)| match at {
+            ArgAt::Room(_) | ArgAt::Unset => CallArg::unseen(),
+            ArgAt::Reg(_)
+            | ArgAt::Stack(..)
+            | ArgAt::Operand
+            | ArgAt::A64(_)
+            | ArgAt::A32(_)
+            | ArgAt::Rv(_) => argument(e, n),
+        })
         .collect()
 }
 

@@ -1859,7 +1859,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                             )?,
                             ArgAt::Reg(r) if r.is_gpr() => machine.reg(*r, width)?,
                             ArgAt::Room(_) | ArgAt::Reg(_) | ArgAt::Operand => continue,
-                            ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => continue,
+                            ArgAt::Unset | ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => continue,
                         };
                         claims.push(Claimed {
                             text: text.eval(arg, EVAL_DEPTH)?,
