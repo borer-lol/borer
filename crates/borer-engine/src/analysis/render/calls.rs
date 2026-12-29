@@ -24,7 +24,7 @@ pub(super) const CALLER_INSTRUCTIONS_MAX: usize = 32_768;
 
 /// A function's size as discovery measured it, which bounds the cost of
 /// decompiling it without timing anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(super) struct Size {
     /// Its instructions.
     pub(super) instructions: usize,
@@ -50,7 +50,20 @@ impl Size {
     /// calls: over [`CALLER_INSTRUCTIONS_MAX`] instructions or
     /// [`BUDGET_BLOCKS`] blocks.
     pub(super) fn too_large(self) -> bool {
-        self.instructions > CALLER_INSTRUCTIONS_MAX || self.blocks > BUDGET_BLOCKS
+        self.passes(Size {
+            instructions: CALLER_INSTRUCTIONS_MAX,
+            blocks: BUDGET_BLOCKS,
+        })
+    }
+
+    /// Tells whether this size holds more instructions or more blocks than
+    /// another.
+    ///
+    /// # Arguments
+    ///
+    /// * `most` - The most of each.
+    fn passes(self, most: Size) -> bool {
+        self.instructions > most.instructions || self.blocks > most.blocks
     }
 
     /// Returns the two sizes together.
@@ -90,6 +103,106 @@ pub(super) const BOUNDED_INSTRUCTIONS_TOTAL: usize = 262_144;
 /// hold 37,903 blocks, so the bound has over three times that in hand.
 pub(super) const BOUNDED_BLOCKS_TOTAL: usize = 32 * BUDGET_BLOCKS;
 
+/// Most instructions and blocks the callers one read [`gather`]s hold
+/// together, over every callee it gathers for.
+///
+/// A count alone lets 24 decoder candidates of 200 callers each take 4,800
+/// callers of [`BUDGET_BLOCKS`] blocks. Larger than the bound of one
+/// resolver read, since that many ordinary callers hold a few hundred
+/// instructions each.
+pub(super) const GATHERED_TOTAL: Size = Size {
+    instructions: 8 * BOUNDED_INSTRUCTIONS_TOTAL,
+    blocks: 4 * BOUNDED_BLOCKS_TOTAL,
+};
+
+/// What one answer read of the callers of its callees: each caller once,
+/// for all of them, however many it calls.
+#[derive(Debug, Default)]
+pub(super) struct Spent<'r> {
+    /// The callees the answer gathers for.
+    wanted: &'r [Reach],
+    /// Each caller read, with its calls that reach one of them, in the
+    /// order its text records them; `None` when it gave no text.
+    sites: BTreeMap<u64, Option<Vec<CallSite>>>,
+    /// What the callers read hold together.
+    size: Size,
+}
+
+impl<'r> Spent<'r> {
+    /// Returns an answer's reading before its first caller.
+    ///
+    /// # Arguments
+    ///
+    /// * `wanted` - Every callee it gathers for.
+    pub(super) fn on(wanted: &'r [Reach]) -> Self {
+        Spent {
+            wanted,
+            ..Spent::default()
+        }
+    }
+}
+
+/// The callers a bounded read decompiles, and what became of the rest.
+struct Picked {
+    /// The callers to decompile, in the order offered.
+    read: Vec<u64>,
+    /// Why each other caller is left.
+    left: BTreeMap<u64, Outcome>,
+    /// How many were offered, and what each bound left.
+    coverage: Coverage<Caller>,
+}
+
+/// Picks the callers to decompile: none too large on its own
+/// ([`Size::too_large`]), at most `cap`, and together within `most`.
+///
+/// # Arguments
+///
+/// * `a` - The analysis, for each caller's size.
+/// * `callers` - The callers' entries, in the order the bounds are spent.
+/// * `cap` - Most callers picked.
+/// * `most` - The most the picked ones and those before them hold together.
+/// * `spent` - What the answer read before; the size of those picked is
+///   added.
+fn pick(a: &Analysis, callers: &[u64], cap: usize, most: Size, spent: &mut Spent<'_>) -> Picked {
+    let mut read = Vec::new();
+    let mut left = BTreeMap::new();
+    for &caller in callers {
+        let size = Size::of(a, caller);
+        let after = if spent.sites.contains_key(&caller) {
+            spent.size
+        } else {
+            spent.size.plus(size)
+        };
+        let outcome = if size.too_large() {
+            Outcome::TooLarge
+        } else if read.len() == cap {
+            Outcome::PastCap(cap)
+        } else if after.passes(most) {
+            Outcome::PastTotal(most)
+        } else {
+            spent.size = after;
+            read.push(caller);
+            continue;
+        };
+        left.insert(caller, outcome);
+    }
+    let mut coverage = Coverage::new(callers.len());
+    for outcome in [
+        Outcome::TooLarge,
+        Outcome::PastCap(cap),
+        Outcome::PastTotal(most),
+    ] {
+        if let Some(cause) = outcome.cause() {
+            coverage.cut(cause, left.values().filter(|o| **o == outcome).count());
+        }
+    }
+    Picked {
+        read,
+        left,
+        coverage,
+    }
+}
+
 /// Picks the callers of a resolver or an input API to read, in address
 /// order.
 ///
@@ -107,36 +220,12 @@ pub(super) const BOUNDED_BLOCKS_TOTAL: usize = 32 * BUDGET_BLOCKS;
 ///
 /// The callers to read, and how many of all were read and each bound left.
 pub(super) fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverage<Caller>) {
-    let mut read = Vec::new();
-    let (mut large, mut past_count, mut past_total) = (0, 0, 0);
-    let mut spent = Size::default();
-    for &caller in callers {
-        let size = Size::of(a, caller);
-        let after = spent.plus(size);
-        if size.too_large() {
-            large += 1;
-        } else if read.len() == BOUNDED_CALLERS_MAX {
-            past_count += 1;
-        } else if after.instructions > BOUNDED_INSTRUCTIONS_TOTAL
-            || after.blocks > BOUNDED_BLOCKS_TOTAL
-        {
-            past_total += 1;
-        } else {
-            spent = after;
-            read.push(caller);
-        }
-    }
-    let mut coverage = Coverage::new(callers.len());
-    coverage.cut(TOO_LARGE, large);
-    coverage.cut(Cause::PastFirst(BOUNDED_CALLERS_MAX), past_count);
-    coverage.cut(
-        Cause::PastTotal {
-            instructions: BOUNDED_INSTRUCTIONS_TOTAL,
-            blocks: BOUNDED_BLOCKS_TOTAL,
-        },
-        past_total,
-    );
-    (read, coverage)
+    let most = Size {
+        instructions: BOUNDED_INSTRUCTIONS_TOTAL,
+        blocks: BOUNDED_BLOCKS_TOTAL,
+    };
+    let picked = pick(a, callers, BOUNDED_CALLERS_MAX, most, &mut Spent::default());
+    (picked.read, picked.coverage)
 }
 
 /// What a callee is reached through.
@@ -424,6 +513,8 @@ pub(super) enum Outcome {
     Read,
     /// It was past the cap, this many read before it.
     PastCap(usize),
+    /// It would take the read past this much in all ([`GATHERED_TOTAL`]).
+    PastTotal(Size),
     /// It gave no decompiled text.
     NotDecompiled,
     /// It is too large to decompile ([`Size::too_large`]).
@@ -440,6 +531,10 @@ impl Outcome {
         match self {
             Outcome::Read => None,
             Outcome::PastCap(n) => Some(Cause::PastFirst(n)),
+            Outcome::PastTotal(most) => Some(Cause::PastTotal {
+                instructions: most.instructions,
+                blocks: most.blocks,
+            }),
             Outcome::NotDecompiled => Some(Cause::NotDecompiled),
             Outcome::TooLarge => Some(TOO_LARGE),
         }
@@ -509,14 +604,15 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// callers.
 ///
 /// The candidates are the functions [`xref_callers`] lists, less those too
-/// large to decompile ([`Size::too_large`]), up to the cap, the lowest
-/// `rank` first and the lowest addresses first within one. Each is
-/// decompiled once, through the memo and across the cores, and its recorded
-/// calls ([`call_sites`]) that reach the callee are the sites: a call
-/// through a register loaded from the slot is found that way too. A call or
-/// jump the cross-references list in a caller too large or not decompiled,
-/// or in a block the text cut, is kept without arguments; one in a caller
-/// past the cap is only counted. The thunks' own jumps are not call sites.
+/// large to decompile ([`Size::too_large`]), up to the cap and to
+/// [`GATHERED_TOTAL`], the lowest `rank` first and the lowest addresses
+/// first within one. Each the answer did not read yet is decompiled, across
+/// the cores, and its recorded calls ([`call_sites`]) that reach the callee
+/// are the sites: a call through a register loaded from the slot is found
+/// that way too. A call or jump the cross-references list in a caller too
+/// large or not decompiled, or in a block the text cut, is kept without
+/// arguments; one in a caller past the cap or the total is only counted.
+/// The thunks' own jumps are not call sites.
 ///
 /// # Arguments
 ///
@@ -525,65 +621,69 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// * `o` - User names.
 /// * `reach` - What the callee is reached through.
 /// * `cap` - Most callers decompiled; the rest are counted.
-/// * `rank` - A caller's place in the order the cap is spent in.
+/// * `spent` - What this answer read before, this call's callers added;
+///   `reach` is one of the callees it was made for ([`Spent::on`]).
+/// * `rank` - A caller's place in the order the bounds are spent in.
 pub(super) fn gather(
     p: &Program,
     a: &Analysis,
     o: &Overlay,
     reach: &Reach,
     cap: usize,
+    spent: &mut Spent<'_>,
     rank: impl Fn(u64) -> usize,
 ) -> Gathered {
     let XrefCallers {
         functions: callers,
         mut branches,
     } = xref_callers(a, reach);
-    let mut coverage = Coverage::new(callers.len());
-    let (too_large, mut fits): (Vec<u64>, Vec<u64>) = callers
+    let mut callers: Vec<u64> = callers.into_iter().collect();
+    callers.sort_by_key(|&c| rank(c));
+    let Picked {
+        read: read_list,
+        left: mut outcomes,
+        mut coverage,
+    } = pick(a, &callers, cap, GATHERED_TOTAL, spent);
+    let unread: Vec<u64> = read_list
         .iter()
         .copied()
-        .partition(|&c| Size::of(a, c).too_large());
-    fits.sort_by_key(|&c| rank(c));
-    coverage.cut(TOO_LARGE, too_large.len());
-    coverage.cut(Cause::PastFirst(cap), fits.len().saturating_sub(cap));
-    let mut outcomes: BTreeMap<u64, Outcome> =
-        too_large.iter().map(|&c| (c, Outcome::TooLarge)).collect();
-    outcomes.extend(fits.iter().skip(cap).map(|&c| (c, Outcome::PastCap(cap))));
-    fits.truncate(cap);
-    let read_list = fits;
+        .filter(|c| !spent.sites.contains_key(c))
+        .collect();
+    let wanted = spent.wanted;
     let decompiled = crate::analysis::striped_with(
-        &read_list,
+        &unread,
         DECOMPILE_PAR_MIN,
         || (),
-        |(), &c| call_sites(p, a, o, c, |t| reach.reaches(t)),
+        |(), &c| call_sites(p, a, o, c, |t| wanted.iter().any(|r| r.reaches(t))),
     );
+    spent.sites.extend(unread.into_iter().zip(decompiled));
     let mut found: Vec<Found> = Vec::new();
     let mut failed = 0usize;
-    for (&caller, sites) in read_list.iter().zip(decompiled) {
-        let Some(sites) = sites else {
+    for &caller in &read_list {
+        let Some(Some(sites)) = spent.sites.get(&caller) else {
             failed += 1;
             outcomes.insert(caller, Outcome::NotDecompiled);
             continue;
         };
         outcomes.insert(caller, Outcome::Read);
-        for site in sites {
+        for site in sites.iter().filter(|s| reach.reaches(s.target)) {
             branches.remove(&site.at);
             found.push(Found {
                 caller,
                 at: site.at,
-                site: Ok(site),
+                site: Ok(site.clone()),
             });
         }
     }
     coverage.cut(Cause::NotDecompiled, failed);
-    let (mut past_cap_sites, mut in_unread, mut not_in_text) = (0usize, 0usize, 0usize);
+    let (mut past_sites, mut in_unread, mut not_in_text) = (0usize, 0usize, 0usize);
     for (at, caller) in branches {
         let missing = match outcomes.get(&caller) {
             Some(Outcome::Read) => Missing::Cut,
             Some(Outcome::TooLarge) => Missing::TooLarge,
             Some(Outcome::NotDecompiled) => Missing::NotDecompiled,
-            Some(Outcome::PastCap(_)) | None => {
-                past_cap_sites += 1;
+            Some(Outcome::PastCap(_) | Outcome::PastTotal(_)) | None => {
+                past_sites += 1;
                 continue;
             }
         };
@@ -599,10 +699,10 @@ pub(super) fn gather(
     }
     found.sort_by_key(|f| (f.at, f.caller));
     found.dedup_by_key(|f| (f.at, f.caller));
-    let mut sites = Coverage::new(found.len().saturating_add(past_cap_sites));
+    let mut sites = Coverage::new(found.len().saturating_add(past_sites));
     sites.cut(
         Cause::InCallersNotRead,
-        in_unread.saturating_add(past_cap_sites),
+        in_unread.saturating_add(past_sites),
     );
     sites.cut(Cause::NotInText, not_in_text);
     Gathered {
@@ -817,7 +917,7 @@ pub(super) fn listed_args(site: &CallSite, declared: Option<usize>) -> Vec<CallA
 /// written or in the string it points at), is `?`, differs (`!=`), or is a
 /// constant above or below a number (`>`, `<`). Rows are in address order,
 /// [`CALLS_PAGE`] a page at most, `limit=` a smaller one; at most
-/// [`CALLERS_MAX`] callers are decompiled.
+/// [`CALLERS_MAX`] callers are decompiled, within [`GATHERED_TOTAL`].
 ///
 /// # Arguments
 ///
@@ -864,7 +964,8 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
-    let gathered = gather(p, a, o, &reach, CALLERS_MAX, |_| 0);
+    let mut spent = Spent::on(std::slice::from_ref(&reach));
+    let gathered = gather(p, a, o, &reach, CALLERS_MAX, &mut spent, |_| 0);
     let imports = (import_tables(p, a), ImportsStated::default());
     let named = reach.import.is_some();
     let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;
@@ -966,7 +1067,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::{BUDGET_BLOCKS, CALLER_INSTRUCTIONS_MAX, CALLERS_MAX};
+    use super::{BUDGET_BLOCKS, CALLER_INSTRUCTIONS_MAX, CALLERS_MAX, GATHERED_TOTAL};
 
     /// The catalog's description of `borer://calls` states the bounds the
     /// read uses.
@@ -980,6 +1081,12 @@ mod tests {
             "borer://calls/{callee}",
             &[
                 (",", CALLERS_MAX, "callers decompiled at most"),
+                (
+                    "would hold over",
+                    GATHERED_TOTAL.instructions,
+                    "instructions"
+                ),
+                ("or", GATHERED_TOTAL.blocks, "blocks together"),
                 ("none over", CALLER_INSTRUCTIONS_MAX, "instructions"),
                 ("or", BUDGET_BLOCKS, "blocks)"),
             ]

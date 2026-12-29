@@ -11,7 +11,7 @@
 //! run whose output only repeats a string already stored in the image (a
 //! `memcpy`, not a decoder).
 
-use super::calls::{Outcome, gather, listed_args, reach_of};
+use super::calls::{Outcome, Reach, Spent, gather, listed_args, reach_of};
 use super::coverage::{Caller, Candidate, Cause, Coverage, Site};
 use super::listing::lower_contains;
 use super::literals::written_text;
@@ -207,8 +207,10 @@ fn run_sites(
 /// rest are run at each site ([`run_sites`]) and the recovered strings
 /// sorted by text so the listing is deterministic. Once [`SITE_RUNS_MAX`]
 /// runs are spent no further candidate's callers are decompiled, since no
-/// site of theirs could run. What each bound left is counted under it
-/// ([`Coverage`]), the callers and sites of every candidate examined,
+/// site of theirs could run. The callers of every candidate together stay
+/// within [`super::calls::GATHERED_TOTAL`], and one that calls several is
+/// decompiled once, for all of them ([`Spent`]). What each bound left is counted
+/// under it ([`Coverage`]), the callers and sites of every candidate examined,
 /// since a caller not read may pass the data pointer that makes one a
 /// decoder; a caller of several candidates counts once, read only when each
 /// read it ([`distinct_callers`]). A raised cancel flag
@@ -254,22 +256,25 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         candidates.len().saturating_sub(CANDIDATES_MAX),
     );
     candidates.truncate(CANDIDATES_MAX);
-    let total = candidates.len();
-    let mut callers: BTreeMap<u64, Outcome> = BTreeMap::new();
-    for (i, &(_, decoder)) in candidates
+    let (decoders, reaches): (Vec<u64>, Vec<Reach>) = candidates
         .iter()
+        .take_while(|_| !Cancel::raised())
+        .filter_map(|&(_, decoder)| Some((decoder, reach_of(p, a, o, decoder).ok()?)))
+        .unzip();
+    let mut callers: BTreeMap<u64, Outcome> = BTreeMap::new();
+    let mut spent = Spent::on(&reaches);
+    for (i, (&decoder, reach)) in decoders
+        .iter()
+        .zip(&reaches)
         .enumerate()
         .take_while(|_| !Cancel::raised())
     {
         let left = SITE_RUNS_MAX.saturating_sub(out.run);
         if left == 0 {
-            out.candidates.cut(SPENT, total - i);
+            out.candidates.cut(SPENT, reaches.len().saturating_sub(i));
             break;
         }
-        let Ok(reach) = reach_of(p, a, o, decoder) else {
-            continue;
-        };
-        let gathered = gather(p, a, o, &reach, CALLERS_MAX, |_| 0);
+        let gathered = gather(p, a, o, reach, CALLERS_MAX, &mut spent, |_| 0);
         let sites: Vec<(u64, u64, Vec<CallArg>)> = gathered
             .found
             .iter()
@@ -482,7 +487,7 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
 mod tests {
     use super::{CALLERS_MAX, CANDIDATES_MAX, SITE_RUNS_MAX, SITES_MAX};
     use crate::analysis::decompile::export::BUDGET_BLOCKS;
-    use crate::analysis::render::calls::CALLER_INSTRUCTIONS_MAX;
+    use crate::analysis::render::calls::{CALLER_INSTRUCTIONS_MAX, GATHERED_TOTAL};
 
     /// Checks case-insensitive filtering of cached ASCII and Unicode rows.
     ///
@@ -528,6 +533,12 @@ mod tests {
                 ("decompiling", CALLERS_MAX, "callers of each"),
                 ("none over", CALLER_INSTRUCTIONS_MAX, "instructions"),
                 ("or", BUDGET_BLOCKS, "blocks"),
+                (
+                    "would hold over",
+                    GATHERED_TOTAL.instructions,
+                    "instructions"
+                ),
+                ("or", GATHERED_TOTAL.blocks, "blocks together"),
                 ("running", SITES_MAX, "call sites of each"),
                 ("and", SITE_RUNS_MAX, "in all"),
             ]

@@ -1,9 +1,10 @@
 //! The dynamic-imports read stays small on an import table that names one
-//! resolver slot thousands of times.
+//! resolver slot thousands of times, and the reads that gather callers stop
+//! at a total.
 
 use std::num::NonZeroUsize;
 
-use borer_engine::analysis::render::dynamic_imports_tsv;
+use borer_engine::analysis::render::{calls_tsv, decoded_tsv, dynamic_imports_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
@@ -28,6 +29,93 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
          # resolved functions:\n  WriteProcessMemory\n"
     );
     assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
+}
+
+/// Returns an image of `count` callers at 0x2000 on, 0x10 bytes apart, each
+/// calling the functions at 0x1000, 0x1010 and 0x1020, analyzed, with every
+/// caller stated to hold 32,000 instructions.
+///
+/// # Arguments
+///
+/// * `count` - How many callers, at most 256.
+fn large_callers(count: usize) -> (Program, Analysis) {
+    let mut bytes = vec![0xcc; 0x2000];
+    let mut ranges = Vec::new();
+    let mut put = |at: usize, code: &[u8]| {
+        bytes[at - 0x1000..at - 0x1000 + code.len()].copy_from_slice(code);
+        ranges.push((from_usize(at), from_usize(at + code.len())));
+    };
+    for callee in [0x1000, 0x1010, 0x1020] {
+        put(callee, &[0x8d, 0x41, 0x07, 0xc3]); // ASM: lea eax, [rcx+7]; ret
+    }
+    for at in (0..count).map(|k| 0x2000 + 0x10 * k) {
+        let mut code = Vec::new();
+        for callee in [0x1000, 0x1010, 0x1020] {
+            let next = at + code.len() + 5;
+            code.push(0xe8); // ASM: call the callee
+            code.extend(lo32(from_usize(callee).wrapping_sub(from_usize(next))).to_le_bytes());
+        }
+        code.push(0xc3); // ASM: ret
+        put(at, &code);
+    }
+    let text = Section::mapped(".text", 0x1000, 0, 0x2000, false, true);
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x2000), vec![text]);
+    p.function_ranges = ranges;
+    let mut a = Analysis::compute(&p);
+    for f in a.functions.iter_mut().filter(|f| f.entry >= 0x2000) {
+        f.instr_count = 32_000;
+    }
+    (p, a)
+}
+
+/// The reads that decompile a callee's callers stop at 2,097,152
+/// instructions, summed over every distinct caller, and say how many they
+/// left.
+///
+/// A total of 65 callers of 32,000 fit. The calls of one function are read
+/// from 65 of its 70 callers, and so are those of three decoder candidates
+/// the same 70 functions call. Called by the same 30, all are read: a
+/// caller counted again per candidate would leave 25 of the third. Only the
+/// callers of each callee were counted, so 24 candidates of 200 large
+/// callers each decompiled all 4,800.
+#[test]
+fn gathered_callers_stop_at_a_total() {
+    let _serial = serial();
+    let o = Overlay::default();
+    let past = "past 2097152 instructions or 524288 blocks in all)";
+    let (p, a) = large_callers(70);
+    let calls = calls_tsv(&p, &a, &o, "0x1000").unwrap();
+    let said = format!("# 65 of 70 callers read (5 callers {past}\n");
+    assert!(calls.contains(&said), "{calls}");
+    let decoded = decoded_tsv(&p, &a, &o, "").unwrap();
+    let said = format!("; 65 of 70 callers read (5 callers {past}");
+    assert!(decoded.contains(&said), "{decoded}");
+    let (p, a) = large_callers(30);
+    let decoded = decoded_tsv(&p, &a, &o, "").unwrap();
+    assert!(!decoded.contains("callers read"), "{decoded}");
+}
+
+/// A caller of three decoder candidates is decompiled once for all three,
+/// while the memo keeps no text.
+///
+/// The calls of one function read the same 30 callers once, so they build
+/// what one reading of them takes; a reading per candidate builds three
+/// times that.
+#[test]
+fn a_caller_of_several_candidates_is_decompiled_once() {
+    let _serial = serial();
+    let o = Overlay::default();
+    let built = |read: &dyn Fn(&Program, &Analysis) -> String| {
+        let (p, a) = large_callers(30);
+        a.derived.set_budget(0);
+        let before = a.derived.builds();
+        let text = read(&p, &a);
+        (a.derived.builds() - before, text)
+    };
+    let (once, calls) = built(&|p, a| calls_tsv(p, a, &o, "0x1000").unwrap());
+    assert!(calls.contains(": 30 sites in 30 functions\n"), "{calls}");
+    let (all, decoded) = built(&|p, a| decoded_tsv(p, a, &o, "").unwrap());
+    assert!(once >= 30 && all < 2 * once, "{all} and {once}: {decoded}");
 }
 
 /// Heap two workers may hold beyond one, in bytes: the second worker's
