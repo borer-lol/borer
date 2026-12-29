@@ -30,8 +30,8 @@
 //! return as they stood when the wave began, so the walks of a wave run
 //! across the cores and their results are the same whatever the order;
 //! they are committed in address order. A walk is held to [`WALK_MAX`]
-//! instructions and jump table entries, a guess to [`GUESS_WALK_MAX`]
-//! instructions too, and all of them together to the fuel [`fuel_for`] gives
+//! for its instructions and jump table entries, a guess to
+//! [`GUESS_WALK_MAX`] instructions too, and all of them together to the fuel [`fuel_for`] gives
 //! the program and to what they may keep ([`Room`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -453,8 +453,8 @@ struct Walked {
     found_noreturn: Vec<u64>,
     /// The jump tables its `br`s dispatch through, resolved.
     tables: Vec<Table>,
-    /// Instructions decoded and jump table entries read, charged to the
-    /// fuel.
+    /// What the instructions decoded and the jump table entries read cost,
+    /// charged to the fuel.
     spent: u64,
     /// A fall-through landed on a word that is not code.
     junk: bool,
@@ -534,7 +534,7 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
 ///
 /// * `known` - What the wave reads.
 /// * `entry` - Where to start.
-/// * `cap` - Most instructions to decode and jump table entries to read.
+/// * `cap` - Most the walk may cost ([`Fuel`]).
 /// * `guess` - Whether the entry is a guess, whose walk stops at code a
 ///   kept function covers ([`Walked::enters_covered`]) and after
 ///   [`GUESS_WALK_MAX`] instructions.
@@ -1179,7 +1179,7 @@ impl Discovery<'_> {
     /// * `text` - The code.
     /// * `covered` - What the kept functions cover, where a guess is walked.
     /// * `entries` - The entries.
-    /// * `most` - Most instructions and jump table entries a walk takes.
+    /// * `most` - Most a walk may cost ([`Fuel`]).
     ///
     /// # Returns
     ///

@@ -38,7 +38,7 @@ mod returns;
 mod tests;
 
 use super::functions::helpers::{exits_on_status_name, is_noreturn_name};
-use super::functions::room::Room;
+use super::functions::room::{CASE_COST, Room};
 use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, seeds};
 use crate::isa::a32::{
@@ -401,7 +401,8 @@ fn unshifted_index(older: &[&Insn], j: &Insn, cmp: usize, rn: a32::Reg) -> Optio
 /// * `program` - The image.
 /// * `seen` - The walk's instructions by address.
 /// * `j` - The indirect jump.
-/// * `cases` - Takes the entries to be read, those of a table refused too.
+/// * `cost` - Takes what reading the entries costs ([`CASE_COST`]), those of a
+///   table refused too.
 ///
 /// # Returns
 ///
@@ -410,11 +411,11 @@ fn table(
     program: &Program,
     seen: &BTreeMap<u64, Insn>,
     j: &Insn,
-    cases: &mut usize,
+    cost: &mut usize,
 ) -> Option<Table> {
     let older = before(seen, j.va);
     let count = bound(&older, j)?.min(TABLE_MAX);
-    *cases = cases.saturating_add(usize::try_from(count).ok()?);
+    *cost = cost.saturating_add(usize::try_from(count).ok()?.saturating_mul(CASE_COST));
     let word = |at: u64, n: usize| -> Option<u64> {
         let b = program.read_va(at, n)?;
         Some(
@@ -574,9 +575,9 @@ struct Walked {
     followed: BTreeSet<u64>,
     /// The jump tables it resolved, by the address of their dispatch.
     tables: BTreeMap<u64, Table>,
-    /// The entries read of every jump table it reached, one refused or left
-    /// out for the cap included.
-    cases: usize,
+    /// What reading the entries of every jump table it reached cost, one refused
+    /// or left out for the cap included.
+    table_cost: usize,
     /// Whether a path or a jump table was left out at a cap.
     cut: bool,
     /// Whether a path ran into bytes that decode to no instruction.
@@ -588,8 +589,8 @@ struct Walked {
     into: BTreeSet<u64>,
     /// The known starts its jumps reach: tail calls.
     tails: BTreeSet<u64>,
-    /// The instructions and jump table cases taken for it, over every time it
-    /// was made ([`walk`]): what it costs the fuel.
+    /// What it costs the fuel: [`Walked::cost`] of every time it was made
+    /// ([`walk`]).
     spent: usize,
     /// The functions it calls that its bytes show never return: a call
     /// of theirs that the finished walk holds runs into the walk's own
@@ -598,10 +599,10 @@ struct Walked {
 }
 
 impl Walked {
-    /// Counts the instructions the walk holds and the jump table entries it
-    /// read, which [`WALK_MAX`] bounds.
+    /// Returns what the instructions the walk holds and the jump table entries
+    /// it read cost, which [`WALK_MAX`] bounds.
     fn cost(&self) -> usize {
-        self.seen.len().saturating_add(self.cases)
+        self.seen.len().saturating_add(self.table_cost)
     }
 
     /// Tells whether the walk is at a cap, its own or [`WALK_MAX`].
@@ -827,7 +828,7 @@ fn walk_until(
             Flow::Jump => {
                 match i.target() {
                     Some(t) => follow(t, &mut w, &mut pending),
-                    None => match table(program, &w.seen, &i, &mut w.cases) {
+                    None => match table(program, &w.seen, &i, &mut w.table_cost) {
                         Some(tab) => w.follow_table(tab, limit, &mut pending),
                         None => w.exits = true,
                     },
@@ -928,7 +929,7 @@ fn walk_gap(
             Flow::Jump => {
                 match i.target() {
                     Some(t) => follow(t, &mut w, &mut pending),
-                    None => match table(program, &w.seen, &i, &mut w.cases) {
+                    None => match table(program, &w.seen, &i, &mut w.table_cost) {
                         Some(tab) => w.follow_table(tab, GUESS_MAX, &mut pending),
                         None => w.exits = true,
                     },

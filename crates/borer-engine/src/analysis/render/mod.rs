@@ -83,6 +83,7 @@ pub use unseen::{
 pub use xrefs::*;
 
 use super::functions::WALK_MAX;
+use super::functions::room::CASE_COST;
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, Overlay, RefKind, RefSite, bare_name, name_of,
     parse_addr,
@@ -443,7 +444,7 @@ pub fn text_notes(program: &Program, analysis: &Analysis, entry: u64) -> Vec<Str
     let cut = analysis.cut_walks.contains(&entry);
     let cut_note = || {
         format!(
-            "// warning: this function was cut short at {WALK_MAX} instructions and jump table cases, or before that where the budget for the whole file ran out: the code past there is missing"
+            "// warning: this function was cut short at {WALK_MAX} instructions, each jump table entry counted as {CASE_COST}, or before that where the budget for the whole file ran out: the code past there is missing"
         )
     };
     let unread = unread.then(|| UNREAD_TABLE_NOTE.to_owned());

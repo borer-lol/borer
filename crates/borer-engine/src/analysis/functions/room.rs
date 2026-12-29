@@ -39,6 +39,11 @@ const AHEAD_MIN: u64 = 1 << 16;
 /// some hundred bytes each.
 const AHEAD_MAX: u64 = 1 << 20;
 
+/// What reading one jump table entry costs a walk, in instructions.
+///
+/// Entries are kept to a quarter of [`super::WALK_MAX`]: a table names cases
+/// for a byte each, and any number of jumps may read it.
+pub(in crate::analysis) const CASE_COST: usize = 4;
 /// Instructions between two looks at the cancel flag inside a walk.
 pub(super) const CANCEL_STEPS: u64 = 1 << 12;
 
@@ -123,8 +128,8 @@ pub(in crate::analysis) fn block_records(func: &Function) -> usize {
     func.blocks.iter().map(|b| 1 + b.successors.len()).sum()
 }
 
-/// What one walk may still cost, one for each instruction and each case of a
-/// jump table.
+/// What one walk may still cost, one for each instruction and [`CASE_COST`] for
+/// each jump table entry.
 ///
 /// Any number of jumps may dispatch through one table, and each holds all of
 /// its cases.
@@ -159,6 +164,19 @@ impl Fuel {
         self.left = rest.unwrap_or(0);
         self.short |= rest.is_none();
         rest.is_some()
+    }
+
+    /// Takes what reading jump table entries costs from the budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `entries` - How many.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was as much to take.
+    pub(in crate::analysis) fn take_entries(&mut self, entries: usize) -> bool {
+        self.take(entries.saturating_mul(CASE_COST))
     }
 
     /// Takes one instruction from the budget, and the whole budget once the

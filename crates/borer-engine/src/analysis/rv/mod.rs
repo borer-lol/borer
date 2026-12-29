@@ -228,19 +228,20 @@ struct Walked {
     tables: BTreeMap<u64, switch::Table>,
     /// Its branches and jumps targeting each address.
     sources: BTreeMap<u64, Vec<u64>>,
-    /// The entries read of the jump tables it reached, one refused included.
-    cases: usize,
-    /// The instructions and cases taken by every pass of the walk ([`walk`]).
+    /// What reading the entries of the jump tables it reached cost, one refused
+    /// included.
+    table_cost: usize,
+    /// [`Walked::cost`] of every pass of the walk ([`walk`]).
     spent: usize,
     /// Whether the walk stopped at [`WALK_MAX`] with paths left.
     capped: bool,
 }
 
 impl Walked {
-    /// Counts the instructions the walk holds and the jump table entries it
-    /// read, which its cap is counted in.
+    /// Returns what the instructions the walk holds and the jump table entries
+    /// it read cost, which its cap is counted in.
     fn cost(&self) -> usize {
-        self.seen.len().saturating_add(self.cases)
+        self.seen.len().saturating_add(self.table_cost)
     }
 }
 
@@ -338,7 +339,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         resolved: BTreeMap::new(),
         tables: BTreeMap::new(),
         sources: BTreeMap::new(),
-        cases: 0,
+        table_cost: 0,
         spent: 0,
         capped: false,
     };
@@ -386,8 +387,14 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
                 }
             }
             (Flow::Jump, None) if !refused.contains(&va) => {
-                let table =
-                    switch::resolve(cx.program, &w.seen, &w.sources, &i, cx.xlen, &mut w.cases);
+                let table = switch::resolve(
+                    cx.program,
+                    &w.seen,
+                    &w.sources,
+                    &i,
+                    cx.xlen,
+                    &mut w.table_cost,
+                );
                 if from_usize(w.cost()) > WALK_MAX {
                     w.capped = true;
                     break;

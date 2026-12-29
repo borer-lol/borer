@@ -498,7 +498,7 @@ pub(super) fn resolve(
         Some((va, reg, ..)) => Some(addr(va, reg)?),
         None => None,
     };
-    if !left.take(usize::try_from(s.entries).ok()?) {
+    if !left.take_entries(usize::try_from(s.entries).ok()?) {
         return None;
     }
     let targets: Vec<u64> = bytes

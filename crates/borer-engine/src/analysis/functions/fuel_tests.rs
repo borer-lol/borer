@@ -247,7 +247,7 @@ fn a_guess_with_many_cases_is_not_overlong() {
 /// When a walk is missing, unmarked or empty, or goes past the cap.
 #[test]
 fn a_lane_hands_back_an_overlong_function_cut_at_its_cap() {
-    let p = sled(2, 300_000);
+    let p = sled(2, 1_100_000);
     with_known(&p, |known| {
         Handle::scope(|here| {
             std::thread::scope(|scope| {

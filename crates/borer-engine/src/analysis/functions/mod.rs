@@ -106,12 +106,14 @@ const FINALLY_REACH: u64 = 0x80;
 /// whole budget, and 1,795 real functions were never reached. A real
 /// function this long is lost when only a guess finds it.
 pub(super) const GUESS_WALK_MAX: u64 = 1 << 16;
-/// Most instructions one walk decodes and jump table entries it reads, a
-/// quarter of a million, so a walk through a sled of hostile bytes ends.
+/// Most one walk may cost, one for each instruction and [`room::CASE_COST`]
+/// for each jump table entry it reads, so a walk through a sled of hostile
+/// bytes ends.
 ///
+/// The longest function met in 5,809 compiled files has 932,910 instructions.
 /// A longer function is kept as far as its walk came and told as cut short
 /// ([`Analysis::cut_walks`]).
-pub(in crate::analysis) const WALK_MAX: u64 = 1 << 18;
+pub(in crate::analysis) const WALK_MAX: u64 = 1 << 20;
 /// Cap on recorded reference sites per target.
 ///
 /// A hub such as the security cookie check is called from nearly every

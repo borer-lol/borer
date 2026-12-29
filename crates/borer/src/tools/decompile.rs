@@ -1242,7 +1242,7 @@ mod tests {
     /// once above all that lists may be short. It says neither where nothing
     /// was cut.
     ///
-    /// The second function is 299,999 `nop` and a `ret`.
+    /// The second function is 1,099,999 `nop` and a `ret`.
     ///
     /// # Panics
     ///
@@ -1256,7 +1256,7 @@ mod tests {
 
         use crate::params::DecompileBatchParams;
 
-        for (nops, cut) in [(99, 0), (299_999, 1)] {
+        for (nops, cut) in [(99, 0), (1_099_999, 1)] {
             let mut code = vec![0xe8, 0x0b, 0, 0, 0, 0xc3]; // ASM: call 0x1010; ret
             code.resize(0x10 + nops, 0x90); // ASM: nop
             code.push(0xc3); // ASM: ret
@@ -1277,7 +1277,7 @@ mod tests {
                 "{batch}"
             );
             assert_eq!(
-                batch.matches("was cut short at 262144").count(),
+                batch.matches("was cut short at 1048576").count(),
                 cut,
                 "{batch}"
             );

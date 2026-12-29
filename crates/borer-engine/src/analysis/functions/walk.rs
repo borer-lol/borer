@@ -1463,7 +1463,7 @@ pub(super) struct Known<'a> {
     pub(super) guessed: &'a FxHashSet<u64>,
 }
 
-/// [`walk_function`] held to caps: [`WALK_MAX`] instructions and jump table
+/// [`walk_function`] held to caps: [`WALK_MAX`] for instructions and jump table
 /// entries, and of a guessed entry [`GUESS_WALK_MAX`] instructions.
 ///
 /// A guess that reaches one, or any other walk that would go past it, is marked

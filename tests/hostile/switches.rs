@@ -221,100 +221,97 @@ fn thumb_switches_on_one_table_stay_bounded() {
     bounded(&p, THUMB_CASES, 100_000_000);
 }
 
+/// What a jump table entry costs a walk, in instructions.
+const CASE_COST: usize = 4;
+
 /// Builds a function whose walk ends on a jump table of four cases, for 32-bit
 /// x86, arm64, ARM32 and RISC-V.
 ///
-/// It branches to its switch, else runs a stretch of fillers into a return, which
-/// is every case and the default. The table follows the switch.
+/// It branches to its switch, else to a return, which is every case and the
+/// default, else jumps over the switch and its table into a stretch of fillers
+/// and a return. A walk takes the last way first, so the table comes last.
 ///
 /// # Arguments
 ///
-/// * `cost` - The instructions and the cases.
+/// * `cost` - What a walk of it costs.
 ///
 /// # Panics
 ///
 /// When `cost` is less than the switch's.
-fn ending_on_a_table(cost: u32) -> [Program; 4] {
+fn ending_on_a_table(cost: usize) -> [Program; 4] {
+    /// The return every case is, but on x86.
+    const NEAR: u32 = CODE + 12;
+    /// The three branches before the switch and the two returns.
+    const AROUND: usize = 5;
     let whole = |arch, code: Vec<u8>| {
         let size = u64::try_from(code.len()).expect("fits");
         let text = Section::mapped(".text", CODE.into(), 0, size, false, true);
         Program::raw(code, arch, 0, Some(CODE.into()), vec![text])
     };
-    let words =
-        |arch, head: Vec<u32>, (filler, ret), switch: &[u32], cases: &dyn Fn(u32) -> Vec<u32>| {
-            let own = u32::try_from(head.len() + 1 + switch.len()).expect("fits") + 4;
-            let mut code = head;
-            code.resize(
-                code.len() + usize::try_from(cost - own).expect("fits"),
-                filler,
-            );
-            let at = CODE + 4 * u32::try_from(code.len()).expect("fits");
-            code.push(ret);
-            code.extend(switch);
-            code.extend(cases(at));
-            whole(arch, bytes_of(&code))
-        };
+    let fillers = |switch: usize| cost - 4 * CASE_COST - AROUND - switch;
+    let words = |arch, head: [u32; 3], (filler, ret), switch: &[u32], table: &[u32]| {
+        let mut code = [&head[..], &[ret], switch, table].concat();
+        code.resize(code.len() + fillers(switch.len()), filler);
+        code.push(ret);
+        whole(arch, bytes_of(&code))
+    };
 
-    let fillers = cost - 9;
-    let mut x86 = vec![0x0f, 0x84]; // ASM: je switch
-    x86.extend((fillers + 1).to_le_bytes());
-    x86.resize(6 + usize::try_from(fillers).expect("fits"), 0x40); // ASM: inc eax
-    let ret = CODE + 6 + fillers;
+    let mut x86 = vec![
+        0x74, 0x08, // ASM: je switch
+        0x74, 0x05, // ASM: je near
+        0xe9, 0x1d, 0, 0, 0,    // ASM: jmp fillers
+        0xc3, // ASM: near: ret
+        0x83, 0xf8, 0x03, // ASM: switch: cmp eax, 3
+        0x77, 0xfa, // ASM: ja near
+        0xff, 0x24, 0x85, // ASM: jmp [eax*4+table]
+    ];
+    x86.extend((CODE + 22).to_le_bytes());
+    x86.extend((CODE + 9).to_le_bytes().repeat(4));
+    x86.resize(x86.len() + fillers(3), 0x40); // ASM: inc eax
     x86.push(0xc3); // ASM: ret
-    x86.extend([0x83, 0xf8, 0x03]); // ASM: cmp eax, 3
-    x86.extend([0x77, 0xfa]); // ASM: ja ret
-    x86.extend([0xff, 0x24, 0x85]); // ASM: jmp [eax*4+table]
-    x86.extend((ret + 13).to_le_bytes());
-    x86.extend(ret.to_le_bytes().repeat(4));
 
-    let arm64 = [
-        0xf100_0c1f, // ASM: cmp x0, #3
-        0x54ff_ffc8, // ASM: b.hi ret
-        0x1000_0061, // ASM: adr x1, table
-        0xf860_7822, // ASM: ldr x2, [x1, x0, lsl #3]
-        0xd61f_0040, // ASM: br x2
-    ];
-    let arm = [
-        0xe350_0003, // ASM: cmp r0, #3
-        0x8aff_fffc, // ASM: bhi ret
-        0xe79f_f100, // ASM: ldr pc, [pc, r0, lsl #2]
-    ];
-    let riscv = [
-        0x0030_0793, // ASM: li a5, 3
-        0xfea7_ece3, // ASM: bltu a5, a0, ret
-        0x0000_0717, // ASM: auipc a4, 0
-        0x01c7_0713, // ASM: addi a4, a4, 28
-        0x0025_1693, // ASM: slli a3, a0, 2
-        0x00e6_86b3, // ASM: add a3, a3, a4
-        0x0006_a683, // ASM: lw a3, 0(a3)
-        0x00e6_86b3, // ASM: add a3, a3, a4
-        0x0006_8067, // ASM: jr a3
-    ];
-    let over = 4 * (cost - 15);
-    let jump =
-        (((over >> 1) & 0x3ff) << 21) | (((over >> 11) & 1) << 20) | ((over >> 12) << 12) | 0x6f;
     [
         whole(Arch::X86, x86),
         words(
             Arch::Arm64,
-            vec![0x5400_0000 | ((cost - 9) << 5)], // ASM: b.eq switch
-            (0xaa00_03e0, 0xd65f_03c0),            // ASM: mov x0, x0; ret
-            &arm64,
-            &|ret| [ret, 0].repeat(4),
+            [0x5400_0080, 0x5400_0040, 0x1400_0010], // ASM: b.eq switch; b.eq near; b fillers
+            (0xaa00_03e0, 0xd65f_03c0),              // ASM: mov x0, x0; ret
+            &[
+                0xf100_0c1f, // ASM: cmp x0, #3
+                0x54ff_ffc8, // ASM: b.hi near
+                0x1000_0061, // ASM: adr x1, table
+                0xf860_7822, // ASM: ldr x2, [x1, x0, lsl #3]
+                0xd61f_0040, // ASM: br x2
+            ],
+            &[&[NEAR, 0].repeat(4)[..], &[0xd65f_03c0]].concat(), // ASM: ret after the table
         ),
         words(
             Arch::Arm,
-            vec![0x0a00_0000 | (cost - 9)], // ASM: beq switch
-            (0xe1a0_0000, 0xe12f_ff1e),     // ASM: mov r0, r0; bx lr
-            &arm,
-            &|ret| [vec![0xe1a0_0000], vec![ret; 4]].concat(), // ASM: mov r0, r0
+            [0x0a00_0002, 0x0a00_0000, 0xea00_0008], // ASM: beq switch; beq near; b fillers
+            (0xe1a0_0000, 0xe12f_ff1e),              // ASM: mov r0, r0; bx lr
+            &[
+                0xe350_0003, // ASM: cmp r0, #3
+                0x8aff_fffc, // ASM: bhi near
+                0xe79f_f100, // ASM: ldr pc, [pc, r0, lsl #2]
+            ],
+            &[0xe1a0_0000, NEAR, NEAR, NEAR, NEAR], // ASM: mov r0, r0 before the table
         ),
         words(
             Arch::RiscV64,
-            vec![0x0005_8463, 0x0080_006f, jump], // ASM: beqz a1, .+8; j .+8; j switch
-            (0x0005_0513, 0x0000_8067),           // ASM: mv a0, a0; ret
-            &riscv,
-            &|_| vec![0u32.wrapping_sub(40); 4],
+            [0x0005_8863, 0x0005_8463, 0x03c0_006f], // ASM: beqz a1, switch; beqz a1, near; j fillers
+            (0x0005_0513, 0x0000_8067),              // ASM: mv a0, a0; ret
+            &[
+                0x0030_0793, // ASM: li a5, 3
+                0xfea7_ece3, // ASM: bltu a5, a0, near
+                0x0000_0717, // ASM: auipc a4, 0
+                0x01c7_0713, // ASM: addi a4, a4, 28
+                0x0025_1693, // ASM: slli a3, a0, 2
+                0x00e6_86b3, // ASM: add a3, a3, a4
+                0x0006_a683, // ASM: lw a3, 0(a3)
+                0x00e6_86b3, // ASM: add a3, a3, a4
+                0x0006_8067, // ASM: jr a3
+            ],
+            &[0u32.wrapping_sub(40); 4],
         ),
     ]
 }
@@ -324,18 +321,13 @@ fn ending_on_a_table(cost: u32) -> [Program; 4] {
 #[test]
 fn a_table_that_just_fits_the_walk_cap_is_not_cut() {
     let _held = serial();
-    for (cost, cut) in [(262_144, false), (262_145, true)] {
+    for (cost, cut) in [(1_048_576, false), (1_048_577, true)] {
         for p in ending_on_a_table(cost) {
             let a = Analysis::compute(&p);
             assert_eq!(a.cut_walks.contains(&u64::from(CODE)), cut, "{:?}", p.arch);
             assert_eq!(a.jump_tables.is_empty(), cut, "{:?}", p.arch);
             let entry = a.function(CODE.into()).map(|f| f.instr_count);
-            assert_eq!(
-                entry,
-                Some(usize::try_from(cost - 4).expect("fits")),
-                "{:?}",
-                p.arch
-            );
+            assert_eq!(entry, Some(cost - 4 * CASE_COST), "{:?}", p.arch);
         }
     }
 }

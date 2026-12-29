@@ -1528,9 +1528,9 @@ pub struct Analysis {
     /// a cap. Each may catch what it throws and go on, and
     /// [`Analysis::incomplete`] is set.
     pub unread_tables: BTreeSet<u64>,
-    /// Entries of the functions whose walk ended at the most instructions and
-    /// jump table cases one may take, or where the budget of all walks ran out,
-    /// so the rest of each is missing, and [`Analysis::incomplete`] is set.
+    /// Entries of the functions whose walk ended at the most one may cost in
+    /// instructions and jump table entries, or where the budget of all walks
+    /// ran out, so the rest of each is missing, and [`Analysis::incomplete`] is set.
     pub cut_walks: BTreeSet<u64>,
     /// Function to parameter index to the constants its callers put in that
     /// argument register: the values a parameter is actually called with.

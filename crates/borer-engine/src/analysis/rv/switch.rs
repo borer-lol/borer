@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use super::dest;
+use crate::analysis::functions::room::CASE_COST;
 use crate::analysis::functions::tables::{TABLE_ENTRIES_MAX, accept_table};
 use crate::isa::rv::{Alu, BrCond, FOp, Flow, Insn, Op, Reg, SP, Width, Xlen, ZERO};
 use crate::num::sext32;
@@ -370,7 +371,8 @@ fn before<'a>(
 /// * `sources` - The branches and jumps of the walk targeting each address.
 /// * `jr` - The indirect jump.
 /// * `xlen` - The register width.
-/// * `cases` - Takes the entries to be read, those of a table refused too.
+/// * `cost` - Takes what reading the entries costs ([`CASE_COST`]), those of a
+///   table refused too.
 ///
 /// # Returns
 ///
@@ -381,7 +383,7 @@ pub(super) fn resolve(
     sources: &BTreeMap<u64, Vec<u64>>,
     jr: &Insn,
     xlen: Xlen,
-    cases: &mut usize,
+    cost: &mut usize,
 ) -> Option<Table> {
     let Op::Jalr {
         rd: ZERO,
@@ -428,7 +430,7 @@ pub(super) fn resolve(
     if bounded != value || !fits || 1u64 << shift.clamp(0, 63) != u64::from(size) {
         return None;
     }
-    *cases = cases.saturating_add(usize::try_from(entries).ok()?);
+    *cost = cost.saturating_add(usize::try_from(entries).ok()?.saturating_mul(CASE_COST));
     let targets = (0..entries)
         .map(|k| {
             let slot = table.checked_add(k.checked_mul(u64::from(size))?)?;

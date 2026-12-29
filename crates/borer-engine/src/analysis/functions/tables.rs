@@ -243,9 +243,9 @@ pub(super) fn resolve_jump_table(
     }) = bound
     else {
         return unbounded_table(program, bitness, jmp_va, &window, within)
-            .filter(|table| left.take(table.targets.len()));
+            .filter(|table| left.take_entries(table.targets.len()));
     };
-    if !left.take(usize::try_from(entries).ok()?) {
+    if !left.take_entries(usize::try_from(entries).ok()?) {
         return None;
     }
     let mut table = read_jump_table(program, bitness, jmp_va, &window, check_at, entries)?;

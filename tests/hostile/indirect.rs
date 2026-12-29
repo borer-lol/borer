@@ -967,13 +967,13 @@ fn long_functions(instructions: usize) -> [Program; 4] {
 #[test]
 fn a_function_that_just_fits_the_walk_cap_is_not_cut() {
     let _held = serial();
-    for (instructions, cut) in [(262_144, false), (262_145, true)] {
+    for (instructions, cut) in [(1_048_576, false), (1_048_577, true)] {
         for p in long_functions(instructions) {
             let a = Analysis::compute(&p);
             assert_eq!(a.cut_walks.contains(&LONG), cut, "{:?}", p.arch);
             assert_eq!(a.incomplete, cut, "{:?}", p.arch);
             let f = a.function(LONG).expect("a function");
-            assert_eq!(f.instr_count, 262_144, "{:?}", p.arch);
+            assert_eq!(f.instr_count, 1_048_576, "{:?}", p.arch);
         }
     }
 }
@@ -987,7 +987,7 @@ fn every_answer_about_a_cut_function_says_so() {
     let _held = serial();
     let o = Overlay::default();
     for cut in [false, true] {
-        let [p, ..] = long_functions(if cut { 300_000 } else { 100 });
+        let [p, ..] = long_functions(if cut { 1_100_000 } else { 100 });
         let a = Analysis::compute(&p);
         let answers = |entry| {
             [
@@ -998,7 +998,7 @@ fn every_answer_about_a_cut_function_says_so() {
             .map(|(mark, text)| (mark, text.expect("a function")))
         };
         for (mark, text) in answers(LONG) {
-            let note = format!("\n{mark} warning: this function was cut short at 262144 ");
+            let note = format!("\n{mark} warning: this function was cut short at 1048576 ");
             assert_eq!(text.contains(&note), cut, "{text}");
         }
         for (mark, text) in answers(0x1000) {
@@ -1015,9 +1015,9 @@ fn every_answer_about_a_cut_function_says_so() {
 /// What is said of it names the cap, and no grade vouches for its text.
 #[test]
 fn a_function_cut_at_the_walk_cap_is_told() {
-    const NOTE: &str = "warning: this function was cut short at 262144 instructions";
+    const NOTE: &str = "warning: this function was cut short at 1048576 instructions";
     let _held = serial();
-    for p in long_functions(300_000) {
+    for p in long_functions(1_100_000) {
         let arch = p.arch;
         let (a, o) = (Analysis::compute(&p), Overlay::default());
         assert_eq!(a.cut_walks.iter().collect::<Vec<_>>(), [&LONG], "{arch:?}");
