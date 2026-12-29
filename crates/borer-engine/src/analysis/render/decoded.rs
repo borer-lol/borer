@@ -11,12 +11,12 @@
 //! run whose output only repeats a string already stored in the image (a
 //! `memcpy`, not a decoder).
 
-use super::calls::{Outcome, Reach, Spent, gather, listed_args, reach_of};
+use super::calls::{Outcome, Reach, Spent, gather, reach_of};
 use super::coverage::{Caller, Candidate, Cause, Coverage, Site};
 use super::listing::lower_contains;
 use super::literals::written_text;
 use super::*;
-use crate::analysis::decompile::CallArg;
+use crate::analysis::decompile::CallSite;
 use crate::cancel::Cancel;
 
 /// Most rows one read lists; the rest page with `offset=`.
@@ -137,9 +137,19 @@ fn already_stored(p: &Program, text: &str) -> bool {
     needle.len() >= 2 && crate::search::holds(&p.bytes, needle)
 }
 
+/// Returns the value of each argument a call passes, `None` for one that is
+/// no constant: all a run of its callee takes.
+///
+/// # Arguments
+///
+/// * `site` - The recorded call.
+fn constants(site: CallSite) -> Vec<Option<u64>> {
+    site.args.into_iter().map(|arg| arg.value).collect()
+}
+
 /// The call sites of one decoder, emulated, with the plaintext each wrote.
 ///
-/// Each site's recorded arguments ([`listed_args`]) are placed where the
+/// Each site's constant arguments ([`constants`]) are placed where the
 /// convention puts them, and the decoder is run from its entry in the
 /// sandboxed emulator, bounded by [`BUDGET`]; a read of memory nothing
 /// backs faults and ends that run, so a wrong pointer stops rather than
@@ -152,7 +162,7 @@ fn already_stored(p: &Program, text: &str) -> bool {
 ///
 /// * `p` - The loaded image.
 /// * `decoder` - The candidate's entry.
-/// * `sites` - Its call sites, with the arguments each passes.
+/// * `sites` - Its call sites with their callers and [`constants`].
 /// * `budget` - Most sites run: what is left of [`SITE_RUNS_MAX`].
 /// * `rows` - Where the recovered strings go.
 ///
@@ -162,7 +172,7 @@ fn already_stored(p: &Program, text: &str) -> bool {
 fn run_sites(
     p: &Program,
     decoder: u64,
-    sites: &[(u64, u64, Vec<CallArg>)],
+    sites: &[(u64, u64, &[Option<u64>])],
     budget: usize,
     rows: &mut Vec<DecodedRow>,
 ) -> usize {
@@ -174,9 +184,9 @@ fn run_sites(
             break;
         };
         emu.install_imports();
-        for (i, arg) in args.iter().enumerate() {
-            if let Some(v) = arg.value {
-                emu.set_arg(i, v);
+        for (i, value) in args.iter().enumerate() {
+            if let Some(v) = value {
+                emu.set_arg(i, *v);
             }
         }
         let outcome = emu.run(decoder);
@@ -262,7 +272,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         .filter_map(|&(_, decoder)| Some((decoder, reach_of(p, a, o, decoder).ok()?)))
         .unzip();
     let mut callers: BTreeMap<u64, Outcome> = BTreeMap::new();
-    let mut spent = Spent::on(&reaches);
+    let mut spent = Spent::on(&reaches, constants);
     for (i, (&decoder, reach)) in decoders
         .iter()
         .zip(&reaches)
@@ -275,18 +285,15 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             break;
         }
         let gathered = gather(p, a, o, reach, CALLERS_MAX, &mut spent, |_| 0);
-        let sites: Vec<(u64, u64, Vec<CallArg>)> = gathered
+        let sites: Vec<(u64, u64, &[Option<u64>])> = gathered
             .found
             .iter()
-            .filter_map(|f| {
-                let args = listed_args(f.site.as_ref().ok()?, None);
-                Some((f.at, f.caller, args))
-            })
+            .filter_map(|f| Some((f.at, f.caller, f.site.ok()?.as_slice())))
             .collect();
         let passes_pointer = sites
             .iter()
-            .flat_map(|(_, _, args)| args.iter())
-            .any(|arg| arg.value.is_some_and(|v| in_data(p, v)));
+            .flat_map(|(_, _, args)| args.iter().flatten())
+            .any(|&v| in_data(p, v));
         for (&caller, &outcome) in &gathered.outcomes {
             let seen = callers.entry(caller).or_insert(outcome);
             *seen = (*seen).max(outcome);

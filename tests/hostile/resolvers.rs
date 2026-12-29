@@ -31,15 +31,15 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
 }
 
-/// Returns an image of `count` callers at 0x2000 on, 0x10 bytes apart, each
-/// calling the functions at 0x1000, 0x1010 and 0x1020, analyzed, with every
-/// caller stated to hold 32,000 instructions.
+/// Returns an image of `count` callers at 0x2000 on, 0x30 bytes apart, each
+/// calling the functions at 0x1000, 0x1010 and 0x1020 with a text at 0x5000.
 ///
 /// # Arguments
 ///
-/// * `count` - How many callers, at most 256.
-fn large_callers(count: usize) -> (Program, Analysis) {
-    let mut bytes = vec![0xcc; 0x2000];
+/// * `count` - How many callers, at most 200.
+/// * `text` - The text, at most 4,095 bytes; empty for calls that pass none.
+fn callers_of_three(count: usize, text: &str) -> Program {
+    let mut bytes = vec![0xcc; 0x5000];
     let mut ranges = Vec::new();
     let mut put = |at: usize, code: &[u8]| {
         bytes[at - 0x1000..at - 0x1000 + code.len()].copy_from_slice(code);
@@ -48,9 +48,14 @@ fn large_callers(count: usize) -> (Program, Analysis) {
     for callee in [0x1000, 0x1010, 0x1020] {
         put(callee, &[0x8d, 0x41, 0x07, 0xc3]); // ASM: lea eax, [rcx+7]; ret
     }
-    for at in (0..count).map(|k| 0x2000 + 0x10 * k) {
+    for at in (0..count).map(|k| 0x2000 + 0x30 * k) {
         let mut code = Vec::new();
         for callee in [0x1000, 0x1010, 0x1020] {
+            if !text.is_empty() {
+                let next = at + code.len() + 7;
+                code.extend([0x48, 0x8d, 0x0d]); // ASM: lea rcx, [rip+disp]
+                code.extend(lo32(from_usize(0x5000 - next)).to_le_bytes());
+            }
             let next = at + code.len() + 5;
             code.push(0xe8); // ASM: call the callee
             code.extend(lo32(from_usize(callee).wrapping_sub(from_usize(next))).to_le_bytes());
@@ -58,9 +63,25 @@ fn large_callers(count: usize) -> (Program, Analysis) {
         code.push(0xc3); // ASM: ret
         put(at, &code);
     }
-    let text = Section::mapped(".text", 0x1000, 0, 0x2000, false, true);
-    let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x2000), vec![text]);
+    bytes[0x4000..0x4000 + text.len()].copy_from_slice(text.as_bytes());
+    bytes[0x4000 + text.len()] = 0;
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, 0x4000, false, true),
+        Section::mapped(".rdata", 0x5000, 0x4000, 0x1000, false, false),
+    ];
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x2000), sections);
     p.function_ranges = ranges;
+    p
+}
+
+/// Returns [`callers_of_three`] passing no text, analyzed, with every caller
+/// stated to hold 32,000 instructions.
+///
+/// # Arguments
+///
+/// * `count` - How many callers, at most 200.
+fn large_callers(count: usize) -> (Program, Analysis) {
+    let p = callers_of_three(count, "");
     let mut a = Analysis::compute(&p);
     for f in a.functions.iter_mut().filter(|f| f.entry >= 0x2000) {
         f.instr_count = 32_000;
@@ -116,6 +137,33 @@ fn a_caller_of_several_candidates_is_decompiled_once() {
     assert!(calls.contains(": 30 sites in 30 functions\n"), "{calls}");
     let (all, decoded) = built(&|p, a| decoded_tsv(p, a, &o, "").unwrap());
     assert!(once >= 30 && all < 2 * once, "{all} and {once}: {decoded}");
+}
+
+/// The decoder read keeps no argument's text of the calls it gathers.
+///
+/// Its three candidates are called 600 times with one text. At the 120
+/// characters a literal prints, the read may peak 64 `KiB` above what it
+/// does at 8, which covers the text of the one caller being decompiled. The
+/// 600 calls kept with their text and string would hold 134 `KB` more.
+#[test]
+fn the_decoder_read_keeps_no_argument_text() {
+    let _serial = serial();
+    let o = Overlay::default();
+    let read = |len: usize| {
+        let analyzed = || {
+            let p = callers_of_three(200, &"decoy ab".repeat(len / 8));
+            let a = Analysis::compute(&p);
+            a.derived.set_budget(0);
+            (p, a)
+        };
+        let run = |(p, a): &(Program, Analysis)| decoded_tsv(p, a, &o, "").unwrap();
+        let one = Workers(NonZeroUsize::MIN);
+        let (_, text, peak) = one.within(|| comparable(analyzed, run));
+        assert!(!text.contains("callers read"), "{text}");
+        peak
+    };
+    let (short, long) = (read(8), read(120));
+    assert!(long < short + (64 << 10), "{long} bytes, {short} at 8");
 }
 
 /// Heap two workers may hold beyond one, in bytes: the second worker's
