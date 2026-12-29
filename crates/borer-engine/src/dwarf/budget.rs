@@ -6,8 +6,11 @@ use super::{
     record_type_node, string_at, take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
+use crate::fxmap::FxHasher;
+use crate::num::from_usize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 /// Heap bytes the walk may hold per byte of the file, in the functions, types
@@ -72,6 +75,13 @@ const VALUE_HEAP: usize = 32;
 /// Heap bytes one typedef costs the answer: its two strings and the base type it
 /// ends in, in map nodes half full.
 pub(super) const TYPEDEF_HEAP: usize = 168;
+
+/// Bytes of the walk's heap for each byte that marks the typedefs left out
+/// ([`Text::refuse`]).
+///
+/// That is 5 bits or more for each typedef of a file of nothing else, in a tenth
+/// of the file's size, held beside [`HEAP_PER_FILE_BYTE`].
+const REFUSED_SHARE: usize = 64;
 
 /// Heap bytes one variable of static storage costs its unit: 56, 126 while the
 /// list grows by a quarter.
@@ -169,6 +179,9 @@ pub(super) struct Text {
     pub(super) unit_heap: usize,
     /// Entries left out because that heap was spent.
     pub(super) skipped: usize,
+    /// One bit for each hash of the typedef names left out ([`Text::refuse`]).
+    /// Empty until there is one.
+    refused: Vec<u8>,
     /// The struct layouts and enum constants kept so far, by name.
     pub(super) types: BTreeMap<String, UserType>,
     /// The structs and enums the current unit states.
@@ -207,6 +220,7 @@ impl Text {
             floor: 0,
             unit_heap: 0,
             skipped: 0,
+            refused: Vec::new(),
             types: BTreeMap::new(),
             stated: Vec::new(),
             fresh: 0,
@@ -280,6 +294,46 @@ impl Text {
     /// Whether it fits.
     pub(super) fn spares(&mut self, heap: usize) -> bool {
         self.fits(heap, self.floor)
+    }
+
+    /// Returns the byte and the bit of [`Text::refused`] a name has.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    fn refused_place(&self, name: &str) -> (usize, u8) {
+        let mut hasher = FxHasher::default();
+        hasher.write(name.as_bytes());
+        let bits = from_usize(self.heap / REFUSED_SHARE * 8).max(1);
+        let at = usize::try_from((hasher.finish() >> 32) % bits).unwrap_or(0);
+        (at / 8, 1 << (at % 8))
+    }
+
+    /// Notes a typedef that is left out, so that no later one of its name
+    /// passes for the only one.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    pub(super) fn refuse(&mut self, name: &str) {
+        let (byte, bit) = self.refused_place(name);
+        if self.refused.is_empty() {
+            self.refused = vec![0; self.heap / REFUSED_SHARE];
+        }
+        if let Some(byte) = self.refused.get_mut(byte) {
+            *byte |= bit;
+        }
+    }
+
+    /// Tells whether a typedef of a name may have been left out: always where
+    /// one was, and seldom where only others were.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    pub(super) fn may_have_refused(&self, name: &str) -> bool {
+        let (byte, bit) = self.refused_place(name);
+        self.refused.get(byte).is_some_and(|b| b & bit != 0)
     }
 
     /// Takes the heap of a variable of static storage ([`Text::spares`]), in its

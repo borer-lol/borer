@@ -1846,7 +1846,7 @@ fn read_in(
         }
         let offset = usize::try_from(abbrev_offset).ok();
         let Some(table) = offset.and_then(|o| tables.at(o, text)) else {
-            typedefs.cut = true;
+            typedefs.unread = true;
             continue;
         };
         let first = out.len();
@@ -1884,7 +1884,7 @@ fn read_in(
                 break;
             };
             missed.record(&mut nodes, text, here, abbreviation.tag, &entry);
-            typedefs.cut |= abbreviation.tag == TAG_TYPEDEF && entry.name_unread;
+            typedefs.note(abbreviation.tag, &entry, nodes.contains_key(&here), text);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && text.copy_above(name.len(), reserve)
@@ -1999,7 +1999,7 @@ fn read_in(
         let read = Reread { missed, at: &read };
         let read = partial.then_some(&read);
         resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
-        typedefs.cut |= partial;
+        typedefs.unread |= !c.done(end) || body_end > end;
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
@@ -2007,8 +2007,8 @@ fn read_in(
         text.end_unit(drop_undefined(&mut out, first));
     }
     let rest = info.get(at..).unwrap_or_default();
-    let unread = rest.iter().any(|&b| b != 0);
-    typedefs.cut |= unread || text.spent() || text.skipped > 0;
+    typedefs.unread |= text.spent() || rest.iter().any(|&b| b != 0);
+    typedefs.cut |= text.skipped > 0;
     alias_structs(&typedefs, text);
     out.sort_unstable_by(|l, r| {
         let key = |f: &Walked| (f.extent, f.at);

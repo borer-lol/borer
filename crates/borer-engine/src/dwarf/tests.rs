@@ -5,6 +5,7 @@ use crate::program::Arch;
 const X64_PUSHED: i64 = 8;
 
 mod budget;
+mod typedefs;
 
 /// Runs [`super::read_in`] with a fresh [`super::Text`] budget for a test.
 fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
@@ -526,6 +527,8 @@ fn a_name_past_the_end_of_the_walk_is_unread() {
     ] {
         let typedefs = read(info, budget);
         assert_eq!(typedefs.meaning("ULONG"), Unread, "{budget:?} {info:?}");
+        let known = matches!(typedefs.meaning("T"), Type(_));
+        assert!(!known, "{budget:?} {info:?}");
         assert_eq!(typedefs.long(32), None, "{budget:?} {info:?}");
     }
 }

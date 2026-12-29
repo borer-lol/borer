@@ -3,7 +3,7 @@
 
 use super::budget::{TYPEDEF_HEAP, Text};
 use super::{
-    TAG_BASE, TAG_CONST, TAG_TYPEDEF, TAG_VOLATILE, TYPE_DEPTH, TYPES_MAX, TypeNode, spell,
+    Entry, TAG_BASE, TAG_CONST, TAG_TYPEDEF, TAG_VOLATILE, TYPE_DEPTH, TYPES_MAX, TypeNode, spell,
 };
 use crate::analysis::utypes::{TypeExpr, UserType, is_ident};
 use std::collections::BTreeMap;
@@ -14,8 +14,9 @@ pub(crate) enum Meaning<'a> {
     /// This C type, by every definition of the name.
     Type(&'a str),
     /// Nothing certain: the definitions disagree, or one is a type C spells
-    /// around the name (a function, an array) or does not resolve. No other
-    /// source may answer for it, the type library neither.
+    /// around the name (a function, an array) or does not resolve, or another
+    /// one may stand in what the walk left out. No other source may answer for
+    /// it, the type library neither.
     Unsettled,
     /// Nothing the walk read, which left some definitions out. The name may
     /// have one there, so another source's answer is not certain.
@@ -72,6 +73,9 @@ pub struct Typedefs {
     /// Whether the walk left entries out, so that a name not here may be
     /// defined after all.
     pub(super) cut: bool,
+    /// Whether the walk left out entries it has no names of, so that any name,
+    /// one that is here too, may have another definition.
+    pub(super) unread: bool,
 }
 
 impl Typedefs {
@@ -133,9 +137,9 @@ impl Typedefs {
     /// * `name` - The type's name.
     pub(crate) fn meaning(&self, name: &str) -> Meaning<'_> {
         match self.types.get(name) {
-            Some(Some(definition)) => Meaning::Type(&definition.to),
-            Some(None) => Meaning::Unsettled,
-            None if self.cut => Meaning::Unread,
+            Some(Some(definition)) if !self.unread => Meaning::Type(&definition.to),
+            Some(_) => Meaning::Unsettled,
+            None if self.cut || self.unread => Meaning::Unread,
             None => Meaning::Unstated,
         }
     }
@@ -148,6 +152,7 @@ impl Typedefs {
     ///   information names no `long`.
     pub(crate) fn long(&self, system: u8) -> Option<u8> {
         match self.long {
+            _ if self.unread => None,
             Long::Bits(bits) => Some(bits),
             Long::Unstated => (!self.cut).then_some(system),
             Long::Unsettled => None,
@@ -157,6 +162,50 @@ impl Typedefs {
     /// Returns each type a name stands for, to be spelled anew.
     pub(crate) fn spellings_mut(&mut self) -> impl Iterator<Item = &mut String> {
         (self.types.values_mut().flatten()).map(|definition| &mut definition.to)
+    }
+
+    /// Notes what an entry the walk passes says of the names, whether or not the
+    /// unit's map takes it: the width of a `long`, and a typedef left out.
+    ///
+    /// A base type whose name does not read may be a `long`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tag` - The entry's `DW_TAG_*`.
+    /// * `entry` - Its attributes.
+    /// * `kept` - Whether the unit's map took it.
+    /// * `text` - The walk's budgets.
+    pub(super) fn note(&mut self, tag: u64, entry: &Entry<'_>, kept: bool, text: &mut Text) {
+        let name = entry.name.as_deref();
+        match tag {
+            TAG_BASE if entry.name_unread => self.state_long(None),
+            TAG_BASE if name.is_some_and(|name| is_long(name)) => {
+                self.state_long(entry.byte_size);
+            }
+            TAG_TYPEDEF if entry.name_unread => self.unread = true,
+            TAG_TYPEDEF if !kept => {
+                if let Some(name) = name {
+                    self.leave_out(name, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Leaves out one definition of a name, which then has no certain type.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The typedef's name.
+    /// * `text` - The walk's budgets, which note a name that is not here.
+    fn leave_out(&mut self, name: &str, text: &mut Text) {
+        match self.types.get_mut(name) {
+            Some(known) => *known = None,
+            None => {
+                self.cut = true;
+                text.refuse(name);
+            }
+        }
     }
 
     /// Takes the width one base type gives a `long`.
@@ -178,8 +227,7 @@ impl Typedefs {
     }
 }
 
-/// Resolves one compilation unit's `DW_TAG_typedef` entries into `typedefs`,
-/// and the size its base types give a `long`.
+/// Resolves one compilation unit's `DW_TAG_typedef` entries into `typedefs`.
 ///
 /// # Arguments
 ///
@@ -192,12 +240,6 @@ pub(super) fn collect_typedefs(
     typedefs: &mut Typedefs,
 ) {
     for node in nodes.values() {
-        if node.tag == TAG_BASE {
-            if node.name.as_deref().is_some_and(is_long) {
-                typedefs.state_long(node.scalar.map(|(_, bytes)| bytes));
-            }
-            continue;
-        }
         if node.tag != TAG_TYPEDEF {
             continue;
         }
@@ -209,15 +251,20 @@ pub(super) fn collect_typedefs(
             continue;
         }
         let repeats = known.is_some();
-        if !repeats && !(text.has_copy() && text.lists(typedefs.types.len(), TYPES_MAX)) {
-            typedefs.cut = true;
+        let room = text.has_copy() && !text.may_have_refused(name);
+        if !repeats && !(room && text.lists(typedefs.types.len(), TYPES_MAX)) {
+            typedefs.leave_out(name, text);
             continue;
         }
         let to = typedef_target(nodes, node.inner, name, text);
-        let len = to.as_ref().map_or(0, String::len);
-        if repeats || text.copy(name.len().saturating_add(len)) && text.spares(TYPEDEF_HEAP) {
+        let len = name
+            .len()
+            .saturating_add(to.as_ref().map_or(0, String::len));
+        if repeats || text.copy(len) && text.spares(TYPEDEF_HEAP) {
             let base = base_end(nodes, node.inner);
             typedefs.define(name, to.map(|to| Definition { to, base }));
+        } else {
+            typedefs.leave_out(name, text);
         }
     }
 }
