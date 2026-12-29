@@ -1006,6 +1006,23 @@ mod tests {
         ));
     }
 
+    /// A completion names functions from the analysis held and never computes
+    /// one.
+    ///
+    /// # Panics
+    ///
+    /// When a cold completion computes the analysis, or a warm one misses
+    /// the function.
+    #[test]
+    fn a_completion_reads_only_an_analysis_held() {
+        let server = crate::testing::code_server(borer_engine::program::Arch::X86_64, &[0xc3]);
+        assert!(server.complete_names("sub_").is_empty());
+        assert!(super::read_lock(&server.analysis).is_none());
+        let held = server.ensure_analysis().expect("analyzes");
+        let entry = format!("sub_{:x}", held.functions[0].entry);
+        assert_eq!(server.complete_names("sub_"), [entry]);
+    }
+
     /// A program whose architecture has no analysis is answered from one
     /// empty analysis per load, so two string pages share one walk.
     ///
