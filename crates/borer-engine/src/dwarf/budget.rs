@@ -2,8 +2,8 @@
 //! size of the file.
 
 use super::{
-    Entry, STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, TypeNode, Walked, is_type,
-    record_type_node, string_at, take_local,
+    Entry, NameMissing, STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, TypeNode, Walked,
+    is_type, record_type_node, string_at, take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
 use crate::fxmap::FxHasher;
@@ -559,33 +559,40 @@ impl Text {
     ///
     /// # Returns
     ///
-    /// The string, or `None` when [`string_at`] reads none or a budget is
-    /// spent. The search for its end is work each time it is not shared.
+    /// The string, or why [`string_at`] or a budget gives none. The search for
+    /// its end is work each time it is not shared.
     pub(super) fn at(
         &mut self,
         strings: &Strings<'_>,
         lines: bool,
         at: usize,
         tag: u64,
-    ) -> Option<Arc<str>> {
+    ) -> Result<Arc<str>, NameMissing> {
         if let Some(s) = self.interned.get(&(lines, at)) {
-            return Some(Arc::clone(s));
+            return Ok(Arc::clone(s));
         }
         if self.spent() {
-            return None;
+            return Err(NameMissing::Unread);
         }
         let section = if lines { strings.lines } else { strings.text };
         let found = string_at(section, at);
-        let unended = section.len().saturating_sub(at).min(STRING_MAX);
-        if !self.works(found.as_deref().map_or(unended, str::len)) {
-            return None;
+        let unended = section.len().saturating_sub(at);
+        if !self.works(found.as_deref().map_or(unended.min(STRING_MAX), str::len)) {
+            return Err(NameMissing::Unread);
         }
-        let found = found?;
+        let Some(found) = found else {
+            return Err(if unended > STRING_MAX {
+                NameMissing::Long
+            } else {
+                NameMissing::Unread
+            });
+        };
         let function = tag == TAG_SUBPROGRAM;
         if !function && !is_type(tag) {
-            return Some(Arc::from(found));
+            return Ok(Arc::from(found));
         }
-        let left = self.intern_left.checked_sub(found.len())?;
+        let left = self.intern_left.checked_sub(found.len());
+        let left = left.ok_or(NameMissing::Unread)?;
         let heap = STRING_HEAP.saturating_add(found.len());
         let held = if function {
             self.holds(heap)
@@ -593,12 +600,12 @@ impl Text {
             self.fits(heap, 0)
         };
         if !held {
-            return None;
+            return Err(NameMissing::Unread);
         }
         self.intern_left = left;
         let s: Arc<str> = Arc::from(found);
         self.interned.insert((lines, at), Arc::clone(&s));
-        Some(s)
+        Ok(s)
     }
 
     /// Takes `n` bytes of the copy budget.

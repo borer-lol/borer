@@ -3,13 +3,16 @@
 use super::{Strings, X64_PUSHED, named, read_in, unit};
 use crate::dwarf;
 
-/// Abbreviations: 1 a typedef, 2 a base type with its encoding and size, 3 a
-/// pointer without a target, 4 a base type whose name is `DW_FORM_strx1`, which
-/// is not read.
-const GAPS: [u8; 37] = [
+/// Abbreviations of types whose names are read or left out.
+///
+/// 1 is a typedef, 2 a base type with its encoding and size, 3 a pointer without
+/// a target, 4 a base type and 5 a typedef whose name is `DW_FORM_strx1`, which
+/// is not read, 6 a typedef with its name in `.debug_str`.
+const GAPS: [u8; 53] = [
     0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x3e, 0x0b,
     0x0b, 0x0b, 0x00, 0x00, 0x03, 0x0f, 0x00, 0x00, 0x00, 0x04, 0x24, 0x00, 0x03, 0x25, 0x3e, 0x0b,
-    0x0b, 0x0b, 0x00, 0x00, 0x00,
+    0x0b, 0x0b, 0x00, 0x00, 0x05, 0x16, 0x00, 0x03, 0x25, 0x00, 0x00, 0x06, 0x16, 0x00, 0x03, 0x0e,
+    0x49, 0x13, 0x00, 0x00, 0x00,
 ];
 
 /// Writes a base type, `pointers` pointers and typedefs of the base type, whose
@@ -101,5 +104,68 @@ fn a_unit_longer_than_its_section_leaves_every_name_uncertain() {
         assert_eq!(typedefs.meaning("T"), known);
         assert_eq!(typedefs.meaning("absent"), absent);
         assert_eq!(typedefs.long(32), long);
+    }
+}
+
+/// A typedef refused for heap that says what the known one does leaves its name
+/// certain where the unit's map has its type, and uncertain where that had no
+/// room either.
+#[test]
+fn a_typedef_refused_for_heap_is_compared_with_the_known_one() {
+    use dwarf::Meaning::{Type, Unsettled};
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let base = ("unsigned int", [0x07, 4]);
+    let first = unit(&typedefs_after(base.0, base.1, 0, &["T"]));
+    let types_first = typedefs_after(base.0, base.1, 100, &["T"]);
+    let mut types_last = vec![0x03; 100];
+    types_last.extend(typedefs_after(base.0, base.1, 0, &[]));
+    types_last.extend_from_slice(b"\x01T\0\x70\0\0\0");
+    for (again, meaning) in [(types_first, Type("unsigned int")), (types_last, Unsettled)] {
+        let info = [&*first, &unit(&again)].concat();
+        let mut text = dwarf::Text::new(&strings, 0);
+        let debug = dwarf::read_in(&info, &GAPS, &strings, X64_PUSHED, &mut text);
+        assert!(debug.skipped > 0, "the heap is spent");
+        assert_eq!(debug.typedefs.meaning("T"), meaning);
+    }
+}
+
+/// A typedef whose name does not read leaves every name uncertain, and one whose
+/// name is too long to be one leaves none so. A `long` is certain beside both, as
+/// no typedef defines one.
+///
+/// The name is not read for its form, or as the string section ends inside it. It
+/// is too long by one byte, in the entry and in the string section.
+#[test]
+fn a_typedef_of_no_name_leaves_names_uncertain_only_where_one_may_be_unread() {
+    use dwarf::Meaning::{Type, Unread, Unsettled, Unstated};
+    let long = "n".repeat(dwarf::STRING_MAX + 1);
+    let mut in_place = vec![0x01];
+    named(&mut in_place, &long);
+    in_place.extend_from_slice(&12u32.to_le_bytes());
+    let stored = b"\x06\0\0\0\0\x0c\0\0\0";
+    let strings = |text| Strings { text, lines: &[] };
+    let ended = format!("{long}\0");
+    for (base, bits) in [("int", 32), ("long int", 64)] {
+        let read = typedefs_after(base, [0x05, bits / 8], 0, &["T"]);
+        for (after, text, unread) in [
+            (&[0x05, 0x00][..], &b""[..], true),
+            (&stored[..], &b"cut"[..], true),
+            (&*in_place, &b""[..], false),
+            (&stored[..], ended.as_bytes(), false),
+        ] {
+            let info = unit(&[&*read, after].concat());
+            let typedefs = read_in(&info, &GAPS, &strings(text)).typedefs;
+            let (known, absent) = if unread {
+                (Unsettled, Unread)
+            } else {
+                (Type(base), Unstated)
+            };
+            assert_eq!(typedefs.meaning("T"), known, "{base}");
+            assert_eq!(typedefs.meaning("absent"), absent, "{base}");
+            assert_eq!(typedefs.long(32), Some(bits), "{base}");
+        }
     }
 }

@@ -1091,13 +1091,23 @@ fn value<'a>(c: &mut Cursor<'a>, form: u64, implicit: i64, sizes: Sizes) -> Opti
     })
 }
 
+/// Why a name an entry states is not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameMissing {
+    /// It is longer than [`STRING_MAX`], so it is no identifier.
+    Long,
+    /// Its form or its place does not read, or a budget is spent. It may be any
+    /// name.
+    Unread,
+}
+
 /// One entry's attributes, as far as naming a function needs them.
 #[derive(Default)]
 struct Entry<'a> {
     /// `DW_AT_name`.
     name: Option<Arc<str>>,
-    /// Whether it states a name that is not read, so it is not one without.
-    name_unread: bool,
+    /// Why a name it states is not here, so it is not one without.
+    name_missing: Option<NameMissing>,
     /// `DW_AT_low_pc`.
     low_pc: Option<u64>,
     /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is,
@@ -1125,6 +1135,16 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
+    /// Takes the name one attribute states, the last one's when several do.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name, or why it is not read.
+    fn take_name(&mut self, name: Result<Arc<str>, NameMissing>) {
+        self.name_missing = name.as_ref().err().copied();
+        self.name = name.ok();
+    }
+
     /// Takes one attribute's value but a name, when it is one an entry keeps.
     ///
     /// # Arguments
@@ -1180,21 +1200,22 @@ fn read_entry<'a>(
         return None;
     }
     let mut entry = Entry::default();
-    let mut stated = false;
     let mut shape = Cursor::new(abbreviation.attributes, 0);
     while let Some(a) = Attribute::read(&mut shape) {
-        stated |= a.at == AT_NAME;
         match (a.at, value(c, a.form, a.implicit, sizes)?) {
-            (AT_NAME, Value::Text(name)) if name.len() <= STRING_MAX => {
-                entry.name = text.own(name);
+            (AT_NAME, Value::Text(name)) if name.len() > STRING_MAX => {
+                entry.take_name(Err(NameMissing::Long));
+            }
+            (AT_NAME, Value::Text(name)) => {
+                entry.take_name(text.own(name).ok_or(NameMissing::Unread));
             }
             (AT_NAME, Value::Stored { lines, at }) => {
-                entry.name = text.at(strings, lines, at, abbreviation.tag);
+                entry.take_name(text.at(strings, lines, at, abbreviation.tag));
             }
+            (AT_NAME, _) => entry.take_name(Err(NameMissing::Unread)),
             (_, v) => entry.take(&a, v, unit_base),
         }
     }
-    entry.name_unread = stated && entry.name.is_none();
     let name = entry.name.as_deref().map_or(0, str::len);
     text.works(name.min(OUTSIDE_MAX)).then_some(entry)
 }
@@ -1255,7 +1276,7 @@ fn record_type_node(
     entry: &Entry<'_>,
 ) {
     let name_heap = entry.name.as_ref().map_or(0, own_name_heap);
-    if is_type(tag) && !entry.name_unread && text.maps(NODE_HEAP + name_heap) {
+    if is_type(tag) && entry.name_missing.is_none() && text.maps(NODE_HEAP + name_heap) {
         nodes.insert(
             here,
             TypeNode {
@@ -1886,7 +1907,7 @@ fn read_in(
                 break;
             };
             missed.record(&mut nodes, text, here, abbreviation.tag, &entry);
-            typedefs.note(abbreviation.tag, &entry, nodes.contains_key(&here), text);
+            typedefs.note(abbreviation.tag, &entry, &nodes, here, text);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && text.copy_above(name.len(), reserve)
@@ -2165,7 +2186,7 @@ fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor
         TAG_ENUMERATOR => (entry.const_value, ENUM_VALUES_MAX),
         _ => return,
     };
-    if entry.name_unread {
+    if entry.name_missing.is_some() {
         text.cut_type(owner);
         return;
     }

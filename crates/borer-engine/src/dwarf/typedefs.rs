@@ -3,7 +3,8 @@
 
 use super::budget::{TYPEDEF_HEAP, Text};
 use super::{
-    Entry, TAG_BASE, TAG_CONST, TAG_TYPEDEF, TAG_VOLATILE, TYPE_DEPTH, TYPES_MAX, TypeNode, spell,
+    Entry, NameMissing, TAG_BASE, TAG_CONST, TAG_TYPEDEF, TAG_VOLATILE, TYPE_DEPTH, TYPES_MAX,
+    TypeNode, spell,
 };
 use crate::analysis::utypes::{TypeExpr, UserType, is_ident};
 use std::collections::BTreeMap;
@@ -76,9 +77,13 @@ pub struct Typedefs {
     /// Whether the walk left entries out, so that a name not here may be
     /// defined after all.
     pub(super) cut: bool,
-    /// Whether the walk left out entries it has no names of, so that any name,
-    /// one that is here too, may have another definition.
+    /// Whether the walk left out entries it did not get to, so that any name,
+    /// one that is here too, may have another definition, and a `long` another
+    /// width.
     pub(super) unread: bool,
+    /// Whether a typedef's name is not read, so that any name may have another
+    /// definition. A `long` may not, as no typedef defines one.
+    unnamed: bool,
 }
 
 impl Typedefs {
@@ -116,8 +121,11 @@ impl Typedefs {
         }
     }
 
-    /// Returns the C type a name stands for, or `None` when it has no certain
-    /// one.
+    /// Returns the C type a name stands for by every definition of it that was
+    /// read, or `None` when those give no certain one.
+    ///
+    /// Where the walk left out entries of any name, that is what the file says,
+    /// not what is certain, which [`Typedefs::meaning`] tells.
     ///
     /// # Arguments
     ///
@@ -128,7 +136,8 @@ impl Typedefs {
         Some(&definition.to)
     }
 
-    /// Returns each name with a certain type and that type, in name order.
+    /// Returns each name [`Typedefs::get`] has a type for and that type, in name
+    /// order, also where the walk left out entries of any name.
     pub fn settled(&self) -> impl Iterator<Item = (&String, &String)> {
         (self.types.iter()).filter_map(|(name, to)| Some((name, &to.as_ref()?.to)))
     }
@@ -139,10 +148,11 @@ impl Typedefs {
     ///
     /// * `name` - The type's name.
     pub(crate) fn meaning(&self, name: &str) -> Meaning<'_> {
+        let any = self.unread || self.unnamed;
         match self.types.get(name) {
-            Some(Some(definition)) if !self.unread => Meaning::Type(&definition.to),
+            Some(Some(definition)) if !any => Meaning::Type(&definition.to),
             Some(_) => Meaning::Unsettled,
-            None if self.cut || self.unread => Meaning::Unread,
+            None if self.cut || any => Meaning::Unread,
             None => Meaning::Unstated,
         }
     }
@@ -152,12 +162,13 @@ impl Typedefs {
     /// # Arguments
     ///
     /// * `system` - Those the file's system gives it, which hold where the
-    ///   information names no `long`.
+    ///   information names no `long`. A base type the unit's map has no room for
+    ///   is read all the same.
     pub(crate) fn long(&self, system: u8) -> Option<u8> {
         match self.long {
             _ if self.unread => None,
             Long::Bits(bits) => Some(bits),
-            Long::Unstated => (!self.cut).then_some(system),
+            Long::Unstated => Some(system),
             Long::Unsettled => None,
         }
     }
@@ -170,45 +181,60 @@ impl Typedefs {
     /// Notes what an entry the walk passes says of the names, whether or not the
     /// unit's map takes it: the width of a `long`, and a typedef left out.
     ///
-    /// A base type whose name does not read may be a `long`.
+    /// A base type whose name does not read may be a `long`. A typedef whose name
+    /// is no identifier defines nothing. One left out that repeats a known name is
+    /// compared with it where the map has its type, and unsettles it elsewhere.
     ///
     /// # Arguments
     ///
     /// * `tag` - The entry's `DW_TAG_*`.
     /// * `entry` - Its attributes.
-    /// * `kept` - Whether the unit's map took it.
+    /// * `nodes` - The unit's map so far, by section offset.
+    /// * `here` - The entry's section offset.
     /// * `text` - The walk's budgets.
-    pub(super) fn note(&mut self, tag: u64, entry: &Entry<'_>, kept: bool, text: &mut Text) {
+    pub(super) fn note(
+        &mut self,
+        tag: u64,
+        entry: &Entry<'_>,
+        nodes: &BTreeMap<u64, TypeNode>,
+        here: u64,
+        text: &mut Text,
+    ) {
         let name = entry.name.as_deref();
         match tag {
-            TAG_BASE if entry.name_unread => self.state_long(None),
+            TAG_BASE if entry.name_missing.is_some() => self.state_long(None),
             TAG_BASE if name.is_some_and(|name| text.works(name.len()) && is_long(name)) => {
                 self.state_long(entry.byte_size);
             }
-            TAG_TYPEDEF if entry.name_unread => self.unread = true,
-            TAG_TYPEDEF if !kept => {
-                if let Some(name) = name {
-                    self.leave_out(name, text);
+            TAG_TYPEDEF if entry.name_missing == Some(NameMissing::Unread) => {
+                self.unnamed = true;
+            }
+            TAG_TYPEDEF if !nodes.contains_key(&here) => {
+                let Some(name) = name.filter(|name| is_ident(name)) else {
+                    return;
+                };
+                match self.types.get(name) {
+                    Some(Some(known)) => {
+                        let beside = known.to.len();
+                        self.define(name, definition(nodes, entry.type_ref, name, beside, text));
+                    }
+                    Some(None) => {}
+                    None => self.leave_out(name, text),
                 }
             }
             _ => {}
         }
     }
 
-    /// Leaves out one definition of a name, which then has no certain type.
+    /// Leaves out the first definition of a name, which then has no certain type.
     ///
     /// # Arguments
     ///
-    /// * `name` - The typedef's name.
-    /// * `text` - The walk's budgets, which note a name that is not here.
+    /// * `name` - The typedef's name, which is not here.
+    /// * `text` - The walk's budgets, which note it.
     fn leave_out(&mut self, name: &str, text: &mut Text) {
-        match self.types.get_mut(name) {
-            Some(known) => *known = None,
-            None => {
-                self.cut = true;
-                text.refuse(name);
-            }
-        }
+        self.cut = true;
+        text.refuse(name);
     }
 
     /// Takes the width one base type gives a `long`.
@@ -262,15 +288,12 @@ pub(super) fn collect_typedefs(
             typedefs.leave_out(name, text);
             continue;
         }
-        let to = text.works(kept.unwrap_or(0));
-        let to = to.then(|| typedef_target(nodes, node.inner, name, text));
-        let to = to.flatten();
+        let stated = definition(nodes, node.inner, name, kept.unwrap_or(0), text);
         let len = name
             .len()
-            .saturating_add(to.as_ref().map_or(0, String::len));
+            .saturating_add(stated.as_ref().map_or(0, |stated| stated.to.len()));
         if kept.is_some() || text.copy(len) && text.spares(TYPEDEF_HEAP) {
-            let base = base_end(nodes, node.inner);
-            typedefs.define(name, to.map(|to| Definition { to, base }));
+            typedefs.define(name, stated);
         } else {
             typedefs.leave_out(name, text);
         }
@@ -298,6 +321,33 @@ pub(super) fn alias_structs(typedefs: &Typedefs, text: &mut Text) {
             text.keep_type(name.clone(), alias);
         }
     }
+}
+
+/// Returns what one typedef says of its name.
+///
+/// # Arguments
+///
+/// * `nodes` - Unit type graph keyed by DIE offset.
+/// * `at` - The type the typedef refers to, or `None` for `void`.
+/// * `name` - The typedef's name.
+/// * `beside` - Bytes of the known type it is compared with, 0 for a new name.
+/// * `text` - The walk's budgets, charged for both spellings.
+///
+/// # Returns
+///
+/// The definition, or `None` when it gives no type ([`typedef_target`]).
+fn definition(
+    nodes: &BTreeMap<u64, TypeNode>,
+    at: Option<u64>,
+    name: &str,
+    beside: usize,
+    text: &mut Text,
+) -> Option<Definition> {
+    let paid = text.works(beside);
+    let to = paid.then(|| typedef_target(nodes, at, name, text));
+    let to = to.flatten()?;
+    let base = base_end(nodes, at);
+    Some(Definition { to, base })
 }
 
 /// Spells the C type one typedef stands for.
