@@ -97,9 +97,10 @@ impl Exec<'_, '_> {
     }
 
     /// The value a plain move of `v` leaves in operand 0: `v`, but only
-    /// its low qword for a `movq` between vector registers of an integer
+    /// its low qword for a `movq` from a vector register of an integer
     /// value that may be wider ([`keeps_vector`], or a packed result), as
-    /// the move clears the bits above it.
+    /// the move clears the bits above it or, to a general register, takes none
+    /// of them. A parameter is a word already.
     ///
     /// # Arguments
     ///
@@ -110,9 +111,10 @@ impl Exec<'_, '_> {
             instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_vector_register()
         };
         if matches!(instr.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq)
-            && vector(0)
+            && instr.op0_kind() == OpKind::Register
             && vector(1)
             && keeps_vector(&v)
+            && (vector(0) || !matches!(v, Expr::Var(Key::Param(_))))
             && !self.holds_float(instr.op1_register(), &v)
         {
             IntCast::Trunc.cast(v, Ty::U64)
@@ -483,7 +485,7 @@ impl Exec<'_, '_> {
         let integer = match e {
             Expr::Var(slot @ Key::Slot(_)) => {
                 let declared = self.ctx.declared.get(slot);
-                declared.is_some_and(|ty| !ty.is_float())
+                declared.is_some_and(|ty| !matches!(ty, Ty::F32 | Ty::F64))
             }
             Expr::Var(_) => self.float_width(e).is_none() && !self.float_param(e),
             _ => false,

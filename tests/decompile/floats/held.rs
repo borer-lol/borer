@@ -176,3 +176,24 @@ fn a_tested_vector_a_store_may_change_keeps_its_upper_half() {
     );
     assert_eq!(declared(&text, "uint128_t"), 2, "{text}");
 }
+
+/// A `movq` of a vector to a general register takes its low half, so the text
+/// compares 64 bits where the upper half may differ from 0.
+#[test]
+fn a_vector_moved_to_a_general_register_is_its_low_half() {
+    let text = decompiled(
+        &program64(&[
+            0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+            0x66, 0x48, 0x0f, 0x7e, 0xc0, // ASM: movq rax,xmm0
+            0x48, 0x85, 0xc0, // ASM: test rax,rax
+            0x74, 0x04, // ASM: je 0x140001012
+            0xf3, 0x0f, 0x7f, 0x02, // ASM: movdqu [rdx],xmm0
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("uint64_t"), "{text}");
+    for whole in ["(xmm0 == 0", "(xmm0 != 0", "(*(uint128_t*)a1 "] {
+        assert!(!text.contains(whole), "{text}");
+    }
+}
