@@ -11,6 +11,7 @@ use crate::isa::x86::Register;
 use super::abi;
 use super::ctext::{Base, CTy, Tok, leading_type, split_top, tokens};
 use super::line::{is_ident, is_ident_char, is_param_name, word_positions};
+use crate::analysis::prototypes::FloatPositions;
 use crate::analysis::{Analysis, Overlay};
 use crate::emulate::Emulator;
 use crate::num::from_usize;
@@ -38,9 +39,14 @@ impl Passing {
     /// * `emu` - The machine.
     /// * `sp` - The stack pointer the callee is entered with.
     /// * `args` - The argument values, in order; a floating one is its bits.
-    /// * `floats` - A bit per argument position that is floating
-    ///   ([`float_mask`]).
-    pub(crate) fn place(&self, emu: &mut Emulator<'_>, sp: u64, args: &[u64], floats: u8) {
+    /// * `floats` - The argument positions that are floating.
+    pub(crate) fn place(
+        &self,
+        emu: &mut Emulator<'_>,
+        sp: u64,
+        args: &[u64],
+        floats: FloatPositions,
+    ) {
         for (i, v) in args.iter().enumerate() {
             self.place_arg(emu, sp, i, *v, floats);
         }
@@ -55,8 +61,15 @@ impl Passing {
     /// * `sp` - The stack pointer the callee is entered with.
     /// * `i` - The argument's position from zero: `a1` is 0.
     /// * `v` - The value; a floating one is its bits.
-    /// * `floats` - A bit per argument position that is floating.
-    pub(crate) fn place_arg(&self, emu: &mut Emulator<'_>, sp: u64, i: usize, v: u64, floats: u8) {
+    /// * `floats` - The argument positions that are floating.
+    pub(crate) fn place_arg(
+        &self,
+        emu: &mut Emulator<'_>,
+        sp: u64,
+        i: usize,
+        v: u64,
+        floats: FloatPositions,
+    ) {
         match self.conv.arg_reg(i, floats) {
             Some(r) if r.is_xmm() => emu.set_xmm(r.number(), u128::from(v)),
             Some(r) => {
@@ -80,7 +93,7 @@ impl Passing {
     /// When one is floating and some parameter has no register of the
     /// convention: a run passes floats in registers only.
     pub(crate) fn carries(&self, kinds: &[Kind]) -> Result<(), String> {
-        let floats = float_mask(kinds.iter().map(|k| matches!(k, Kind::Float(_))));
+        let floats = floating(kinds);
         match self.stacked(kinds.len(), floats) {
             Some(i) => Err(format!(
                 "a{} is passed on the stack, and a run passes floating parameters only where every parameter has a register",
@@ -97,9 +110,9 @@ impl Passing {
     /// # Arguments
     ///
     /// * `count` - How many arguments.
-    /// * `floats` - A bit per argument position that is floating.
-    pub(crate) fn stacked(&self, count: usize, floats: u8) -> Option<usize> {
-        (0..count).find(|&i| floats != 0 && self.conv.arg_reg(i, floats).is_none())
+    /// * `floats` - The argument positions that are floating.
+    pub(crate) fn stacked(&self, count: usize, floats: FloatPositions) -> Option<usize> {
+        (0..count).find(|&i| !floats.is_empty() && self.conv.arg_reg(i, floats).is_none())
     }
 
     /// The frame offset of a stack-passed argument.
@@ -297,13 +310,9 @@ impl Signature {
         Ok(self.parameter_kinds())
     }
 
-    /// A bit per parameter position that is floating ([`float_mask`]).
-    pub(crate) fn floats(&self) -> u8 {
-        float_mask(
-            self.parameter_kinds()
-                .iter()
-                .map(|k| matches!(k, Kind::Float(_))),
-        )
+    /// The parameter positions that are floating.
+    pub(crate) fn floats(&self) -> FloatPositions {
+        floating(&self.parameter_kinds())
     }
 
     /// How the return type reads and its width, `None` for `void`.
@@ -369,18 +378,14 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
     })
 }
 
-/// A bit per argument position that is floating, as
-/// [`Conv::arg_reg`](abi::Conv::arg_reg) reads them: the first eight.
+/// The positions of floating kinds, as
+/// [`Conv::arg_reg`](abi::Conv::arg_reg) reads them.
 ///
 /// # Arguments
 ///
-/// * `floating` - Per position, in order, whether it is floating.
-pub(crate) fn float_mask(floating: impl Iterator<Item = bool>) -> u8 {
-    floating
-        .take(8)
-        .enumerate()
-        .filter(|(_, f)| *f)
-        .fold(0, |m, (i, _)| m | (1 << i))
+/// * `kinds` - The kind at each position, in order.
+fn floating(kinds: &[Kind]) -> FloatPositions {
+    kinds.iter().map(|k| matches!(k, Kind::Float(_))).collect()
 }
 
 /// Drops from a 32-bit signature the word after each `double` parameter

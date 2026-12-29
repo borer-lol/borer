@@ -50,8 +50,9 @@ use super::expr::{Expr, Op, Sign, TEB_FIELDS, Ty, UnOp, abs_bits, fold, unary};
 use super::floats::integer_to_float;
 use super::helper::{Helper, Operands, Yields, defines};
 use super::line::is_param_name;
-use super::signature::{Passing, Signature, float_mask, passing, poke_word, printed};
+use super::signature::{Passing, Signature, passing, poke_word, printed};
 use super::traces::{INTRINSICS, Stmt, blank, statements};
+use crate::analysis::prototypes::FloatPositions;
 use crate::analysis::{Analysis, BlockTerm, Overlay, bare_name, name_of};
 use crate::emulate::{Emulator, Stop};
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -2738,25 +2739,6 @@ impl Running<'_, '_> {
         result::returned(self.s.analysis, target, self.word(), rax, xmm0)
     }
 
-    /// Evaluates a call's arguments to the words its callee takes
-    /// ([`Running::passed`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `args` - The argument expressions.
-    /// * `target` - The callee's entry.
-    ///
-    /// # Errors
-    ///
-    /// When one does not evaluate, or a float cannot be passed.
-    fn arg_values(&mut self, args: &[Ast], target: u64) -> Eval<(Vec<u64>, u8)> {
-        let vals = args
-            .iter()
-            .map(|a| self.value(a))
-            .collect::<Eval<Vec<Val>>>()?;
-        self.passed(target, vals)
-    }
-
     /// Sets the registers a callee the text calls is entered with.
     ///
     /// Every general register starts at zero. Run as the machine
@@ -2826,7 +2808,7 @@ impl Running<'_, '_> {
     ///
     /// * `target` - Its address.
     /// * `args` - The argument values, a floating one as its bits.
-    /// * `floats` - A bit per argument position that is floating, which
+    /// * `floats` - The argument positions that are floating, each of which
     ///   goes in the `xmm` register the callee's convention names.
     /// * `name` - Its name, for a report.
     ///
@@ -2834,7 +2816,13 @@ impl Running<'_, '_> {
     ///
     /// The budget, the callee's stop when it does not return, or unchecked
     /// for a float its convention would put on the stack.
-    fn run_callee(&mut self, target: u64, args: &[u64], floats: u8, name: &str) -> Eval<u64> {
+    fn run_callee(
+        &mut self,
+        target: u64,
+        args: &[u64],
+        floats: FloatPositions,
+        name: &str,
+    ) -> Eval<u64> {
         let s = self.s;
         let callee = s
             .callees

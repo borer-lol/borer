@@ -1,6 +1,7 @@
 //! Calling conventions: the argument, volatile and callee-saved registers
 //! of each x86 target, and the convention a program or one function takes.
 
+use crate::analysis::prototypes::FloatPositions;
 use crate::isa::Isa;
 use crate::isa::rv::Xlen;
 use crate::isa::x86::Register;
@@ -24,7 +25,7 @@ pub(crate) struct Conv {
     /// Whether the convention counts its floating arguments as a sequence
     /// of their own (System V) instead of by their position among all the
     /// arguments (Microsoft x64): a call decodes which register a position
-    /// holds from its float mask alone ([`Conv::arg_reg`]), so the two
+    /// holds from its float positions alone ([`Conv::arg_reg`]), so the two
     /// orders never meet.
     pub float_seq: bool,
     /// Registers a call may clobber (caller-saved), vector registers included.
@@ -366,8 +367,8 @@ impl Conv {
         })
     }
 
-    /// The register carrying argument position `i`, as a float mask spells
-    /// the signature.
+    /// The register carrying argument position `i`, as the float positions
+    /// spell the signature.
     ///
     /// On Microsoft x64 the register follows the position outright. On
     /// System V the two banks count their own arguments: a floating
@@ -378,23 +379,21 @@ impl Conv {
     /// # Arguments
     ///
     /// * `i` - The argument position, as the signature lists it.
-    /// * `floats` - A bit per argument position that is floating point.
+    /// * `floats` - The argument positions that are floating point.
     ///
     /// # Returns
     ///
     /// The register, or `None` when the convention has no such slot.
-    pub(crate) fn arg_reg(&self, i: usize, floats: u8) -> Option<Register> {
-        let bit = (floats >> i.min(7)) & 1 != 0;
+    pub(crate) fn arg_reg(&self, i: usize, floats: FloatPositions) -> Option<Register> {
         if !self.float_seq {
-            return if bit {
+            return if floats.at(i) {
                 self.float_args.get(i).copied()
             } else {
                 self.args.get(i).copied()
             };
         }
-        let below = u8::try_from((1u16 << i.min(8)) - 1).unwrap_or(u8::MAX);
-        let prior_floats = (floats & below).count_ones() as usize;
-        if bit {
+        let prior_floats = floats.before(i);
+        if floats.at(i) {
             self.float_args.get(prior_floats).copied()
         } else {
             self.args.get(i - prior_floats).copied()
@@ -404,32 +403,33 @@ impl Conv {
     /// Counts the stack words the positions past the registers take.
     ///
     /// Where the vector registers count apart, a float leaves the integers'
-    /// registers alone. A signature longer than its mask ([`Conv::masks`])
+    /// registers alone. A signature longer than they reach ([`Conv::masks`])
     /// counts as all integers, which is the most words it may take.
     ///
     /// # Arguments
     ///
     /// * `count` - How many positions the signature lists.
-    /// * `floats` - A bit per position of the first eight that is floating
-    ///   point: no more than there are vector registers to count apart.
-    pub(crate) fn stack_words(&self, count: usize, floats: u8) -> u32 {
+    /// * `floats` - The positions that are floating point.
+    pub(crate) fn stack_words(&self, count: usize, floats: FloatPositions) -> u32 {
         let vectors = if self.float_seq && self.masks(count) {
-            (0..count).filter(|&i| (floats >> i) & 1 != 0).count()
+            floats.before(count)
         } else {
             0
         };
-        u32::try_from((count - vectors).saturating_sub(self.args.len())).unwrap_or(u32::MAX)
+        let past = (count - vectors).saturating_sub(self.args.len())
+            + vectors.saturating_sub(self.float_args.len());
+        u32::try_from(past).unwrap_or(u32::MAX)
     }
 
-    /// Tells whether a float mask says in which registers `count` positions
-    /// pass: those of a signature no longer than the mask, and any where the
+    /// Tells whether float positions say in which registers `count` positions
+    /// pass: those of a signature no longer than they reach, and any where the
     /// position alone names the register.
     ///
     /// # Arguments
     ///
     /// * `count` - How many positions the signature lists.
     pub(crate) fn masks(&self, count: usize) -> bool {
-        !self.float_seq || count <= 8
+        !self.float_seq || count <= FloatPositions::COVERED
     }
 
     /// The signature position a parameter register holds among the
@@ -551,6 +551,8 @@ pub(crate) fn takes_go_registers(program: &Program, entry: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{CDECL_X86, FASTCALL_X86, MS_X64, SYSV_X64, THISCALL_X86, conv};
+    use crate::analysis::prototypes::FloatPositions;
+    use crate::isa::x86::Register;
     use crate::program::{Arch, BinaryFormat, Program};
 
     /// Conventions compare by value: the one a program picks equals the
@@ -585,11 +587,40 @@ mod tests {
     /// When a count differs.
     #[test]
     fn the_stack_words_of_a_signature_count_each_bank_apart() {
-        assert_eq!(SYSV_X64.stack_words(7, 0b0111_1110), 0);
-        assert_eq!(SYSV_X64.stack_words(8, 0b1000_0000), 1);
-        assert_eq!(SYSV_X64.stack_words(8, 0), 2);
-        assert_eq!(SYSV_X64.stack_words(9, 0b0000_0010), 3);
-        assert_eq!(MS_X64.stack_words(7, 0b0111_1110), 3);
-        assert_eq!(MS_X64.stack_words(4, 0b0000_1111), 0);
+        let at =
+            |r: std::ops::Range<usize>| r.fold(FloatPositions::default(), FloatPositions::with);
+        assert_eq!(SYSV_X64.stack_words(7, at(1..7)), 0);
+        assert_eq!(SYSV_X64.stack_words(8, at(7..8)), 1);
+        assert_eq!(SYSV_X64.stack_words(8, at(0..0)), 2);
+        assert_eq!(SYSV_X64.stack_words(9, at(1..2)), 2);
+        assert_eq!(SYSV_X64.stack_words(14, at(6..14)), 0);
+        assert_eq!(SYSV_X64.stack_words(9, at(0..9)), 1);
+        assert_eq!(SYSV_X64.stack_words(33, at(0..8)), 27);
+        assert_eq!(MS_X64.stack_words(7, at(1..7)), 3);
+        assert_eq!(MS_X64.stack_words(4, at(0..4)), 0);
+    }
+
+    /// System V passes fourteen positions in registers, each bank in its own
+    /// order whichever comes first, and none past them.
+    ///
+    /// # Panics
+    ///
+    /// When a position names another register.
+    #[test]
+    fn system_v_places_fourteen_positions_in_registers() {
+        use Register::{
+            R8, R9, RCX, RDI, RDX, RSI, XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+        };
+        let ints = [RDI, RSI, RDX, RCX, R8, R9].map(Some);
+        let vectors = [XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7].map(Some);
+        let none = &[None][..];
+        for (floats, expected) in [
+            (6..14, [&ints[..], &vectors, none].concat()),
+            (0..8, [&vectors[..], &ints, none].concat()),
+        ] {
+            let floats = floats.fold(FloatPositions::default(), FloatPositions::with);
+            let placed: Vec<_> = (0..15).map(|i| SYSV_X64.arg_reg(i, floats)).collect();
+            assert_eq!(placed, expected);
+        }
     }
 }

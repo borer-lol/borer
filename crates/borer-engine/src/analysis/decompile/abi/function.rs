@@ -488,10 +488,7 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
             }
             continue;
         }
-        let float = u32::try_from(i)
-            .ok()
-            .and_then(|s| 1u8.checked_shl(s))
-            .is_some_and(|bit| floats & bit != 0);
+        let float = floats.at(i);
         params.push(Value {
             class: if float { Class::Float } else { Class::Int },
             locs: vec![loc(seq, float)],
@@ -692,14 +689,13 @@ mod tests {
     }
 
     /// A RISC-V function declared with eight doubles and then an integer
-    /// takes the integer in `a0` as an integer: the float mask covers the
-    /// first eight positions only.
+    /// takes the integer in `a0` as an integer.
     ///
     /// # Panics
     ///
     /// When the ninth parameter is a float or sits elsewhere.
     #[test]
-    fn a_position_past_the_float_mask_is_an_integer() {
+    fn an_integer_after_eight_floats_takes_the_first_register() {
         let p = image(Arch::RiscV64, &0x0000_8067u32.to_le_bytes());
         let a = Analysis::compute(&p);
         let mut o = Overlay::default();
@@ -708,6 +704,52 @@ mod tests {
         let abi = of(&p, &a, &o, 0x1000).unwrap();
         let last = abi.params.get(8).map(|v| (v.class, v.locs.clone()));
         assert_eq!(last, Some((Class::Int, vec![Loc::Rv(rv::Reg::X(10))])));
+    }
+
+    /// A System V function reading `r9` and `xmm7` takes fourteen arguments,
+    /// six integers and then eight floats, each in a register of its own.
+    ///
+    /// # Panics
+    ///
+    /// When one is of another class or sits elsewhere.
+    #[test]
+    fn a_sysv_function_takes_fourteen_arguments_in_registers() {
+        use Register::{
+            R8, R9, RCX, RDI, RDX, RSI, XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+        };
+        let code = [
+            0xf2, 0x49, 0x0f, 0x2a, 0xc1, // ASM: cvtsi2sd xmm0,r9
+            0xf2, 0x0f, 0x58, 0xc7, // ASM: addsd xmm0,xmm7
+            0xc3, // ASM: ret
+        ];
+        let mut p = image(Arch::X86_64, &code);
+        p.format = BinaryFormat::Elf;
+        let a = Analysis::compute(&p);
+        let abi = of(&p, &a, &Overlay::default(), 0x1000).unwrap();
+        let at = |class, r| (class, vec![Loc::X86(r)]);
+        let ints = [RDI, RSI, RDX, RCX, R8, R9].map(|r| at(Class::Int, r));
+        let floats = [XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7].map(|r| at(Class::Float, r));
+        let placed: Vec<_> = (abi.params.into_iter().map(|v| (v.class, v.locs))).collect();
+        assert_eq!(placed, [&ints[..], &floats].concat());
+    }
+
+    /// An arm64 function declared with eight integers and two doubles takes
+    /// the doubles, its ninth and tenth arguments, in `v0` and `v1`.
+    ///
+    /// # Panics
+    ///
+    /// When either is no float or sits elsewhere.
+    #[test]
+    fn an_arm64_float_after_eight_integers_takes_the_first_vector_register() {
+        let p = image(Arch::Arm64, &0xd65f_03c0u32.to_le_bytes());
+        let a = Analysis::compute(&p);
+        let mut o = Overlay::default();
+        let text = "long f(long a, long b, long c, long d, long e, long g, long h, long i, double j, double k)";
+        o.prototypes.insert(0x1000, Proto::parse(text).unwrap());
+        let abi = of(&p, &a, &o, 0x1000).unwrap();
+        let placed: Vec<_> = (abi.params.into_iter().map(|v| (v.class, v.locs))).collect();
+        let vector = |n| (Class::Float, vec![Loc::A64(a64::Reg::V(n))]);
+        assert_eq!(placed.get(8..), Some(&[vector(0), vector(1)][..]));
     }
 
     /// An arm64 function declared with nine integer arguments takes the

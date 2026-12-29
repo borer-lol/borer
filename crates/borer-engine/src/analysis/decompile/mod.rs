@@ -158,7 +158,7 @@ use lift::{BlockFacts, BlockOut, Branch, Edge, Env, Rebase, SlotUse, exec_block}
 
 use super::{
     Analysis, BasicBlock, BlockTerm, EnumSource, Funclet, Function, Overlay, classes,
-    decompiled_cached, name_of, plain_text_cached, protos::VarKey,
+    decompiled_cached, name_of, plain_text_cached, protos::VarKey, prototypes::FloatPositions,
 };
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
@@ -385,8 +385,8 @@ struct Ctx<'a> {
     /// Positions the signature lists ([`Shape::count`]), which the arm64
     /// lifter's entry state places in their registers.
     arg_count: usize,
-    /// A bit per position passed in a vector register ([`Shape::floats`]).
-    arg_floats: u8,
+    /// The positions passed in a vector register ([`Shape::floats`]).
+    arg_floats: FloatPositions,
     /// The vector registers nothing in the function reads above a single,
     /// and those that only ever hold one ([`lanes::solve`]).
     lanes: lanes::Lanes,
@@ -797,7 +797,7 @@ fn new_ctx<'a>(
             .position(|b| b.start == f.entry)
             .unwrap_or(0),
         arg_count: 0,
-        arg_floats: 0,
+        arg_floats: FloatPositions::default(),
         lanes: lanes::Lanes::default(),
         frame: frame::Frame::default(),
         sites: BTreeSet::new(),

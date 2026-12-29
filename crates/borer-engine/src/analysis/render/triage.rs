@@ -4,6 +4,7 @@
 use super::iocs::settings_keys;
 use super::*;
 use crate::analysis::decompile::signature::passing;
+use crate::analysis::prototypes::FloatPositions;
 use crate::emulate::Run;
 use crate::emulate::a64::Machine as A64Machine;
 use crate::emulate::calls::ApiCall;
@@ -1105,7 +1106,7 @@ pub fn emulate_tsv(p: &Program, a: &Analysis, o: &Overlay, target: &str) -> Resu
         let pass = passing(p, a, o, spec.entry);
         let sp = emu.register("rsp").unwrap_or(0);
         for &(i, v) in &spec.args {
-            pass.place_arg(&mut emu, sp, i, v, 0);
+            pass.place_arg(&mut emu, sp, i, v, FloatPositions::default());
         }
     }
     for &(addr, ref bytes) in &spec.writes {

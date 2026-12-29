@@ -787,8 +787,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
                 Vec::new()
             });
         }
-        let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
-        let count = usize::from(p.params) + usize::from(p.this);
+        let (count, floats) = p.positions();
         return Forwarded::plain(
             (0..count.min(ctx.conv.reg_args()))
                 .filter_map(|i| ctx.conv.arg_reg(i, floats))
@@ -810,8 +809,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
             && let Some(p) = import_prototype(ctx, Some(at))
         {
             if !p.variadic {
-                let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
-                let count = usize::from(p.params) + usize::from(p.this);
+                let (count, floats) = p.positions();
                 for r in (0..count.min(conv.reg_args())).filter_map(|i| conv.arg_reg(i, floats)) {
                     if !shadow.contains(&r) {
                         out.insert(r, ReadAs::Operand);

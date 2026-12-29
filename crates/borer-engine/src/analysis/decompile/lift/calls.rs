@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::expr_render::kept_mask;
-use crate::analysis::prototypes::Prototype;
+use crate::analysis::prototypes::{FloatPositions, Prototype};
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
 
@@ -249,7 +249,7 @@ impl Exec<'_, '_> {
     ///
     /// * `from` - The slot the list is at.
     /// * `floats` - The callee's float slots, as [`Self::args_for`] read them.
-    fn later_argument_binds(&self, from: usize, floats: u8) -> bool {
+    fn later_argument_binds(&self, from: usize, floats: FloatPositions) -> bool {
         (from + 1..self.ctx.conv.reg_args()).any(|j| {
             let Some(r) = self.ctx.conv.arg_reg(j, floats) else {
                 return false;
@@ -273,7 +273,7 @@ impl Exec<'_, '_> {
     ///
     /// * `from` - The slot the list is at.
     /// * `floats` - The callee's float slots, as [`Self::args_for`] read them.
-    fn later_set_here(&self, from: usize, floats: u8) -> bool {
+    fn later_set_here(&self, from: usize, floats: FloatPositions) -> bool {
         let slot = |j| {
             self.ctx
                 .conv
@@ -528,9 +528,7 @@ impl Exec<'_, '_> {
             .iter()
             .enumerate()
             .filter(|(_, a)| **a == super::super::format::Arg::Double)
-            .filter_map(|(i, _)| u32::try_from(fixed + i).ok())
-            .filter(|i| *i < 8)
-            .fold(p.floats, |m, i| m | (1u8 << i));
+            .fold(p.floats, |all, (i, _)| all.with(fixed + i));
         Some(Prototype {
             params,
             variadic: false,
@@ -559,7 +557,7 @@ impl Exec<'_, '_> {
         let key = if self.bitness() == 32 {
             Key::Slot(self.env.sp? + i64::try_from(at).ok()? * word)
         } else if at < self.ctx.conv.args.len() {
-            Key::Reg(self.ctx.conv.arg_reg(at, 0)?)
+            Key::Reg(self.ctx.conv.arg_reg(at, FloatPositions::default())?)
         } else {
             let past = i64::try_from(at - self.ctx.conv.args.len()).ok()?;
             Key::Slot(self.env.sp? + self.ctx.conv.shadow + past * word)
@@ -736,21 +734,21 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// A bit per slot, `this` first when the callee takes one, or zero for
+    /// The slots, `this` first when the callee takes one, or none for
     /// an unknown callee, which leaves the call reading the integer
     /// registers.
     pub(super) fn callee_float_slots(
         &mut self,
         target: Option<u64>,
         prototype: Option<Prototype>,
-    ) -> u8 {
+    ) -> FloatPositions {
         if let Some(p) = prototype {
             return p.positions().1;
         }
         let _ = self.callee_reg_params(target);
         target
             .and_then(|t| self.ctx.memo.arity(t))
-            .map_or(0, |(_, f, _)| f)
+            .map_or_else(FloatPositions::default, |(_, f, _)| f)
     }
 
     /// Tells whether nothing says how many arguments the callee takes but

@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::protos::{CallConv, Proto};
-use crate::analysis::prototypes::{Pops, Prototype};
+use crate::analysis::prototypes::{FloatPositions, Pops, Prototype};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
 use crate::analysis::utypes::UserType;
@@ -699,10 +699,8 @@ fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> 
     };
     let floats = passes
         .iter()
-        .take(8)
-        .enumerate()
-        .filter(|(_, p)| matches!(p, Some(Pass::Float(_))))
-        .fold(0u8, |m, (i, _)| m | (1 << i));
+        .map(|p| matches!(p, Some(Pass::Float(_))))
+        .collect();
     Prototype {
         params: u8::try_from(params).unwrap_or(u8::MAX),
         this: false,
@@ -1273,7 +1271,7 @@ impl Exec<'_, '_> {
     ///
     /// The index, or `None` where it is not certain: the declaration may
     /// leave out `this` or the address of the result, or the parameter is
-    /// past those a float mask covers.
+    /// past those float positions cover.
     fn declared_parameter(
         &self,
         t: u64,
@@ -1287,14 +1285,12 @@ impl Exec<'_, '_> {
         if self.may_omit_position(t, decl) {
             return None;
         }
-        let masked = passes.iter().zip(0..u8::BITS);
-        let floats = masked
-            .filter(|(pass, _)| matches!(pass, Some(Pass::Float(_))))
-            .fold(0u8, |mask, (_, i)| mask | (1 << i));
+        let floats = (passes.iter())
+            .map(|pass| matches!(pass, Some(Pass::Float(_))))
+            .collect();
         param_positions(passes, program.arch, program.format)
             .into_iter()
-            .zip(0..u8::BITS)
-            .map(|(placed, _)| placed)
+            .take(FloatPositions::COVERED)
             .find(|&(at, _)| self.ctx.conv.arg_reg(at, floats) == Some(held))
             .map(|(_, i)| i)
     }

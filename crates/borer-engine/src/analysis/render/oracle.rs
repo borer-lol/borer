@@ -5,6 +5,7 @@ use super::*;
 use crate::analysis::decompile::decompile_named;
 use crate::analysis::decompile::expr_render::reg_name;
 use crate::analysis::decompile::signature::{Passing, passing, printed};
+use crate::analysis::prototypes::FloatPositions;
 use crate::text::{one_line, quoted};
 
 /// Check values a standard checksum produces for the probe string.
@@ -157,7 +158,7 @@ pub fn solve_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
         emu.install_imports();
         emu.set_permissive(true);
         let sp = emu.register("rsp").unwrap_or(0);
-        pass.place_arg(&mut emu, sp, slot, c.value, 0);
+        pass.place_arg(&mut emu, sp, slot, c.value, FloatPositions::default());
         let run = emu.run(entry);
         let stopped = (!matches!(run.stop, Stop::Returned)).then(|| emu.last_ip());
         let answer = match run.stop {

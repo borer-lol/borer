@@ -605,7 +605,7 @@ pub(super) fn pointee_type(
 /// * `ctx` - The convention, the parameters and the funclet, if any.
 pub(super) fn entry_env(ctx: &Ctx<'_>) -> Env {
     let mut env = Env::entry_with_params(ctx.conv, &ctx.params);
-    let ints = if ctx.conv.float_seq && ctx.arg_floats != 0 {
+    let ints = if ctx.conv.float_seq && !ctx.arg_floats.is_empty() {
         ctx.conv.float_base(&ctx.params)
     } else {
         ctx.arg_count
@@ -671,11 +671,11 @@ pub(super) struct Shape {
     /// A bit per integer argument register whose upper half its body never
     /// reads ([`low_reads::low_only`]); none where nothing proves it.
     pub(super) low_only: u8,
-    /// A bit per position passed in a vector register, when the
+    /// The positions passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
     /// ([`Shape::floats`]).
-    pub(super) float_mask: Option<u8>,
+    pub(super) float_mask: Option<FloatPositions>,
 }
 
 impl Shape {
@@ -695,16 +695,11 @@ impl Shape {
         at.is_some_and(|i| (self.low_only >> i) & 1 != 0)
     }
 
-    /// The first eight floating-point positions for the compact call mask.
-    pub(super) fn floats(&self) -> u8 {
-        crate::num::lo8(u64::from(self.header_floats()))
-    }
-
-    /// The floating-point header positions, including a separate bank of
-    /// up to eight registers after the integer parameters on System V.
-    pub(super) fn header_floats(&self) -> u16 {
-        if let Some(mask) = self.float_mask {
-            return u16::from(mask);
+    /// The floating-point positions, the bank a convention counts apart
+    /// after the integer parameters.
+    pub(super) fn floats(&self) -> FloatPositions {
+        if let Some(floats) = self.float_mask {
+            return floats;
         }
         if self.conv.float_seq {
             let base = self.conv.float_base(&self.params);
@@ -714,16 +709,11 @@ impl Shape {
                 .filter(|r| self.conv.float_args.contains(r))
                 .filter_map(|r| self.conv.slot(*r))
                 .max();
-            let upto = |n: usize| {
-                if n >= 16 { u16::MAX } else { (1u16 << n) - 1 }
-            };
-            return match last {
-                Some(s) => upto(base + s - self.conv.args.len() + 1) & !upto(base),
-                None => 0,
-            };
+            let count = last.map_or(0, |s| s + 1 - self.conv.args.len());
+            return (base..base + count).fold(FloatPositions::default(), FloatPositions::with);
         }
-        (0..self.conv.args.len().min(8))
-            .filter(|&i| {
+        (0..self.conv.args.len())
+            .map(|i| {
                 self.conv
                     .float_args
                     .get(i)
@@ -734,7 +724,7 @@ impl Shape {
                         .get(i)
                         .is_some_and(|r| self.params.contains(r))
             })
-            .fold(0u16, |m, i| m | (1 << i))
+            .collect()
     }
 }
 
@@ -915,13 +905,11 @@ pub(super) fn shape_of(
         crate::analysis::returns::Sse::default()
     };
     let vectors: Vec<Register> = lift::sse_args(sse).collect();
-    let float_mask = u32::try_from(count)
-        .ok()
-        .zip(u32::try_from(vectors.len()).ok())
-        .filter(|&(at, n)| n > 0 && at + n <= 8)
-        .and_then(|(at, n)| u8::try_from(((1u32 << n) - 1) << at).ok());
+    let last = count + vectors.len();
+    let float_mask = (!vectors.is_empty() && last <= FloatPositions::COVERED)
+        .then(|| (count..last).fold(FloatPositions::default(), FloatPositions::with));
     if float_mask.is_some() {
-        count += vectors.len();
+        count = last;
         params.extend(vectors);
     }
     Shape {
@@ -945,8 +933,8 @@ pub(super) fn shape_of(
 ///
 /// The C runtime's SSE2 helpers and whole-program conventions pass floats
 /// in `xmm0` and up ([`lift::sse_callee`]), after every stack argument, as
-/// their callers pass them; the shape marks those positions in its float
-/// mask. No other convention a 32-bit function is read under passes one.
+/// their callers pass them; the shape marks those positions as
+/// floating. No other convention a 32-bit function is read under passes one.
 ///
 /// # Arguments
 ///
@@ -955,7 +943,7 @@ pub(super) fn vector_params(ctx: &Ctx<'_>) -> Vec<(Register, usize)> {
     if ctx.bitness != 32 {
         return Vec::new();
     }
-    let positions = (0..8usize).filter(|i| ctx.arg_floats & (1u8 << i) != 0);
+    let positions = (0..ctx.arg_count).filter(|&i| ctx.arg_floats.at(i));
     let vectors = ctx
         .params
         .iter()
@@ -1022,8 +1010,8 @@ pub(super) fn stated_pair(ctx: &Ctx<'_>, entry: u64) -> bool {
 ///
 /// # Returns
 ///
-/// The positions the declaration lists with the lead, a bit per position
-/// passed in a vector register, whether a variable list follows, and where
+/// The positions the declaration lists with the lead, the ones passed in a
+/// vector register, whether a variable list follows, and where
 /// the declaration comes from; on a 32-bit x86 target an SDK prototype
 /// counts stack words, and ARM32 and RV32 code counts positions as a
 /// 64-bit target does, each in a register its procedure call standard
@@ -1034,8 +1022,7 @@ pub(super) fn declared_arity(
     ctx: &Ctx<'_>,
     f: &Function,
     lead: usize,
-) -> Option<(usize, u8, bool, Declaration)> {
-    let shifted = |floats: u8| floats.checked_shl(u32::try_from(lead).ok()?);
+) -> Option<(usize, FloatPositions, bool, Declaration)> {
     let words = ctx.bitness == 32
         && !matches!(
             ctx.program.arch,
@@ -1053,10 +1040,8 @@ pub(super) fn declared_arity(
         }
         let floats = passes
             .iter()
-            .take(8)
-            .enumerate()
-            .filter(|(_, q)| matches!(q, Some(Pass::Float(_))))
-            .fold(0u8, |m, (j, _)| m | (1 << j));
+            .map(|q| matches!(q, Some(Pass::Float(_))))
+            .collect();
         let count = if words {
             passes
                 .iter()
@@ -1069,16 +1054,12 @@ pub(super) fn declared_arity(
     }
     match &f.signature {
         Some(s) => {
-            let floats = s
-                .params
-                .iter()
-                .take(8)
-                .enumerate()
-                .filter(|(_, t)| matches!(t.trim(), "float" | "double"))
-                .fold(0u8, |m, (j, _)| m | (1 << j));
+            let floats: FloatPositions = (s.params.iter())
+                .map(|t| matches!(t.trim(), "float" | "double"))
+                .collect();
             Some((
                 s.params.len() + lead,
-                shifted(floats).unwrap_or(0),
+                floats.behind(lead),
                 false,
                 Declaration::Attributed,
             ))
@@ -1088,7 +1069,7 @@ pub(super) fn declared_arity(
             let p = crate::analysis::prototypes::declared(&name, if words { 32 } else { 64 })?;
             Some((
                 usize::from(p.params) + lead,
-                shifted(p.floats).unwrap_or(0),
+                p.floats.behind(lead),
                 p.variadic,
                 Declaration::Prototype,
             ))

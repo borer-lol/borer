@@ -693,7 +693,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `v` - The value.
     fn integral(&self, v: &Expr) -> bool {
         match v {
-            Expr::Var(Key::Param(i)) => self.ctx.arg_floats & (1u8 << (*i).min(7)) == 0,
+            Expr::Var(Key::Param(i)) => !self.ctx.arg_floats.at(usize::from(*i)),
             _ => integer_bits(v),
         }
     }

@@ -9,6 +9,7 @@ use super::super::{Ctx, Shape, header, name_of};
 use super::SYSV_X64;
 use super::function::{ResultAt, result_at, shape};
 use crate::analysis::members::{Receiver::This, asserts_a_member};
+use crate::analysis::prototypes::FloatPositions;
 use crate::analysis::typelib::{Pass, pass_of};
 use crate::analysis::vtables::object_type;
 use crate::analysis::{
@@ -196,19 +197,22 @@ impl Placement {
         stands.filter_map(|(slot, at)| Some((slot, sig.params.get(at)?.as_str())))
     }
 
-    /// Returns the positions that hold floats, a bit each, on a target whose
+    /// Returns the positions that hold floats on a target whose
     /// header follows the declared order.
     ///
     /// # Arguments
     ///
-    /// * `declared` - The bits of the positions in the declared order.
-    pub(in crate::analysis::decompile) fn float_mask(self, declared: u8) -> u8 {
+    /// * `declared` - The floating positions in the declared order.
+    pub(in crate::analysis::decompile) fn float_positions(
+        self,
+        declared: FloatPositions,
+    ) -> FloatPositions {
         match self.order {
             Order::Declared => declared,
             Order::Registers { floats, .. } => {
-                let bits = (0..8u8).filter(|p| declared & (1 << p) != 0);
-                bits.zip(self.lead + floats..8)
-                    .fold(0, |mask, (_, at)| mask | (1 << at))
+                let first = self.lead + floats;
+                (first..first + declared.count())
+                    .fold(FloatPositions::default(), FloatPositions::with)
             }
         }
     }
@@ -988,6 +992,7 @@ mod tests {
     use crate::analysis::classes::class_layout;
     use crate::analysis::naming::parse_signature;
     use crate::analysis::protos::Proto;
+    use crate::analysis::prototypes::FloatPositions;
     use crate::analysis::{Analysis, HandedBack, Overlay, Signature};
     use crate::num::from_usize;
     use crate::program::{Arch, BinaryFormat, Program, Section};
@@ -1670,20 +1675,21 @@ mod tests {
         position: usize,
     ) -> Held {
         let floats = params.iter().filter(|kind| **kind == Kind::Float).count();
-        let mask = match standard {
+        let floating = match standard {
             Standard::SystemV => {
                 let base = ints.max(place.lead + params.len() - floats);
-                (base..base + floats).fold(0u8, |mask, at| mask | (1 << at))
+                (base..base + floats).fold(FloatPositions::default(), FloatPositions::with)
             }
             Standard::Arm64 | Standard::Arm64Pe => {
                 let declared = params.iter().zip(place.lead..);
                 let declared = declared.filter(|(kind, _)| **kind == Kind::Float);
-                place.float_mask(declared.fold(0u8, |mask, (_, at)| mask | (1 << at)))
+                place.float_positions(
+                    declared.fold(FloatPositions::default(), |all, (_, at)| all.with(at)),
+                )
             }
         };
-        let floating = |at: &usize| mask & (1 << at) != 0;
-        let before = (0..position).filter(floating).count();
-        if floating(&position) {
+        let before = floating.before(position);
+        if floating.at(position) {
             Held::Vector(before)
         } else {
             Held::Int(position - before)

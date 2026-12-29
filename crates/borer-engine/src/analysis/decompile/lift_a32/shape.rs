@@ -19,6 +19,7 @@ use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
 use super::call::named_syscall;
 use super::{decode_blocks, live};
+use crate::analysis::prototypes::FloatPositions;
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
     Block, Cond, DpKind, Flow, Index, Insn, Offset, Op as AOp, Operand, PC, Reg, SP,
@@ -29,21 +30,20 @@ use crate::program::Program;
 const STACK_PARAMS_MAX: i64 = 8;
 
 /// The register a call passes argument position `i` in when nothing says
-/// more than a float mask: integer positions take `r0` to `r3`, floating
+/// more than which positions are floating: integer positions take `r0` to `r3`, floating
 /// ones `d0` to `d7`.
 ///
 /// # Arguments
 ///
 /// * `i` - The position.
-/// * `floats` - A bit per floating position.
+/// * `floats` - The floating positions.
 ///
 /// # Returns
 ///
 /// The register, or `None` past the registers the standard passes in.
-pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: u8) -> Option<Reg> {
-    let bit = |p: usize| p < 8 && (floats >> p) & 1 != 0;
-    let before = (0..i).filter(|&p| bit(p)).count();
-    if bit(i) {
+pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: FloatPositions) -> Option<Reg> {
+    let before = floats.before(i);
+    if floats.at(i) {
         u8::try_from(before).ok().filter(|n| *n < 8).map(Reg::D)
     } else {
         u8::try_from(i - before)
@@ -932,20 +932,6 @@ fn graph(ctx: &Ctx<'_>, f: &Function) -> (Vec<Vec<Insn>>, Vec<Vec<usize>>, usize
     (decode_blocks(ctx.program, f), succs, entry)
 }
 
-/// The float mask of a parameter list: a bit per position held in a VFP
-/// register.
-///
-/// # Arguments
-///
-/// * `regs` - The registers in position order.
-fn float_mask(regs: &[Reg]) -> u8 {
-    regs.iter()
-        .take(8)
-        .enumerate()
-        .filter(|(_, r)| matches!(r, Reg::S(_) | Reg::D(_)))
-        .fold(0u8, |m, (i, _)| m | (1 << i))
-}
-
 /// Reads what an ARM32 function takes ([`Shape`]).
 ///
 /// # Arguments
@@ -989,7 +975,11 @@ pub(in crate::analysis::decompile) fn shape(
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
         low_only: 0,
-        float_mask: Some(float_mask(&regs)),
+        float_mask: Some(
+            regs.iter()
+                .map(|r| matches!(r, Reg::S(_) | Reg::D(_)))
+                .collect(),
+        ),
     }
 }
 

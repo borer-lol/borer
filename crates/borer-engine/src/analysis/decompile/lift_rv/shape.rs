@@ -18,6 +18,7 @@ use super::super::expr::{Expr, Key};
 use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
 use super::{decode_blocks, live};
+use crate::analysis::prototypes::FloatPositions;
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::rv::{Alu, Flow, Fmt, Insn, Op as ROp, Reg, Xlen, ZERO};
 use crate::program::Program;
@@ -35,21 +36,20 @@ fn bitness(program: &Program) -> u32 {
 }
 
 /// The register a call passes argument position `i` in when nothing says
-/// more than a float mask: integer positions take `a0` to `a7`, floating
+/// more than which positions are floating: integer positions take `a0` to `a7`, floating
 /// ones `fa0` to `fa7`, each bank counting its own.
 ///
 /// # Arguments
 ///
 /// * `i` - The position.
-/// * `floats` - A bit per floating position.
+/// * `floats` - The floating positions.
 ///
 /// # Returns
 ///
 /// The register, or `None` past the registers the convention passes in.
-pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: u8) -> Option<Reg> {
-    let bit = |p: usize| p < 8 && (floats >> p) & 1 != 0;
-    let before = (0..i).filter(|&p| bit(p)).count();
-    let (make, k, count): (fn(u8) -> Reg, usize, u8) = if bit(i) {
+pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: FloatPositions) -> Option<Reg> {
+    let before = floats.before(i);
+    let (make, k, count): (fn(u8) -> Reg, usize, u8) = if floats.at(i) {
         (Reg::F, before, rv_abi::FLOAT_ARGS)
     } else {
         (Reg::X, i - before, rv_abi::INT_ARGS)
@@ -234,9 +234,9 @@ fn forwarded(ctx: &Ctx<'_>, target: Option<u64>) -> Vec<Reg> {
 /// list: the float ones up to the highest read, then the integer ones up
 /// to the highest read.
 ///
-/// The float ones come first so the eight-position float mask a shape
-/// carries ([`float_mask`]) holds every one of them, `fa0` to `fa7`, and
-/// a declaration built from the mask places each where the body reads it.
+/// A register alone does not say where among the integers a float fell, so
+/// the float ones all come first, and a declaration built from the shape's
+/// float positions places each where the body reads it.
 ///
 /// # Arguments
 ///
@@ -304,20 +304,6 @@ fn graph(ctx: &Ctx<'_>, f: &Function) -> (Vec<Vec<Insn>>, Vec<Vec<usize>>, usize
     (decode_blocks(ctx.program, f), succs, entry)
 }
 
-/// The float mask of a parameter list: a bit per position held in a float
-/// register.
-///
-/// # Arguments
-///
-/// * `regs` - The registers in position order.
-fn float_mask(regs: &[Reg]) -> u8 {
-    regs.iter()
-        .take(8)
-        .enumerate()
-        .filter(|(_, r)| matches!(r, Reg::F(_)))
-        .fold(0u8, |m, (i, _)| m | (1 << i))
-}
-
 /// Reads what a RISC-V function takes ([`Shape`]).
 ///
 /// # Arguments
@@ -358,7 +344,7 @@ pub(in crate::analysis::decompile) fn shape(
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
         low_only: 0,
-        float_mask: Some(float_mask(&regs)),
+        float_mask: Some(regs.iter().map(|r| matches!(r, Reg::F(_))).collect()),
     }
 }
 

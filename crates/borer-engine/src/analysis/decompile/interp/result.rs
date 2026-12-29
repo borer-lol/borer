@@ -4,11 +4,30 @@
 use super::*;
 use crate::analysis::decompile::abi::function::prototype;
 
-/// Most argument positions a call passing a float is checked with: the
-/// positions a float mask holds ([`float_mask`]).
-const FLOAT_POSITIONS: usize = 8;
-
 impl Running<'_, '_> {
+    /// Evaluates a call's arguments to the words its callee takes
+    /// ([`Running::passed`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The argument expressions.
+    /// * `target` - The callee's entry.
+    ///
+    /// # Errors
+    ///
+    /// When one does not evaluate, or a float cannot be passed.
+    pub(super) fn arg_values(
+        &mut self,
+        args: &[Ast],
+        target: u64,
+    ) -> Eval<(Vec<u64>, FloatPositions)> {
+        let vals = args
+            .iter()
+            .map(|a| self.value(a))
+            .collect::<Eval<Vec<Val>>>()?;
+        self.passed(target, vals)
+    }
+
     /// Returns a call's argument values as the words its callee takes, a
     /// floating one as its bits.
     ///
@@ -24,17 +43,17 @@ impl Running<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The words, and a bit per position that is floating ([`float_mask`]).
+    /// The words, and the positions that are floating.
     ///
     /// # Errors
     ///
-    /// Unchecked for a float among more than [`FLOAT_POSITIONS`]
+    /// Unchecked for a float among more than [`FloatPositions::COVERED`]
     /// arguments, or one handed to a parameter the prototype does not
     /// declare floating.
-    pub(super) fn passed(&self, target: u64, vals: Vec<Val>) -> Eval<(Vec<u64>, u8)> {
+    fn passed(&self, target: u64, vals: Vec<Val>) -> Eval<(Vec<u64>, FloatPositions)> {
         let floating = vals.iter().any(|v| v.ty.float().is_some());
-        if floating && vals.len() > FLOAT_POSITIONS {
-            return unchecked("a call passing a float among more than eight arguments");
+        if floating && vals.len() > FloatPositions::COVERED {
+            return unchecked("a call passing a float among more than 32 arguments");
         }
         let proto = floating
             .then(|| prototype(self.s.program, self.s.analysis, &Overlay::default(), target))
@@ -54,7 +73,7 @@ impl Running<'_, '_> {
             });
         }
         let word = self.word();
-        let floats = float_mask(out.iter().map(|v| v.ty.float().is_some()));
+        let floats = out.iter().map(|v| v.ty.float().is_some()).collect();
         let wide = |v: &Val| {
             if v.ty.signed() {
                 sext(v.bits, v.ty.bits(word).unwrap_or(64))

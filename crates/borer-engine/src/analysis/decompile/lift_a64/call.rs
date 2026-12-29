@@ -28,15 +28,16 @@ use super::super::lift::{
 };
 use super::Lift;
 use super::shape::{self, FLOAT_ARGS, INT_ARGS, RESULT_REG, arg_reg};
+use crate::analysis::prototypes::FloatPositions;
 use crate::isa::a64::{Insn, Opnd, Reg};
 use crate::program::BinaryFormat;
 
 /// What a caller knows a callee takes and hands back.
 #[derive(Debug, Clone, Copy)]
 struct Signature {
-    /// The positions it takes and a bit per floating one, when a
+    /// The positions it takes and the floating ones, when a
     /// declaration or its body says.
-    args: Option<(usize, u8)>,
+    args: Option<(usize, FloatPositions)>,
     /// A variable list follows the fixed positions.
     variadic: bool,
     /// Where its source prototype lists the address it writes its result
@@ -74,7 +75,7 @@ fn handed(sig: Option<Signature>) -> impl Iterator<Item = Key> {
 ///
 /// * `sig` - What the callee takes, `None` for one the call does not name.
 fn stack_words(sig: Option<Signature>) -> usize {
-    let (fixed, floats) = sig.and_then(|s| s.args).unwrap_or((0, 0));
+    let (fixed, floats) = sig.and_then(|s| s.args).unwrap_or_default();
     (0..fixed).filter(|&p| arg_reg(p, floats).is_none()).count()
 }
 
@@ -127,12 +128,8 @@ impl Lift<'_, '_> {
         let args = declared
             .map(|(count, floats, _)| (count, floats))
             .or_else(|| {
-                body.as_ref().map(|s| {
-                    (
-                        s.count - usize::from(s.result_param.is_some()),
-                        s.float_mask.unwrap_or(0),
-                    )
-                })
+                body.as_ref()
+                    .map(|s| (s.count - usize::from(s.result_param.is_some()), s.floats()))
             });
         let variadic =
             declared.map_or_else(|| body.as_ref().is_some_and(|s| s.variadic), |(_, _, v)| v);
@@ -211,7 +208,7 @@ impl Lift<'_, '_> {
     /// variadic call on an Apple platform after them, with their offsets
     /// above the stack pointer.
     fn arguments(&mut self, sig: Signature, tail: bool) -> Vec<(ArgAt, Expr)> {
-        let (fixed, floats) = sig.args.unwrap_or((0, 0));
+        let (fixed, floats) = sig.args.unwrap_or_default();
         let mut regs: Vec<Reg> = (0..fixed).filter_map(|p| arg_reg(p, floats)).collect();
         let ints = regs.iter().filter(|r| matches!(r, Reg::X(_))).count();
         let fls = regs.len() - ints;
@@ -415,7 +412,8 @@ impl Lift<'_, '_> {
             .filter_map(|p| arg_reg(p, floats))
             .map(Key::A64)
             .collect();
-        let plain = floats == 0 && !sig.variadic && sig.result_at.is_none() && regs.len() == fixed;
+        let plain =
+            floats.is_empty() && !sig.variadic && sig.result_at.is_none() && regs.len() == fixed;
         (plain && !matches!(sig.returns, Returns::Float(_))).then_some((regs, sig.returns))
     }
 

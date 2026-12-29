@@ -33,6 +33,7 @@ use super::super::{
     Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
 };
 use super::{decode, live};
+use crate::analysis::prototypes::FloatPositions;
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Width};
 use crate::program::Program;
@@ -49,22 +50,21 @@ const FORWARD_MAX: usize = 4;
 /// Blocks followed back from a return to the last write of `x0`.
 const RET_LANE_DEPTH: usize = 4;
 
-/// The register a call passes argument position `i` in, as a float mask
-/// spells the signature: integer positions take the next `x` register,
+/// The register a call passes argument position `i` in, as the float
+/// positions spell the signature: integer positions take the next `x` register,
 /// floating ones the next `v` register.
 ///
 /// # Arguments
 ///
 /// * `i` - The position.
-/// * `floats` - A bit per position that is floating point.
+/// * `floats` - The positions that are floating point.
 ///
 /// # Returns
 ///
 /// The register, or `None` past the registers the standard passes in.
-pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: u8) -> Option<Reg> {
-    let bit = |p: usize| p < 8 && (floats >> p) & 1 != 0;
-    let before = (0..i).filter(|&p| bit(p)).count();
-    if bit(i) {
+pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: FloatPositions) -> Option<Reg> {
+    let before = floats.before(i);
+    if floats.at(i) {
         u8::try_from(before)
             .ok()
             .filter(|n| *n < FLOAT_ARGS)
@@ -332,12 +332,12 @@ pub(in crate::analysis::decompile) fn forwarded(ctx: &Ctx<'_>, target: Option<u6
 ///
 /// # Returns
 ///
-/// The positions, a bit per floating one, and whether a variable list
+/// The positions, the floating ones, and whether a variable list
 /// follows; `None` when nothing declares the callee.
 pub(in crate::analysis::decompile) fn declared_callee(
     ctx: &Ctx<'_>,
     t: u64,
-) -> Option<(usize, u8, bool)> {
+) -> Option<(usize, FloatPositions, bool)> {
     let f = ctx.analysis.function(t).filter(|f| f.entry == t);
     if let Some(f) = f
         && ctx.overlay.prototypes.contains_key(&t)
@@ -346,12 +346,8 @@ pub(in crate::analysis::decompile) fn declared_callee(
             .map(|(count, floats, variadic, _)| (count, floats, variadic));
     }
     if let Some(p) = lift::import_prototype(ctx, Some(t)) {
-        let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
-        return Some((
-            usize::from(p.params) + usize::from(p.this),
-            floats,
-            p.variadic,
-        ));
+        let (count, floats) = p.positions();
+        return Some((count, floats, p.variadic));
     }
     f.and_then(|f| library_arity(ctx, f))
 }
@@ -367,9 +363,9 @@ pub(in crate::analysis::decompile) fn declared_callee(
 ///
 /// # Returns
 ///
-/// The positions, a bit per floating one, and whether a variable list
+/// The positions, the floating ones, and whether a variable list
 /// follows; `None` when the library declares no function of its name.
-fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, u8, bool)> {
+fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, FloatPositions, bool)> {
     let (d, _) = crate::analysis::decompile::header::c_decl(ctx, f)?;
     let p = lift::library_prototype(d, 64, ctx.program.format);
     Some((usize::from(p.params), p.floats, p.variadic))
@@ -385,21 +381,12 @@ fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, u8, bool)> {
 ///
 /// * `ints` - The integer argument registers the code reads, `x0` on.
 /// * `floats_read` - The vector argument registers it reads, `v0` on.
-/// * `arity` - The declared positions, a bit per floating one, and
+/// * `arity` - The declared positions, the floating ones, and
 ///   whether a variable list follows.
-fn reads_fit(ints: usize, floats_read: usize, arity: (usize, u8, bool)) -> bool {
+fn reads_fit(ints: usize, floats_read: usize, arity: (usize, FloatPositions, bool)) -> bool {
     let (count, floats, _) = arity;
-    let vector = vectors(floats);
+    let vector = floats.count();
     ints <= count.saturating_sub(vector) && floats_read <= vector
-}
-
-/// Counts the positions a float mask marks as floating point.
-///
-/// # Arguments
-///
-/// * `floats` - A bit per position that is floating point.
-fn vectors(floats: u8) -> usize {
-    usize::try_from(floats.count_ones()).unwrap_or(usize::MAX)
 }
 
 /// Finds the argument registers a function reads before writing them on
@@ -535,8 +522,8 @@ pub(in crate::analysis::decompile) fn shape(
         .and_then(|(count, floats, variadic, how)| match how {
             Declaration::Stated => Some((count, floats, variadic)),
             Declaration::Attributed => {
-                let count = count.max(own + vectors(floats));
-                Some((count, placement.float_mask(floats), variadic))
+                let count = count.max(own + floats.count());
+                Some((count, placement.float_positions(floats), variadic))
             }
             Declaration::Prototype => {
                 Some((count, floats, variadic)).filter(|&d| reads_fit(ints, floats_read, d))
@@ -546,13 +533,12 @@ pub(in crate::analysis::decompile) fn shape(
     let (count, floats, variadic) = match declared {
         Some(d) => d,
         None => match fixed {
-            Some(fixed) => (fixed.max(lead), 0, true),
+            Some(fixed) => (fixed.max(lead), FloatPositions::default(), true),
             None => {
                 let ints = ints.max(lead);
-                let mask = (ints..ints + floats_read)
-                    .filter(|p| *p < 8)
-                    .fold(0u8, |m, p| m | (1 << p));
-                (ints + floats_read, mask, false)
+                let count = ints + floats_read;
+                let floats = (ints..count).fold(FloatPositions::default(), FloatPositions::with);
+                (count, floats, false)
             }
         },
     };

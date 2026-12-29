@@ -4,9 +4,7 @@
 use super::*;
 use crate::analysis::decompile::floats::agree;
 use crate::analysis::decompile::interp::{End, Script, TextRun, UndefinedShift};
-use crate::analysis::decompile::signature::{
-    Kind, Passing, Signature, float_mask, passing, printed,
-};
+use crate::analysis::decompile::signature::{Kind, Passing, Signature, passing, printed};
 use crate::analysis::decompile::{decompile_named, traces, verify};
 use crate::emulate::a64::Machine as A64Machine;
 use crate::emulate::calls::ApiCall;
@@ -503,7 +501,7 @@ fn run_machine(
         poke_all(&mut emu, *addr, bytes);
     }
     let sp = emu.register("rsp")?;
-    let floats = float_mask(input.iter().map(|a| matches!(a, Arg::Float(..))));
+    let floats = (input.iter().map(|a| matches!(a, Arg::Float(..)))).collect();
     pass.place(&mut emu, sp, values, floats);
     if let Some(f) = a.function(entry) {
         emu.watch_starts(f.blocks.iter().map(|b| b.start));
