@@ -61,6 +61,12 @@ pub(in crate::analysis::decompile) fn status_needed<I>(
 
 /// Returns what an x86 instruction does with the outcome in the status word.
 ///
+/// Every call ends the outcome's use, one the text leaves out
+/// ([`Shown::Elided`]) too, though the compare outlives it: a call ends its
+/// block, and the copy of an operand is a temporary the next block cannot
+/// read ([`BLOCK_TMP`]). A compare still current crosses to that block as it
+/// is, and one a store makes stale is lost there with or without a copy.
+///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
