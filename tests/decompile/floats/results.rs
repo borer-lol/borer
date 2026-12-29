@@ -1247,6 +1247,7 @@ fn with_a_typed_fifth_under(
     entry: u64,
 ) -> String {
     let stated = Var::parse(declaration).map(|var| (VarKey::Param(4), var));
+    assert!(stated.is_ok(), "{declaration} does not parse");
     overlay.vars.entry(callee).or_default().extend(stated);
     decompile(p, &Analysis::compute(p), &overlay, entry).unwrap_or_default()
 }
@@ -1291,6 +1292,7 @@ fn an_integer_parameter_on_the_stack_is_read_as_a_double_by_its_bits() {
     let text = with_a_typed_fifth(&p, 0x1_4000_1000, "uint64_t x", 0x1_4000_1000);
     assert!(text.contains("*(double*)&x"), "{text}");
     let text = with_a_typed_fifth(&p, 0x1_4000_1000, "double x", 0x1_4000_1000);
+    assert!(text.contains("double x)"), "{text}");
     assert!(!text.contains("&x"), "{text}");
 }
 
