@@ -254,24 +254,17 @@ impl Lift<'_, '_> {
                 .map(Some)
                 .collect(),
         };
-        let stack = regs.iter().filter(|r| r.is_none()).count();
-        let words = i64::try_from(stack).unwrap_or(0);
-        let mut words = (self.ex.stack_arguments(words, i64::from(self.w() / 8))).into_iter();
         let callee = target.map(|t| abi::reached(self.ex.ctx.analysis, t));
-        let out: Vec<(ArgAt, Expr)> = (regs.into_iter().enumerate())
-            .filter_map(|(i, r)| match r {
-                Some(r) => {
+        let args = (regs.into_iter().enumerate())
+            .map(|(i, r)| {
+                r.map(|r| {
                     let v = self.arg_value(r);
                     let float = callee.and_then(|t| float_bits(self.ex.ctx, t, i, r));
-                    Some((ArgAt::Rv(r), passed_float(v, float)))
-                }
-                None => words.next(),
+                    (ArgAt::Rv(r), passed_float(v, float))
+                })
             })
             .collect();
-        for (_, e) in &out {
-            self.ex.note_escape(e);
-        }
-        out
+        self.ex.fill_stack(args, Some(i64::from(self.w() / 8)))
     }
 
     /// Lifts a call: writes out every value pending outside the registers

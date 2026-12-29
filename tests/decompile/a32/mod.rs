@@ -685,6 +685,46 @@ fn a_thumb_jump_through_a_table_of_import_thunks_stays_a_goto() {
     assert!(out.contains("goto *"), "{out}");
 }
 
+/// A call of an import of six words passes the two on the stack too: no body
+/// counts them, the declaration does.
+#[test]
+fn an_import_takes_its_stack_words() {
+    let halves: [u16; 20] = [
+        0xb500, // ASM: push {lr}
+        0xb083, // ASM: sub sp, #0xc
+        0x2000, // ASM: movs r0, #0
+        0x9000, // ASM: str r0, [sp]
+        0x2006, // ASM: movs r0, #6
+        0x9001, // ASM: str r0, [sp, #4]
+        0x2001, // ASM: movs r0, #1
+        0x2102, // ASM: movs r1, #2
+        0x2203, // ASM: movs r2, #3
+        0x2304, // ASM: movs r3, #4
+        0xf000, 0xf802, // ASM: bl 0x4001c
+        0xb003, // ASM: add sp, #0xc
+        0xbd00, // ASM: pop {pc}
+        0xf242, 0x0c00, // ASM: movw r12, #0x2000
+        0xf2c0, 0x0c05, // ASM: movt r12, #0x5
+        0xf8dc, 0xf000, // ASM: ldr.w pc, [r12]
+    ];
+    let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+    bytes.extend([0u8; 4]);
+    let text = Section::mapped(".text", BASE, 0, 40, false, true);
+    let slot = Section::mapped(".idata", 0x5_2000, 40, 4, false, false);
+    let mut p = Program::raw(bytes, Arch::Arm, 0, Some(BASE), vec![text, slot]);
+    p.format = BinaryFormat::Pe;
+    p.symbols = vec![Symbol {
+        name: "KERNEL32.dll!CreateThread".to_owned(),
+        addr: 0x5_2000,
+        kind: SymbolKind::Import,
+    }];
+    p.modes = Modes::from_marks(vec![(BASE, Mode::Thumb)]);
+    let out = decompile(&p, &Analysis::compute(&p), &Overlay::default(), BASE);
+    let out = out.expect("decompiles");
+    assert!(out.contains("CreateThread(1, 2, 3, 4, "), "{out}");
+    assert!(out.contains(", 6)"), "{out}");
+}
+
 /// A fifth declared integer is on the stack, and the double declared after it
 /// is still the one in `d0`.
 #[test]

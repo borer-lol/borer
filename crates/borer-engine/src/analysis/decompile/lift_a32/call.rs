@@ -21,7 +21,6 @@ use super::Lift;
 use super::shape::{arg_reg, arg_regs};
 use crate::analysis::syscalls;
 use crate::isa::a32::{Insn, Op as AOp, PC, Reg};
-use crate::num::saturating_usize;
 
 /// The register the function at hand hands its result back in.
 ///
@@ -291,23 +290,11 @@ impl Lift<'_, '_> {
                 .map(Some)
                 .collect()
         });
-        let stack_args = target
-            .and_then(|t| {
-                super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
-            })
-            .map_or(0, |s| i64::from(s.stack));
-        let mut words = self.ex.stack_arguments(stack_args, 4).into_iter();
-        let out: Vec<(ArgAt, Expr)> = regs
+        let args = regs
             .into_iter()
-            .filter_map(|r| match r {
-                Some(r) => Some((ArgAt::A32(r), self.arg_value(r))),
-                None => words.next(),
-            })
+            .map(|r| r.map(|r| (ArgAt::A32(r), self.arg_value(r))))
             .collect();
-        for (_, e) in &out {
-            self.ex.note_escape(e);
-        }
-        out
+        self.ex.fill_stack(args, Some(4))
     }
 
     /// Returns the integer registers that may hand a callee an address.
@@ -347,19 +334,21 @@ impl Lift<'_, '_> {
         let body = target.and_then(|t| {
             super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
         });
-        let words = body.as_ref().map_or(0, |s| s.stack);
-        let stack_args = i64::from(words);
+        let words = target
+            .and_then(|t| self.callee_args(Some(t), None))
+            .map_or(0, |regs| regs.iter().filter(|r| r.is_none()).count());
+        let stack_bytes = i64::try_from(words).map_or(i64::MAX, |n| n.saturating_mul(4));
         let handed = self.handed(target.filter(|_| body.is_some()));
         self.ex.note_handed(handed);
         let stack_arg_slot = |k: &Key| {
             matches!(
                 (k, self.ex.env.sp),
-                (Key::Slot(o), Some(sp)) if *o >= sp && *o < sp.saturating_add(4 * stack_args)
+                (Key::Slot(o), Some(sp)) if *o >= sp && *o < sp.saturating_add(stack_bytes)
             )
         };
         let dying: Vec<Key> = a32_abi::clobbered().map(Key::A32).collect();
         let env = &self.ex.env;
-        let reach = env.callee_reach(self.ex.ctx.conv, saturating_usize(words.into()));
+        let reach = env.callee_reach(self.ex.ctx.conv, words);
         let outlives: Vec<Key> = env
             .vals
             .iter()

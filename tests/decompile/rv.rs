@@ -423,12 +423,36 @@ fn a_ninth_double_takes_an_integer_register() {
     }
 }
 
+/// Nine integers, one more than the registers hold, and a double after them.
+const NINE_THEN_A_DOUBLE: &str = "long f(long a, long b, long c, long d, long e, long g, long h, \
+                                  long i, long j, double x)";
+
+/// Returns the text of the function eight bytes into `code`, and the rows of
+/// the calls to the first one, declared as [`NINE_THEN_A_DOUBLE`].
+///
+/// # Arguments
+///
+/// * `code` - The instructions, with their sizes.
+fn nine_then_a_double(code: &[(u32, usize)]) -> (String, String) {
+    let mut p = image(&assemble(code), Arch::RiscV64);
+    p.symbols.push(Symbol {
+        name: "caller".to_owned(),
+        addr: AT + 8,
+        kind: SymbolKind::Export,
+    });
+    let mut o = Overlay::default();
+    let proto = Proto::parse(NINE_THEN_A_DOUBLE).expect("parses");
+    o.prototypes.insert(AT, proto);
+    let a = Analysis::compute(&p);
+    let caller = decompile(&p, &a, &o, AT + 8).expect("decompiles");
+    let rows = calls_tsv(&p, &a, &o, "0x10000").expect("calls");
+    (caller, rows)
+}
+
 /// A ninth integer is on the stack, and the double declared after it is still
 /// the one in `fa0`, in the function and in a call to it.
 #[test]
 fn a_double_after_a_stack_word_keeps_its_register() {
-    let declared = "long f(long a, long b, long c, long d, long e, long g, long h, long i, \
-                    long j, double x)";
     let code = [
         (0xc225_1553, 4), // ASM: fcvt.l.d a0, fa0, rtz
         (0x0000_8067, 4), // ASM: ret
@@ -441,21 +465,27 @@ fn a_double_after_a_stack_word_keeps_its_register() {
         (0x0101_0113, 4), // ASM: addi sp, sp, 16
         (0x0000_8067, 4), // ASM: ret
     ];
-    let text = declared_as(&code, Arch::RiscV64, declared);
+    let text = declared_as(&code, Arch::RiscV64, NINE_THEN_A_DOUBLE);
     assert!(text.contains("(int64_t)x"), "{text}");
-    let mut p = image(&assemble(&code), Arch::RiscV64);
-    p.symbols.push(Symbol {
-        name: "caller".to_owned(),
-        addr: AT + 8,
-        kind: SymbolKind::Export,
-    });
-    let mut o = Overlay::default();
-    o.prototypes
-        .insert(AT, Proto::parse(declared).expect("parses"));
-    let caller = decompile(&p, &Analysis::compute(&p), &o, AT + 8).expect("decompiles");
+    let (caller, rows) = nine_then_a_double(&code);
     assert!(caller.contains("a9, 7, a1)"), "{caller}");
-    let rows = calls_tsv(&p, &Analysis::compute(&p), &o, "0x10000").expect("calls");
     assert!(rows.contains("a9, 7, a1)"), "{rows}");
+}
+
+/// Where the code moves the stack pointer by a register, the ninth argument is
+/// not known, so a call's list ends there and the double after it does not
+/// take its place.
+#[test]
+fn a_call_ends_at_a_stack_word_nothing_knows() {
+    let code = [
+        (0xc225_1553, 4), // ASM: fcvt.l.d a0, fa0, rtz
+        (0x0000_8067, 4), // ASM: ret
+        (0x40a1_0133, 4), // ASM: sub sp, sp, a0
+        (0xff5f_f0ef, 4), // ASM: jal 0x10000
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let (_, rows) = nine_then_a_double(&code);
+    assert!(rows.contains("a9, ?)"), "{rows}");
 }
 
 /// On RV32 a declared 64-bit integer takes the pair `a0` and `a1`, which

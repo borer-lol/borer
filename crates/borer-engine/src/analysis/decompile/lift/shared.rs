@@ -493,6 +493,37 @@ impl Exec<'_, '_> {
         );
     }
 
+    /// Lists a call's arguments in order: the ones in registers as given and
+    /// each other position's stack word.
+    ///
+    /// The list ends at a word nothing knows, and the call is short then
+    /// ([`Call::short`]): the arguments after it would take its place.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The callee's positions, `None` for one on the stack.
+    /// * `word` - A stack word's size in bytes, 4 or 8, `None` where a word's
+    ///   place depends on the sizes of the ones before it.
+    pub(in crate::analysis::decompile) fn fill_stack(
+        &mut self,
+        args: Vec<Option<(ArgAt, Expr)>>,
+        word: Option<i64>,
+    ) -> Vec<(ArgAt, Expr)> {
+        let positions = args.len();
+        let words = i64::try_from(args.iter().filter(|a| a.is_none()).count()).unwrap_or(0);
+        let words = word.map_or_else(Vec::new, |word| self.stack_arguments(words, word));
+        let mut words = words.into_iter();
+        let listed: Vec<(ArgAt, Expr)> = args
+            .into_iter()
+            .map_while(|a| a.or_else(|| words.next()))
+            .collect();
+        self.args_short = listed.len() < positions;
+        for (_, e) in &listed {
+            self.note_escape(e);
+        }
+        listed
+    }
+
     /// Returns the stack words a call passes, read where the stack
     /// pointer stands at the call; none while it is no tracked offset.
     ///
@@ -500,11 +531,7 @@ impl Exec<'_, '_> {
     ///
     /// * `words` - How many words the callee takes on the stack.
     /// * `word` - A word's size in bytes, 4 or 8.
-    pub(in crate::analysis::decompile) fn stack_arguments(
-        &mut self,
-        words: i64,
-        word: i64,
-    ) -> Vec<(ArgAt, Expr)> {
+    fn stack_arguments(&mut self, words: i64, word: i64) -> Vec<(ArgAt, Expr)> {
         let Some(sp) = self.env.sp.filter(|_| words > 0) else {
             return Vec::new();
         };
