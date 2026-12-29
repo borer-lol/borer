@@ -99,6 +99,31 @@ fn the_bits_of_two_loads_a_store_may_change_are_not_converted() {
     assert!(text.contains("= *(double*)a2;"), "{text}");
 }
 
+/// A single an integer register carried to the stack is copied as the `float` it
+/// is, four bytes of memory and not the eight of the x87 register.
+#[test]
+fn a_compared_single_moved_as_an_integer_is_copied_as_a_float() {
+    let text = decompiled(
+        &program64(&[
+            0x8b, 0x01, // ASM: mov eax,[rcx]
+            0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],eax
+            0xd9, 0x44, 0x24, 0x08, // ASM: fld dword [rsp+8]
+            0xdd, 0x02, // ASM: fld qword [rdx]
+            0xdf, 0xf1, // ASM: fcomip st0,st1
+            0xdd, 0xd8, // ASM: fstp st0
+            0x4c, 0x89, 0x01, // ASM: mov [rcx],r8
+            0x76, 0x06, // ASM: jbe 0x14000101b
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("= *(float*)a1;"), "{text}");
+    assert!(!text.contains("*(double*)a1"), "{text}");
+}
+
 /// Two vectors that take each other's value at a loop's end pass through a
 /// variable of their own width, not a word of the low half.
 #[test]

@@ -920,9 +920,9 @@ impl Exec<'_, '_> {
     /// Reads an x87 instruction's operand: a stack register or a memory
     /// operand, an integer one sign-extended and cast to `double`.
     ///
-    /// A float operand forwarded as integer bits (a store of the
-    /// constant, then `fld` of the slot) is the float with those bits, as
-    /// an SSE operation reads it, and a slot read so holds a float
+    /// A float operand forwarded as integer bits (a store of a
+    /// constant or of a loaded dword, then `fld` of the slot) is the float with
+    /// those bits, and a slot read so holds a float
     /// ([`crate::analysis::decompile::frame::Frame::note_float_use`]).
     ///
     /// `fild` and the `fi` arithmetic read a signed integer. An unsigned
@@ -955,9 +955,11 @@ impl Exec<'_, '_> {
         {
             return Expr::deref(Expr::Const(addr), Ty::F32);
         }
-        match (v, Self::mem_ty(instr)) {
-            (Expr::Const(bits), ty @ (Ty::F32 | Ty::F64)) => Expr::FConst(bits, ty),
-            (v, _) => v,
+        let ty = Self::mem_ty(instr);
+        match float_bits(v, ty) {
+            Expr::Deref(at, own) if own.bits() == ty.bits() => Expr::deref(*at, ty),
+            v if integer_bits(&v) => bitcast(v, ty),
+            v => v,
         }
     }
 
