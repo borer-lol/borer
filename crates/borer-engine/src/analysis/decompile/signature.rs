@@ -28,9 +28,33 @@ pub(crate) struct Passing {
     pub(crate) first_stack: u64,
     /// The stack word in bytes.
     pub(crate) word: u64,
+    /// How many positions its shape lists ([`super::Shape`]), none for an
+    /// address no function starts at.
+    listed: usize,
+    /// The listed positions that count among the floating registers.
+    numbered: Positions,
 }
 
 impl Passing {
+    /// Returns the positions that count among the floating registers, given
+    /// the ones whose type is floating.
+    ///
+    /// Where the two banks count apart (System V) a type does not say where an
+    /// argument is: a `double` on the stack takes no register. The shape says
+    /// it for the positions it lists, and the type for the variable ones after
+    /// them. Anywhere else the position and the type name the place.
+    ///
+    /// # Arguments
+    ///
+    /// * `typed` - The argument positions whose type is floating.
+    pub(super) fn numbered(&self, typed: Positions) -> Positions {
+        if self.conv.float_seq {
+            self.numbered.then(self.listed, typed)
+        } else {
+            typed
+        }
+    }
+
     /// Puts arguments where a callee entered with the stack pointer at
     /// `sp` reads them.
     ///
@@ -67,7 +91,7 @@ impl Passing {
         if let Some(at) = self.stack_at(sp, i, floats) {
             poke_word(emu, at, v, self.word);
         }
-        match self.conv.arg_reg(i, floats) {
+        match self.conv.arg_reg(i, self.numbered(floats)) {
             Some(r) if r.is_xmm() => emu.set_xmm(r.number(), u128::from(v)),
             Some(r) => {
                 emu.set_register(register_name(r), v);
@@ -107,6 +131,7 @@ impl Passing {
     /// * `count` - How many arguments.
     /// * `floats` - The argument positions that are floating.
     pub(crate) fn stacked(&self, count: usize, floats: Positions) -> Option<usize> {
+        let floats = self.numbered(floats);
         let unplaced = self.word < 8 || !self.conv.masks(count);
         (0..count)
             .find(|&i| unplaced && !floats.is_empty() && self.conv.arg_reg(i, floats).is_none())
@@ -120,7 +145,7 @@ impl Passing {
     /// * `i` - The argument's position from zero.
     /// * `floats` - The argument positions that are floating.
     pub(super) fn stack_at(&self, sp: u64, i: usize, floats: Positions) -> Option<u64> {
-        let held = self.conv.held(floats);
+        let held = self.conv.held(self.numbered(floats));
         let past = from_usize(i - held.before(i)).wrapping_mul(self.word);
         (!held.at(i)).then(|| sp.wrapping_add(self.first_stack).wrapping_add(past))
     }
@@ -149,25 +174,21 @@ pub(crate) fn passing(
     entry: u64,
 ) -> Passing {
     let bitness = program.arch.bitness().unwrap_or(64);
-    let conv = match analysis.function(entry).filter(|f| f.entry == entry) {
+    let (conv, listed, numbered) = match analysis.function(entry).filter(|f| f.entry == entry) {
         Some(f) => {
-            abi::shape(
-                program,
-                analysis,
-                overlay,
-                overlay.fingerprint(),
-                f,
-                bitness,
-            )
-            .conv
+            let fp = overlay.fingerprint();
+            let shape = abi::shape(program, analysis, overlay, fp, f, bitness);
+            (shape.conv, shape.count, shape.floats())
         }
-        None => abi::conv(program, bitness),
+        None => (abi::conv(program, bitness), 0, Positions::default()),
     };
     let word = conv.word.unsigned_abs();
     Passing {
         conv: *conv,
         first_stack: word.wrapping_add(conv.shadow.unsigned_abs()),
         word,
+        listed,
+        numbered,
     }
 }
 

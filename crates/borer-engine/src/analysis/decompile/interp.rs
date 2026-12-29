@@ -786,13 +786,13 @@ impl<'p> Script<'p> {
         let entry_sp = Emulator::entry_sp(program).ok_or("this architecture is not emulated")?;
         let mut vars: FxHashMap<String, Variable> = FxHashMap::default();
         let mut cells: Vec<(String, Option<Register>, CTy)> = Vec::new();
-        let mut frame_low = entry_sp;
-        let wbytes = u64::from(word / 8);
+        let (mut frame_low, wbytes) = (entry_sp, u64::from(word / 8));
+        let floats = pass.numbered(sig.floats());
         for (i, (name, ty)) in sig.params.iter().enumerate() {
-            let slot = if let Some(at) = pass.stack_at(entry_sp, i, sig.floats()) {
+            let slot = if let Some(at) = pass.stack_at(entry_sp, i, floats) {
                 Slot::Mem(at)
             } else {
-                cells.push((name.clone(), pass.conv.arg_reg(i, sig.floats()), *ty));
+                cells.push((name.clone(), pass.conv.arg_reg(i, floats), *ty));
                 Slot::Var(cells.len() - 1)
             };
             vars.insert(name.clone(), Variable { ty: *ty, slot });
@@ -983,7 +983,7 @@ impl<'p> Script<'p> {
                 emu.poke(at.wrapping_add(from_usize(k)), *b);
             }
         }
-        let (conv, floats) = (&self.passing.conv, self.sig.floats());
+        let (conv, floats) = (&self.passing.conv, self.passing.numbered(self.sig.floats()));
         self.passing.place(&mut emu, self.entry_sp, args, floats);
         for k in 0..u64::from(self.word / 8) {
             emu.poke(self.entry_sp.wrapping_add(k), 0);

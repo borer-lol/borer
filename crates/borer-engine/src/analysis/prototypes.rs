@@ -106,6 +106,18 @@ impl Positions {
         Self(self.0.wrapping_mul(Self::bit(lead)))
     }
 
+    /// Returns these before a position and another list's from there on.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The first position the other list answers for.
+    /// * `later` - The other list.
+    #[must_use]
+    pub fn then(self, count: usize, later: Self) -> Self {
+        let own = Self::up_to(count).0;
+        Self((self.0 & own) | (later.0 & !own))
+    }
+
     /// Counts the ones before a position.
     ///
     /// # Arguments

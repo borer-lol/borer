@@ -724,6 +724,38 @@ fn a_ninth_double_is_the_first_stack_word() {
     assert!(text.contains("a14 + a15"), "{text}");
 }
 
+/// Doubles on the stack take no register from the ones after them, so a run
+/// puts each where the function reads it: a structure of three passed by value,
+/// and one after the double in `xmm0`.
+#[test]
+fn doubles_on_the_stack_leave_the_registers_alone() {
+    let sums: [(&[u8], &str); 2] = [
+        (
+            &[
+                0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+                0xf2, 0x0f, 0x58, 0x44, 0x24, 0x10, // ASM: addsd xmm0,[rsp+0x10]
+                0xf2, 0x0f, 0x58, 0x44, 0x24, 0x18, // ASM: addsd xmm0,[rsp+0x18]
+                0xc3, // ASM: ret
+            ],
+            "a7 + a8 + a9",
+        ),
+        (
+            &[
+                0xf2, 0x0f, 0x58, 0x44, 0x24, 0x08, // ASM: addsd xmm0,[rsp+8]
+                0xc3, // ASM: ret
+            ],
+            "a7 + a8",
+        ),
+    ];
+    for (code, sum) in sums {
+        let mut p = crate::decompiled::program64(code);
+        p.format = BinaryFormat::Elf;
+        let text = crate::decompiled::runs_agree(&p, 0x1_4000_1000);
+        assert!(text.contains(sum), "{text}");
+        assert!(text.contains("double a8"), "{text}");
+    }
+}
+
 /// A System V declaration names its own places: the seventh integer is on the
 /// stack before the double in `xmm0`, and a double before an integer leaves it
 /// `rdi`.
