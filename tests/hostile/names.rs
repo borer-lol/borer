@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use borer_engine::analysis::find::{HitKind, KIND_MAX, NEEDLE_MAX, Query, everywhere};
 use borer_engine::analysis::{Analysis, Overlay, referenced_signatures};
 use borer_engine::num::from_usize;
-use borer_engine::program::{Arch, Program, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
+use super::heap::within_the_heap_bar;
 use super::{
     CODE, DATA, FILE_ALIGN, IMPORT_DIR, LOAD_HEAP_PER_BYTE, OPTIONAL, PE_AT, Sec, comparable,
     descriptor, elfgen, machogen, measured, pe, put16, put32, put64, serial, text,
@@ -475,6 +476,80 @@ fn elf_dense_non_utf8_shstrtab_stays_within_the_heap_bar() {
         extra <= LOAD_HEAP_PER_BYTE * size,
         "a {size} byte file took {extra} bytes of heap to load"
     );
+}
+
+/// A mebibyte of NULs that three headers name as their string table is
+/// refused within the heap bar.
+///
+/// `e_shstrndx`, `.symtab`'s link and `DT_STRTAB` name the one range. The
+/// parser keeps a 24-byte entry per NUL for each, 72 bytes for every byte of
+/// the file.
+#[test]
+fn a_string_table_of_nuls_named_three_times_stays_within_the_heap_bar() {
+    /// Where `.dynamic` sits.
+    const DYNAMIC_AT: u64 = 0x1800;
+    /// Where the string table sits.
+    const NAMES_AT: u64 = 0x2000;
+    /// NUL bytes in the string table.
+    const NULS: usize = 1 << 20;
+    let _one = serial();
+    let dynamic = elfgen::dynamic(&[(5, NAMES_AT), (10, from_usize(NULS))]);
+    let code = vec![0xc3; 16];
+    let mut symtab = elfgen::Sec::new(".symtab", elfgen::SYMTAB, 0, 0x1100, vec![0; 24]);
+    symtab.link = 4;
+    symtab.entsize = 24;
+    let mut bytes = elfgen::build(
+        elfgen::ET_DYN,
+        elfgen::EM_X86_64,
+        0x1000,
+        &[
+            elfgen::Sec::new(".text", elfgen::PROGBITS, elfgen::AX, 0x1000, code),
+            symtab,
+            elfgen::Sec::new(".dynamic", elfgen::DYNAMIC, elfgen::WA, DYNAMIC_AT, dynamic),
+            elfgen::Sec::new(".nul", elfgen::STRTAB, 0, NAMES_AT, vec![0; NULS]),
+        ],
+    );
+    put16(&mut bytes, 62, 4);
+    let size = bytes.len();
+    let (loaded, extra) = measured(|| Program::from_bytes(PathBuf::from("nuls.elf"), bytes));
+    let why = format!("{:#}", loaded.expect_err("the names pass the budget"));
+    assert!(why.contains("its string tables hold more than"), "{why}");
+    assert!(
+        extra <= LOAD_HEAP_PER_BYTE * size,
+        "a {size} byte file took {extra} bytes of heap to load"
+    );
+}
+
+/// A string table with the most names a file its size may hold loads within
+/// the heap bar.
+///
+/// The names end just past a power of two, where the parser's list of them
+/// has just moved to twice the room.
+#[test]
+fn a_string_table_at_its_budget_loads_within_the_heap_bar() {
+    /// NUL bytes in the string table, each an empty name.
+    const NULS: usize = (64 << 10) + 1;
+    let _one = serial();
+    let mut bytes = shstrtab_elf(vec![0; NULS]);
+    bytes.resize((NULS + 1) * 10, 0);
+    let p = within_the_heap_bar(bytes);
+    assert_eq!(p.format, BinaryFormat::Elf);
+}
+
+/// An archive whose symbol index is a mebibyte of NULs loads within the heap
+/// bar, its members unread.
+///
+/// A parser of the index keeps each NUL as an empty name, twice.
+#[test]
+fn an_archive_index_of_nuls_loads_within_the_heap_bar() {
+    /// NUL bytes in the index, past its count of symbols.
+    const NULS: usize = 1 << 20;
+    let _one = serial();
+    let size = 4 + NULS;
+    let mut bytes = format!("!<arch>\n{:<48}{size:<10}`\n", "/").into_bytes();
+    bytes.resize(bytes.len() + size, 0);
+    let p = within_the_heap_bar(bytes);
+    assert_eq!(p.format, BinaryFormat::Archive);
 }
 
 /// A 32-bit Mach-O with `43,690` `nlist` records naming one string stays bounded.
