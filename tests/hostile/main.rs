@@ -1432,7 +1432,11 @@ fn code_at_the_top_of_the_address_space_makes_no_reversed_block() {
         0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
         0xc3, // ASM: ret
     ];
-    let words = |code: [u32; 5]| code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let words = |code: [u32; 5]| {
+        code.into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
     let arm64 = words([
         0x3400_0040, // ASM: cbz w0, #8
         0xd65f_03c0, // ASM: ret
@@ -1447,9 +1451,9 @@ fn code_at_the_top_of_the_address_space_makes_no_reversed_block() {
         0x0000_8067, // ASM: ret
         0x0000_8067, // ASM: ret, its last byte past the top
     ]);
-    let of_x86 = [(0, 4), (4, 5), (5, 11)];
-    let of_words = [(0, 4), (4, 8), (8, 16)];
-    let cases: [(Arch, Vec<u8>, u64, u64, [(u64, u64); 3]); 4] = [
+    let of_x86 = [(0u64, 4u64), (4, 5), (5, 11)];
+    let of_words = [(0u64, 4u64), (4, 8), (8, 16)];
+    let cases = [
         (Arch::X86, x86.clone(), 11, 0x1_0000_0000, of_x86),
         (Arch::X86_64, x86, 11, u64::MAX, of_x86),
         (Arch::Arm64, arm64, 19, u64::MAX, of_words),
