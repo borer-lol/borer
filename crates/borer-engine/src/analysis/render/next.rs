@@ -463,7 +463,7 @@ fn stores(i: &Instruction, factory: &mut InstructionInfoFactory) -> bool {
 /// The step, naming the register the argument arrives in, or `None` when
 /// no register argument is dereferenced at [`LAYOUT_FIELDS_MIN`] offsets.
 fn layout_step(p: &Program, f: &Function, bits: u32, text: &str, params: usize) -> Option<String> {
-    let registers = abi::conv(p, bits).args;
+    let registers = abi::conv_at(p, f.entry, bits).args;
     registers
         .iter()
         .take(params)

@@ -1468,7 +1468,7 @@ impl Recorded {
             called.exts.extend(exts);
             called
                 .registrations
-                .extend(class_registration(program, bitness, at, self));
+                .extend(class_registration(program, bitness, at, callee, self));
         }
         called
     }

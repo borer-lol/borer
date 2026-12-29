@@ -226,7 +226,8 @@ fn rdx_variable(program: &Program, bitness: u32, f: &Function) -> bool {
             prologue.push(i);
         }
     }
-    lift::vararg_fixed(program, bitness, &prologue)
-        .zip(abi::conv(program, bitness).slot(Register::RDX))
+    let conv = abi::conv_at(program, f.entry, bitness);
+    lift::vararg_fixed(bitness, conv, &prologue)
+        .zip(conv.slot(Register::RDX))
         .is_some_and(|(fixed, rdx)| fixed <= rdx)
 }

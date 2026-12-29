@@ -59,7 +59,7 @@ pub(super) fn straight_line_before(
 ///
 /// # Arguments
 ///
-/// * `program` - The loaded image, for the calling convention.
+/// * `program` - The loaded image, for the callee's calling convention.
 /// * `bitness` - Decode width.
 /// * `call_va` - The call instruction's address.
 /// * `callee` - The call's target.
@@ -78,7 +78,7 @@ pub(super) fn call_arg_consts(
     callee: u64,
     recorded: &Recorded,
 ) -> (Vec<ArgConst>, Option<ArgExt>) {
-    let args = crate::analysis::decompile::abi::conv(program, bitness).args;
+    let args = crate::analysis::decompile::abi::conv_at(program, callee, bitness).args;
     let window = straight_line_before(program, bitness, call_va, recorded);
     let mut held: BTreeMap<Register, Option<u64>> = BTreeMap::new();
     let mut exts: [Option<Ext>; ARG_SLOTS] = [None; ARG_SLOTS];
@@ -305,9 +305,11 @@ pub(super) fn widened_args(calls: &BTreeMap<u64, Called>) -> BTreeMap<u64, BTree
 ///
 /// # Arguments
 ///
-/// * `program` - The loaded image, for reading the name.
+/// * `program` - The loaded image, for reading the name and for the
+///   callee's calling convention.
 /// * `bitness` - Decode width.
 /// * `call_va` - The call instruction's address.
+/// * `callee` - The call's target.
 /// * `recorded` - What the instructions walked so far say, for the
 ///   backward chain.
 ///
@@ -318,9 +320,10 @@ pub(super) fn class_registration(
     program: &Program,
     bitness: u32,
     call_va: u64,
+    callee: u64,
     recorded: &Recorded,
 ) -> Option<Registration> {
-    let args = crate::analysis::decompile::abi::conv(program, bitness).args;
+    let args = crate::analysis::decompile::abi::conv_at(program, callee, bitness).args;
     let (name_reg, code_reg) = (*args.get(1)?, *args.get(2)?);
     let window = straight_line_before(program, bitness, call_va, recorded);
     let (mut name_at, mut code) = (None, None);

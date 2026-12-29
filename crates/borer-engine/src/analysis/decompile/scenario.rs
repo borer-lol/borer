@@ -33,7 +33,7 @@ pub fn decompile_scenario(
     assume: &[(u8, u64)],
 ) -> Option<String> {
     let bitness = program.arch.bitness().unwrap_or(64);
-    let registers = abi::conv(program, bitness).args.len();
+    let registers = abi::conv_at(program, entry, bitness).args.len();
     let d = decompile_with(
         program,
         analysis,

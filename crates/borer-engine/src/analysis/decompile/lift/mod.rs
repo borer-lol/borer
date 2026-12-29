@@ -81,7 +81,7 @@ use crate::isa::x86::{
     sized_register, st_depth, st_register,
 };
 
-use super::abi::{self, Conv, FASTCALL_X86, conv};
+use super::abi::{self, Conv, FASTCALL_X86};
 use super::expr::reach::FramePointers;
 use super::expr::{
     Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Names, Op, Sign, Ty, UnOp, bare,
@@ -2444,9 +2444,9 @@ fn float_store(ty: Ty, v: &Expr) -> Option<(Ty, Expr)> {
 ///
 /// # Arguments
 ///
-/// * `program` - Its format selects the convention.
 /// * `bitness` - 32 or 64; only the 64-bit conventions keep their
 ///   argument registers so.
+/// * `conv` - The function's convention.
 /// * `prologue` - The function's first instructions, up to its first call.
 ///
 /// # Returns
@@ -2454,11 +2454,11 @@ fn float_store(ty: Ty, v: &Expr) -> Option<(Ty, Expr)> {
 /// How many arguments are fixed, or `None` when the function takes no
 /// variable list.
 pub(crate) fn vararg_fixed<'i>(
-    program: &Program,
     bitness: u32,
+    conv: &Conv,
     prologue: impl IntoIterator<Item = &'i Instruction>,
 ) -> Option<usize> {
-    let mut homes = Homes::new(bitness, conv(program, bitness));
+    let mut homes = Homes::new(bitness, conv);
     for i in prologue {
         homes.step(i, bitness);
     }

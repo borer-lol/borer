@@ -15,11 +15,12 @@
 )]
 
 use crate::elfgen::{self, A, AX, EM_X86_64, ET_EXEC, PROGBITS, STRTAB, SYMTAB, Sec};
-use borer_engine::analysis::decompile::decompile;
-use borer_engine::analysis::render::{calls_tsv, emulate_tsv, why_tsv};
+use borer_engine::analysis::decompile::{decompile, decompile_scenario};
+use borer_engine::analysis::render::{calls_tsv, emulate_tsv, next_steps, why_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::go::GoVersion;
 use borer_engine::program::{Program, SymbolKind};
+use std::collections::BTreeSet;
 
 /// `main.main`: the stack check, then `return 0`.
 const MAIN: u64 = 0x1000;
@@ -716,6 +717,93 @@ fn a_go_function_that_spills_its_arguments_is_not_variadic() {
     let shown = shown.expect("main.main decompiles");
     assert!(shown.contains(" a9"), "{shown}");
     assert!(!shown.contains("..."), "{shown}");
+}
+
+/// What the callers of a Go function pass is filed under its registers.
+///
+/// Both callers set `rax`, `rbx` and `rcx` to constants and sign-extend a
+/// value into `rdi`: Go's first four registers. By System V they were the
+/// fourth parameter's constant and a wide first one. Go 1.16 passes its
+/// arguments on the stack, so the same code under its table is read by the
+/// program's convention.
+#[test]
+fn a_go_function_s_callers_pass_in_its_own_registers() {
+    /// `main.sum`, which adds its four arguments.
+    const SUM: u64 = 0x1040;
+    let sets: &[u8] = &[
+        0x48, 0x63, 0xf8, // ASM: movsxd rdi,eax
+        0xb8, 1, 0, 0, 0, // ASM: mov eax,1
+        0xbb, 2, 0, 0, 0, // ASM: mov ebx,2
+        0xb9, 3, 0, 0, 0, // ASM: mov ecx,3
+    ];
+    let code: [(usize, &[u8]); 7] = [
+        (0x00, sets),
+        (0x12, &[0xe8, 0x29, 0, 0, 0, 0xc3]), // ASM: call 0x1040; ret
+        (0x20, sets),
+        (0x32, &[0xe8, 0x09, 0, 0, 0, 0xc3]), // ASM: call 0x1040; ret
+        (0x40, &[0x48, 0x01, 0xd8]),          // ASM: add rax,rbx
+        (0x43, &[0x48, 0x01, 0xc8]),          // ASM: add rax,rcx
+        (0x46, &[0x48, 0x01, 0xf8, 0xc3]),    // ASM: add rax,rdi; ret
+    ];
+    let funcs = [
+        (0x00, "main.main"),
+        (0x20, "main.other"),
+        (0x40, "main.sum"),
+    ];
+    let mut text = vec![0xccu8; 0x4a];
+    let p = go_program(&mut text, &code, MAIN, pclntab(&funcs, 0x4a));
+    let a = Analysis::compute(&p);
+    assert_eq!(a.wide_args.get(&SUM), Some(&BTreeSet::from([3])));
+    let shown = decompile(&p, &a, &Overlay::default(), SUM).expect("main.sum decompiles");
+    assert!(
+        shown.contains("// callers pass: a1 = 1; a2 = 2; a3 = 3\n"),
+        "{shown}"
+    );
+    let srcs = funcs.map(|(entry, name)| Src {
+        entry,
+        name,
+        lines: &[],
+    });
+    let table = sourced([0xfa, 0xff, 0xff, 0xff], true, &srcs, 0x4a);
+    let p = go_program(&mut text, &code, MAIN, table);
+    assert_eq!(p.go.as_ref().map(|g| g.version), Some(GoVersion::V1_16));
+    let a = Analysis::compute(&p);
+    assert_eq!(a.wide_args.get(&SUM), Some(&BTreeSet::from([0])));
+}
+
+/// A scenario fixes the seventh argument of a Go function, which arrives in
+/// `r9`: System V passes six in registers, Go nine.
+#[test]
+fn a_scenario_fixes_a_go_function_s_seventh_argument() {
+    let p = go_main(&[
+        0x41, 0x83, 0xf9, 0x02, // ASM: cmp r9d,2
+        0x74, 0x03, // ASM: je 0x1009
+        0x31, 0xc0, 0xc3, // ASM: xor eax,eax; ret
+        0xb8, 1, 0, 0, 0, 0xc3, // ASM: mov eax,1; ret
+    ]);
+    let a = Analysis::compute(&p);
+    let shown = decompile_scenario(&p, &a, &Overlay::default(), MAIN, &[(6, 2)]);
+    let shown = shown.expect("main.main decompiles");
+    assert!(shown.starts_with("// scenario: a7 = 2; "), "{shown}");
+    assert!(shown.contains("return 1;"), "{shown}");
+    assert!(!shown.contains("return 0;"), "{shown}");
+}
+
+/// Fields read through a Go function's first argument point at their
+/// structure in `rax`, the register the argument arrives in.
+#[test]
+fn a_go_function_s_layout_step_names_its_own_register() {
+    let p = go_main(&[
+        0x8b, 0x48, 0x08, // ASM: mov ecx,[rax+8]
+        0x03, 0x48, 0x10, // ASM: add ecx,[rax+0x10]
+        0x03, 0x48, 0x18, // ASM: add ecx,[rax+0x18]
+        0x89, 0xc8, 0xc3, // ASM: mov eax,ecx; ret
+    ]);
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        *next_steps(&p, &a, &Overlay::default(), MAIN),
+        ["borer://layout/0x1000,rax (reads 3 fields through a1: its structure)"]
+    );
 }
 
 /// Go's build information reads high only with a pclntab or Go symbols.

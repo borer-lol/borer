@@ -738,8 +738,8 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
         .collect();
     let mut scan = Scan {
         vararg_fixed: crate::analysis::decompile::lift::vararg_fixed(
-            program,
             bitness,
+            crate::analysis::decompile::abi::conv_at(program, f.entry, bitness),
             blocks
                 .iter()
                 .flat_map(|b| &b.code)
