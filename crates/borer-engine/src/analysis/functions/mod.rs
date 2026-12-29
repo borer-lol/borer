@@ -214,11 +214,9 @@ struct Recorded {
     /// for what they pass once the walk has every way in
     /// ([`Recorded::read_calls`]).
     calls: Vec<(u64, u64)>,
-    /// Calls ended for the status they pass glibc's `error`, each with the
-    /// address after it and the addresses between the status and the call,
-    /// held until the walk has all the function's branches
-    /// ([`helpers::exits_with_status`]).
-    status_ends: Vec<(u64, u64, Vec<u64>)>,
+    /// Calls ended for the status they pass glibc's `error`, held until the
+    /// walk has all the function's branches ([`helpers::exits_with_status`]).
+    status_ends: helpers::StatusEnds,
     /// Every address decoded, in address order: the nearest code below a
     /// jump is a range of it ([`tables::resolve_jump_table`]).
     decoded: BTreeSet<u64>,
@@ -251,6 +249,7 @@ impl Recorded {
             .entry(rec.next)
             .and_modify(|f| {
                 f.count += 1;
+                self.status_ends.enter(rec.next);
                 f.last = (addr, rec.flow);
                 f.last_call = call.or(f.last_call);
             })
@@ -267,6 +266,7 @@ impl Recorded {
             )
         {
             self.last_branch_to.insert(t, addr);
+            self.status_ends.enter(t);
         }
     }
 

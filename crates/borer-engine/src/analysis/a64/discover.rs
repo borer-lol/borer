@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::refs::{self, Tracker};
 use super::switch::{self, Shape, Table};
 use super::{prologue, stubs};
-use crate::analysis::functions::helpers::is_noreturn_name;
+use crate::analysis::functions::helpers::{StatusEnds, is_noreturn_name};
 use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, build_callers_and_names, fuel_for,
     mix, push_site,
@@ -275,7 +275,7 @@ impl Known<'_> {
     /// ([`Known::noreturn_import`]), or glibc's `error` with a nonzero
     /// status ([`Known::exits_with_status`]). The last is tentative: the
     /// call and the addresses a way in would break it at go to
-    /// `status_ends` until the walk has every branch ([`reopen`]).
+    /// `status_ends` until the walk has every branch ([`StatusEnds::reopen`]).
     ///
     /// # Arguments
     ///
@@ -290,7 +290,7 @@ impl Known<'_> {
         callee: Option<u64>,
         seen: &FxHashSet<u64>,
         followed: &BTreeSet<u64>,
-        status_ends: &mut Vec<(u64, Vec<u64>)>,
+        status_ends: &mut StatusEnds,
     ) -> bool {
         if callee.is_some_and(|t| self.noreturn.contains(&t))
             || self.noreturn_import(insn, insn.target())
@@ -300,7 +300,7 @@ impl Known<'_> {
         let Some(ways) = self.exits_with_status(insn, seen, followed) else {
             return false;
         };
-        status_ends.push((insn.va, ways));
+        status_ends.hold(insn.va, insn.va.wrapping_add(STEP), ways);
         true
     }
 
@@ -391,28 +391,24 @@ enum Jump {
     Unless,
 }
 
-/// Takes back the first call ended for its status that a branch found
-/// since enters on the way from the status to the call.
-///
-/// The walk asks each time its queue runs dry, so the calls still ended
-/// when it finishes were checked against every branch of the function;
-/// each call is taken back at most once, so the asking ends.
+/// Queues a branch target inside the function, which may be a way in to a
+/// call ended for its status.
 ///
 /// # Arguments
 ///
-/// * `status_ends` - The calls ended for their status, each with the
-///   addresses a way in breaks it at ([`Known::exits_with_status`]).
+/// * `t` - The target.
 /// * `followed` - The branch targets inside the function so far.
-///
-/// # Returns
-///
-/// The address after the call taken back, for the walk to follow.
-fn reopen(status_ends: &mut Vec<(u64, Vec<u64>)>, followed: &BTreeSet<u64>) -> Option<(u64, Via)> {
-    let at = status_ends
-        .iter()
-        .position(|(_, ways)| ways.iter().any(|w| followed.contains(w)))?;
-    let (call, _) = status_ends.remove(at);
-    Some((call.wrapping_add(STEP), Via::Fall))
+/// * `status_ends` - The calls ended for their status so far.
+/// * `pending` - The addresses the walk has yet to take.
+fn follow(
+    t: u64,
+    followed: &mut BTreeSet<u64>,
+    status_ends: &mut StatusEnds,
+    pending: &mut Vec<(u64, Via)>,
+) {
+    followed.insert(t);
+    status_ends.enter(t);
+    pending.push((t, Via::Branch));
 }
 
 /// How a pending address was reached.
@@ -547,7 +543,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut after_calls: BTreeSet<u64> = BTreeSet::new();
     let mut found_noreturn: BTreeSet<u64> = BTreeSet::new();
     let mut unless_reached: Vec<u64> = Vec::new();
-    let mut ends: Vec<(u64, Vec<u64>)> = Vec::new();
+    let mut ends = StatusEnds::default();
     let (mut junk, mut terminated, mut fell_into_start, mut bad_entry, mut overlong) =
         (false, false, false, false, false);
     let mut enters_covered = false;
@@ -555,7 +551,10 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut tables: Vec<Table> = Vec::new();
     let mut rounds = 0;
     loop {
-        while let Some((va, via)) = pending.pop().or_else(|| reopen(&mut ends, &followed)) {
+        while let Some((va, via)) = pending
+            .pop()
+            .or_else(|| ends.reopen().map(|(_, next)| (next, Via::Fall)))
+        {
             if seen.contains(&va) {
                 continue;
             }
@@ -601,8 +600,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                         } else if guess && known.covers(t) {
                             enters_covered = true;
                         } else {
-                            followed.insert(t);
-                            pending.push((t, Via::Branch));
+                            follow(t, &mut followed, &mut ends, &mut pending);
                         }
                     }
                     if falls_into_start {
@@ -624,8 +622,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                     Some(t) => match jump_kind(known, entry, t, torn_down.contains(&va)) {
                         Jump::Within if guess && known.covers(t) => enters_covered = true,
                         Jump::Within => {
-                            followed.insert(t);
-                            pending.push((t, Via::Branch));
+                            follow(t, &mut followed, &mut ends, &mut pending);
                         }
                         Jump::Tail => {
                             callees.insert(t);
@@ -677,8 +674,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                 } else if guess && known.covers(t) {
                     enters_covered = true;
                 } else {
-                    followed.insert(t);
-                    pending.push((t, Via::Branch));
+                    follow(t, &mut followed, &mut ends, &mut pending);
                 }
             }
             tables.push(table);

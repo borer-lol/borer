@@ -10,7 +10,8 @@ use borer_engine::analysis::decompile::view::view_of;
 use borer_engine::analysis::decompile::{decompile, decompile_raw};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Parameter, Subprogram};
-use borer_engine::program::{Arch, BinaryFormat, Program};
+use borer_engine::num::from_usize;
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 use borer_engine::view::Ref;
 
 use super::shapes::{
@@ -852,4 +853,121 @@ fn compares_in_a_row(compares: usize) -> Program {
         code.iter().flat_map(|w| w.to_le_bytes()).collect(),
         Arch::Arm,
     )
+}
+
+/// The slot of glibc's `error` in what [`reopened_calls`] builds.
+const ERROR_SLOT: u64 = ENTRY + 0x10_0000;
+
+/// Returns an ELF function of `2 * calls` calls to glibc's `error` with
+/// status 1, a branch past each, then `calls` branches to the later half of
+/// the calls and a return.
+///
+/// A branch past the `mov` that sets the status is a way in, so the later
+/// half returns and the instruction after each of its calls runs. That
+/// instruction after a call of the first half is never reached.
+///
+/// # Arguments
+///
+/// * `code` - The function's bytes of a number of calls.
+/// * `arch` - Its machine.
+/// * `calls` - Half the calls.
+fn reopened_calls(code: fn(usize) -> Vec<u8>, arch: Arch, calls: usize) -> Program {
+    let mut bytes = code(calls);
+    let size = from_usize(bytes.len());
+    bytes.extend([0; 8]);
+    let sections = vec![
+        Section::mapped(".text", ENTRY, 0, size, false, true),
+        Section::mapped(".got", ERROR_SLOT, size, 8, true, false),
+    ];
+    let mut p = Program::raw(bytes, arch, 0x40_0000, Some(ENTRY), sections);
+    p.format = BinaryFormat::Elf;
+    p.symbols.push(Symbol {
+        name: "error".to_owned(),
+        addr: ERROR_SLOT,
+        kind: SymbolKind::Import,
+    });
+    p
+}
+
+/// Returns the x64 bytes of [`reopened_calls`], the stub of `error` last.
+///
+/// # Arguments
+///
+/// * `calls` - Half the calls.
+fn reopened_on_x64(calls: usize) -> Vec<u8> {
+    let stub = wide(34 * calls + 1);
+    let mut code = Vec::new();
+    for _ in 0..2 * calls {
+        code.extend([0x75, 0x0c]); // ASM: jne the next block
+        code.extend([0xbf, 0x01, 0x00, 0x00, 0x00]); // ASM: mov edi, 1
+        code.push(0xe8); // ASM: call the stub
+        code.extend(le32(stub - (wide(code.len()) + 4)));
+        code.extend([0xff, 0xc1]); // ASM: inc ecx
+    }
+    for k in calls..2 * calls {
+        code.extend([0x0f, 0x85]); // ASM: jne the call of block k
+        code.extend(le32(wide(14 * k + 7) - (wide(code.len()) + 4)));
+    }
+    code.push(0xc3); // ASM: ret
+    let slot = i64::try_from(ERROR_SLOT - ENTRY).expect("the slot is near");
+    code.extend([0xff, 0x25]); // ASM: jmp [the slot]
+    code.extend(le32(slot - (stub + 6)));
+    code
+}
+
+/// Returns the arm64 bytes of [`reopened_calls`], the stub of `error` last.
+///
+/// # Arguments
+///
+/// * `calls` - Half the calls.
+fn reopened_on_arm64(calls: usize) -> Vec<u8> {
+    let field = |distance: i64, bits: u32| {
+        u32::try_from(distance & ((1 << bits) - 1)).expect("the field fits its bits")
+    };
+    let stub = 9 * calls + 1;
+    let mut code: Vec<u32> = Vec::new();
+    for _ in 0..2 * calls {
+        code.push(0x3500_0081); // ASM: cbnz w1, the next block
+        code.push(0x5280_0020); // ASM: mov w0, #1
+        code.push(0x9400_0000 | field(wide(stub) - wide(code.len()), 26)); // ASM: bl the stub
+        code.push(0x1100_0442); // ASM: add w2, w2, #1
+    }
+    for k in calls..2 * calls {
+        let back = field(wide(4 * k + 2) - wide(code.len()), 19);
+        code.push(0x3500_0001 | back << 5); // ASM: cbnz w1, the call of block k
+    }
+    code.push(0xd65f_03c0); // ASM: ret
+    let page = |va: u64| i64::try_from(va >> 12).expect("a page number fits");
+    let pages = page(ERROR_SLOT) - page(ENTRY + 4 * from_usize(stub));
+    code.extend([
+        0x9000_0010 | field(pages, 2) << 29 | field(pages >> 2, 19) << 5, // ASM: adrp x16, the slot
+        0xf940_0211,                                                      // ASM: ldr x17, [x16]
+        0x9100_0210,                                                      // ASM: add x16, x16, #0
+        0xd61f_0220,                                                      // ASM: br x17
+    ]);
+    code.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Calls to `error` that a branch found later enters past their status are
+/// taken back in time that grows with the calls.
+///
+/// Each one taken back was looked for from the first call still ended, past
+/// the half that stay so, the square of the calls. Eight times the calls may
+/// take 24 times as long.
+#[test]
+fn many_calls_a_later_branch_enters_load_in_linear_time() {
+    let _serial = super::serial();
+    let shapes: [(&str, fn(usize) -> Vec<u8>, Arch); 2] = [
+        ("reopened x64 calls", reopened_on_x64, Arch::X86_64),
+        ("reopened arm64 calls", reopened_on_arm64, Arch::Arm64),
+    ];
+    for (what, code, arch) in shapes {
+        assert_scales(what, 500, 8, 24, |calls| {
+            let p = reopened_calls(code, arch, calls);
+            let (a, took) = timed(|| Analysis::compute(&p));
+            let walked = a.function(ENTRY).map(|f| f.instr_count);
+            assert_eq!(walked, Some(8 * calls + 1), "{what}: {calls}");
+            took
+        });
+    }
 }

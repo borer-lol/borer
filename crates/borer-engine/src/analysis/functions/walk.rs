@@ -1447,6 +1447,7 @@ impl Recorded {
     fn arrive(&mut self, va: u64, via: Via) {
         if via == Via::Branch || !self.by_next.contains_key(&va) {
             self.entered.insert(va);
+            self.status_ends.enter(va);
         }
     }
 
@@ -1745,7 +1746,7 @@ pub(super) fn walk_function(
     let mut zero_bytes = false;
     let mut surely_data = false;
     let mut after_noreturn: Vec<u64> = Vec::new();
-    let mut ended: Vec<u64> = Vec::new();
+    let mut ended: BTreeSet<u64> = BTreeSet::new();
     let mut odd: Option<&'static str> = None;
     let mut prologue = false;
     let mut frame_opened = false;
@@ -2004,7 +2005,7 @@ pub(super) fn walk_function(
                         || exits_with_status(cursors, status_exits, &instr, &mut recorded);
                     if ends_here || known {
                         terminated = true;
-                        ended.push(addr);
+                        ended.insert(addr);
                         if !ends_here && unwind_nop(cursors, entry, next) {
                             after_noreturn.push(next);
                         }
@@ -2023,7 +2024,7 @@ pub(super) fn walk_function(
                         || exits_with_status(cursors, status_exits, &instr, &mut recorded)
                     {
                         terminated = true;
-                        ended.push(addr);
+                        ended.insert(addr);
                         if unwind_nop(cursors, entry, next) {
                             after_noreturn.push(next);
                         }
@@ -2078,7 +2079,7 @@ pub(super) fn walk_function(
         visited.remove(addr);
     }
     recs.sort_unstable_by_key(|(addr, _)| *addr);
-    dedup_sorted(&mut ended);
+    let ended: Vec<u64> = ended.into_iter().collect();
     let blocks = build_blocks(entry, &recs, &tables, &tail_nops, &ended);
     let start = recs.first().map_or(entry, |(addr, _)| *addr);
     let end = recs.iter().map(|(_, r)| r.next).max().unwrap_or(entry);
