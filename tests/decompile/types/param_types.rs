@@ -905,6 +905,19 @@ fn a_call_that_passes_a_name_of_two_meanings_is_not_declared() {
     }
 }
 
+/// Reads the typedefs of a file of no more than these two sections.
+fn typedefs_of(info: &[u8], abbrev: &[u8]) -> Typedefs {
+    let section = |name, from: usize, bytes: &[u8]| {
+        let size = |n| u64::try_from(n).expect("fits");
+        Section::mapped(name, 0, size(from), size(bytes.len()), false, false)
+    };
+    let sections = [
+        section(".debug_info", 0, info),
+        section(".debug_abbrev", info.len(), abbrev),
+    ];
+    dwarf::read(&sections, &[], &[info, abbrev].concat(), Arch::X86_64).typedefs
+}
+
 /// Returns the typedefs of a file whose names the reader cannot reach.
 ///
 /// The names are in the form `DW_FORM_strx1`, which clang writes for DWARF 5:
@@ -917,11 +930,7 @@ fn unread_typedefs() -> Typedefs {
     let info = [
         0x10, 0, 0, 0, 0x05, 0, 0x01, 0x08, 0, 0, 0, 0, 0x01, 0x00, 0x02, 0x01, 0x0c, 0, 0, 0,
     ];
-    let sections = [
-        Section::mapped(".debug_info", 0, 0, 20, false, false),
-        Section::mapped(".debug_abbrev", 0, 20, 17, false, false),
-    ];
-    dwarf::read(&sections, &[], &[&info[..], &abbrev].concat(), Arch::X86_64).typedefs
+    typedefs_of(&info, &abbrev)
 }
 
 /// A file whose typedefs have names the reader cannot reach keeps the C
@@ -942,10 +951,15 @@ fn a_library_type_name_is_defined_beside_names_left_unread() {
 
 /// A name the file reads as one it left unread does not take the C library's
 /// definition, which may be of another width.
+///
+/// The unit's 100 pointers are more than the heap of so small a file holds, so
+/// a name not here may have been left out, and one that is here is certain.
 #[test]
 fn a_type_name_that_leads_to_an_unread_one_is_not_the_library_s() {
     let mut p = calls_foo();
-    p.debug_typedefs = unread_typedefs();
+    let header = [0x6c, 0, 0, 0, 0x05, 0, 0x01, 0x08, 0, 0, 0, 0];
+    let info = [&header[..], &[0x01; 100]].concat();
+    p.debug_typedefs = typedefs_of(&info, &[0x01, 0x0f, 0x00, 0x00, 0x00, 0x00]);
     p.debug_typedefs.state("u_long", Some("my_u32".to_owned()));
     let text = text_with_foo(&p, "int Foo(u_long n)");
     assert!(!text.contains("#define u_long unsigned long"), "{text}");
