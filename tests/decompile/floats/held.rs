@@ -95,8 +95,8 @@ fn the_bits_of_two_loads_a_store_may_change_are_not_converted() {
         0x1_4000_1000,
     );
     assert_eq!(declared(&text, "double"), 2, "{text}");
-    assert!(!text.contains("= *(uint64_t*)"), "{text}");
-    assert!(!text.contains("uint64_t *"), "{text}");
+    assert!(text.contains("= *(double*)a1;"), "{text}");
+    assert!(text.contains("= *(double*)a2;"), "{text}");
 }
 
 /// Two vectors that take each other's value at a loop's end pass through a
