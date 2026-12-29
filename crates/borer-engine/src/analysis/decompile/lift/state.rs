@@ -2290,9 +2290,9 @@ impl<'a> Exec<'_, 'a> {
     /// ([`Self::end_fact`]).
     ///
     /// Dead flags are dropped instead of protected, and so is a compare in
-    /// the status word an instruction already read ([`Status::read`]). What
-    /// `ah` holds is forgotten once its own expression goes stale: read again
-    /// it would be another value.
+    /// the status word an instruction already read ([`Status::read`]) or none
+    /// will ([`Exec::status_needed`]). What `ah` holds is forgotten once its
+    /// own expression goes stale: read again it would be another value.
     ///
     /// PERF: every store, call and value written out asks, and most make no
     /// operand stale, so the flags are taken apart only for one that is.
@@ -2311,7 +2311,7 @@ impl<'a> Exec<'_, 'a> {
             self.env.status_ah = Some(ah);
         }
         if let Some(mut status) = self.env.status.take()
-            && !(status.read && status.flags.any_operand(pred))
+            && !((status.read || !self.status_needed) && status.flags.any_operand(pred))
         {
             status.flags = self.held_flags(status.flags, pred);
             self.env.status = Some(status);
