@@ -983,7 +983,7 @@ mod tests {
         ];
         let mut rng = Rng(0x756e_7265);
         let (mut constants, mut calls) = (0, 0);
-        for _ in 0..20_000 {
+        for _ in 0..60_000 {
             let line: String = (0..1 + rng.below(12)).map(|_| rng.pick(&PIECES)).collect();
             let l = Line::of(&line);
             let passed = (0..l.toks.len()).any(|k| {
