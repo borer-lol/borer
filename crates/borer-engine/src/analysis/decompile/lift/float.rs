@@ -1,7 +1,9 @@
 //! x87 and vector instructions: the floating-point stack, float writes and
 //! masks.
 
+use super::crossing::Compared;
 use super::*;
+use crate::analysis::decompile::lift_a64::mem::libm_width;
 
 /// Evaluates a four-lane mask as the four bits `movmskps` would gather.
 /// Each lane must be known to be exactly zero or all ones. The latter is a
@@ -393,17 +395,104 @@ impl Exec<'_, '_> {
     }
 
     /// The type the text declares a variable with: the first declaration,
-    /// else the one it would be declared with now.
+    /// else the one it would be declared with now. A global is declared with
+    /// the type of its first access, where that is as wide as the read.
     ///
     /// # Arguments
     ///
     /// * `key` - The variable.
     fn declared_ty(&self, key: Key) -> Ty {
-        self.ctx
-            .declared
-            .get(&key)
-            .copied()
-            .unwrap_or_else(|| self.ty_of(key))
+        let declared = match key {
+            Key::Global(a, bits) => {
+                let first = self.ctx.global_types.get(&a);
+                first.filter(|ty| ty.bits() == bits)
+            }
+            Key::Reg(_)
+            | Key::Slot(_)
+            | Key::Tmp(_)
+            | Key::Param(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_) => self.ctx.declared.get(&key),
+        };
+        declared.copied().unwrap_or_else(|| self.ty_of(key))
+    }
+
+    /// Returns the width of the float a value is in C, a variable at the type
+    /// the text declares it.
+    ///
+    /// A float operation is as wide as either operand says, since the
+    /// instruction it comes from reads both at one width.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    ///
+    /// # Returns
+    ///
+    /// 32 or 64, or `None` for an integer and for a float no operand of which
+    /// has a declared width.
+    pub(super) fn float_width(&self, v: &Expr) -> Option<u8> {
+        match v {
+            Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).map(|ty| ty.bits()),
+            Expr::Var(key) => self
+                .declared_float(*key)
+                .then(|| self.declared_ty(*key).bits()),
+            Expr::Bin(op, l, r) if op.is_float() => self.float_width(l).max(self.float_width(r)),
+            Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, x) => self.float_width(x),
+            Expr::Ternary(_, a, b) => self.float_width(a).max(self.float_width(b)),
+            Expr::Helper(Helper::Fabs, args) => args.first().and_then(|x| self.float_width(x)),
+            Expr::Call(name, _) => libm_width(name).or_else(|| float_lane(v)),
+            _ => float_lane(v),
+        }
+    }
+
+    /// Returns the type of a temporary that holds a value whole.
+    ///
+    /// C converts what it assigns, so a float kept in an integer loses its
+    /// fraction and a vector kept in a word its upper half. A float is held at
+    /// its own width, a value wider than a word at the type of the variable it
+    /// belongs to, anything else in a word. An x87 register is a `double`
+    /// whatever its value was loaded from.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `home` - The variable it is the value of.
+    pub(super) fn held_ty(&self, v: &Expr, home: Key) -> Ty {
+        if home.is_x87() {
+            return Ty::F64;
+        }
+        match (self.float_width(v), self.declared_ty(home)) {
+            (Some(bits), _) => Ty::from_size(usize::from(bits / 8), true),
+            (None, ty) if v.is_float() || ty.bits() > self.word_ty().bits() => ty,
+            (None, _) => self.word_ty(),
+        }
+    }
+
+    /// Returns the type of a copy of an operand of the flags ([`Compared::ty`]).
+    ///
+    /// A variable the text declares an integer holds a float's bits, which C would
+    /// round to a `double`, so its copy is an integer too.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The operand.
+    /// * `by` - How the condition reads it.
+    pub(super) fn compared_ty(&self, e: &Expr, by: Compared) -> Ty {
+        let integer = match e {
+            Expr::Var(slot @ Key::Slot(_)) => {
+                let declared = self.ctx.declared.get(slot);
+                declared.is_some_and(|ty| !ty.is_float())
+            }
+            Expr::Var(_) => self.float_width(e).is_none() && !self.float_param(e),
+            _ => false,
+        };
+        let by = match by {
+            Compared::Float(bits) if integer => Compared::Integer(bits),
+            Compared::Float(_) | Compared::Integer(_) | Compared::Word => by,
+        };
+        by.ty(self.word_ty())
     }
 
     /// Sets the scalar type a vector register holds, replacing one already noted.

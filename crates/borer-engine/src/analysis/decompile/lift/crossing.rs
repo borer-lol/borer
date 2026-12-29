@@ -37,6 +37,92 @@ fn held_value(flags: &mut Flags) -> Option<&mut Expr> {
     }
 }
 
+/// How a condition reads an operand of the flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Compared {
+    /// As an integer of this many bits.
+    Integer(u8),
+    /// As a float of this many bits.
+    Float(u8),
+    /// As a truth or a word.
+    Word,
+}
+
+impl Compared {
+    /// Returns the type a copy of the operand is declared with: the float
+    /// compared, else a word, or the integer compared where a word cannot hold
+    /// it.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - The type of a word.
+    pub(super) fn ty(self, word: Ty) -> Ty {
+        match self {
+            Compared::Float(bits) => Ty::from_size(usize::from(bits / 8), true),
+            Compared::Integer(bits) if bits > word.bits() => Ty::from_bits(bits),
+            Compared::Integer(_) | Compared::Word => word,
+        }
+    }
+
+    /// Returns the low bits an integer compare looks at, `None` for any other
+    /// condition.
+    pub(super) fn bits(self) -> Option<u8> {
+        match self {
+            Compared::Integer(bits) => Some(bits),
+            Compared::Float(_) | Compared::Word => None,
+        }
+    }
+}
+
+/// Rewrites every operand of the flags.
+///
+/// The two sides of a compare are rewritten once where they are the same:
+/// `test r, r` compares a value with itself, and copied once the condition
+/// reads `t == 0` rather than `(t1 & t2) == 0`.
+///
+/// # Arguments
+///
+/// * `flags` - The flags.
+/// * `rewrite` - Returns what takes the place of an operand, from how the
+///   condition reads it.
+pub(super) fn map_operands(flags: Flags, rewrite: &mut dyn FnMut(Expr, Compared) -> Expr) -> Flags {
+    let mut pair = |l: Expr, r: Expr, by: Compared| {
+        let same = l == r;
+        let l = rewrite(l, by);
+        let r = if same { l.clone() } else { rewrite(r, by) };
+        (l, r)
+    };
+    match flags {
+        Flags::Cmp(l, r, b) => {
+            let (l, r) = pair(l, r, Compared::Integer(b));
+            Flags::Cmp(l, r, b)
+        }
+        Flags::Float(l, r, b) => {
+            let (l, r) = pair(l, r, Compared::Float(b));
+            Flags::Float(l, r, b)
+        }
+        Flags::FCmp(p, l, r, b) => {
+            let (l, r) = pair(l, r, Compared::Float(b));
+            Flags::FCmp(p, l, r, b)
+        }
+        Flags::Test(l, r, b) => {
+            let (l, r) = pair(l, r, Compared::Integer(b));
+            Flags::Test(l, r, b)
+        }
+        Flags::Result(e, b) => Flags::Result(rewrite(e, Compared::Integer(b)), b),
+        Flags::Shift(e, b, c) => {
+            Flags::Shift(rewrite(e, Compared::Word), b, rewrite(c, Compared::Word))
+        }
+        Flags::Add(l, r, b) => {
+            let by = Compared::Integer(b);
+            Flags::Add(rewrite(l, by), rewrite(r, by), b)
+        }
+        Flags::Carry(e) => Flags::Carry(rewrite(e, Compared::Word)),
+        Flags::Truth(e, cc) => Flags::Truth(rewrite(e, Compared::Word), cc),
+        Flags::Unknown => Flags::Unknown,
+    }
+}
+
 impl Exec<'_, '_> {
     /// Writes the truth or the word the flags hold to the shared temporary
     /// that carries them out of the block, where the dataflow chose one

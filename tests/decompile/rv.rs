@@ -19,6 +19,7 @@ use borer_engine::analysis::render::calls_tsv;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
+use crate::declared;
 use crate::rv_image::{AT, assemble, image};
 
 /// Decompiles every function of a routine, in address order.
@@ -739,6 +740,34 @@ fn a_double_two_branches_compute_stays_a_double() {
     let text = decompiled(&code, Arch::RiscV64).concat();
     assert!(text.contains("double "), "{text}");
     assert!(!text.contains("uint64_t v"), "{text}");
+}
+
+/// Two floats that take each other's value at a loop's end pass through a
+/// variable of their own type, at each width.
+///
+/// The loop is `t = x + y; x = y; y = t`, `a0` times round.
+#[test]
+fn a_float_parked_at_a_loops_end_stays_a_float() {
+    let double = [
+        (0x02b5_7153, 4), // ASM: fadd.d ft2, fa0, fa1
+        (0x22b5_8553, 4), // ASM: fmv.d fa0, fa1
+        (0x2221_05d3, 4), // ASM: fmv.d fa1, ft2
+        (0xfff5_0513, 4), // ASM: addi a0, a0, -1
+        (0xfe05_18e3, 4), // ASM: bnez a0, 0x10000
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let single = [
+        (0x00b5_7153, 4), // ASM: fadd.s ft2, fa0, fa1
+        (0x20b5_8553, 4), // ASM: fmv.s fa0, fa1
+        (0x2021_05d3, 4), // ASM: fmv.s fa1, ft2
+        (0xfff5_0513, 4), // ASM: addi a0, a0, -1
+        (0xfe05_18e3, 4), // ASM: bnez a0, 0x10000
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    for (code, ty) in [(&double, "double"), (&single, "float")] {
+        let text = decompiled(code, Arch::RiscV64).concat();
+        assert_eq!(declared(&text, ty), 3, "{text}");
+    }
 }
 
 /// A negation of a minimum and an absolute value of a fused multiply-add
