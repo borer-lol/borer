@@ -43,6 +43,39 @@ fn a_shared_system_call_is_named_by_the_function_read() {
     }
 }
 
+/// What a system call alone reads from memory stays in its line, and stands
+/// before a store the call may see.
+#[test]
+fn a_load_only_a_system_call_reads_stays_in_its_line() {
+    let loads = [
+        0xf940_0802, // ASM: ldr x2, [x0, #0x10]
+        0xf940_0401, // ASM: ldr x1, [x0, #0x8]
+    ];
+    let call = [
+        0xd280_0020, // ASM: mov x0, #0x1
+        0xd280_0808, // ASM: mov x8, #0x40
+        0xd400_0001, // ASM: svc #0
+    ];
+    let words = [&loads[..], &call, &[0xd65f_03c0]].concat(); // ASM: ret
+    let text = lifted_linux(Arch::Arm64, &code_of(&words));
+    let line = text.lines().find(|l| l.contains("write(1, ")).expect(&text);
+    assert_eq!(line.matches("a1").count(), 2, "{text}");
+    let stored = [
+        0xd100_43ff, // ASM: sub sp, sp, #0x10
+        0xf940_0002, // ASM: ldr x2, [x0]
+        0xf900_03e3, // ASM: str x3, [sp]
+        0x9100_03e1, // ASM: mov x1, sp
+    ];
+    let end = [
+        0x9100_43ff, // ASM: add sp, sp, #0x10
+        0xd65f_03c0, // ASM: ret
+    ];
+    let words = [&stored[..], &call, &end].concat();
+    let text = lifted_linux(Arch::Arm64, &code_of(&words));
+    ordered(&text, "a1;", "local_10 = ");
+    ordered(&text, "local_10 = ", "write(1, &local_10, ");
+}
+
 /// A system call with a variable argument list is shown with no more
 /// arguments than the kernel's own function takes, however many registers
 /// were set.

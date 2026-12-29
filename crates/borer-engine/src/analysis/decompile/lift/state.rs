@@ -2072,11 +2072,21 @@ impl<'a> Exec<'_, 'a> {
     /// call is about to change memory; a register nothing reads later is
     /// forgotten instead.
     pub(in crate::analysis::decompile) fn protect_memory(&mut self) {
+        self.protect_memory_but(&[]);
+    }
+
+    /// Writes out what [`Exec::protect_memory`] does but the values of some
+    /// registers, which the instruction being lifted reads last.
+    ///
+    /// # Arguments
+    ///
+    /// * `last` - The registers.
+    pub(super) fn protect_memory_but(&mut self, last: &[Key]) {
         let readers: Vec<Key> = self
             .env
             .vals
             .iter()
-            .filter(|(_, v)| v.mem_dependent())
+            .filter(|(k, v)| v.mem_dependent() && !last.contains(k))
             .map(|(k, _)| *k)
             .collect();
         self.write_out_readers(readers);
