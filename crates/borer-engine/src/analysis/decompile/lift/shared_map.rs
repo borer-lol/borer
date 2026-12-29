@@ -253,6 +253,33 @@ impl<K: Copy + Ord, V: Clone> SharedMap<K, V> {
     }
 }
 
+impl<K: Copy + Ord, V: Copy + Ord> SharedMap<K, V> {
+    /// Raises the value of a key to at least `value`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key.
+    /// * `value` - The value, which a key without one takes.
+    pub(in crate::analysis::decompile) fn raise(&mut self, key: K, value: V) {
+        if self.get(&key).is_none_or(|held| *held < value) {
+            self.insert(key, value);
+        }
+    }
+
+    /// Raises each entry to the one another map holds there, for facts that
+    /// need only hold on some path.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other map.
+    pub(in crate::analysis::decompile) fn join(&mut self, other: &Self) {
+        let apart: Vec<(K, V)> = other.apart(self).map(|(&k, &v)| (k, v)).collect();
+        for (k, v) in apart {
+            self.raise(k, v);
+        }
+    }
+}
+
 impl<K: Copy + Ord, V: Clone + PartialEq> SharedMap<K, V> {
     /// Returns the entries another map does not hold alike, in key order.
     ///

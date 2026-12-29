@@ -189,39 +189,47 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
     super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
-/// Twice the blocks that each fill a stack slot of their own take at most
-/// three times the heap to decompile.
+/// Checks that a function of 256 blocks takes at most three times the heap
+/// one of 128 does to decompile, where each block leaves the ones after it
+/// facts of its own.
 ///
-/// The function is `sub rsp, frame`, then per block a constant stored to a
-/// fresh slot and a branch to the one exit. A block's state knows every slot
-/// stored before it, and a copy of them all per block took four times the
-/// heap for twice the blocks, 3.6 GB for 4,096 of them.
-#[test]
-fn a_slot_filled_per_block_decompiles_in_little_heap() {
+/// A block's state knows what every block before it left. A copy of it all
+/// per block takes four times the heap for twice the blocks.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set, x86 or x64.
+/// * `head` - What the function starts with.
+/// * `fill` - The instructions that leave the fact of a number, as many
+///   bytes for each. A block holds sixteen, then a branch to `tail`.
+/// * `tail` - The one exit.
+fn blocks_that_fill_take_little_heap(
+    arch: Arch,
+    head: &[u8],
+    fill: impl Fn(u32) -> Vec<u8>,
+    tail: &[u8],
+) {
+    const FILLS: u32 = 16;
     let _serial = super::serial();
     let filled = |blocks: u32| {
-        let frame = (8 * blocks + 0x28).to_le_bytes();
-        let mut code = vec![0x48, 0x81, 0xec]; // ASM: sub rsp, frame
-        code.extend(frame);
+        let mut code = head.to_vec();
         for i in 0..blocks {
-            code.extend([0xc7, 0x84, 0x24]); // ASM: mov dword [rsp + 8 * i], i + 7
-            code.extend((8 * i).to_le_bytes());
-            code.extend((i + 7).to_le_bytes());
-            code.extend([0xf7, 0xc1]); // ASM: test ecx, 1 << (i % 31)
+            let start = code.len();
+            code.extend((0..FILLS).flat_map(|n| fill(FILLS * i + n)));
+            code.extend([0xf7, 0xc7]); // ASM: test edi, 1 << (i % 31)
             code.extend((1u32 << (i % 31)).to_le_bytes());
-            code.extend([0x0f, 0x85]); // ASM: jnz to the add below
-            code.extend((23 * (blocks - 1 - i)).to_le_bytes());
+            code.extend([0x0f, 0x85]); // ASM: jnz to the tail
+            let block = u32::try_from(code.len() + 4 - start).unwrap();
+            code.extend((block * (blocks - 1 - i)).to_le_bytes());
         }
-        code.extend([0x48, 0x81, 0xc4]); // ASM: add rsp, frame
-        code.extend(frame);
-        code.push(0xc3); // ASM: ret
+        code.extend(tail);
         let size = u64::try_from(code.len()).unwrap();
         let text = Section::mapped(".text", 0x1000, 0, size, false, true);
-        let p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        let p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
         let a = Analysis::compute(&p);
         (p, a)
     };
-    let [short, long] = [256, 512].map(|blocks| {
+    let [short, long] = [128, 256].map(|blocks| {
         let (_, text, peak) = super::comparable(
             || filled(blocks),
             |(p, a)| decompile(p, a, &Overlay::default(), 0x1000),
@@ -231,7 +239,97 @@ fn a_slot_filled_per_block_decompiles_in_little_heap() {
     });
     assert!(
         long < 3 * short,
-        "{short} bytes for 256 blocks, {long} for 512"
+        "{short} bytes for 128 blocks, {long} for 256"
+    );
+}
+
+/// Returns an instruction that ends in 32 bits of displacement or constant.
+///
+/// # Arguments
+///
+/// * `opcode` - Its bytes before them.
+/// * `last` - Their value.
+fn with_dword(opcode: &[u8], last: u32) -> Vec<u8> {
+    [opcode, &last.to_le_bytes()].concat()
+}
+
+/// Blocks that each fill stack slots of their own decompile in little heap.
+#[test]
+fn a_slot_filled_per_block_decompiles_in_little_heap() {
+    blocks_that_fill_take_little_heap(
+        Arch::X86_64,
+        &[0x48, 0x81, 0xec, 0x00, 0x00, 0x04, 0x00], // ASM: sub rsp, 0x40000
+        |i| {
+            let store = [0xc7, 0x84, 0x24]; // ASM: mov dword [rsp + 8 * i], i + 7
+            with_dword(&with_dword(&store, 8 * i), i + 7)
+        },
+        &[
+            0x48, 0x81, 0xc4, 0x00, 0x00, 0x04, 0x00, // ASM: add rsp, 0x40000
+            0xc3, // ASM: ret
+        ],
+    );
+}
+
+/// Blocks that each push words a call left nothing in decompile in little
+/// heap.
+#[test]
+fn a_room_pushed_per_block_decompiles_in_little_heap() {
+    blocks_that_fill_take_little_heap(
+        Arch::X86,
+        &[
+            0x55, // ASM: push ebp
+            0x89, 0xe5, // ASM: mov ebp, esp
+            0xff, 0xd0, // ASM: call eax
+        ],
+        |_| vec![0x51], // ASM: push ecx
+        &[
+            0x89, 0xec, // ASM: mov esp, ebp
+            0x5d, // ASM: pop ebp
+            0xc3, // ASM: ret
+        ],
+    );
+}
+
+/// Blocks that each store and load 32 bytes of the frame at offsets of their
+/// own decompile in little heap.
+#[test]
+fn a_wide_access_per_block_decompiles_in_little_heap() {
+    blocks_that_fill_take_little_heap(
+        Arch::X86_64,
+        &[0x48, 0x81, 0xec, 0x00, 0x00, 0x04, 0x00], // ASM: sub rsp, 0x40000
+        |i| {
+            let store = [0xc5, 0xfc, 0x11, 0x84, 0x24]; // ASM: vmovups [rsp + 64 * i], ymm0
+            let load = [0xc5, 0xfc, 0x10, 0x8c, 0x24]; // ASM: vmovups ymm1, [rsp + 64 * i + 32]
+            [with_dword(&store, 64 * i), with_dword(&load, 64 * i + 32)].concat()
+        },
+        &[
+            0x48, 0x81, 0xc4, 0x00, 0x00, 0x04, 0x00, // ASM: add rsp, 0x40000
+            0xc3, // ASM: ret
+        ],
+    );
+}
+
+/// Blocks that each make room of a size only known at run time decompile in
+/// little heap.
+#[test]
+fn an_alloca_per_block_decompiles_in_little_heap() {
+    blocks_that_fill_take_little_heap(
+        Arch::X86_64,
+        &[
+            0x55, // ASM: push rbp
+            0x48, 0x89, 0xe5, // ASM: mov rbp, rsp
+        ],
+        |_| {
+            vec![
+                0x48, 0x89, 0xec, // ASM: mov rsp, rbp
+                0x48, 0x29, 0xc4, // ASM: sub rsp, rax
+            ]
+        },
+        &[
+            0x48, 0x89, 0xec, // ASM: mov rsp, rbp
+            0x5d, // ASM: pop rbp
+            0xc3, // ASM: ret
+        ],
     );
 }
 

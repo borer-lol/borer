@@ -396,7 +396,7 @@ impl<'a> Exec<'_, 'a> {
         let held = self
             .env
             .allocas
-            .iter()
+            .values()
             .find(|(at, n, _)| *at == k && *n == size)
             .map(|(_, _, t)| Expr::Var(*t));
         match held {
@@ -734,7 +734,8 @@ impl<'a> Exec<'_, 'a> {
             }
         }
         if let Some((k, _)) = room_below(v) {
-            self.env.allocas.push((k, size, t));
+            let made = self.env.allocas.keys().last().map_or(0, |n| n + 1);
+            self.env.allocas.insert(made, (k, size, t));
         }
         self.env.vals.insert(sp, Expr::Var(t));
         self.env.sp = None;
@@ -1420,13 +1421,13 @@ impl<'a> Exec<'_, 'a> {
         self.env.forget_object(key);
         self.env.pointers.join(key, pointer);
         if let Some(c) = class {
-            self.env.classes.insert(key, c);
+            self.env.classes.insert(key, c.into());
         }
         if array {
-            self.env.tls_arrays.insert(key);
+            self.env.tls_arrays.insert(key, ());
         }
         if block {
-            self.env.tls_blocks.insert(key);
+            self.env.tls_blocks.insert(key, ());
         }
         if !self.emit {
             return;
