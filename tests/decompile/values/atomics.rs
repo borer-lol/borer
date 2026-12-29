@@ -618,6 +618,25 @@ fn a_bit_change_leaves_the_zero_flag_to_the_compare_before_it() {
     }
 }
 
+/// A bit test leaves the overflow flag undefined, so a `jo` after it asks
+/// for that flag by name and not whether the bit is set.
+#[test]
+fn an_overflow_read_after_a_bit_test_stays_undecided() {
+    let text = lifted(
+        &program64(&[
+            0x85, 0xd2, // ASM: test edx,edx
+            0x0f, 0xba, 0xe1, 0x03, // ASM: bt ecx,3
+            0x70, 0x03, // ASM: jo past the ret
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("flags_o("), "{text}");
+}
+
 /// A locked `not` is an atomic exclusive or with every bit set, and the
 /// branch after it reads the flags from before.
 #[test]
