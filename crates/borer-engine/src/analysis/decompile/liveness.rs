@@ -6,7 +6,7 @@ use super::lift::raising::Depths;
 use super::lift::region::Escapes;
 use super::*;
 use handlers::eh_env;
-use readers::close_readers;
+use readers::{close_readers, with_readers};
 use rounds::{Lifts, Ran, Round, Start};
 
 mod handlers;
@@ -616,6 +616,10 @@ pub(super) fn block_facts<'n, L: Lifter>(
 /// * `live` - Liveness oracle.
 /// * `processed` - Which blocks the dataflow has run at least once.
 /// * `current` - Overrides one successor's IN with the meet being computed.
+///
+/// # Returns
+///
+/// The variables, ascending.
 pub(super) fn phi_keys(
     out: &Env,
     succs: &[usize],
@@ -624,21 +628,19 @@ pub(super) fn phi_keys(
     processed: &[bool],
     current: Option<(usize, &Env)>,
 ) -> Vec<Key> {
-    out.vals
-        .iter()
-        .filter(|(k, v)| {
-            succs.iter().any(|&s| {
-                let succ_in = match current {
-                    Some((b, m)) if b == s => Some(m),
-                    _ if processed[s] => Some(&ins[s]),
-                    _ => None,
-                };
-                let Some(succ_in) = succ_in else { return false };
-                live.is_live(s, **k) && succ_in.vals.get(k) != Some(v)
-            })
-        })
-        .map(|(k, _)| *k)
-        .collect()
+    let mut phis: Vec<Key> = Vec::new();
+    for &s in succs {
+        let succ_in = match current {
+            Some((b, m)) if b == s => m,
+            _ if processed[s] => &ins[s],
+            _ => continue,
+        };
+        let lost = out.vals.apart(&succ_in.vals).map(|(k, _)| *k);
+        phis.extend(lost.filter(|&k| live.is_live(s, k)));
+    }
+    phis.sort();
+    phis.dedup();
+    phis
 }
 
 /// Returns what a block leaves over the edge to a join, with the variables
@@ -667,7 +669,7 @@ fn edge<'e>(
 ) -> Edge<'e> {
     let phis = phi_keys(out, succs, ins, live, processed, Some(current));
     let mut assigned: BTreeSet<Key> = phis.iter().copied().collect();
-    close_readers(out, phis, |k| {
+    close_readers(out, &phis, |k| {
         (!lift::is_register(k) || succs.iter().any(|&s| live.is_live(s, k))) && assigned.insert(k)
     });
     let written = |k: Key| Some((k, out.vals.get(&k)?));
@@ -753,39 +755,44 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 /// ladder whose joins forget hundreds costs their readers, not a scan per
 /// variable. Both closures are least fixpoints, the same whatever order
 /// the worklist takes, and the block's values are dropped once the second
-/// is known: [`drop_key`] forgets one variable, the same in any order.
+/// is known: [`drop_key`] forgets one variable, the same in any order. The
+/// constants the block carries are told by the runs of [`Env::vals`] it
+/// shares with the predecessor, not by a lookup of each.
 ///
 /// # Arguments
 ///
 /// * `m` - The block's IN as met so far.
 /// * `out` - The predecessor's OUT environment.
-/// * `phis` - The variables the predecessor writes out ([`phi_keys`]).
+/// * `phis` - The variables the predecessor writes out ([`phi_keys`]), each
+///   with a value in `out`, ascending.
 ///
 /// # Returns
 ///
-/// Every variable the predecessor assigns at its end: the phis and the
-/// values of its own it writes out before them.
-fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
+/// Every variable the predecessor assigns at its end, ascending: the phis
+/// and the values of its own it writes out before them.
+fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> Vec<Key> {
+    if phis.is_empty() {
+        return phis;
+    }
     if phis.iter().any(|&k| m.flags.mentions(k)) {
         m.flags = Flags::Unknown;
     }
-    for &k in &phis {
-        let v = out.vals.get(&k);
-        let stable = v.is_some_and(|v| !v.any_var(&|_| true));
-        if !(stable && m.vals.get(&k) == v) {
-            drop_key(m, k);
-        }
+    let unstable = out.vals.iter().filter(|(_, v)| v.any_var(&|_| true));
+    let changed: Vec<Key> = unstable
+        .chain(out.vals.apart(&m.vals))
+        .map(|(k, _)| *k)
+        .filter(|k| phis.binary_search(k).is_ok())
+        .collect();
+    for k in changed {
+        drop_key(m, k);
     }
-    let mut marked: BTreeSet<Key> = phis.iter().copied().collect();
-    close_readers(out, phis, |x| marked.insert(x));
+    let assigned = with_readers(out, phis);
     let mut gone: BTreeSet<Key> = BTreeSet::new();
-    close_readers(m, marked.iter().copied().collect(), |x| {
-        m.vals.contains_key(&x) && gone.insert(x)
-    });
+    close_readers(m, &assigned, |x| gone.insert(x));
     for x in gone {
         drop_key(m, x);
     }
-    marked
+    assigned
 }
 
 /// Folds `v = X;` directly followed by `return v;` into `return X;` when
@@ -1210,7 +1217,7 @@ pub(super) fn dataflow<L: Lifter>(
                 for &p in &active {
                     let phis = phi_keys(&outs[p], &succs[p], &ins, live, &processed, Some((b, &m)));
                     let assigned = forget_assigned(&mut m, &outs[p], phis);
-                    held = held.filter(|(k, ..)| !assigned.contains(k));
+                    held = held.filter(|(k, ..)| assigned.binary_search(k).is_err());
                 }
                 let left = |m: &Env| exits(&active, &outs, succs, &ins, live, &processed, (b, m));
                 if joined && active.iter().any(|&p| outs[p].knows_object(ctx)) {
@@ -1320,6 +1327,8 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::isa::x86::ConditionCode;
     use crate::program::Arch;
+
+    mod phis;
 
     /// The registers needed at each instruction of a function.
     type Rows = Vec<FxHashMap<Key, u8>>;
@@ -1923,7 +1932,7 @@ mod tests {
     /// * `m` - The block's IN as met so far.
     /// * `out` - The predecessor's OUT environment.
     /// * `phis` - The variables the predecessor writes out.
-    fn forget_assigned_plain(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
+    fn forget_assigned_plain(m: &mut Env, out: &Env, phis: Vec<Key>) -> Vec<Key> {
         if phis.iter().any(|&k| m.flags.mentions(k)) {
             m.flags = Flags::Unknown;
         }
@@ -1965,7 +1974,7 @@ mod tests {
                 written.push(x);
             }
         }
-        marked
+        marked.into_iter().collect()
     }
 
     /// The variables the drawn environments name: slots, temporaries and
