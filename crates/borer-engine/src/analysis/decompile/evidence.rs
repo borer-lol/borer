@@ -480,7 +480,7 @@ fn passes_constant(line: &str) -> bool {
 /// # Panics
 ///
 /// In a debug build, when a line it leaves unread passes one.
-fn passing(line: &str, asked: impl Fn(&str) -> bool) -> Option<Line<'_>> {
+pub(super) fn passing(line: &str, asked: impl Fn(&str) -> bool) -> Option<Line<'_>> {
     if may_pass(line, &asked) {
         return Some(Line::of(line));
     }

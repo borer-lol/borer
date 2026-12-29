@@ -95,12 +95,10 @@ fn callee_lines(text: &str, word: &str, scope: Subject<'_>) -> Vec<String> {
     }
     let mut named = Vec::new();
     let mut seen = BTreeSet::new();
-    let passes = |l: &&str| {
-        let named = || untyped.iter().any(|p| l.contains(p.as_str()));
-        !l.starts_with("//") && l.contains('(') && named()
-    };
-    'lines: for line in text.lines().filter(passes) {
-        let l = Line::of(line);
+    let names_one =
+        |l: &&str| !l.starts_with("//") && untyped.iter().any(|p| l.contains(p.as_str()));
+    let passed = |line| evidence::passing(line, |w| untyped.iter().any(|p| p == w));
+    'lines: for l in text.lines().filter(names_one).filter_map(passed) {
         for k in 0..l.toks.len() {
             if l.toks.get(k).is_none_or(|t| t.lex != Lex::Name)
                 || !untyped.iter().any(|p| p == l.word(k))
