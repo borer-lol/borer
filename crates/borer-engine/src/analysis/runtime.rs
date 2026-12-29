@@ -26,7 +26,7 @@
 //! library") state; the MSVC 32-bit helpers (`_alldiv` and its kin) are
 //! `__stdcall` and pop their stack arguments.
 
-use super::prototypes::{FloatPositions, Prototype};
+use super::prototypes::{Positions, Prototype};
 use crate::program::{Arch, BinaryFormat};
 
 /// What a parameter or a result is to the machine.
@@ -661,7 +661,7 @@ pub fn microsoft(arch: Arch, format: BinaryFormat) -> bool {
 #[must_use]
 pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
     let mut params = 0u8;
-    let mut floats = FloatPositions::default();
+    let mut floats = Positions::default();
     for a in h.params {
         let (width, float) = match (bitness, a) {
             (32, Arg::I128) => (4, false),
@@ -720,7 +720,7 @@ pub fn returns(h: &Helper, bitness: u32, microsoft: bool) -> Option<(u8, bool)> 
 
 #[cfg(test)]
 mod tests {
-    use super::{FloatPositions, HELPERS, helper, prototype, returns};
+    use super::{HELPERS, Positions, helper, prototype, returns};
     use crate::program::{Arch, BinaryFormat};
 
     /// Two 128-bit operands fill eight 32-bit stack words.
@@ -790,7 +790,7 @@ mod tests {
         assert!(!super::microsoft(Arch::X86_64, BinaryFormat::Elf));
         let powi = helper("__powidf2").expect("a helper");
         let p = prototype(powi, 64, false);
-        assert_eq!((p.params, p.floats), (2, FloatPositions::default().with(0)));
+        assert_eq!((p.params, p.floats), (2, Positions::default().with(0)));
         assert_eq!(returns(powi, 64, false), Some((64, true)));
     }
 }

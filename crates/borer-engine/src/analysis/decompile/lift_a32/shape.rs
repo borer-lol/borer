@@ -19,7 +19,7 @@ use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
 use super::call::named_syscall;
 use super::{decode_blocks, live};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
     Block, Cond, DpKind, Flow, Index, Insn, Offset, Op as AOp, Operand, PC, Reg, SP,
@@ -41,7 +41,7 @@ const STACK_PARAMS_MAX: i64 = 8;
 /// # Returns
 ///
 /// The register, or `None` past the registers the standard passes in.
-pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: FloatPositions) -> Option<Reg> {
+pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: Positions) -> Option<Reg> {
     let before = floats.before(i);
     if floats.at(i) {
         u8::try_from(before).ok().filter(|n| *n < 8).map(Reg::D)

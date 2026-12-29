@@ -18,7 +18,7 @@ use super::super::expr::{Expr, Key};
 use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
 use super::{decode_blocks, live};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::rv::{Alu, Flow, Fmt, Insn, Op as ROp, Reg, Xlen, ZERO};
 use crate::program::Program;
@@ -47,7 +47,7 @@ fn bitness(program: &Program) -> u32 {
 /// # Returns
 ///
 /// The register, or `None` past the registers the convention passes in.
-pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: FloatPositions) -> Option<Reg> {
+pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: Positions) -> Option<Reg> {
     let before = floats.before(i);
     let (make, k, count): (fn(u8) -> Reg, usize, u8) = if floats.at(i) {
         (Reg::F, before, rv_abi::FLOAT_ARGS)

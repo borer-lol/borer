@@ -9,7 +9,7 @@ use super::super::{Ctx, Shape, header, name_of};
 use super::SYSV_X64;
 use super::function::{ResultAt, result_at, shape};
 use crate::analysis::members::{Receiver::This, asserts_a_member};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::analysis::typelib::{Pass, pass_of};
 use crate::analysis::vtables::object_type;
 use crate::analysis::{
@@ -203,16 +203,12 @@ impl Placement {
     /// # Arguments
     ///
     /// * `declared` - The floating positions in the declared order.
-    pub(in crate::analysis::decompile) fn float_positions(
-        self,
-        declared: FloatPositions,
-    ) -> FloatPositions {
+    pub(in crate::analysis::decompile) fn float_positions(self, declared: Positions) -> Positions {
         match self.order {
             Order::Declared => declared,
             Order::Registers { floats, .. } => {
                 let first = self.lead + floats;
-                (first..first + declared.count())
-                    .fold(FloatPositions::default(), FloatPositions::with)
+                (first..first + declared.count()).fold(Positions::default(), Positions::with)
             }
         }
     }
@@ -992,7 +988,7 @@ mod tests {
     use crate::analysis::classes::class_layout;
     use crate::analysis::naming::parse_signature;
     use crate::analysis::protos::Proto;
-    use crate::analysis::prototypes::FloatPositions;
+    use crate::analysis::prototypes::Positions;
     use crate::analysis::{Analysis, HandedBack, Overlay, Signature};
     use crate::num::from_usize;
     use crate::program::{Arch, BinaryFormat, Program, Section};
@@ -1678,13 +1674,13 @@ mod tests {
         let floating = match standard {
             Standard::SystemV => {
                 let base = ints.max(place.lead + params.len() - floats);
-                (base..base + floats).fold(FloatPositions::default(), FloatPositions::with)
+                (base..base + floats).fold(Positions::default(), Positions::with)
             }
             Standard::Arm64 | Standard::Arm64Pe => {
                 let declared = params.iter().zip(place.lead..);
                 let declared = declared.filter(|(kind, _)| **kind == Kind::Float);
                 place.float_positions(
-                    declared.fold(FloatPositions::default(), |all, (_, at)| all.with(at)),
+                    declared.fold(Positions::default(), |all, (_, at)| all.with(at)),
                 )
             }
         };

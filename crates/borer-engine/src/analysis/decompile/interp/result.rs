@@ -16,11 +16,7 @@ impl Running<'_, '_> {
     /// # Errors
     ///
     /// When one does not evaluate, or a float cannot be passed.
-    pub(super) fn arg_values(
-        &mut self,
-        args: &[Ast],
-        target: u64,
-    ) -> Eval<(Vec<u64>, FloatPositions)> {
+    pub(super) fn arg_values(&mut self, args: &[Ast], target: u64) -> Eval<(Vec<u64>, Positions)> {
         let vals = args
             .iter()
             .map(|a| self.value(a))
@@ -47,12 +43,12 @@ impl Running<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Unchecked for a float among more than [`FloatPositions::COVERED`]
+    /// Unchecked for a float among more than [`Positions::COVERED`]
     /// arguments, or one handed to a parameter the prototype does not
     /// declare floating.
-    fn passed(&self, target: u64, vals: Vec<Val>) -> Eval<(Vec<u64>, FloatPositions)> {
+    fn passed(&self, target: u64, vals: Vec<Val>) -> Eval<(Vec<u64>, Positions)> {
         let floating = vals.iter().any(|v| v.ty.float().is_some());
-        if floating && vals.len() > FloatPositions::COVERED {
+        if floating && vals.len() > Positions::COVERED {
             return unchecked("a call passing a float among more than 32 arguments");
         }
         let proto = floating

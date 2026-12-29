@@ -33,7 +33,7 @@ use super::super::{
     Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
 };
 use super::{decode, live};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Width};
 use crate::program::Program;
@@ -62,7 +62,7 @@ const RET_LANE_DEPTH: usize = 4;
 /// # Returns
 ///
 /// The register, or `None` past the registers the standard passes in.
-pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: FloatPositions) -> Option<Reg> {
+pub(in crate::analysis::decompile) fn arg_reg(i: usize, floats: Positions) -> Option<Reg> {
     let before = floats.before(i);
     if floats.at(i) {
         u8::try_from(before)
@@ -337,7 +337,7 @@ pub(in crate::analysis::decompile) fn forwarded(ctx: &Ctx<'_>, target: Option<u6
 pub(in crate::analysis::decompile) fn declared_callee(
     ctx: &Ctx<'_>,
     t: u64,
-) -> Option<(usize, FloatPositions, bool)> {
+) -> Option<(usize, Positions, bool)> {
     let f = ctx.analysis.function(t).filter(|f| f.entry == t);
     if let Some(f) = f
         && ctx.overlay.prototypes.contains_key(&t)
@@ -365,7 +365,7 @@ pub(in crate::analysis::decompile) fn declared_callee(
 ///
 /// The positions, the floating ones, and whether a variable list
 /// follows; `None` when the library declares no function of its name.
-fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, FloatPositions, bool)> {
+fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, Positions, bool)> {
     let (d, _) = crate::analysis::decompile::header::c_decl(ctx, f)?;
     let p = lift::library_prototype(d, 64, ctx.program.format);
     Some((usize::from(p.params), p.floats, p.variadic))
@@ -383,7 +383,7 @@ fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, FloatPositions, 
 /// * `floats_read` - The vector argument registers it reads, `v0` on.
 /// * `arity` - The declared positions, the floating ones, and
 ///   whether a variable list follows.
-fn reads_fit(ints: usize, floats_read: usize, arity: (usize, FloatPositions, bool)) -> bool {
+fn reads_fit(ints: usize, floats_read: usize, arity: (usize, Positions, bool)) -> bool {
     let (count, floats, _) = arity;
     let vector = floats.count();
     ints <= count.saturating_sub(vector) && floats_read <= vector
@@ -533,11 +533,11 @@ pub(in crate::analysis::decompile) fn shape(
     let (count, floats, variadic) = match declared {
         Some(d) => d,
         None => match fixed {
-            Some(fixed) => (fixed.max(lead), FloatPositions::default(), true),
+            Some(fixed) => (fixed.max(lead), Positions::default(), true),
             None => {
                 let ints = ints.max(lead);
                 let count = ints + floats_read;
-                let floats = (ints..count).fold(FloatPositions::default(), FloatPositions::with);
+                let floats = (ints..count).fold(Positions::default(), Positions::with);
                 (count, floats, false)
             }
         },

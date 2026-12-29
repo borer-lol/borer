@@ -675,7 +675,7 @@ pub(super) struct Shape {
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
     /// ([`Shape::floats`]).
-    pub(super) float_mask: Option<FloatPositions>,
+    pub(super) float_mask: Option<Positions>,
 }
 
 impl Shape {
@@ -697,7 +697,7 @@ impl Shape {
 
     /// The floating-point positions, the bank a convention counts apart
     /// after the integer parameters.
-    pub(super) fn floats(&self) -> FloatPositions {
+    pub(super) fn floats(&self) -> Positions {
         if let Some(floats) = self.float_mask {
             return floats;
         }
@@ -710,7 +710,7 @@ impl Shape {
                 .filter_map(|r| self.conv.slot(*r))
                 .max();
             let count = last.map_or(0, |s| s + 1 - self.conv.args.len());
-            return (base..base + count).fold(FloatPositions::default(), FloatPositions::with);
+            return (base..base + count).fold(Positions::default(), Positions::with);
         }
         (0..self.conv.args.len())
             .map(|i| {
@@ -906,8 +906,8 @@ pub(super) fn shape_of(
     };
     let vectors: Vec<Register> = lift::sse_args(sse).collect();
     let last = count + vectors.len();
-    let float_mask = (!vectors.is_empty() && last <= FloatPositions::COVERED)
-        .then(|| (count..last).fold(FloatPositions::default(), FloatPositions::with));
+    let float_mask = (!vectors.is_empty() && last <= Positions::COVERED)
+        .then(|| (count..last).fold(Positions::default(), Positions::with));
     if float_mask.is_some() {
         count = last;
         params.extend(vectors);
@@ -1022,7 +1022,7 @@ pub(super) fn declared_arity(
     ctx: &Ctx<'_>,
     f: &Function,
     lead: usize,
-) -> Option<(usize, FloatPositions, bool, Declaration)> {
+) -> Option<(usize, Positions, bool, Declaration)> {
     let words = ctx.bitness == 32
         && !matches!(
             ctx.program.arch,
@@ -1054,7 +1054,7 @@ pub(super) fn declared_arity(
     }
     match &f.signature {
         Some(s) => {
-            let floats: FloatPositions = (s.params.iter())
+            let floats: Positions = (s.params.iter())
                 .map(|t| matches!(t.trim(), "float" | "double"))
                 .collect();
             Some((

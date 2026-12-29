@@ -7,7 +7,7 @@
 //! function is worked out at the first run.
 
 use super::*;
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 
 /// Per instruction of a straight line, how many later instructions read
 /// each register it writes ([`read_counts`]).
@@ -18,7 +18,7 @@ pub(super) type ReadCounts = std::sync::Arc<[FxHashMap<Key, u32>]>;
 pub(in crate::analysis::decompile) struct Memo {
     /// What each callee looked at so far takes (see
     /// [`Exec::callee_reg_params`]), set once ([`Memo::learn_arity`]).
-    callee_arity: BTreeMap<u64, (usize, FloatPositions, bool)>,
+    callee_arity: BTreeMap<u64, (usize, Positions, bool)>,
     /// The [`ReadCounts`] of each straight line lifted so far, by its first
     /// address and its length, with the number of arities learnt they were
     /// counted under ([`block_read_counts`]).
@@ -53,7 +53,7 @@ impl Memo {
     /// # Returns
     ///
     /// `None` before the lift looked at the callee.
-    pub(super) fn arity(&self, target: u64) -> Option<(usize, FloatPositions, bool)> {
+    pub(super) fn arity(&self, target: u64) -> Option<(usize, Positions, bool)> {
         self.callee_arity.get(&target).copied()
     }
 
@@ -75,7 +75,7 @@ impl Memo {
     ///
     /// * `target` - The callee's entry.
     /// * `arity` - As [`Memo::arity`] returns it.
-    pub(super) fn learn_arity(&mut self, target: u64, arity: (usize, FloatPositions, bool)) {
+    pub(super) fn learn_arity(&mut self, target: u64, arity: (usize, Positions, bool)) {
         self.callee_arity.entry(target).or_insert(arity);
     }
 }
@@ -228,7 +228,7 @@ mod tests {
     use crate::analysis::decompile::params::callee_shape;
     use crate::analysis::decompile::verify_testing::on_a_worker;
     use crate::analysis::decompile::{decompile, new_ctx};
-    use crate::analysis::prototypes::FloatPositions;
+    use crate::analysis::prototypes::Positions;
     use crate::analysis::reads::{Edit, recording};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{Arch, Program};
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn a_copied_memo_keeps_no_counts() {
         let mut m = Memo::default();
-        m.learn_arity(0x1100, (0, FloatPositions::default(), false));
+        m.learn_arity(0x1100, (0, Positions::default(), false));
         m.read_counts
             .insert((0x1000, 1), (1, ReadCounts::from(Vec::new())));
         let copy = m.clone();
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn a_learnt_arity_never_changes() {
         let mut m = Memo::default();
-        let none = FloatPositions::default();
+        let none = Positions::default();
         m.learn_arity(0x1100, (1, none, false));
         m.learn_arity(0x1100, (2, none.with(0), true));
         assert_eq!(m.arity(0x1100), Some((1, none, false)));
@@ -353,7 +353,7 @@ mod tests {
             let before = block_read_counts(ctx, factory, instrs);
             assert_eq!(before[0].get(&ecx), Some(&1));
             ctx.memo
-                .learn_arity(0x1100, (0, FloatPositions::default(), false));
+                .learn_arity(0x1100, (0, Positions::default(), false));
             let after = block_read_counts(ctx, factory, instrs);
             assert_eq!(after[0].get(&ecx), Some(&0));
             assert_eq!(*after, *read_counts(ctx, factory, instrs));
@@ -487,7 +487,7 @@ mod tests {
     fn a_copied_context_notes_a_callees_writes_again() {
         on_a_callee_chain(|_, mut ctx, edit| {
             ctx.memo
-                .learn_arity(0x1040, (0, FloatPositions::default(), false));
+                .learn_arity(0x1040, (0, Positions::default(), false));
             let first = preserved_volatiles(&ctx, 0x1040);
             let copy = ctx.clone();
             let (again, read) = recording(|| preserved_volatiles(&copy, 0x1040));
@@ -495,7 +495,7 @@ mod tests {
             assert_eq!(first, again);
             assert_eq!(
                 copy.memo.arity(0x1040),
-                Some((0, FloatPositions::default(), false))
+                Some((0, Positions::default(), false))
             );
         });
     }

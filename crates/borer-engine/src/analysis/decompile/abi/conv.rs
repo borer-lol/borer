@@ -1,7 +1,7 @@
 //! Calling conventions: the argument, volatile and callee-saved registers
 //! of each x86 target, and the convention a program or one function takes.
 
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::isa::Isa;
 use crate::isa::rv::Xlen;
 use crate::isa::x86::Register;
@@ -384,7 +384,7 @@ impl Conv {
     /// # Returns
     ///
     /// The register, or `None` when the convention has no such slot.
-    pub(crate) fn arg_reg(&self, i: usize, floats: FloatPositions) -> Option<Register> {
+    pub(crate) fn arg_reg(&self, i: usize, floats: Positions) -> Option<Register> {
         if !self.float_seq {
             return if floats.at(i) {
                 self.float_args.get(i).copied()
@@ -410,7 +410,7 @@ impl Conv {
     ///
     /// * `count` - How many positions the signature lists.
     /// * `floats` - The positions that are floating point.
-    pub(crate) fn stack_words(&self, count: usize, floats: FloatPositions) -> u32 {
+    pub(crate) fn stack_words(&self, count: usize, floats: Positions) -> u32 {
         let vectors = if self.float_seq && self.masks(count) {
             floats.before(count)
         } else {
@@ -429,7 +429,7 @@ impl Conv {
     ///
     /// * `count` - How many positions the signature lists.
     pub(crate) fn masks(&self, count: usize) -> bool {
-        !self.float_seq || count <= FloatPositions::COVERED
+        !self.float_seq || count <= Positions::COVERED
     }
 
     /// The signature position a parameter register holds among the
@@ -551,7 +551,7 @@ pub(crate) fn takes_go_registers(program: &Program, entry: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{CDECL_X86, FASTCALL_X86, MS_X64, SYSV_X64, THISCALL_X86, conv};
-    use crate::analysis::prototypes::FloatPositions;
+    use crate::analysis::prototypes::Positions;
     use crate::isa::x86::Register;
     use crate::program::{Arch, BinaryFormat, Program};
 
@@ -587,8 +587,7 @@ mod tests {
     /// When a count differs.
     #[test]
     fn the_stack_words_of_a_signature_count_each_bank_apart() {
-        let at =
-            |r: std::ops::Range<usize>| r.fold(FloatPositions::default(), FloatPositions::with);
+        let at = |r: std::ops::Range<usize>| r.fold(Positions::default(), Positions::with);
         assert_eq!(SYSV_X64.stack_words(7, at(1..7)), 0);
         assert_eq!(SYSV_X64.stack_words(8, at(7..8)), 1);
         assert_eq!(SYSV_X64.stack_words(8, at(0..0)), 2);
@@ -618,7 +617,7 @@ mod tests {
             (6..14, [&ints[..], &vectors, none].concat()),
             (0..8, [&vectors[..], &ints, none].concat()),
         ] {
-            let floats = floats.fold(FloatPositions::default(), FloatPositions::with);
+            let floats = floats.fold(Positions::default(), Positions::with);
             let placed: Vec<_> = (0..15).map(|i| SYSV_X64.arg_reg(i, floats)).collect();
             assert_eq!(placed, expected);
         }

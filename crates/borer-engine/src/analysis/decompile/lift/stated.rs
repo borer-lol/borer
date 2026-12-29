@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::protos::{CallConv, Proto};
-use crate::analysis::prototypes::{FloatPositions, Pops, Prototype};
+use crate::analysis::prototypes::{Pops, Positions, Prototype};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
 use crate::analysis::utypes::UserType;
@@ -1290,7 +1290,7 @@ impl Exec<'_, '_> {
             .collect();
         param_positions(passes, program.arch, program.format)
             .into_iter()
-            .take(FloatPositions::COVERED)
+            .take(Positions::COVERED)
             .find(|&(at, _)| self.ctx.conv.arg_reg(at, floats) == Some(held))
             .map(|(_, i)| i)
     }

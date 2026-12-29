@@ -41,16 +41,16 @@ pub enum Pops {
     Unstated,
 }
 
-/// Which positions of a parameter list pass in a vector register.
+/// Some positions of a parameter list, such as the ones that are floating.
 ///
-/// It holds the first [`FloatPositions::COVERED`] positions, more than the
+/// It holds the first [`Positions::COVERED`] positions, more than the
 /// registers any supported convention passes in: System V has 14, arm64 and
-/// RISC-V 16, Go 24. A later position reads as an integer, and a list longer
-/// than that says so by its own count.
+/// RISC-V 16, Go 24. A later position is never one of them, and a list
+/// longer than that says so by its own count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FloatPositions(u32);
+pub struct Positions(u32);
 
-impl FloatPositions {
+impl Positions {
     /// How many positions it holds.
     pub const COVERED: usize = 32;
 
@@ -64,7 +64,17 @@ impl FloatPositions {
         1u32.checked_shl(shift).unwrap_or(0)
     }
 
-    /// Tells whether a position is floating point.
+    /// Returns the positions before one.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many, from the first.
+    #[must_use]
+    pub fn up_to(count: usize) -> Self {
+        Self(Self::bit(count).wrapping_sub(1))
+    }
+
+    /// Tells whether a position is one of them.
     ///
     /// # Arguments
     ///
@@ -74,8 +84,8 @@ impl FloatPositions {
         self.0 & Self::bit(i) != 0
     }
 
-    /// Returns the positions with one more floating, as they were for one
-    /// past those it holds.
+    /// Returns the positions with one more, as they were for one past those
+    /// it holds.
     ///
     /// # Arguments
     ///
@@ -96,32 +106,44 @@ impl FloatPositions {
         Self(self.0.wrapping_mul(Self::bit(lead)))
     }
 
-    /// Counts the floating positions before one.
+    /// Counts the ones before a position.
     ///
     /// # Arguments
     ///
     /// * `i` - The position, from zero.
     #[must_use]
     pub fn before(self, i: usize) -> usize {
-        let below = Self::bit(i).wrapping_sub(1);
-        usize::try_from((self.0 & below).count_ones()).unwrap_or(usize::MAX)
+        usize::try_from((self.0 & Self::up_to(i).0).count_ones()).unwrap_or(usize::MAX)
     }
 
-    /// Counts the floating positions.
+    /// Counts them.
     #[must_use]
     pub fn count(self) -> usize {
         self.before(Self::COVERED)
     }
 
-    /// Tells whether no position is floating.
+    /// Finds the `n`th position that is not one of them, from zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - How many such positions stand before it.
+    #[must_use]
+    pub fn nth_other(self, n: usize) -> usize {
+        (0..Self::COVERED)
+            .filter(|&i| !self.at(i))
+            .nth(n)
+            .unwrap_or_else(|| n.saturating_add(self.count()))
+    }
+
+    /// Tells whether it is none.
     #[must_use]
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
 }
 
-/// Collects one answer per position, in order: whether it is floating.
-impl FromIterator<bool> for FloatPositions {
+/// Collects one answer per position, in order: whether it is one of them.
+impl FromIterator<bool> for Positions {
     fn from_iter<T: IntoIterator<Item = bool>>(floating: T) -> Self {
         (floating.into_iter().take(Self::COVERED).enumerate())
             .filter(|(_, float)| *float)
@@ -150,7 +172,7 @@ pub struct Prototype {
     pub variadic: bool,
     /// The declared parameters, `this` not counted, that a 64-bit call passes
     /// in a vector register: a `float` or a `double`.
-    pub floats: FloatPositions,
+    pub floats: Positions,
 }
 
 impl Prototype {
@@ -164,7 +186,7 @@ impl Prototype {
     /// Positions a 64-bit call fills, `this` first when the callee takes
     /// one, and which of them are floating point.
     #[must_use]
-    pub fn positions(&self) -> (usize, FloatPositions) {
+    pub fn positions(&self) -> (usize, Positions) {
         let lead = usize::from(self.this);
         (usize::from(self.params) + lead, self.floats.behind(lead))
     }
@@ -334,9 +356,7 @@ static TABLE: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{
-        FloatPositions, Pops, Prototype, TABLE, arity, declared, is_c_runtime, msvc_prototype,
-    };
+    use super::{Pops, Positions, Prototype, TABLE, arity, declared, is_c_runtime, msvc_prototype};
 
     /// The table is sorted and every row is well formed: a name, the 64-bit
     /// kinds, the 32-bit words and the flags.
@@ -413,7 +433,7 @@ mod tests {
         assert_eq!(arity("SetFilePointerEx"), Some(5));
         assert_eq!(arity("ExitProcess"), Some(1));
         assert_eq!(arity("memset"), None);
-        let none = FloatPositions::default();
+        let none = Positions::default();
         let first = none.with(0);
         assert_eq!(declared("sin", 64).map(|p| p.floats), Some(first));
         assert_eq!(declared("CreateFileW", 64).map(|p| p.floats), Some(none));
@@ -430,8 +450,8 @@ mod tests {
     /// `this` takes each along, and one past the last held is an integer.
     #[test]
     fn float_positions_hold_thirty_two() {
-        let held: FloatPositions = (0..40).map(|i| [6, 13, 31, 35].contains(&i)).collect();
-        let at = |floats: FloatPositions| (0..40).filter(|&i| floats.at(i)).collect::<Vec<_>>();
+        let held: Positions = (0..40).map(|i| [6, 13, 31, 35].contains(&i)).collect();
+        let at = |floats: Positions| (0..40).filter(|&i| floats.at(i)).collect::<Vec<_>>();
         assert_eq!(at(held), [6, 13, 31]);
         assert_eq!(at(held.behind(1)), [7, 14]);
         assert_eq!(held.with(35), held);
@@ -455,12 +475,12 @@ mod tests {
                 pops: if c { Pops::Callee } else { Pops::Caller },
                 hidden_return: h,
                 variadic: false,
-                floats: FloatPositions::default(),
+                floats: Positions::default(),
             })
         };
         assert_eq!(
             msvc_prototype("?m@C@@QEAAXN@Z").map(|p| (p.params, p.this, p.floats)),
-            Some((1, true, FloatPositions::default().with(0)))
+            Some((1, true, Positions::default().with(0)))
         );
         assert_eq!(
             msvc_prototype("?f@@YAXHZZ").map(|p| (p.params, p.variadic)),

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::expr_render::kept_mask;
-use crate::analysis::prototypes::{FloatPositions, Prototype};
+use crate::analysis::prototypes::{Positions, Prototype};
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
 
@@ -249,7 +249,7 @@ impl Exec<'_, '_> {
     ///
     /// * `from` - The slot the list is at.
     /// * `floats` - The callee's float slots, as [`Self::args_for`] read them.
-    fn later_argument_binds(&self, from: usize, floats: FloatPositions) -> bool {
+    fn later_argument_binds(&self, from: usize, floats: Positions) -> bool {
         (from + 1..self.ctx.conv.reg_args()).any(|j| {
             let Some(r) = self.ctx.conv.arg_reg(j, floats) else {
                 return false;
@@ -273,7 +273,7 @@ impl Exec<'_, '_> {
     ///
     /// * `from` - The slot the list is at.
     /// * `floats` - The callee's float slots, as [`Self::args_for`] read them.
-    fn later_set_here(&self, from: usize, floats: FloatPositions) -> bool {
+    fn later_set_here(&self, from: usize, floats: Positions) -> bool {
         let slot = |j| {
             self.ctx
                 .conv
@@ -557,7 +557,7 @@ impl Exec<'_, '_> {
         let key = if self.bitness() == 32 {
             Key::Slot(self.env.sp? + i64::try_from(at).ok()? * word)
         } else if at < self.ctx.conv.args.len() {
-            Key::Reg(self.ctx.conv.arg_reg(at, FloatPositions::default())?)
+            Key::Reg(self.ctx.conv.arg_reg(at, Positions::default())?)
         } else {
             let past = i64::try_from(at - self.ctx.conv.args.len()).ok()?;
             Key::Slot(self.env.sp? + self.ctx.conv.shadow + past * word)
@@ -741,14 +741,14 @@ impl Exec<'_, '_> {
         &mut self,
         target: Option<u64>,
         prototype: Option<Prototype>,
-    ) -> FloatPositions {
+    ) -> Positions {
         if let Some(p) = prototype {
             return p.positions().1;
         }
         let _ = self.callee_reg_params(target);
         target
             .and_then(|t| self.ctx.memo.arity(t))
-            .map_or_else(FloatPositions::default, |(_, f, _)| f)
+            .map_or_else(Positions::default, |(_, f, _)| f)
     }
 
     /// Tells whether nothing says how many arguments the callee takes but

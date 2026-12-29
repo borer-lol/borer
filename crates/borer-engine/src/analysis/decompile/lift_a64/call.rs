@@ -28,7 +28,7 @@ use super::super::lift::{
 };
 use super::Lift;
 use super::shape::{self, FLOAT_ARGS, INT_ARGS, RESULT_REG, arg_reg};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::isa::a64::{Insn, Opnd, Reg};
 use crate::program::BinaryFormat;
 
@@ -37,7 +37,7 @@ use crate::program::BinaryFormat;
 struct Signature {
     /// The positions it takes and the floating ones, when a
     /// declaration or its body says.
-    args: Option<(usize, FloatPositions)>,
+    args: Option<(usize, Positions)>,
     /// A variable list follows the fixed positions.
     variadic: bool,
     /// Where its source prototype lists the address it writes its result

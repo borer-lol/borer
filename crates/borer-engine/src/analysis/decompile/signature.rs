@@ -11,7 +11,7 @@ use crate::isa::x86::Register;
 use super::abi;
 use super::ctext::{Base, CTy, Tok, leading_type, split_top, tokens};
 use super::line::{is_ident, is_ident_char, is_param_name, word_positions};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, Overlay};
 use crate::emulate::Emulator;
 use crate::num::from_usize;
@@ -40,13 +40,7 @@ impl Passing {
     /// * `sp` - The stack pointer the callee is entered with.
     /// * `args` - The argument values, in order; a floating one is its bits.
     /// * `floats` - The argument positions that are floating.
-    pub(crate) fn place(
-        &self,
-        emu: &mut Emulator<'_>,
-        sp: u64,
-        args: &[u64],
-        floats: FloatPositions,
-    ) {
+    pub(crate) fn place(&self, emu: &mut Emulator<'_>, sp: u64, args: &[u64], floats: Positions) {
         for (i, v) in args.iter().enumerate() {
             self.place_arg(emu, sp, i, *v, floats);
         }
@@ -68,7 +62,7 @@ impl Passing {
         sp: u64,
         i: usize,
         v: u64,
-        floats: FloatPositions,
+        floats: Positions,
     ) {
         match self.conv.arg_reg(i, floats) {
             Some(r) if r.is_xmm() => emu.set_xmm(r.number(), u128::from(v)),
@@ -111,7 +105,7 @@ impl Passing {
     ///
     /// * `count` - How many arguments.
     /// * `floats` - The argument positions that are floating.
-    pub(crate) fn stacked(&self, count: usize, floats: FloatPositions) -> Option<usize> {
+    pub(crate) fn stacked(&self, count: usize, floats: Positions) -> Option<usize> {
         (0..count).find(|&i| !floats.is_empty() && self.conv.arg_reg(i, floats).is_none())
     }
 
@@ -311,7 +305,7 @@ impl Signature {
     }
 
     /// The parameter positions that are floating.
-    pub(crate) fn floats(&self) -> FloatPositions {
+    pub(crate) fn floats(&self) -> Positions {
         floating(&self.parameter_kinds())
     }
 
@@ -384,7 +378,7 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
 /// # Arguments
 ///
 /// * `kinds` - The kind at each position, in order.
-fn floating(kinds: &[Kind]) -> FloatPositions {
+fn floating(kinds: &[Kind]) -> Positions {
     kinds.iter().map(|k| matches!(k, Kind::Float(_))).collect()
 }
 

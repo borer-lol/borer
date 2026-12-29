@@ -543,7 +543,7 @@ pub(super) fn declared_objects(
 /// float where the code has none or the other way round.
 fn by_class(
     params: &[(&'static str, bool)],
-    floats: FloatPositions,
+    floats: Positions,
     lead: usize,
 ) -> Option<Vec<&'static str>> {
     let mut sse = params.iter().filter(|p| p.1).map(|p| p.0);

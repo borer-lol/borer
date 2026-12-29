@@ -52,7 +52,7 @@ use super::helper::{Helper, Operands, Yields, defines};
 use super::line::is_param_name;
 use super::signature::{Passing, Signature, passing, poke_word, printed};
 use super::traces::{INTRINSICS, Stmt, blank, statements};
-use crate::analysis::prototypes::FloatPositions;
+use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, BlockTerm, Overlay, bare_name, name_of};
 use crate::emulate::{Emulator, Stop};
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -2820,7 +2820,7 @@ impl Running<'_, '_> {
         &mut self,
         target: u64,
         args: &[u64],
-        floats: FloatPositions,
+        floats: Positions,
         name: &str,
     ) -> Eval<u64> {
         let s = self.s;
