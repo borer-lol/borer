@@ -82,7 +82,7 @@ pub(super) fn standalone_names<'a>(
 ) -> Names<'a> {
     let (bitness, first_stack) = match program.arch.isa() {
         Some(crate::isa::Isa::X86 { bits }) => {
-            let conv = abi::conv(program, bits);
+            let conv = abi::conv_at(program, caller, bits);
             (bits, conv.word + conv.shadow)
         }
         Some(isa @ (crate::isa::Isa::A64 | crate::isa::Isa::A32 | crate::isa::Isa::Rv(_))) => {
@@ -90,7 +90,7 @@ pub(super) fn standalone_names<'a>(
         }
         None => (if program.is_64 { 64 } else { 32 }, 0),
     };
-    let conv = abi::conv(program, bitness);
+    let conv = abi::conv_at(program, caller, bitness);
     Names {
         program,
         analysis,
@@ -151,7 +151,7 @@ pub(crate) fn call_sites(
     let f = analysis.function(caller)?;
     let memo = decompiled_cached(program, analysis, overlay, overlay.fingerprint(), caller);
     let d = memo.as_ref().as_ref()?;
-    let conv = abi::conv(program, bitness);
+    let conv = abi::conv_at(program, caller, bitness);
     let names = standalone_names(program, analysis, overlay, caller);
     let imports = import_tables(program, analysis);
     let stated = ImportsStated::default();

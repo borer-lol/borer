@@ -16,7 +16,7 @@
 
 use crate::elfgen::{self, A, AX, EM_X86_64, ET_EXEC, PROGBITS, STRTAB, SYMTAB, Sec};
 use borer_engine::analysis::decompile::decompile;
-use borer_engine::analysis::render::{emulate_tsv, why_tsv};
+use borer_engine::analysis::render::{calls_tsv, emulate_tsv, why_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::go::GoVersion;
 use borer_engine::program::{Program, SymbolKind};
@@ -650,6 +650,29 @@ fn a_go_function_returns_its_argument_whole() {
     let shown = shown.expect("main.main decompiles");
     assert!(shown.contains("main_pick("), "{shown}");
     assert!(shown.contains("& 0xffffffff, a2)"), "{shown}");
+}
+
+/// A call between Go functions lists its arguments in the order of Go's
+/// registers, `rax`, `rbx`, `rcx`, `rdi`, not in System V's.
+#[test]
+fn a_go_call_lists_its_arguments_in_the_order_of_its_registers() {
+    let mut text = vec![0xccu8; 0x4a];
+    let code: [(usize, &[u8]); 9] = [
+        (0x00, &[0xb8, 1, 0, 0, 0]),       // ASM: mov eax,1
+        (0x05, &[0xbb, 2, 0, 0, 0]),       // ASM: mov ebx,2
+        (0x0a, &[0xb9, 3, 0, 0, 0]),       // ASM: mov ecx,3
+        (0x0f, &[0xbf, 4, 0, 0, 0]),       // ASM: mov edi,4
+        (0x14, &[0xe8, 0x27, 0, 0, 0]),    // ASM: call 0x1040
+        (0x19, &[0xc3]),                   // ASM: ret
+        (0x40, &[0x48, 0x01, 0xd8]),       // ASM: add rax,rbx
+        (0x43, &[0x48, 0x01, 0xc8]),       // ASM: add rax,rcx
+        (0x46, &[0x48, 0x01, 0xf8, 0xc3]), // ASM: add rax,rdi; ret
+    ];
+    let funcs = [(0x00, "main.main"), (0x40, "main.sum")];
+    let p = go_program(&mut text, &code, MAIN, pclntab(&funcs, 0x4a));
+    let a = Analysis::compute(&p);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "main.sum").expect("calls");
+    assert!(rows.contains("(1, 2, 3, 4)"), "{rows}");
 }
 
 /// Go's build information reads high only with a pclntab or Go symbols.
