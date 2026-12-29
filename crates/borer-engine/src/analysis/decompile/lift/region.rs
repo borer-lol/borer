@@ -72,7 +72,7 @@ impl Region {
     /// * `e` - The expression.
     /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
     ///   ([`Env::wide_reads`]).
-    fn named_by(self, e: &Expr, wide: &BTreeMap<i64, i64>) -> bool {
+    fn named_by(self, e: &Expr, wide: &SharedMap<i64, i64>) -> bool {
         let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
         e.any_var(&|k| matches!(k, Key::Slot(o) if self.covers(o, o.saturating_add(length(o)))))
     }
@@ -85,7 +85,7 @@ impl Region {
     /// * `word` - The bytes a slot read by its name alone is read for.
     /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
     ///   ([`Env::wide_reads`]).
-    fn reaches(self, read: FrameRead, word: i64, wide: &BTreeMap<i64, i64>) -> bool {
+    fn reaches(self, read: FrameRead, word: i64, wide: &SharedMap<i64, i64>) -> bool {
         let (start, bytes) = match read {
             FrameRead::At(o, Ty::U128) => (o, wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX)),
             FrameRead::At(o, ty) => (o, bytes_of(ty.bits())),
@@ -162,20 +162,6 @@ pub(in crate::analysis::decompile) enum Touch {
     Write,
     /// Reads it, then writes it.
     Update,
-}
-
-/// Raises each entry of a map of the frame to the one another state holds
-/// there, for facts that need only hold on some path.
-///
-/// # Arguments
-///
-/// * `into` - The map raised.
-/// * `from` - The other state's.
-pub(super) fn raise<T: Copy + Ord>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<i64, T>) {
-    for (&o, &v) in from {
-        let held = into.entry(o).or_insert(v);
-        *held = v.max(*held);
-    }
 }
 
 /// Returns how many bytes an access of `bits` bits spans, at least one.
@@ -341,7 +327,7 @@ impl CalleeReach {
     /// * `held` - The variables that hold a frame address.
     /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
     ///   ([`Env::wide_reads`]).
-    fn read_by(self, e: &Expr, held: &FramePointers, wide: &BTreeMap<i64, i64>) -> bool {
+    fn read_by(self, e: &Expr, held: &FramePointers, wide: &SharedMap<i64, i64>) -> bool {
         self.regions().next().is_some()
             && e.reads_frame(held, &|read| {
                 self.regions()
@@ -871,7 +857,7 @@ impl Exec<'_, '_> {
         if matches!(v, Expr::Var(k) if self.env.inherited.contains(k)) {
             self.env.rooms.remove(&o);
         } else {
-            self.env.rooms.insert(o);
+            self.env.rooms.insert(o, ());
         }
     }
 
@@ -886,12 +872,17 @@ impl Exec<'_, '_> {
     /// * `written` - What the write may touch.
     pub(super) fn fill_rooms(&mut self, written: Region) {
         let word = self.ctx.conv.word;
-        self.env
+        let near = (Bound::Included(written.first()), written.end());
+        let filled: Vec<i64> = self
+            .env
             .rooms
-            .extract_if((Bound::Included(written.first()), written.end()), |&o| {
-                written.covers(o, o.saturating_add(word))
-            })
-            .for_each(drop);
+            .range(near)
+            .map(|(&o, ())| o)
+            .filter(|&o| written.covers(o, o.saturating_add(word)))
+            .collect();
+        for o in filled {
+            self.env.rooms.remove(&o);
+        }
     }
 
     /// Ends what the wide stores wrote at or above the escape floor, which
@@ -901,10 +892,16 @@ impl Exec<'_, '_> {
     pub(super) fn end_exposed_tails(&mut self) {
         if let Some(floor) = self.escape_floor() {
             self.fill_rooms(Region::From(floor));
-            self.env.wide_stores.retain(|&at, tail| {
-                tail.end = tail.end.min(floor);
-                at < floor
-            });
+            let tails = &mut self.env.wide_stores;
+            tails.retain(|&at, _| at < floor);
+            let past: Vec<(i64, WideTail)> = tails
+                .range(floor.saturating_sub(STORE_BYTES_MAX)..floor)
+                .filter(|(_, tail)| tail.end > floor)
+                .map(|(&at, &tail)| (at, WideTail { end: floor, ..tail }))
+                .collect();
+            for (at, tail) in past {
+                tails.insert(at, tail);
+            }
         }
     }
 
@@ -949,7 +946,7 @@ impl Exec<'_, '_> {
                 self.env.wide_stores.insert(at, WideTail { end: k, ..tail });
             }
             if end < tail.end {
-                raise(&mut self.env.wide_stores, &BTreeMap::from([(end, tail)]));
+                self.env.wide_stores.raise(end, tail);
             }
         }
         if (SLOT_BYTES_MAX + 1..=STORE_BYTES_MAX).contains(&bytes) {
@@ -1040,8 +1037,7 @@ impl Exec<'_, '_> {
                 self.materialize(Key::Slot(o), &mut Vec::new(), None);
             }
         }
-        let widest = self.env.wide_reads.entry(k).or_default();
-        *widest = bytes.max(*widest);
+        self.env.wide_reads.raise(k, bytes);
     }
 
     /// Writes out every value that reads bytes a store to a slot is about

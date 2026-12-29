@@ -237,7 +237,7 @@ impl Exec<'_, '_> {
                 Some(name) => {
                     let ty = format!("{name} *");
                     self.ctx.frame.hold(slot, &ty);
-                    self.env.slot_types.insert(slot, ty);
+                    self.env.slot_types.insert(slot, ty.into());
                 }
                 None if outputs.iter().any(|(s, i)| *s == slot && i.is_some()) => {}
                 None => self.forget_interface(slot),

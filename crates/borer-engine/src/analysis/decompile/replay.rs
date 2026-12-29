@@ -2279,13 +2279,13 @@ impl<M: Bench> Text<'_, M> {
     ///
     /// * `c` - The condition.
     /// * `want` - The side wanted.
-    /// * `narrow` - The bits variables are known to fit in, where fewer
-    ///   than a word: no value wider is tried.
+    /// * `inn` - The state here: no value wider than the bits it knows a
+    ///   variable to fit in ([`Env::narrow`]) is tried.
     ///
     /// # Returns
     ///
     /// Whether the state is on that side now; where not, it is unchanged.
-    fn steer(&mut self, c: &Cond, want: bool, narrow: &FxHashMap<Key, u8>) -> bool {
+    fn steer(&mut self, c: &Cond, want: bool, inn: &Env) -> bool {
         let (x, n) = match &c.flags {
             Flags::Cmp(x, Expr::Const(n), _) => (x, *n),
             Flags::Test(x @ Expr::Var(k), Expr::Var(k2), _) if k == k2 => (x, 0),
@@ -2304,7 +2304,7 @@ impl<M: Bench> Text<'_, M> {
         }
         let old = self.vars.get(&k).copied();
         let n = n.wrapping_sub(d);
-        let fits = low(narrow.get(&k).copied().unwrap_or(64).min(self.width));
+        let fits = low(inn.narrow.get(&k).copied().unwrap_or(64).min(self.width));
         for v in [n, n.wrapping_add(1), n.wrapping_sub(1), 0, 1] {
             if v & fits != v {
                 continue;
@@ -3137,7 +3137,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         if L::scans(code)
             && let Some((c, taken)) = self.guard(b)
             && text.cond(c) == Some(!taken)
-            && !text.steer(c, taken, &inn.narrow)
+            && !text.steer(c, taken, inn)
         {
             return Err(RULED_OUT);
         }
