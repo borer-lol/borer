@@ -263,7 +263,7 @@ pub(super) fn drop_unmapped_symbols(elf: &mut Elf<'_>, bytes: &[u8]) {
         .dynamic
         .as_ref()
         .and_then(|d| d.dyns.iter().rfind(|d| d.d_tag == DT_SYMTAB));
-    if !stated.is_some_and(|d| held(bytes, &elf.program_headers, d.d_val).len() >= LEAST[0]) {
+    if stated.is_none_or(|d| held(bytes, &elf.program_headers, d.d_val).len() < LEAST[0]) {
         elf.dynsyms = goblin::elf::Symtab::default();
     }
 }
