@@ -448,6 +448,47 @@ fn a_retpoline_beside_a_ret_loses_the_register() {
     }
 }
 
+/// A retpoline that jumps through memory pushes the target and drops the
+/// return address above it, so it too loses the register beside a `ret`.
+#[test]
+fn a_retpoline_through_memory_loses_the_register() {
+    let opens = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x75, 0x01, // ASM: jne 0x25
+        0xc3, // ASM: ret
+    ];
+    let traps = [
+        0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call +7, past the loop
+        0xf3, 0x90, // ASM: pause
+        0x0f, 0xae, 0xe8, // ASM: lfence
+        0xeb, 0xf9, // ASM: jmp back to the pause
+    ];
+    let pushes = [0xff, 0x35, 0xd5, 0x0f, 0x00, 0x00]; // ASM: push [0x140002000]
+    let pushes32 = [0xff, 0x35, 0x00, 0x20, 0x40, 0x00]; // ASM: push [0x402000]
+    let callee = |push: &[u8], drops: &[u8]| {
+        laid_out(&[
+            &LOADS,
+            &[&opens[..], push, &traps[..], drops, &[0xc3]].concat(),
+        ])
+    };
+    for drops in [
+        &[0x48, 0x8d, 0x64, 0x24, 0x08][..], // ASM: lea rsp,[rsp+8]
+        &[0x48, 0x83, 0xc4, 0x08][..],       // ASM: add rsp,8
+    ] {
+        let p = program64_with_data(&callee(&pushes, drops), &[0; 8]);
+        assert!(!keeps_rax(&p, CALLER), "{drops:x?}");
+        let text = decompiled(&p, CALLER);
+        assert!(text.contains("return sub_140001020(a1);"), "{text}");
+    }
+    for drops in [
+        &[0x8d, 0x64, 0x24, 0x04][..], // ASM: lea esp,[esp+4]
+        &[0x83, 0xc4, 0x04][..],       // ASM: add esp,4
+    ] {
+        let p = program32_holding(&callee(&pushes32, drops), 0);
+        assert!(!keeps_rax(&p, CALLER32), "{drops:x?}");
+    }
+}
+
 /// A callee that pushes on the x87 stack and runs on into the next function
 /// leaves another value on its top.
 #[test]
