@@ -18,7 +18,7 @@
 use super::super::Ctx;
 use super::super::abi::a64 as a64_abi;
 use super::super::expr::Key;
-use super::super::lift::{Effects, Lanes};
+use super::super::lift::{self, Effects, Lanes};
 use super::shape::{FLOAT_ARGS, INT_ARGS, RESULT_REG};
 use crate::isa::a64::{self, Insn, Mnemonic, Opnd, Reg};
 
@@ -120,6 +120,11 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
             writes.extend(a64_abi::clobbered().map(|c| (Key::A64(c), written_lane(c))));
         }
         a64::Op::B if i.target().is_some_and(|t| !ctx.block_starts.contains(&t)) => {
+            arguments(&mut reads);
+        }
+        a64::Op::BCond(_) | a64::Op::Cbz | a64::Op::Cbnz | a64::Op::Tbz | a64::Op::Tbnz
+            if i.target().is_some_and(|t| lift::conditional_tail(ctx, t)) =>
+        {
             arguments(&mut reads);
         }
         a64::Op::Ret => {

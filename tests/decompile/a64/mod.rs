@@ -513,3 +513,36 @@ const HORNERF_O0: [u32; 27] = [
     0x9100_83ff, // ASM: add sp, sp, #0x20
     0xd65f_03c0, // ASM: ret
 ];
+
+/// A `cbnz` to a function something calls is the tail call it makes, and a
+/// register only the callee reads is the caller's parameter too.
+#[test]
+fn a_conditional_branch_to_a_called_function_returns_its_call() {
+    let words: [u32; 11] = [
+        0xb500_0080, // ASM: cbnz x0, add2
+        0x5280_0000, // ASM: mov w0, #0x0
+        0xd65f_03c0, // ASM: ret
+        0xd503_201f, // ASM: nop
+        0x8b01_0000, // ASM: add x0, x0, x1 (add2)
+        0xd65f_03c0, // ASM: ret
+        0xa9bf_7bfd, // ASM: stp x29, x30, [sp, #-0x10]! (other)
+        0x97ff_fffd, // ASM: bl add2
+        0x9100_0400, // ASM: add x0, x0, #0x1
+        0xa8c1_7bfd, // ASM: ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ASM: ret
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text = Section::mapped(".text", BASE, 0, 44, false, true);
+    let mut p = Program::raw(code, Arch::Arm64, 0, Some(BASE), vec![text]);
+    p.symbols = vec![
+        local("caller", BASE),
+        local("add2", BASE + 0x10),
+        local("other", BASE + 0x18),
+    ];
+    let a = Analysis::compute(&p);
+    let out = decompile(&p, &a, &Overlay::default(), BASE).expect("decompiles");
+    assert!(out.contains("return add2(a1, a2);"), "{out}");
+    assert!(!out.contains("goto"), "{out}");
+    let r = replay_function(&p, &a, BASE, 1);
+    assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
+}

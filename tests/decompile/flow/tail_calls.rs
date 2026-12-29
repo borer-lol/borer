@@ -1,0 +1,172 @@
+//! Conditional jumps into another function, on x86.
+//!
+//! A `jne f` with the frame torn down is the tail call `if (c) return
+//! f(args);`, written as an unconditional `jmp f` is, when something calls
+//! `f`. A jump to a piece only jumps reach, or with the frame still up,
+//! stays a jump.
+
+use borer_engine::program::{Program, Symbol, SymbolKind};
+
+use crate::*;
+
+/// Where the 64-bit images start.
+const TEXT64: u64 = 0x1_4000_1000;
+/// Where the 32-bit image starts.
+const TEXT32: u64 = 0x40_1000;
+
+/// Names three functions, one every 16 bytes: the one with the conditional
+/// jump, another that reaches its target, and the target.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `at` - Its first address.
+/// * `target` - The target's name.
+fn named(mut p: Program, at: u64, target: &str) -> Program {
+    p.symbols = [("caller", at), ("other", at + 0x10), (target, at + 0x20)]
+        .iter()
+        .map(|&(name, addr)| Symbol {
+            name: name.to_owned(),
+            addr,
+            kind: SymbolKind::Local,
+        })
+        .collect();
+    p
+}
+
+/// Lays out three functions, one every 16 bytes, `int3` between them.
+///
+/// # Arguments
+///
+/// * `bodies` - Their bytes, at most 16 each.
+fn spaced(bodies: [&[u8]; 3]) -> Vec<u8> {
+    bodies
+        .iter()
+        .flat_map(|body| body.iter().copied().chain(std::iter::repeat(0xcc)).take(16))
+        .collect()
+}
+
+/// `add2`, which adds its two register arguments.
+const ADD2: [u8; 5] = [
+    0x48, 0x8d, 0x04, 0x11, // ASM: lea rax,[rcx+rdx]
+    0xc3, // ASM: ret
+];
+
+/// A conditional jump to a function something calls returns its call.
+///
+/// The caller never names `rdx`, which only the callee reads: it is its
+/// second parameter.
+#[test]
+fn a_conditional_jump_to_a_called_function_returns_its_call() {
+    let caller = [
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x75, 0x1b, // ASM: jne add2
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let other = [
+        0xba, 0x03, 0x00, 0x00, 0x00, // ASM: mov edx,3
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call add2
+        0x48, 0xff, 0xc0, // ASM: inc rax
+        0xc3, // ASM: ret
+    ];
+    let p = named(program64(&spaced([&caller, &other, &ADD2])), TEXT64, "add2");
+    let text = runs_agree(&p, TEXT64);
+    assert!(text.contains("return add2(a1, a2);"), "{text}");
+    assert!(!text.contains("goto"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[TEXT64]);
+}
+
+/// The stack arguments a 32-bit conditional tail call hands on are the
+/// caller's own, above the return address the jump leaves in place.
+#[test]
+fn a_32_bit_conditional_tail_call_hands_its_stack_arguments_on() {
+    let caller = [
+        0x83, 0x7c, 0x24, 0x04, 0x00, // ASM: cmp dword [esp+4],0
+        0x75, 0x19, // ASM: jne add2
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let other = [
+        0x6a, 0x02, // ASM: push 2
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call add2
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0x40, // ASM: inc eax
+        0xc3, // ASM: ret
+    ];
+    let add2 = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0xc3, // ASM: ret
+    ];
+    let p = named(program32(&spaced([&caller, &other, &add2])), TEXT32, "add2");
+    let text = decompiled(&p, TEXT32);
+    assert!(text.contains("return add2(a1, a2);"), "{text}");
+    assert!(!text.contains("goto"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[TEXT32]);
+}
+
+/// A function that hands nothing back writes the call as a statement.
+#[test]
+fn a_conditional_tail_call_of_a_void_function_is_a_statement() {
+    let caller = [
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x75, 0x1b, // ASM: jne clear
+        0xc3, // ASM: ret
+    ];
+    let other = [
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call clear
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let clear = [
+        0x48, 0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rcx],0
+        0xc3, // ASM: ret
+    ];
+    let p = named(
+        program64(&spaced([&caller, &other, &clear])),
+        TEXT64,
+        "clear",
+    );
+    let text = decompiled(&p, TEXT64);
+    assert!(text.contains("clear(a1);"), "{text}");
+    assert!(!text.contains("return clear("), "{text}");
+    assert!(!text.contains("goto"), "{text}");
+}
+
+/// A conditional jump that is no certain tail call stays a jump.
+///
+/// Nothing calls the first one's target, which another jump alone reaches,
+/// as the cold part of a split function is. The second one's frame is
+/// still up, so its target runs on that frame.
+#[test]
+fn a_conditional_jump_to_a_piece_or_from_a_live_frame_stays_a_jump() {
+    let torn_down = [
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x75, 0x1b, // ASM: jne target
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let live = [
+        0x48, 0x83, 0xec, 0x08, // ASM: sub rsp,8
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x75, 0x17, // ASM: jne target
+        0x59, // ASM: pop rcx
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let jumps = [0xeb, 0x0e]; // ASM: jmp target
+    let calls = [
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call target
+        0x48, 0xff, 0xc0, // ASM: inc rax
+        0xc3, // ASM: ret
+    ];
+    let cases: [(&[u8], &[u8]); 2] = [(&torn_down[..], &jumps[..]), (&live[..], &calls[..])];
+    for (caller, other) in cases {
+        let p = named(program64(&spaced([caller, other, &ADD2])), TEXT64, "target");
+        let text = decompiled(&p, TEXT64);
+        assert!(text.contains("goto *0x140001020;"), "{text}");
+        assert!(!text.contains("target("), "{text}");
+    }
+}

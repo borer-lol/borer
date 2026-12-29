@@ -1421,6 +1421,7 @@ pub(super) fn reg_effects(
                 reads.extend(args());
             }
         }
+        FlowControl::ConditionalBranch if tail_branch(ctx, instr) => reads.extend(args()),
         FlowControl::Next
         | FlowControl::ConditionalBranch
         | FlowControl::IndirectBranch
@@ -1467,7 +1468,8 @@ pub(in crate::analysis::decompile) fn declared_bits(declared: &str) -> u8 {
 /// back untouched (a cookie check before the `ret`) writes nothing, and the
 /// write before it decides. Anything else is the whole register. A jump out
 /// of the function hands back what the function it enters returns the same
-/// way, so a 32-bit lane holds only when that is no wider.
+/// way, a conditional one into a function something calls ([`called`])
+/// too, so a 32-bit lane holds only when that is no wider.
 ///
 /// # Arguments
 ///
@@ -1524,15 +1526,23 @@ pub(in crate::analysis::decompile) fn ret_lane(
     let mut lane = 0u8;
     let mut tail = 0u8;
     for (b, instrs) in code.iter().enumerate() {
-        let leaves = succs.get(b).is_none_or(Vec::is_empty);
-        match instrs.last().map(Instruction::flow_control) {
-            Some(FlowControl::Return) => {
+        let Some(last) = instrs.last() else {
+            continue;
+        };
+        let inside = succs.get(b).map_or(0, Vec::len);
+        let leaves = match last.flow_control() {
+            FlowControl::Return => {
                 lane = lane.max(lane_before(b, &mut known, &preds, RET_LANE_DEPTH));
+                false
             }
-            Some(FlowControl::UnconditionalBranch | FlowControl::IndirectBranch) if leaves => {
-                tail = tail.max(instrs.last().map_or(64, handed_by));
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => inside == 0,
+            FlowControl::ConditionalBranch => {
+                inside < 2 && near_target(last).is_some_and(|t| called(analysis, t))
             }
-            _ => {}
+            _ => false,
+        };
+        if leaves {
+            tail = tail.max(handed_by(last));
         }
     }
     match lane {
@@ -1722,39 +1732,6 @@ pub(in crate::analysis::decompile) fn live_from(
         changed
     })?;
     Some(live)
-}
-
-/// Returns the near-branch target when operand 0 is a near branch.
-///
-/// # Arguments
-///
-/// * `instr` - Any decoded instruction.
-pub(in crate::analysis::decompile) fn near_target(instr: &Instruction) -> Option<u64> {
-    match instr.op0_kind() {
-        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
-            Some(instr.near_branch_target())
-        }
-        _ => None,
-    }
-}
-
-/// Returns the address a call or jump names outright: a near branch, or
-/// an absolute or rip-relative memory operand (`call [0x...]`, `jmp qword
-/// [rel slot]` through an import slot).
-///
-/// # Arguments
-///
-/// * `instr` - The call or jump.
-pub(in crate::analysis::decompile) fn static_target(instr: &Instruction) -> Option<u64> {
-    match instr.op0_kind() {
-        OpKind::Memory
-            if matches!(instr.memory_base(), Register::None | Register::RIP)
-                && instr.memory_index() == Register::None =>
-        {
-            Some(instr.memory_displacement64())
-        }
-        _ => near_target(instr),
-    }
 }
 
 impl Exec<'_, '_> {

@@ -20,7 +20,7 @@ pub(in crate::analysis::decompile) struct Needed([Option<NonZeroU8>; 256]);
 
 impl Needed {
     /// No register needed.
-    const NOTHING: Self = Self([None; 256]);
+    pub(super) const NOTHING: Self = Self([None; 256]);
 
     /// Returns the lane a register is needed at.
     ///

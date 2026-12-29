@@ -1352,3 +1352,34 @@ fn an_unsigned_conversion_of_a_loaded_word_is_unsigned() {
         "{text}"
     );
 }
+
+/// A `bnez` to a function something calls is the tail call it makes, and a
+/// register only the callee reads is the caller's parameter too.
+#[test]
+fn a_conditional_branch_to_a_called_function_returns_its_call() {
+    let code = [
+        (0x0005_1863, 4), // ASM: bnez a0, 0x10010
+        (0x0000_0513, 4), // ASM: li a0, 0
+        (0x0000_8067, 4), // ASM: ret
+        (0x0000_0013, 4), // ASM: nop
+        (0x00b5_0533, 4), // ASM: add a0, a0, a1     (0x10010)
+        (0x0000_8067, 4), // ASM: ret
+        (0xff01_0113, 4), // ASM: addi sp, sp, -16   (other, 0x10018)
+        (0x0011_3423, 4), // ASM: sd ra, 8(sp)
+        (0xff1f_f0ef, 4), // ASM: jal 0x10010
+        (0x0015_0513, 4), // ASM: addi a0, a0, 1
+        (0x0081_3083, 4), // ASM: ld ra, 8(sp)
+        (0x0101_0113, 4), // ASM: addi sp, sp, 16
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let mut p = image(&assemble(&code), Arch::RiscV64);
+    p.symbols.push(Symbol {
+        name: "other".to_owned(),
+        addr: AT + 0x18,
+        kind: SymbolKind::Local,
+    });
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), AT).expect("decompiles");
+    assert!(text.contains("return sub_10010(a1, a2);"), "{text}");
+    assert!(!text.contains("goto"), "{text}");
+}

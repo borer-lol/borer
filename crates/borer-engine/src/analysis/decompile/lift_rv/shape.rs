@@ -128,7 +128,8 @@ fn walk(
             let out = match i.flow() {
                 Flow::Call => true,
                 Flow::Jump => target.is_none_or(|t| !starts.contains(&t)),
-                Flow::Next | Flow::CondJump | Flow::Return | Flow::Invalid => false,
+                Flow::CondJump => target.is_some_and(|t| lift::conditional_tail(ctx, t)),
+                Flow::Next | Flow::Return | Flow::Invalid => false,
             };
             if out && follow {
                 for r in forwarded(ctx, target) {

@@ -46,6 +46,7 @@ pub(crate) mod stated;
 mod step;
 mod strings;
 mod switch;
+mod transfers;
 
 pub(in crate::analysis::decompile) use again::lifted_again;
 pub(in crate::analysis::decompile) use classes::Edge;
@@ -72,6 +73,7 @@ pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, shift_right};
 pub(in crate::analysis::decompile) use state::is_register;
 pub(in crate::analysis::decompile) use stated::*;
+pub(in crate::analysis::decompile) use transfers::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1271,24 +1273,18 @@ pub(super) fn exec_block(
                 let checked = ex.ctx.go_check.as_ref();
                 go_folded = jcc.is_some() && checked.is_some_and(|(at, _)| *at == instr.ip());
             }
-            FlowControl::UnconditionalBranch => match near_target(instr) {
-                Some(t) if ex.ctx.block_starts.contains(&t) => out.goto = Some(t),
-                Some(t) => ex.tail_call(t),
-                None => {
-                    if ex.ctx.analysis.jump_tables.contains_key(&instr.ip()) {
-                        out.switch_target = ex.jump_target(instr);
-                        ex.switch_idx = ex.switch_index(instr, instrs, prev);
-                    } else {
-                        ex.indirect_jump(instr);
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
+                match near_target(instr) {
+                    Some(t) if ex.ctx.block_starts.contains(&t) => out.goto = Some(t),
+                    Some(t) => ex.tail_call(t),
+                    None => {
+                        if ex.ctx.analysis.jump_tables.contains_key(&instr.ip()) {
+                            out.switch_target = ex.jump_target(instr);
+                            ex.switch_idx = ex.switch_index(instr, instrs, prev);
+                        } else {
+                            ex.indirect_jump(instr);
+                        }
                     }
-                }
-            },
-            FlowControl::IndirectBranch => {
-                if ex.ctx.analysis.jump_tables.contains_key(&instr.ip()) {
-                    out.switch_target = ex.jump_target(instr);
-                    ex.switch_idx = ex.switch_index(instr, instrs, prev);
-                } else {
-                    ex.indirect_jump(instr);
                 }
             }
             FlowControl::Call | FlowControl::IndirectCall => {
@@ -1335,6 +1331,8 @@ pub(super) fn exec_block(
         ex.record(EffectKind::Switch(idx.clone()));
     }
     out.flag_src = ex.flag_src;
+    let target = out.branch.as_ref().map(|b| b.target);
+    out.branch_tail = target.and_then(|t| ex.branch_tail(t));
     ex.close(out, instrs.first().map(Instruction::ip))
 }
 

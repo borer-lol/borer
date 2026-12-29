@@ -205,6 +205,13 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
                     }
                     continue;
                 }
+                Flow::CondJump
+                    if follow && i.target().is_some_and(|t| lift::conditional_tail(ctx, t)) =>
+                {
+                    for r in forwarded(ctx, i.target()) {
+                        take(&mut found, written, r);
+                    }
+                }
                 Flow::Return => continue,
                 Flow::Next | Flow::CondJump | Flow::Jump | Flow::Invalid => {}
             }

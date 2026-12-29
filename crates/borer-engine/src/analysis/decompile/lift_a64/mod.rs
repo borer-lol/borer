@@ -682,6 +682,10 @@ impl Lift<'_, '_> {
             out.branch_const = cond.eval().map(|taken| (taken, target, fall));
             self.ex.record_branch(&cond);
             out.branch = Some(Branch { cond, target, fall });
+            if let Some(before) = self.ex.open_tail(target) {
+                self.tail_call(Callee::Direct(target), target);
+                out.branch_tail = self.ex.after_tail(before);
+            }
         }
         let mut ex = self.ex;
         out.switch_idx = ex.switch_idx.take();

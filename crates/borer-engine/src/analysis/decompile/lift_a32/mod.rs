@@ -599,21 +599,9 @@ impl Lift<'_, '_> {
         if ctx.block_starts.contains(&target) || ctx.analysis.function(target).is_none() {
             return None;
         }
-        let env = self.ex.env.clone();
-        let flags = self.ex.flags.clone();
-        let (lines, effects, unmodeled) = (
-            self.ex.lines.len(),
-            self.ex.effects.len(),
-            self.ex.unmodeled,
-        );
+        let before = self.ex.before_tail();
         self.tail_call(Callee::Direct(target), target);
-        let tail = self.ex.lines.split_off(lines);
-        self.ex.effects.truncate(effects);
-        *self.ex.env = env;
-        self.ex.flags = flags;
-        let lifted = self.ex.unmodeled == unmodeled && self.ex.emit;
-        self.ex.unmodeled = unmodeled;
-        lifted.then_some(tail)
+        self.ex.after_tail(before)
     }
 
     /// Ends the block: drops dead flags, places the phis, captures the

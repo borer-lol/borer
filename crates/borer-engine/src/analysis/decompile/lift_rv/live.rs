@@ -9,7 +9,7 @@
 use super::super::Ctx;
 use super::super::abi::rv as rv_abi;
 use super::super::expr::Key;
-use super::super::lift::{Effects, Lanes};
+use super::super::lift::{self, Effects, Lanes};
 use crate::isa::rv::{Flow, Insn, Op as ROp, Reg, SP};
 
 /// The lane a register covers, in bits.
@@ -85,6 +85,9 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
             }
         }
         Flow::Jump if i.target().is_none_or(|t| !ctx.block_starts.contains(&t)) => {
+            arguments(ctx, &mut reads);
+        }
+        Flow::CondJump if i.target().is_some_and(|t| lift::conditional_tail(ctx, t)) => {
             arguments(ctx, &mut reads);
         }
         Flow::Return => {

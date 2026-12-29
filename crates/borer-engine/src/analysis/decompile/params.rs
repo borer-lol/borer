@@ -414,7 +414,8 @@ fn reads_by_proxy(
 
 /// Tells whether an instruction reads registers it does not name.
 ///
-/// That is a jump, whose target reads them, or an instruction that reads
+/// That is a jump out, a conditional one that is a tail call among them
+/// ([`lift::tail_branch`]), whose target reads them, or one that reads
 /// some unnamed ([`lift::implicit_reads`]), as Windows' fast fail reads
 /// its code; [`lift::forwarded_reads`] finds which registers.
 ///
@@ -426,7 +427,8 @@ fn reads_unnamed(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
     matches!(
         instr.flow_control(),
         FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-    ) || !lift::implicit_reads(ctx, instr).is_empty()
+    ) || lift::tail_branch(ctx, instr)
+        || !lift::implicit_reads(ctx, instr).is_empty()
 }
 
 /// Tells whether `instrs` reads `canon` before overwriting it or calling.
@@ -1155,7 +1157,7 @@ pub(super) fn forwarded_stack(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> u32 {
             matches!(
                 i.flow_control(),
                 FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-            )
+            ) || lift::tail_branch(ctx, i)
         })
         .filter_map(lift::static_target)
         .filter(|t| !ctx.block_starts.contains(t))

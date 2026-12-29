@@ -10,3 +10,4 @@ mod rewrites;
 mod shapes;
 mod structure;
 mod switches;
+mod tail_calls;
