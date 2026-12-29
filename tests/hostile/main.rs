@@ -54,6 +54,7 @@ mod projects;
 mod records;
 mod resolvers;
 mod rsrc;
+mod scripts;
 mod search;
 mod syscalls;
 mod tables;

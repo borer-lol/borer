@@ -58,7 +58,8 @@
 //! Native calls do not count against the operation budget, so the costly
 //! ones have budgets of their own: [`DECOMPILES_MAX`] `decompile` and
 //! `scenario` calls and [`QUERIES_MAX`] `query`, `rows`, `layout` and
-//! `help("query")` calls per run. A call past its budget throws, naming
+//! `help("query")` calls per run. The pack scripts of one analysis share
+//! one budget of `decompile` calls. A call past its budget throws, naming
 //! the budget.
 //!
 //! A pack's `[scripts] run <file>` lines run at the end of every analysis
@@ -114,7 +115,8 @@ const DISASM_MAX: usize = 4096;
 const STRING_MIN: usize = 4;
 /// Longest text read as a string a function references.
 const STRING_CAP: usize = 512;
-/// Most `decompile` and `scenario` calls one run may make.
+/// Most `decompile` and `scenario` calls one run may make, and all the pack
+/// scripts of an analysis together.
 pub const DECOMPILES_MAX: u32 = 2_000;
 /// Most `query`, `rows`, `layout` and `help("query")` calls one run may
 /// make.
@@ -233,6 +235,48 @@ pub struct PackScript {
     pub error: Option<String>,
 }
 
+/// The native calls of one kind that may still be made.
+struct Budget {
+    /// The calls made so far.
+    used: Cell<u32>,
+    /// Most calls.
+    max: u32,
+    /// The calls, as the error names them.
+    what: &'static str,
+    /// What spends it, as the error names it.
+    per: &'static str,
+}
+
+impl Budget {
+    /// Returns the `decompile` and `scenario` calls nothing spent of yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `per` - What spends them, as the error names it.
+    fn decompiles(per: &'static str) -> Rc<Self> {
+        Rc::new(Self {
+            used: Cell::new(0),
+            max: DECOMPILES_MAX,
+            what: "decompile",
+            per,
+        })
+    }
+
+    /// Counts one call, or refuses it once the budget is spent.
+    ///
+    /// # Errors
+    ///
+    /// When the most calls were already made.
+    fn spend(&self) -> Result<(), Box<EvalAltResult>> {
+        let Self { max, what, per, .. } = self;
+        if self.used.get() >= *max {
+            return Err(format!("{what} budget spent: {max} calls per {per}").into());
+        }
+        self.used.set(self.used.get() + 1);
+        Ok(())
+    }
+}
+
 /// What a script's functions read, shared by every registered function.
 struct Host {
     /// The loaded image.
@@ -247,10 +291,10 @@ struct Host {
     args: Vec<String>,
     /// Who answers `query`, `None` where the engine answers alone.
     query: Option<Query>,
-    /// `decompile` and `scenario` calls made so far.
-    decompiles: Cell<u32>,
-    /// `query` calls made so far.
-    queries: Cell<u32>,
+    /// The `decompile` and `scenario` calls, which other scripts may share.
+    decompiles: Rc<Budget>,
+    /// The `query`, `rows`, `layout` and `help("query")` calls.
+    queries: Budget,
     /// What every list of the run holds together ([`list`]).
     lists: Rc<list::Ledger>,
 }
@@ -450,26 +494,6 @@ impl Host {
         }
     }
 
-    /// Counts one call against a budget, or refuses it once the budget is
-    /// spent.
-    ///
-    /// # Arguments
-    ///
-    /// * `used` - The calls made so far.
-    /// * `max` - The budget.
-    /// * `what` - The calls the budget is for, as the error names them.
-    ///
-    /// # Errors
-    ///
-    /// When `max` calls were already made.
-    fn spend(used: &Cell<u32>, max: u32, what: &str) -> Result<(), Box<EvalAltResult>> {
-        if used.get() >= max {
-            return Err(format!("{what} budget spent: {max} calls per run").into());
-        }
-        used.set(used.get() + 1);
-        Ok(())
-    }
-
     /// Asks the front end for a resource's text, against the query budget;
     /// with no front end, the engine answers the resources it answers on
     /// its own ([`crate::answer::read`]), so a script run from the CLI or
@@ -484,7 +508,7 @@ impl Host {
     /// When the budget is spent, the front end refuses the URI, or with no
     /// front end the engine does not answer the resource or refuses it.
     fn ask(&self, uri: &str) -> Result<String, Box<EvalAltResult>> {
-        Host::spend(&self.queries, QUERIES_MAX, "query")?;
+        self.queries.spend()?;
         if let Some(answer) = &self.query {
             return answer(uri).map_err(Into::into);
         }
@@ -504,7 +528,7 @@ impl Host {
         if self.query.is_some() {
             return self.ask("borer://help");
         }
-        Host::spend(&self.queries, QUERIES_MAX, "query")?;
+        self.queries.spend()?;
         let uris: Vec<String> = crate::answer::names()
             .map(|n| format!("borer://{n}"))
             .collect();
@@ -533,7 +557,7 @@ impl Host {
         target: &Dynamic,
         register: Option<&str>,
     ) -> Result<Array, Box<EvalAltResult>> {
-        Host::spend(&self.queries, QUERIES_MAX, "query")?;
+        self.queries.spend()?;
         let entry = self
             .entry_of(target)?
             .ok_or_else(|| format!("layout: {target} names no function"))?;
@@ -631,6 +655,31 @@ pub fn run_with(
     args: &[String],
     query: Option<Query>,
 ) -> ScriptRun {
+    let decompiles = Budget::decompiles("run");
+    run_within(program, analysis, overlay, code, args, query, decompiles)
+}
+
+/// Runs a script as [`run_with`] does, within a budget other scripts may
+/// have spent of.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - What borer recovered.
+/// * `overlay` - The names in force.
+/// * `code` - The script.
+/// * `args` - The words after the script on the command line.
+/// * `query` - Who answers `query(uri)`.
+/// * `decompiles` - The `decompile` calls it may make.
+fn run_within(
+    program: Arc<Program>,
+    analysis: Arc<Analysis>,
+    overlay: Arc<Overlay>,
+    code: &str,
+    args: &[String],
+    query: Option<Query>,
+    decompiles: Rc<Budget>,
+) -> ScriptRun {
     let host = Rc::new(Host {
         program,
         analysis,
@@ -638,8 +687,13 @@ pub fn run_with(
         run: RefCell::new(ScriptRun::default()),
         args: args.to_vec(),
         query,
-        decompiles: Cell::new(0),
-        queries: Cell::new(0),
+        decompiles,
+        queries: Budget {
+            used: Cell::new(0),
+            max: QUERIES_MAX,
+            what: "query",
+            per: "run",
+        },
         lists: Rc::default(),
     });
     let ops = Rc::new(Cell::new(0u64));
@@ -825,7 +879,7 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
     engine.register_fn(
         "decompile",
         move |target: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
-            Host::spend(&h.decompiles, DECOMPILES_MAX, "decompile")?;
+            h.decompiles.spend()?;
             Ok(h.entry_of(&target)?
                 .and_then(|e| decompile::decompile(&h.program, &h.analysis, &h.overlay, e))
                 .map_or(Dynamic::UNIT, Dynamic::from))
@@ -835,7 +889,7 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
     engine.register_fn(
         "scenario",
         move |target: Dynamic, spec: &str| -> Result<Dynamic, Box<EvalAltResult>> {
-            Host::spend(&h.decompiles, DECOMPILES_MAX, "decompile")?;
+            h.decompiles.spend()?;
             let Ok(assume) = decompile::parse_scenario(spec) else {
                 return Ok(Dynamic::UNIT);
             };
@@ -969,9 +1023,13 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
 /// script names nothing and its error is kept. When a name goes on, the
 /// results the scripts built while they ran, the name index among them,
 /// are let go of: they read the names from before. A pack script's
-/// `query` throws: it runs inside the analysis, under no request's
-/// deadline, so one that queried the costly resources could run without
-/// end.
+/// `query` throws: it runs inside the analysis, before any resource
+/// answers.
+///
+/// The scripts share one budget of `decompile` calls ([`DECOMPILES_MAX`]),
+/// which the first ones spend first, so many scripts cost an analysis no
+/// more decompiles than one. Other native calls have none, so only the
+/// cancel flag in force ([`Analysis::try_compute_with`]) bounds their time.
 ///
 /// # Arguments
 ///
@@ -998,6 +1056,7 @@ pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
     }
     let program = Arc::new(program.clone());
     let shared = Arc::new(analysis);
+    let decompiles = Budget::decompiles("analysis");
     let runs: Vec<(PackScript, Vec<(u64, String)>)> = scripts
         .into_iter()
         .map(|(pack, file, code)| {
@@ -1007,13 +1066,14 @@ pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
                     crate::text::one_line(uri)
                 ))
             });
-            let ran = run_with(
+            let ran = run_within(
                 Arc::clone(&program),
                 Arc::clone(&shared),
                 Arc::default(),
                 &code,
                 &[],
                 Some(refuse),
+                Rc::clone(&decompiles),
             );
             let result = match ran.error.clone() {
                 None => Ok(ran),
