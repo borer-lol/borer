@@ -1313,6 +1313,37 @@ fn a_unit_without_signatures_states_no_parameters() {
     }
 }
 
+/// Parameters without a type or a prototype anywhere in the unit do not make
+/// a function `void`: Go lists them and never says what one returns.
+///
+/// One other subprogram with a prototype makes the same entry state `void`.
+/// Abbreviations: 1 a subprogram with a name, an address and children, 2 a
+/// parameter's name, 3 a prototyped subprogram with a name only.
+#[test]
+fn a_go_function_with_parameters_keeps_its_result() {
+    let code = [
+        0x48, 0x8d, 0x04, 0x37, // ASM: lea rax, [rdi+rsi]
+        0xc3, // ASM: ret
+    ];
+    let abbrev = vec![
+        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x05, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x03, 0x2e, 0x00, 0x03, 0x08, 0x27, 0x19, 0x00, 0x00, 0x00,
+    ];
+    for signed in [false, true] {
+        let mut dies = named_die(0x01, b"add", false);
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        dies.extend_from_slice(b"\x02x\0\x02y\0\0");
+        if signed {
+            dies.extend(named_die(0x03, b"other", false));
+        }
+        let p = debug_elf(code.to_vec(), abbrev.clone(), &dies);
+        let a = Analysis::compute(&p);
+        let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("it decompiles");
+        assert_eq!(text.contains("// signature: void add("), signed, "{text}");
+        assert_eq!(text.contains("return "), !signed, "{text}");
+    }
+}
+
 /// A type that does not resolve is said to be unread, not `void`.
 ///
 /// The return type is `int`, or stands at an offset no entry has, and the

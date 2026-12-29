@@ -250,8 +250,9 @@ pub enum Extent {
     /// The entry and its children, so what they do not list, such as a
     /// parameter, the compiler states is not there.
     Whole,
-    /// The same, but for the type it returns: the entry states one that did not
-    /// resolve.
+    /// The same, but for what it returns: the type did not resolve, may stand
+    /// on the entry this one refers to, or none is stated where that says
+    /// nothing.
     ReturnUnread,
     /// Not its parameters: the entry only refers to the one with the name, its
     /// unit states no signatures, or they did not fit the walk's heap.
@@ -298,8 +299,8 @@ enum Naming {
 
 /// Where the walk stands on what a subprogram returns.
 enum Returning {
-    /// The type at this section offset, `None` for an entry that states none,
-    /// not spelled yet or at all.
+    /// The type at this section offset, not spelled yet or at all; `None`
+    /// where the entry does not say what it returns.
     At(Option<u64>),
     /// What [`Subprogram::return_type`] says.
     Is(Option<String>),
@@ -359,7 +360,10 @@ impl Walked {
                 Naming::Of(_) => Extent::NameOnly,
             },
             name,
-            returns: Returning::At(entry.type_ref),
+            returns: match (entry.type_ref, entry.origin) {
+                (None, None) => Returning::Is(None),
+                (ty, _) => Returning::At(ty),
+            },
             children: None,
             frame_base: entry.frame_base.and_then(|expr| frame_base(expr, pushed)),
             defined: entry.low_pc.is_some(),
@@ -372,6 +376,28 @@ impl Walked {
             Naming::Is(name) => Some(name),
             Naming::Of(_) => None,
         }
+    }
+
+    /// Takes in another entry at this one's address, and tells whether it is at
+    /// this one's address at all.
+    ///
+    /// Where this one states `void` and the other does not, what the function
+    /// returns is left open: a linker folds functions of equal code into one,
+    /// and callers of the other may read a result.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other entry.
+    fn absorb(&mut self, other: &Self) -> bool {
+        if self.low_pc != other.low_pc {
+            return false;
+        }
+        let void = |f: &Self| f.extent == Extent::Whole && matches!(f.returns, Returning::Is(None));
+        if void(self) && !void(other) {
+            self.returns = Returning::At(None);
+            self.extent = Extent::ReturnUnread;
+        }
+        true
     }
 
     /// Returns the function as the file states it.
@@ -462,10 +488,12 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// Gives a unit's definitions the names their origins state and the types
 /// their own entries do, then marks the ones whose parameters are unread.
 ///
-/// A compiler told to write line tables only (`-g1`), an assembler and Go
-/// name a function and leave its signature out. None of them states a type or
-/// a prototype on any subprogram, so in such a unit a function that lists no
-/// parameters may still take some.
+/// A compiler told to write line tables only (`-g1`) and an assembler name a
+/// function and leave its signature out. Go lists the parameters, the results
+/// among them, and never says what a function returns. None of them states a
+/// type or a prototype on any subprogram, so in such a unit a function that
+/// lists no parameters may still take some, and one without a type may still
+/// return a value.
 ///
 /// # Arguments
 ///
@@ -492,11 +520,10 @@ fn resolve_unit(
         }
     }
     for f in unit.iter_mut() {
-        if let Returning::At(ty) = f.returns {
-            if ty.is_none() {
-                f.returns = Returning::Is(None);
-                continue;
-            }
+        if !signed && matches!(f.returns, Returning::Is(None)) {
+            f.returns = Returning::At(None);
+        }
+        if let Returning::At(ty @ Some(_)) = f.returns {
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
             if stated {
                 fetch_type(nodes, ty, read, Need::Signature, text);
@@ -2022,7 +2049,7 @@ fn read_in(
             .then_with(|| l.name().cmp(&r.name()))
             .then_with(|| key(l).cmp(&key(r)))
     });
-    out.dedup_by(|l, r| l.low_pc == r.low_pc);
+    out.dedup_by(|dropped, kept| kept.absorb(dropped));
     globals.sort_by(|l, r| l.addr.cmp(&r.addr).then_with(|| l.name.cmp(&r.name)));
     globals.dedup_by(|l, r| l.addr == r.addr && l.name == r.name);
     Debug {
