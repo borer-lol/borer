@@ -353,8 +353,8 @@ impl Conv {
     ///
     /// Its rank among the argument registers: the position among the
     /// integer ones or, on Microsoft x64, among the floating ones either
-    /// way, and past all the integer slots on System V, whose floating
-    /// arguments a signature places by [`Conv::param_pos`] instead.
+    /// way, and past all the integer slots on System V, whose arguments a
+    /// signature places by [`Conv::param_pos`] instead.
     pub(crate) fn slot(&self, r: Register) -> Option<usize> {
         self.args.iter().position(|a| *a == r).or_else(|| {
             self.float_args.iter().position(|a| *a == r).map(|j| {
@@ -400,6 +400,59 @@ impl Conv {
         }
     }
 
+    /// Returns the registers carrying a signature's positions, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many positions the signature lists.
+    /// * `floats` - The positions that are floating point.
+    pub(crate) fn arg_regs(
+        &self,
+        count: usize,
+        floats: Positions,
+    ) -> impl Iterator<Item = Register> {
+        (0..count.min(Positions::COVERED)).filter_map(move |i| self.arg_reg(i, floats))
+    }
+
+    /// Returns the positions a register holds, the others being the stack's
+    /// words in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `floats` - The positions that are floating point.
+    pub(crate) fn held(&self, floats: Positions) -> Positions {
+        (0..Positions::COVERED)
+            .map(|i| self.arg_reg(i, floats).is_some())
+            .collect()
+    }
+
+    /// Counts the positions a signature lists up to the last register a body
+    /// reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The registers the body reads as parameters.
+    /// * `floats` - The positions that are floating point.
+    /// * `unlisted` - The count a register at no position asks for.
+    pub(crate) fn reach(&self, params: &[Register], floats: Positions, unlisted: usize) -> usize {
+        (params.iter())
+            .map(|r| self.param_pos(*r, floats).map_or(unlisted, |p| p + 1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Counts the positions a signature lists up to its last stack word, none
+    /// without one.
+    ///
+    /// # Arguments
+    ///
+    /// * `stack` - The stack words.
+    /// * `floats` - The positions that are floating point.
+    pub(crate) fn stack_reach(&self, stack: u32, floats: Positions) -> usize {
+        let last = usize::try_from(stack).ok().and_then(|n| n.checked_sub(1));
+        last.map_or(0, |n| self.held(floats).nth_other(n) + 1)
+    }
+
     /// Counts the stack words the positions past the registers take.
     ///
     /// Where the vector registers count apart, a float leaves the integers'
@@ -432,29 +485,48 @@ impl Conv {
         !self.float_seq || count <= Positions::COVERED
     }
 
-    /// The signature position a parameter register holds among the
-    /// parameters a body reads.
-    ///
-    /// On Microsoft x64 that is its slot. System V counts its integer and
-    /// floating arguments separately, and a register alone cannot say where
-    /// among the integers a compiler placed a float, so the signature lists
-    /// the integer parameters the body reads in their register order and
-    /// the floating ones after them.
+    /// The signature position a parameter register holds: the one
+    /// [`Conv::arg_reg`] names it for.
     ///
     /// # Arguments
     ///
     /// * `r` - A parameter register.
-    /// * `params` - The registers the body reads as parameters.
+    /// * `floats` - The argument positions that are floating point.
     ///
     /// # Returns
     ///
     /// Its position, or `None` when the register carries no argument.
-    pub(crate) fn param_pos(&self, r: Register, params: &[Register]) -> Option<usize> {
-        let s = self.slot(r)?;
-        if self.float_seq && s >= self.args.len() {
-            return Some(self.float_base(params) + s - self.args.len());
+    pub(crate) fn param_pos(&self, r: Register, floats: Positions) -> Option<usize> {
+        if !self.float_seq {
+            return self.slot(r);
         }
-        Some(s)
+        (0..Positions::COVERED).find(|&i| self.arg_reg(i, floats) == Some(r))
+    }
+
+    /// Returns the positions a body's floating parameters take on a convention
+    /// that counts its two sequences separately.
+    ///
+    /// A register alone cannot say where among the integers a compiler placed a
+    /// float, so the signature lists the integer parameters in their register
+    /// order, up to the last one read or, before a stack word, all of them,
+    /// the floating ones after them and the stack words last. Where the
+    /// position names the register there are none to tell.
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The registers the body reads as parameters.
+    /// * `stack` - The stack words it takes.
+    pub(crate) fn body_floats(&self, params: &[Register], stack: u32) -> Positions {
+        if !self.float_seq {
+            return Positions::default();
+        }
+        let base = if stack > 0 {
+            self.args.len()
+        } else {
+            self.float_base(params)
+        };
+        let last = self.float_args.iter().rposition(|r| params.contains(r));
+        (base..base + last.map_or(0, |n| n + 1)).fold(Positions::default(), Positions::with)
     }
 
     /// One past the last integer position a body's parameters list: where
@@ -597,6 +669,27 @@ mod tests {
         assert_eq!(SYSV_X64.stack_words(33, at(0..8)), 27);
         assert_eq!(MS_X64.stack_words(7, at(1..7)), 3);
         assert_eq!(MS_X64.stack_words(4, at(0..4)), 0);
+    }
+
+    /// A register's position is the one the call names it for, and the stack
+    /// words take the positions no register holds, in order.
+    ///
+    /// # Panics
+    ///
+    /// When a register or a stack word has another position.
+    #[test]
+    fn registers_and_stack_words_share_no_position() {
+        let floats = Positions::default().with(1).with(8);
+        assert_eq!(SYSV_X64.param_pos(Register::RSI, floats), Some(2));
+        assert_eq!(SYSV_X64.param_pos(Register::XMM1, floats), Some(8));
+        assert_eq!(SYSV_X64.param_pos(Register::XMM2, floats), None);
+        let held = SYSV_X64.held(floats);
+        assert_eq!([held.nth_other(0), held.nth_other(1)], [7, 9]);
+        assert_eq!(held.nth_other(30), 38);
+        assert_eq!(MS_X64.param_pos(Register::XMM1, floats), Some(1));
+        assert_eq!(MS_X64.held(floats), Positions::up_to(4));
+        let body = SYSV_X64.body_floats(&[Register::RSI, Register::XMM1], 0);
+        assert_eq!(body, Positions::default().with(2).with(3));
     }
 
     /// System V passes fourteen positions in registers, each bank in its own

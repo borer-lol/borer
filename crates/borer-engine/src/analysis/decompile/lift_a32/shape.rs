@@ -980,6 +980,7 @@ pub(in crate::analysis::decompile) fn shape(
                 .map(|r| matches!(r, Reg::S(_) | Reg::D(_)))
                 .collect(),
         ),
+        held: Positions::up_to(regs.len()),
     }
 }
 

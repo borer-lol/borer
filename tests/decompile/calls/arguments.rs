@@ -8,10 +8,12 @@
 
 #![expect(
     clippy::missing_panics_doc,
+    clippy::expect_used,
     reason = "assertions are the point of a test"
 )]
 
 use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::{Verdict, check_generated_iso};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, BinaryFormat, Program};
@@ -587,6 +589,39 @@ fn a_callee_clears_a_local_nothing_set() {
     assert!(text.contains("sub_140001040("), "{text}");
 }
 
+/// Sets every System V argument register, from 0x140001000: the integers 1 to
+/// 6 and the doubles of [`with_doubles`].
+const FOURTEEN: [u8; 0x60] = [
+    0xbf, 0x01, 0x00, 0x00, 0x00, // ASM: mov edi,1
+    0xbe, 0x02, 0x00, 0x00, 0x00, // ASM: mov esi,2
+    0xba, 0x03, 0x00, 0x00, 0x00, // ASM: mov edx,3
+    0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx,4
+    0x41, 0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov r8d,5
+    0x41, 0xb9, 0x06, 0x00, 0x00, 0x00, // ASM: mov r9d,6
+    0xf2, 0x0f, 0x10, 0x05, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+    0xf2, 0x0f, 0x10, 0x0d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm1,[0x140002008]
+    0xf2, 0x0f, 0x10, 0x15, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm2,[0x140002010]
+    0xf2, 0x0f, 0x10, 0x1d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm3,[0x140002018]
+    0xf2, 0x0f, 0x10, 0x25, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm4,[0x140002020]
+    0xf2, 0x0f, 0x10, 0x2d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm5,[0x140002028]
+    0xf2, 0x0f, 0x10, 0x35, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm6,[0x140002030]
+    0xf2, 0x0f, 0x10, 0x3d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm7,[0x140002038]
+];
+
+/// Builds a System V image of `code` at 0x140001000, with the doubles 1.5 to
+/// 8.5 from 0x140002000.
+///
+/// # Arguments
+///
+/// * `code` - The bytes of `.text`, at most a page.
+fn with_doubles(code: &[u8]) -> Program {
+    let data = [1.5f64, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5];
+    let data = data.map(f64::to_le_bytes).concat();
+    let mut p = crate::decompiled::program64_with_data(code, &data);
+    p.format = BinaryFormat::Elf;
+    p
+}
+
 /// A System V function of six integers and eight doubles takes all fourteen
 /// in registers, and its caller hands it each one of its own.
 ///
@@ -594,24 +629,11 @@ fn a_callee_clears_a_local_nothing_set() {
 /// step for each, so two of them taking each other's place shows.
 #[test]
 fn fourteen_register_arguments_each_keep_their_place() {
-    let mut code = vec![
-        0xbf, 0x01, 0x00, 0x00, 0x00, // ASM: mov edi,1
-        0xbe, 0x02, 0x00, 0x00, 0x00, // ASM: mov esi,2
-        0xba, 0x03, 0x00, 0x00, 0x00, // ASM: mov edx,3
-        0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx,4
-        0x41, 0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov r8d,5
-        0x41, 0xb9, 0x06, 0x00, 0x00, 0x00, // ASM: mov r9d,6
-        0xf2, 0x0f, 0x10, 0x05, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
-        0xf2, 0x0f, 0x10, 0x0d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm1,[0x140002008]
-        0xf2, 0x0f, 0x10, 0x15, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm2,[0x140002010]
-        0xf2, 0x0f, 0x10, 0x1d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm3,[0x140002018]
-        0xf2, 0x0f, 0x10, 0x25, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm4,[0x140002020]
-        0xf2, 0x0f, 0x10, 0x2d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm5,[0x140002028]
-        0xf2, 0x0f, 0x10, 0x35, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm6,[0x140002030]
-        0xf2, 0x0f, 0x10, 0x3d, 0xd8, 0x0f, 0x00, 0x00, // ASM: movsd xmm7,[0x140002038]
+    let mut code = FOURTEEN.to_vec();
+    code.extend([
         0xe8, 0x1b, 0x00, 0x00, 0x00, // ASM: call 0x140001080
         0xc3, // ASM: ret
-    ];
+    ]);
     code.resize(0x80, 0xcc);
     code.extend_from_slice(&[
         0x48, 0x01, 0xf7, // ASM: add rdi,rsi
@@ -630,10 +652,7 @@ fn fourteen_register_arguments_each_keep_their_place() {
         0xf2, 0x0f, 0x58, 0xc1, // ASM: addsd xmm0,xmm1
         0xc3, // ASM: ret
     ]);
-    let data = [1.5f64, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5];
-    let data = data.map(f64::to_le_bytes).concat();
-    let mut p = crate::decompiled::program64_with_data(&code, &data);
-    p.format = BinaryFormat::Elf;
+    let p = with_doubles(&code);
     let caller = crate::decompiled::decompiled(&p, 0x1_4000_1000);
     assert!(
         caller.contains("sub_140001080(1, 2, 3, 4, 5, 6, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5)"),
@@ -643,4 +662,112 @@ fn fourteen_register_arguments_each_keep_their_place() {
     for position in 7..=14 {
         assert!(callee.contains(&format!("double a{position}")), "{callee}");
     }
+}
+
+/// A seventh integer follows the fourteen register arguments of a System V
+/// call, on the stack, and none of the fifteen is lost.
+#[test]
+fn a_fifteenth_argument_follows_the_registers() {
+    let mut code = FOURTEEN.to_vec();
+    code.extend([
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0xc7, 0x04, 0x24, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],7
+        0xe8, 0x10, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x80, 0xcc);
+    code.extend([
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+        0x4c, 0x01, 0xc8, // ASM: add rax,r9
+        0xf2, 0x48, 0x0f, 0x2c, 0xcf, // ASM: cvttsd2si rcx,xmm7
+        0x48, 0x01, 0xc8, // ASM: add rax,rcx
+        0xc3, // ASM: ret
+    ]);
+    let p = with_doubles(&code);
+    let caller = crate::decompiled::decompiled(&p, 0x1_4000_1000);
+    let call = "sub_140001080(1, 2, 3, 4, 5, 6, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 7)";
+    assert!(caller.contains(call), "{caller}");
+    let callee = crate::decompiled::runs_agree(&p, 0x1_4000_1080);
+    assert!(callee.contains("double a14, "), "{callee}");
+    assert!(callee.contains("a15 + a6"), "{callee}");
+}
+
+/// The first float of a System V function and its first stack word have a name
+/// each: `xmm0` is the parameter after the six integers, `[rsp+8]` the one
+/// after it.
+#[test]
+fn a_float_and_a_stack_word_have_their_own_names() {
+    let mut p = crate::decompiled::program64(&[
+        0x4c, 0x89, 0xc8, // ASM: mov rax,r9
+        0x48, 0x03, 0x44, 0x24, 0x08, // ASM: add rax,[rsp+8]
+        0xf2, 0x48, 0x0f, 0x2c, 0xc8, // ASM: cvttsd2si rcx,xmm0
+        0x48, 0x01, 0xc8, // ASM: add rax,rcx
+        0xc3, // ASM: ret
+    ]);
+    p.format = BinaryFormat::Elf;
+    let text = crate::decompiled::runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("double a7, "), "{text}");
+    assert!(text.contains("a6 + a8 + (int64_t)a7"), "{text}");
+}
+
+/// A ninth double is on the stack, after the eight in registers.
+#[test]
+fn a_ninth_double_is_the_first_stack_word() {
+    let mut p = crate::decompiled::program64(&[
+        0xf2, 0x0f, 0x58, 0x7c, 0x24, 0x08, // ASM: addsd xmm7,[rsp+8]
+        0x0f, 0x28, 0xc7, // ASM: movaps xmm0,xmm7
+        0xc3, // ASM: ret
+    ]);
+    p.format = BinaryFormat::Elf;
+    let text = crate::decompiled::runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("a14 + a15"), "{text}");
+}
+
+/// A System V declaration names its own places: the seventh integer is on the
+/// stack before the double in `xmm0`, and a double before an integer leaves it
+/// `rdi`.
+#[test]
+fn a_declared_float_leaves_the_other_parameters_their_places() {
+    let sums: [(&str, &[u8], &str); 2] = [
+        (
+            "long f(long a, long b, long c, long d, long e, long g, long h, double x)",
+            &[
+                0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+                0xf2, 0x48, 0x0f, 0x2c, 0xc8, // ASM: cvttsd2si rcx,xmm0
+                0x48, 0x01, 0xc8, // ASM: add rax,rcx
+                0xc3, // ASM: ret
+            ],
+            "h + (int64_t)x",
+        ),
+        (
+            "long f(double x, long a)",
+            &[
+                0xf2, 0x48, 0x0f, 0x2c, 0xc0, // ASM: cvttsd2si rax,xmm0
+                0x48, 0x01, 0xf8, // ASM: add rax,rdi
+                0xc3, // ASM: ret
+            ],
+            "(int64_t)x + a",
+        ),
+    ];
+    for (declared, code, sum) in sums {
+        let p = sysv(code);
+        let mut o = Overlay::default();
+        let proto = Proto::parse(declared).expect("a prototype");
+        o.prototypes.insert(0x40_1000, proto);
+        let text = decompile(&p, &Analysis::compute(&p), &o, 0x40_1000).unwrap_or_default();
+        assert!(text.contains(sum), "{declared}\n{text}");
+    }
+}
+
+/// A Microsoft x64 function whose only float is its ninth parameter still
+/// runs: the float is in the fifth stack word.
+#[test]
+fn a_float_far_up_the_stack_runs() {
+    let p = crate::decompiled::program64(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x48, // ASM: movsd xmm0,[rsp+0x48]
+        0xc3, // ASM: ret
+    ]);
+    let text = crate::decompiled::runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("double a9"), "{text}");
 }

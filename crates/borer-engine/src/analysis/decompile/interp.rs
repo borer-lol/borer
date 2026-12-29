@@ -789,11 +789,11 @@ impl<'p> Script<'p> {
         let mut frame_low = entry_sp;
         let wbytes = u64::from(word / 8);
         for (i, (name, ty)) in sig.params.iter().enumerate() {
-            let slot = if let Some(r) = pass.conv.arg_reg(i, sig.floats()) {
-                cells.push((name.clone(), Some(r), *ty));
-                Slot::Var(cells.len() - 1)
+            let slot = if let Some(at) = pass.stack_at(entry_sp, i, sig.floats()) {
+                Slot::Mem(at)
             } else {
-                Slot::Mem(entry_sp.wrapping_add(pass.stack_offset(i)))
+                cells.push((name.clone(), pass.conv.arg_reg(i, sig.floats()), *ty));
+                Slot::Var(cells.len() - 1)
             };
             vars.insert(name.clone(), Variable { ty: *ty, slot });
         }
@@ -983,7 +983,7 @@ impl<'p> Script<'p> {
                 emu.poke(at.wrapping_add(from_usize(k)), *b);
             }
         }
-        let (regs, floats) = (self.passing.conv.args, self.sig.floats());
+        let (conv, floats) = (&self.passing.conv, self.sig.floats());
         self.passing.place(&mut emu, self.entry_sp, args, floats);
         for k in 0..u64::from(self.word / 8) {
             emu.poke(self.entry_sp.wrapping_add(k), 0);
@@ -998,8 +998,9 @@ impl<'p> Script<'p> {
             if r == Register::RSP {
                 return self.entry_sp;
             }
-            regs.iter()
-                .position(|p| p.full_register() == r)
+            (conv.args.iter())
+                .find(|p| p.full_register() == r)
+                .and_then(|p| conv.param_pos(*p, floats))
                 .and_then(|i| args.get(i))
                 .copied()
                 .unwrap_or(0)
@@ -2100,11 +2101,19 @@ impl Running<'_, '_> {
             return Err(End::Refused(Undefined::Parameter(i + 1)));
         }
         let word = CTy::int(self.word(), false);
-        if i < self.s.passing.conv.args.len() {
-            return Ok(self.int(self.args.get(i).copied().unwrap_or(0), word));
+        match self.stack_at(i) {
+            Some(at) => self.read(Place::Mem(at, word)),
+            None => Ok(self.int(self.args.get(i).copied().unwrap_or(0), word)),
         }
-        let at = self.s.entry_sp.wrapping_add(self.s.passing.stack_offset(i));
-        self.read(Place::Mem(at, word))
+    }
+
+    /// Where a parameter is on the stack, `None` for one in a register.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - Its position from zero.
+    fn stack_at(&self, i: usize) -> Option<u64> {
+        (self.s.passing).stack_at(self.s.entry_sp, i, self.s.sig.floats())
     }
 
     /// The place a variable's value is.
@@ -2240,13 +2249,10 @@ impl Running<'_, '_> {
                     None => match n
                         .strip_prefix('a')
                         .and_then(|d| d.parse::<usize>().ok())
-                        .and_then(|k| k.checked_sub(1))
+                        .and_then(|k| self.stack_at(k.checked_sub(1)?))
                     {
-                        Some(i) if i >= self.s.passing.conv.args.len() => Ok(Place::Mem(
-                            self.s.entry_sp.wrapping_add(self.s.passing.stack_offset(i)),
-                            CTy::int(self.word(), false),
-                        )),
-                        _ => unchecked(format!("`{n}` is no place this can write")),
+                        Some(at) => Ok(Place::Mem(at, CTy::int(self.word(), false))),
+                        None => unchecked(format!("`{n}` is no place this can write")),
                     },
                 },
             },

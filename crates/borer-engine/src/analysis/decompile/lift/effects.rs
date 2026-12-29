@@ -788,11 +788,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
             });
         }
         let (count, floats) = p.positions();
-        return Forwarded::plain(
-            (0..count.min(ctx.conv.reg_args()))
-                .filter_map(|i| ctx.conv.arg_reg(i, floats))
-                .collect(),
-        );
+        return Forwarded::plain(ctx.conv.arg_regs(count, floats).collect());
     }
     let conv: &Conv = if ctx.bitness == 32 {
         &FASTCALL_X86
@@ -810,7 +806,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         {
             if !p.variadic {
                 let (count, floats) = p.positions();
-                for r in (0..count.min(conv.reg_args())).filter_map(|i| conv.arg_reg(i, floats)) {
+                for r in conv.arg_regs(count, floats) {
                     if !shadow.contains(&r) {
                         out.insert(r, ReadAs::Operand);
                     }

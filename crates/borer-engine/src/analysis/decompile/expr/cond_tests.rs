@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::isa::x86::{ConditionCode, Register};
 
 use super::{Cc, Cond, Expr, Flags, FloatWidth, IntCast, Key, Names, Op, Ty, UnOp};
+use crate::analysis::prototypes::Positions;
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Arch, Program, Section};
 
@@ -750,7 +751,7 @@ fn names<'a>(p: &'a Program, a: &'a Analysis, o: &'a Overlay) -> Names<'a> {
         vars: Arc::default(),
         first_stack: 8,
         stack_params: 0,
-        reg_params: 0,
+        held: Positions::default(),
         word: 8,
         slot_types: Arc::default(),
         global_types: Arc::default(),
@@ -769,7 +770,7 @@ fn a_stack_index_includes_the_register_parameters_without_wrapping() {
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let mut n = names(&p, &a, &o);
-    n.reg_params = 4;
+    n.held = Positions::up_to(4);
     n.stack_params = u32::MAX;
     assert_eq!(n.stack_param(8), Some(4));
     assert_eq!(n.stack_param(8 * i64::from(u32::MAX)), None);

@@ -387,6 +387,8 @@ struct Ctx<'a> {
     arg_count: usize,
     /// The positions passed in a vector register ([`Shape::floats`]).
     arg_floats: Positions,
+    /// The positions a register holds ([`Shape::held`]).
+    arg_held: Positions,
     /// The vector registers nothing in the function reads above a single,
     /// and those that only ever hold one ([`lanes::solve`]).
     lanes: lanes::Lanes,
@@ -433,24 +435,12 @@ impl<'a> Ctx<'a> {
     /// Returns the name resolver for rendering.
     ///
     /// An x86 function's stack arguments sit above its return address and
-    /// shadow space and continue the numbering its convention's registers
-    /// start; an arm64 function's sit at the stack pointer it is entered
-    /// with, past the eight registers the standard passes in, and a RISC-V
-    /// function's there too, past the positions its registers took.
+    /// shadow space, those of the other targets at the stack pointer it is
+    /// entered with.
     fn names(&self) -> Names<'a> {
-        let (first_stack, reg_params) = match self.program.arch.isa() {
-            Some(crate::isa::Isa::A64) => (0, u32::from(lift_a64::INT_ARGS)),
-            Some(crate::isa::Isa::A32) => (0, 4),
-            Some(crate::isa::Isa::Rv(_)) => (
-                0,
-                u32::try_from(self.arg_count)
-                    .unwrap_or(0)
-                    .saturating_sub(self.stack_params),
-            ),
-            Some(crate::isa::Isa::X86 { .. }) | None => (
-                self.conv.word + self.conv.shadow,
-                u32::try_from(self.conv.args.len()).unwrap_or(0),
-            ),
+        let first_stack = match self.program.arch.isa() {
+            Some(crate::isa::Isa::A64 | crate::isa::Isa::A32 | crate::isa::Isa::Rv(_)) => 0,
+            Some(crate::isa::Isa::X86 { .. }) | None => self.conv.word + self.conv.shadow,
         };
         Names {
             program: self.program,
@@ -462,7 +452,7 @@ impl<'a> Ctx<'a> {
             vars: self.vars.clone(),
             first_stack,
             stack_params: self.stack_params,
-            reg_params,
+            held: self.arg_held,
             word: self.conv.word,
             slot_types: self.slot_types.clone(),
             global_types: self.global_types.clone(),
@@ -798,6 +788,7 @@ fn new_ctx<'a>(
             .unwrap_or(0),
         arg_count: 0,
         arg_floats: Positions::default(),
+        arg_held: Positions::up_to(conv.args.len()),
         lanes: lanes::Lanes::default(),
         frame: frame::Frame::default(),
         sites: BTreeSet::new(),
@@ -1397,7 +1388,7 @@ fn decompile_in<L: Lifter>(
     ctx.result_param = shape.result_param;
     ctx.stack_params = shape.stack;
     ctx.arg_count = shape.count;
-    ctx.arg_floats = shape.floats();
+    (ctx.arg_floats, ctx.arg_held) = (shape.floats(), shape.held);
     let (stated_returns, declared_returns) = header::returns(&mut ctx, f, &shape);
     ctx.rax_written = L::writes_result(&ctx, &code)
         || matches!(

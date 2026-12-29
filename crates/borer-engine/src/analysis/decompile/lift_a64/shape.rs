@@ -557,6 +557,9 @@ pub(in crate::analysis::decompile) fn shape(
         stated_short: None,
         low_only: 0,
         float_mask: Some(floats),
+        held: (0..Positions::COVERED)
+            .map(|i| arg_reg(i, floats).is_some())
+            .collect(),
     }
 }
 

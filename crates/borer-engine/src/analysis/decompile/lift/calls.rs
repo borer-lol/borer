@@ -158,7 +158,8 @@ impl Exec<'_, '_> {
         let reg_slots = if self.bitness() == 32 {
             0
         } else {
-            self.ctx.conv.reg_args()
+            let listed = stated.unwrap_or(0).max(self.ctx.conv.reg_args());
+            listed.min(Positions::COVERED)
         };
         let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
         let mut words = (0i64..).zip(&stack);
@@ -186,6 +187,7 @@ impl Exec<'_, '_> {
                 open = false;
                 continue;
             }
+            let own = self.own_param(r).filter(|_| takes == Some(true));
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
@@ -205,9 +207,7 @@ impl Exec<'_, '_> {
                         values.push((ArgAt::Reg(r), Expr::Var(k)));
                     }
                 }
-                None if takes == Some(true) && self.holds_own_param(k, i) => {
-                    out.push(name(Key::Param(u8::try_from(i).unwrap_or(u8::MAX))));
-                }
+                None if own.is_some() => out.extend(own.map(&name)),
                 None if takes == Some(true) && self.callee_skips(target, r) => {
                     self.declare(k, self.word_ty());
                     out.push(name(k));
@@ -250,7 +250,7 @@ impl Exec<'_, '_> {
     /// * `from` - The slot the list is at.
     /// * `floats` - The callee's float slots, as [`Self::args_for`] read them.
     fn later_argument_binds(&self, from: usize, floats: Positions) -> bool {
-        (from + 1..self.ctx.conv.reg_args()).any(|j| {
+        (from + 1..Positions::COVERED).any(|j| {
             let Some(r) = self.ctx.conv.arg_reg(j, floats) else {
                 return false;
             };
@@ -287,25 +287,21 @@ impl Exec<'_, '_> {
                 .any(|k| self.env.fresh.contains(&k) && self.written_here.contains(&k))
     }
 
-    /// Tells whether an argument register still holds the caller's own
-    /// parameter of its slot: nothing wrote it and no call clobbered it,
-    /// and the caller's signature lists the slot (a parameter read at a
-    /// later position, or any on the stack, lists every register slot).
+    /// Returns the caller's own parameter an argument register still holds:
+    /// nothing wrote it and no call clobbered it, and the caller's signature
+    /// lists the position it passes in.
     ///
     /// # Arguments
     ///
-    /// * `k` - The argument register.
-    /// * `slot` - Its position in the call's argument list.
-    fn holds_own_param(&self, k: Key, slot: usize) -> bool {
-        !self.env.touched.contains(&k)
-            && !self.env.clobbered.contains(&k)
-            && (self.ctx.stack_params > 0
-                || self.ctx.params.iter().any(|r| {
-                    self.ctx
-                        .conv
-                        .param_pos(*r, &self.ctx.params)
-                        .is_some_and(|s| s >= slot)
-                }))
+    /// * `r` - The argument register.
+    fn own_param(&self, r: Register) -> Option<Key> {
+        let k = Key::Reg(r);
+        if self.env.touched.contains(&k) || self.env.clobbered.contains(&k) {
+            return None;
+        }
+        let at = self.ctx.conv.param_pos(r, self.ctx.arg_floats);
+        let at = at.filter(|p| *p < self.ctx.arg_count)?;
+        u8::try_from(at).ok().map(Key::Param)
     }
 
     /// Tells whether a callee with a body never reads an argument register:

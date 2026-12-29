@@ -13,6 +13,7 @@ use super::expr::{
 use super::fcmp::FPred;
 use super::helper::Helper;
 use crate::analysis::Overlay;
+use crate::analysis::prototypes::Positions;
 use crate::isa::a64;
 use crate::isa::x86::{ConditionCode, Register};
 use crate::num::lo32;
@@ -57,9 +58,9 @@ pub(super) struct Names<'a> {
     pub first_stack: i64,
     /// How many stack-passed arguments the function reads.
     pub stack_params: u32,
-    /// How many arguments the convention passes in registers, which is
-    /// where the stack ones continue counting from.
-    pub reg_params: u32,
+    /// The argument positions a register holds; the stack ones take the
+    /// others in order.
+    pub held: Positions,
     /// Stack word size in bytes: the width of the return address and the
     /// distance between two stack-passed arguments.
     pub word: i64,
@@ -710,7 +711,7 @@ impl Names<'_> {
         }
         let nth = u32::try_from(past / self.word).ok()?;
         (nth < self.stack_params).then_some(())?;
-        u8::try_from(self.reg_params.checked_add(nth)?).ok()
+        u8::try_from(self.held.nth_other(usize::try_from(nth).ok()?)).ok()
     }
 }
 

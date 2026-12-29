@@ -16,6 +16,7 @@ use super::lift::{
 };
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
+use crate::analysis::prototypes::Positions;
 use crate::program::Program;
 use crate::strings::{cstr_text_at, wstr_text_at};
 
@@ -103,7 +104,7 @@ pub(super) fn standalone_names<'a>(
         vars: Arc::default(),
         first_stack,
         stack_params: 0,
-        reg_params: u32::try_from(conv.args.len()).unwrap_or(0),
+        held: Positions::up_to(conv.args.len()),
         word: conv.word,
         slot_types: Arc::default(),
         global_types: Arc::default(),

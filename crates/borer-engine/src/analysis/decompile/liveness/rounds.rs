@@ -469,6 +469,8 @@ mod tests {
         let shape = L::shape(&mut ctx, f, &code, &succs, entry);
         ctx.conv = shape.conv;
         ctx.params.clone_from(&shape.params);
+        ctx.arg_floats = shape.floats();
+        ctx.arg_held = shape.held;
         ctx.flag_readers = flag_readers::<L>(&code);
         let mut live = Live::of::<L>(&ctx, &code, &succs).expect("nothing cancels it");
         times(0);

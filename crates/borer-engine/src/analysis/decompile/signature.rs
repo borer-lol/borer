@@ -64,15 +64,15 @@ impl Passing {
         v: u64,
         floats: Positions,
     ) {
+        if let Some(at) = self.stack_at(sp, i, floats) {
+            poke_word(emu, at, v, self.word);
+        }
         match self.conv.arg_reg(i, floats) {
             Some(r) if r.is_xmm() => emu.set_xmm(r.number(), u128::from(v)),
             Some(r) => {
                 emu.set_register(register_name(r), v);
             }
-            None => {
-                let at = sp.wrapping_add(self.stack_offset(i));
-                poke_word(emu, at, v, self.word);
-            }
+            None => {}
         }
     }
 
@@ -84,13 +84,13 @@ impl Passing {
     ///
     /// # Errors
     ///
-    /// When one is floating and some parameter has no register of the
-    /// convention: a run passes floats in registers only.
+    /// When one is floating and the parameters' places are not known
+    /// ([`Passing::stacked`]).
     pub(crate) fn carries(&self, kinds: &[Kind]) -> Result<(), String> {
         let floats = floating(kinds);
         match self.stacked(kinds.len(), floats) {
             Some(i) => Err(format!(
-                "a{} is passed on the stack, and a run passes floating parameters only where every parameter has a register",
+                "a{} is passed on the stack, where a run cannot place it beside a floating parameter",
                 i + 1
             )),
             None => Ok(()),
@@ -98,25 +98,31 @@ impl Passing {
     }
 
     /// The first of a call's arguments the convention puts on the stack,
-    /// when one of them is floating: where [`Passing::place`] cannot put
-    /// it, since it lays the stack out for integers alone.
+    /// when one of them is floating and [`Passing::place`] cannot tell its
+    /// place: on a 32-bit target, where a `double` takes two words, and past
+    /// the positions that say which are floating ([`Conv::masks`]).
     ///
     /// # Arguments
     ///
     /// * `count` - How many arguments.
     /// * `floats` - The argument positions that are floating.
     pub(crate) fn stacked(&self, count: usize, floats: Positions) -> Option<usize> {
-        (0..count).find(|&i| !floats.is_empty() && self.conv.arg_reg(i, floats).is_none())
+        let unplaced = self.word < 8 || !self.conv.masks(count);
+        (0..count)
+            .find(|&i| unplaced && !floats.is_empty() && self.conv.arg_reg(i, floats).is_none())
     }
 
-    /// The frame offset of a stack-passed argument.
+    /// Returns where an argument is on the stack, `None` for one in a register.
     ///
     /// # Arguments
     ///
-    /// * `i` - The argument's position from zero, past the registers.
-    pub(super) fn stack_offset(&self, i: usize) -> u64 {
-        let past = from_usize(i.saturating_sub(self.conv.args.len()));
-        self.first_stack.wrapping_add(past.wrapping_mul(self.word))
+    /// * `sp` - The stack pointer the callee is entered with.
+    /// * `i` - The argument's position from zero.
+    /// * `floats` - The argument positions that are floating.
+    pub(super) fn stack_at(&self, sp: u64, i: usize, floats: Positions) -> Option<u64> {
+        let held = self.conv.held(floats);
+        let past = from_usize(i - held.before(i)).wrapping_mul(self.word);
+        (!held.at(i)).then(|| sp.wrapping_add(self.first_stack).wrapping_add(past))
     }
 }
 

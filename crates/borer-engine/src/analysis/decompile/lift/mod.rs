@@ -92,8 +92,8 @@ use super::fcmp::FPred;
 use super::helper::Helper;
 use super::liveness::{Fact, PastCalls, WHOLE};
 use super::{Ctx, callee_shape, literal_at};
-use crate::analysis::name_of;
 use crate::analysis::returns::{RET_LANE_DEPTH, lane_before, last_rax_write};
+use crate::analysis::{name_of, prototypes::Positions};
 use crate::fxmap::FxHashMap;
 use crate::program::{BinaryFormat, Program, SymbolKind};
 
@@ -326,7 +326,8 @@ impl Env {
     ///
     /// * `conv` - The calling convention (argument register order).
     /// * `params` - The parameter registers the function reads.
-    pub(super) fn entry_with_params(conv: &Conv, params: &[Register]) -> Env {
+    /// * `floats` - The argument positions that are floating.
+    pub(super) fn entry_with_params(conv: &Conv, params: &[Register], floats: Positions) -> Env {
         let mut env = Env::entry();
         env.unset = conv
             .volatile
@@ -336,7 +337,7 @@ impl Env {
             .collect();
         env.inherited = env.unset;
         for r in params {
-            if let Some(i) = conv.param_pos(*r, params)
+            if let Some(i) = conv.param_pos(*r, floats)
                 && let Ok(i) = u8::try_from(i)
             {
                 env.vals.insert(Key::Reg(*r), Expr::Var(Key::Param(i)));

@@ -32,7 +32,7 @@ crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	173
 crates/borer-engine/src/analysis/decompile/interp.rs::unset_reads#1	140
 crates/borer-engine/src/analysis/decompile/lanes.rs::uses#1	167
-crates/borer-engine/src/analysis/decompile/lift/calls.rs	1800
+crates/borer-engine/src/analysis/decompile/lift/calls.rs	1798
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::args_for#1	135
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	450
 crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	108
@@ -54,7 +54,6 @@ crates/borer-engine/src/analysis/decompile/mir/egraph/rules.rs::ufloor_node#1	10
 crates/borer-engine/src/analysis/decompile/mir/eval.rs::value#1	116
 crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	701
 crates/borer-engine/src/analysis/decompile/params.rs::param_types#1	142
-crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	107
 crates/borer-engine/src/analysis/decompile/replay.rs	2670
 crates/borer-engine/src/analysis/decompile/replay.rs::packed_op#1	136
 crates/borer-engine/src/analysis/decompile/replay.rs::replay_effect#1	192

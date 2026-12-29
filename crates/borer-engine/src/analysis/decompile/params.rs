@@ -104,11 +104,11 @@ pub(super) fn param_types(
         (o >= first && (o - first) % word == 0)
             .then(|| usize::try_from((o - first) / word).ok())
             .flatten()
-            .map(|n| ctx.conv.args.len() + n)
+            .map(|n| ctx.arg_held.nth_other(n))
     };
     let mut holds: BTreeMap<Register, (usize, i64)> = BTreeMap::new();
     for r in &ctx.params {
-        if let Some(p) = ctx.conv.param_pos(*r, &ctx.params) {
+        if let Some(p) = ctx.conv.param_pos(*r, ctx.arg_floats) {
             holds.insert(*r, (p, 0));
         }
     }
@@ -281,7 +281,7 @@ fn finish_param_types(
     {
         if let Some(p) = ctx
             .conv
-            .param_pos(r, &ctx.params)
+            .param_pos(r, ctx.arg_floats)
             .filter(|_| ctx.params.contains(&r))
         {
             types.entry(p).or_insert_with(|| word_type(64).to_owned());
@@ -330,7 +330,7 @@ fn home_spills(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> BTreeM
     let leaf = code.len() == 1 && !entry_code.iter().any(|i| i.mnemonic() == Mnemonic::Call);
     let mut factory = InstructionInfoFactory::new();
     for &r in &ctx.params {
-        let Some(pos) = ctx.conv.param_pos(r, &ctx.params) else {
+        let Some(pos) = ctx.conv.param_pos(r, ctx.arg_floats) else {
             continue;
         };
         let canon = lift::canon(r, 64);
@@ -593,31 +593,23 @@ pub(super) fn pointee_type(
 /// too, even when the body only passes it on: a thunk that hands `rdx`,
 /// `r8` and the `r9` it reads to its callee takes `a2` and `a3`, and its
 /// call passes them by those names, not as registers no line set. On
-/// System V the integer positions are the integer registers in order
-/// when the signature lists no float, so each one it lists holds its
-/// parameter (bash's `sv_execignore(name)` hands `name` on in `rdi`
-/// untouched); with a float among them, where it falls among the
-/// integers is unknown, and only the positions up to the last integer the
-/// body reads are filled.
+/// System V each integer position the signature lists holds its parameter
+/// too (bash's `sv_execignore(name)` hands `name` on in `rdi` untouched).
 ///
 /// # Arguments
 ///
 /// * `ctx` - The convention, the parameters and the funclet, if any.
 pub(super) fn entry_env(ctx: &Ctx<'_>) -> Env {
-    let mut env = Env::entry_with_params(ctx.conv, &ctx.params);
-    let ints = if ctx.conv.float_seq && !ctx.arg_floats.is_empty() {
-        ctx.conv.float_base(&ctx.params)
-    } else {
-        ctx.arg_count
-    };
-    for (i, r) in ctx.conv.args.iter().enumerate().take(ints) {
+    let mut env = Env::entry_with_params(ctx.conv, &ctx.params, ctx.arg_floats);
+    for (i, r) in ctx.conv.args.iter().enumerate() {
         let float = (!ctx.conv.float_seq)
             .then(|| ctx.conv.float_args.get(i))
             .flatten();
         if ctx.params.contains(r) || float.is_some_and(|f| ctx.params.contains(f)) {
             continue;
         }
-        if let Ok(pos) = u8::try_from(i) {
+        let pos = ctx.conv.param_pos(*r, ctx.arg_floats);
+        if let Some(Ok(pos)) = pos.filter(|p| *p < ctx.arg_count).map(u8::try_from) {
             env.vals.insert(Key::Reg(*r), Expr::Var(Key::Param(pos)));
             env.unset.remove(&Key::Reg(*r));
         }
@@ -671,17 +663,20 @@ pub(super) struct Shape {
     /// A bit per integer argument register whose upper half its body never
     /// reads ([`low_reads::low_only`]); none where nothing proves it.
     pub(super) low_only: u8,
-    /// The positions passed in a vector register, when the
-    /// instruction set states them outright (arm64, whose registers no x86
-    /// [`Conv`] lists); `None` reads them off the parameter registers
+    /// The floating positions, where the parameter registers do not tell them
     /// ([`Shape::floats`]).
     pub(super) float_mask: Option<Positions>,
+    /// The positions a register holds; the others are the stack words in
+    /// order.
+    pub(super) held: Positions,
 }
 
 impl Shape {
-    /// Counts the argument registers a call to the function fills.
+    /// Counts the positions a call to the function fills up to the last one in
+    /// a register.
     pub(super) fn regs(&self) -> usize {
-        self.count.min(self.conv.reg_args())
+        let listed = 0..self.count.min(Positions::COVERED);
+        listed.rev().find(|&i| self.held.at(i)).map_or(0, |i| i + 1)
     }
 
     /// Tells whether the body never reads the upper half of what a caller
@@ -695,22 +690,10 @@ impl Shape {
         at.is_some_and(|i| (self.low_only >> i) & 1 != 0)
     }
 
-    /// The floating-point positions, the bank a convention counts apart
-    /// after the integer parameters.
+    /// The floating-point positions.
     pub(super) fn floats(&self) -> Positions {
         if let Some(floats) = self.float_mask {
             return floats;
-        }
-        if self.conv.float_seq {
-            let base = self.conv.float_base(&self.params);
-            let last = self
-                .params
-                .iter()
-                .filter(|r| self.conv.float_args.contains(r))
-                .filter_map(|r| self.conv.slot(*r))
-                .max();
-            let count = last.map_or(0, |s| s + 1 - self.conv.args.len());
-            return (base..base + count).fold(Positions::default(), Positions::with);
         }
         (0..self.conv.args.len())
             .map(|i| {
@@ -835,11 +818,6 @@ pub(super) fn shape_of(
     if let Some(fixed) = fixed {
         params.retain(|r| ctx.conv.slot(*r).is_some_and(|s| s < fixed));
     }
-    let used = params
-        .iter()
-        .filter_map(|r| ctx.conv.param_pos(*r, &params))
-        .max()
-        .map_or(0, |p| p + 1);
     let loaded = stack_params_read(ctx, code, succs, entry);
     let own = f.stack_args.max(loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
@@ -848,13 +826,10 @@ pub(super) fn shape_of(
     } else {
         own.max(forwarded_stack(ctx, code))
     };
-    let positions_of = |conv: &Conv, stack: u32| {
-        usize::try_from(stack)
-            .ok()
-            .filter(|n| *n > 0)
-            .map_or(0, |n| conv.args.len() + n)
-    };
-    let positions = used.max(positions_of(ctx.conv, stack));
+    let listed_stack = if fixed.is_some() { 0 } else { stack };
+    let floats = ctx.conv.body_floats(&params, listed_stack);
+    let used = ctx.conv.reach(&params, floats, 0);
+    let positions = used.max(ctx.conv.stack_reach(stack, floats));
     let (reads, elsewhere) = arg_reads(ctx.conv, &params, positions, loaded);
     let mut this_param = abi::takes_this(ctx, f, reads);
     if ctx.bitness == 32 && this_param && *ctx.conv == abi::CDECL_X86 {
@@ -867,10 +842,16 @@ pub(super) fn shape_of(
     let hidden = stated.is_none() && placement.lists_result();
     let result_param = hidden.then_some(u8::from(this_param));
     let lead = usize::from(this_param) + usize::from(hidden);
-    let read = used.max(positions_of(ctx.conv, stack));
-    let mut stated_short = None;
+    let read = used.max(ctx.conv.stack_reach(stack, floats));
+    let (mut stated_short, mut source_order) = (None, None);
     let (mut count, stack, variadic) = match declared_arity(ctx, f, lead) {
         Some((count, floats, variadic, source)) => {
+            let ordered = source == Declaration::Stated || ctx.conv.stack_words(count, floats) > 0;
+            source_order = ordered.then_some(floats);
+            let read = source_order.map_or(read, |floats| {
+                let regs = ctx.conv.reach(&params, floats, used);
+                regs.max(ctx.conv.stack_reach(stack, floats))
+            });
             let count = match source {
                 Declaration::Prototype => {
                     params.retain(|r| ctx.conv.slot(*r).is_some_and(|s| s < count));
@@ -883,22 +864,15 @@ pub(super) fn shape_of(
                 }
                 Declaration::Attributed => count.max(read).max(ctx.vars.params.len()),
             };
-            params.extend(
-                (0..count.min(ctx.conv.reg_args())).filter_map(|i| ctx.conv.arg_reg(i, floats)),
-            );
+            params.extend(ctx.conv.arg_regs(count, floats));
             params.sort_by_key(|r| (ctx.conv.slot(*r), ctx.conv.args.iter().all(|a| a != r)));
             params.dedup_by_key(|r| ctx.conv.slot(*r));
             (count, ctx.conv.stack_words(count, floats), variadic)
         }
         None if fixed.is_some() => (used.max(lead), 0, true),
-        None => (
-            used.max(lead)
-                .max(positions_of(ctx.conv, stack))
-                .max(ctx.vars.params.len()),
-            stack,
-            false,
-        ),
+        None => (read.max(lead).max(ctx.vars.params.len()), stack, false),
     };
+    let floats = source_order.unwrap_or_else(|| ctx.conv.body_floats(&params, stack));
     let sse = if ctx.bitness == 32 && stated.is_none() && f.signature.is_none() {
         lift::sse_callee(ctx, Some(f.entry))
     } else {
@@ -906,9 +880,9 @@ pub(super) fn shape_of(
     };
     let vectors: Vec<Register> = lift::sse_args(sse).collect();
     let last = count + vectors.len();
-    let float_mask = (!vectors.is_empty() && last <= Positions::COVERED)
+    let sse_mask = (!vectors.is_empty() && last <= Positions::COVERED)
         .then(|| (count..last).fold(Positions::default(), Positions::with));
-    if float_mask.is_some() {
+    if sse_mask.is_some() {
         count = last;
         params.extend(vectors);
     }
@@ -924,7 +898,8 @@ pub(super) fn shape_of(
         passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
         low_only: 0,
-        float_mask,
+        float_mask: ctx.conv.float_seq.then_some(floats).or(sse_mask),
+        held: ctx.conv.held(floats),
     }
 }
 

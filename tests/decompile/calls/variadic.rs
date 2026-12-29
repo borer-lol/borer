@@ -570,6 +570,28 @@ fn a_format_with_a_stack_word_before_a_double_lists_them_in_its_order() {
     assert!(text.contains(call), "{text}");
 }
 
+/// The `double` of a format with seven integers before it is printed, though
+/// its position is past the eighth.
+#[test]
+fn a_format_with_seven_integers_before_a_double_prints_it() {
+    let p = prints(
+        "%d %d %d %d %d %d %d %f",
+        &[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xf2, 0x0f, 0x10, 0x05, 0x04, 0x10, 0x00, 0x00, // ASM: movsd xmm0,[0x140002010]
+            0xc7, 0x04, 0x24, 0x06, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],6
+            0xc7, 0x44, 0x24, 0x08, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+8],7
+        ],
+        &[
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = decompiled(&p, ENTRY);
+    let call = r#"printf("%d %d %d %d %d %d %d %f", 1, 2, 3, 4, 5, 6, 7, 2.5);"#;
+    assert!(text.contains(call), "{text}");
+}
+
 /// Where the stack word is not known, the list ends before it: the `double`
 /// after it never takes its place.
 #[test]

@@ -148,10 +148,13 @@ impl Exec<'_, '_> {
         let Expr::Var(Key::Param(i)) = v else {
             return false;
         };
-        self.ctx.params.iter().any(|r| {
-            r.is_vector_register()
-                && self.ctx.conv.param_pos(*r, &self.ctx.params) == Some(usize::from(*i))
-        })
+        let (at, floats) = (usize::from(*i), self.ctx.arg_floats);
+        floats.at(at)
+            && self
+                .ctx
+                .params
+                .iter()
+                .any(|r| r.is_vector_register() && self.ctx.conv.param_pos(*r, floats) == Some(at))
     }
 
     /// Writes what a sign or magnitude mask from memory leaves in operand 0.

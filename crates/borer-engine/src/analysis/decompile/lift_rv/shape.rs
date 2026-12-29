@@ -345,6 +345,7 @@ pub(in crate::analysis::decompile) fn shape(
         stated_short: None,
         low_only: 0,
         float_mask: Some(regs.iter().map(|r| matches!(r, Reg::F(_))).collect()),
+        held: Positions::up_to(regs.len()),
     }
 }
 

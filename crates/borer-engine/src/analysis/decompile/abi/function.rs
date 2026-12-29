@@ -435,7 +435,6 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
     } else {
         word.wrapping_add(conv.shadow.unsigned_abs())
     };
-    let regs = s.regs();
     let reg_at = |i: usize| match target {
         Target::Aapcs64 => lift_a64::arg_reg(i, floats).map(Loc::A64),
         Target::Aapcs32 => lift_a32::arg_reg(i, floats).map(Loc::A32),
@@ -448,17 +447,11 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
         | Target::X86Fastcall
         | Target::X86Thiscall => conv.arg_reg(i, floats).map(Loc::X86),
     };
-    let loc = |i: usize, float: bool| -> Loc {
-        reg_at(i)
-            .filter(|_| float || i < regs || table)
-            .unwrap_or_else(|| {
-                let past = if table {
-                    (0..i).filter(|&j| reg_at(j).is_none()).count()
-                } else {
-                    i.saturating_sub(regs)
-                };
-                Loc::Stack(first_stack.wrapping_add(from_usize(past).wrapping_mul(word)))
-            })
+    let loc = |i: usize| -> Loc {
+        reg_at(i).unwrap_or_else(|| {
+            let past = (0..i).filter(|&j| reg_at(j).is_none()).count();
+            Loc::Stack(first_stack.wrapping_add(from_usize(past).wrapping_mul(word)))
+        })
     };
     let result_at = s.result_param.map(usize::from);
     let mut params = Vec::with_capacity(s.count);
@@ -476,7 +469,7 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
                 | Target::X86Cdecl
                 | Target::X86Stdcall
                 | Target::X86Fastcall
-                | Target::X86Thiscall => loc(i, false),
+                | Target::X86Thiscall => loc(i),
             };
             indirect_result = Some(Value {
                 class: Class::IndirectResult,
@@ -491,7 +484,7 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
         let float = floats.at(i);
         params.push(Value {
             class: if float { Class::Float } else { Class::Int },
-            locs: vec![loc(seq, float)],
+            locs: vec![loc(seq)],
             bits: None,
         });
         seq += 1;
