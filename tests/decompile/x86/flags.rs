@@ -803,6 +803,66 @@ fn inc_and_dec_overflow_at_every_width_agrees_with_the_emulator() {
     }
 }
 
+/// `stc`, `clc` and `cmc` set, clear and flip the carry and leave the zero
+/// flag as the `dec` before them set it.
+///
+/// Each case ends in `sete al; movzx eax,al; setb dl; movzx edx,dl; lea
+/// eax,[rax+rdx*2]; ret`, so bit 0 is the zero flag and bit 1 the carry.
+#[test]
+fn the_carry_instructions_keep_the_other_flags() {
+    let read = [
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2, 0x8d, 0x04, 0x50,
+        0xc3,
+    ];
+    let cases: [(&[u8], u8, &[u8], u64); 6] = [
+        (&[], 1, &[0xf9], 3),           // ASM: mov ecx, 1; dec ecx; stc
+        (&[], 2, &[0xf9], 2),           // ASM: mov ecx, 2; dec ecx; stc
+        (&[], 1, &[0xf8], 1),           // ASM: mov ecx, 1; dec ecx; clc
+        (&[0xf9], 1, &[0xf5], 1),       // ASM: stc; mov ecx, 1; dec ecx; cmc
+        (&[0xf8], 2, &[0xf5], 2),       // ASM: clc; mov ecx, 2; dec ecx; cmc
+        (&[0xf9], 2, &[0xf5, 0xf5], 2), // ASM: stc; mov ecx, 2; dec ecx; cmc; cmc
+    ];
+    for (before, count, after, want) in cases {
+        // ASM: mov ecx, count; dec ecx
+        let step = [0xb9, count, 0x00, 0x00, 0x00, 0xff, 0xc9];
+        let code = [before, &step, after, &read].concat();
+        assert_eq!(
+            emulated_64(&code),
+            Some((Stop::Returned, want)),
+            "{code:02x?}"
+        );
+        agrees_with_the_emulator_64(&code);
+    }
+}
+
+/// `cmc` turns the carry of a compare into its opposite, and twice back into
+/// the compare.
+#[test]
+fn a_flipped_carry_is_the_opposite_compare() {
+    for (flips, want) in [(1, "a1 >= a2"), (2, "a1 < a2")] {
+        let mut code = vec![0x48, 0x39, 0xd1]; // ASM: cmp rcx, rdx
+        code.extend([0xf5].repeat(flips)); // ASM: cmc
+        code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
+        code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
+        code.push(0xc3); // ASM: ret
+        agrees_with_the_emulator_64(&code);
+        let text = dc64(&code);
+        assert!(text.contains(want), "{text}");
+    }
+}
+
+/// A carry nothing in the function reads may be its answer, so the
+/// instruction that sets it stays in the text.
+#[test]
+fn a_carry_set_for_the_caller_keeps_its_instruction() {
+    let text = dc64(&[
+        0x89, 0xc8, // ASM: mov eax, ecx
+        0xf9, // ASM: stc
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("stc"), "{text}");
+}
+
 /// `pushfq` of an overflow nothing computed does not come back from `popfq`
 /// as a known clear.
 ///

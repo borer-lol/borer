@@ -110,7 +110,7 @@ impl Exec<'_, '_> {
     }
 
     /// Lifts an instruction [`Exec::step`] has no arm for: one this module
-    /// models, else [`Exec::unmodeled`].
+    /// or [`Exec::set_carry`] models, else [`Exec::unmodeled`].
     ///
     /// # Arguments
     ///
@@ -119,6 +119,7 @@ impl Exec<'_, '_> {
         let bits = op_bits(instr);
         let gpr = instr.op0_kind() == OpKind::Register && instr.op0_register().is_gpr();
         let modeled = match instr.mnemonic() {
+            mn @ (Mnemonic::Stc | Mnemonic::Clc | Mnemonic::Cmc) => self.set_carry(mn),
             Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx | Mnemonic::Rorx
                 if gpr && instr.op_count() == 3 =>
             {

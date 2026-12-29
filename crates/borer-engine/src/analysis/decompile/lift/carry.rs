@@ -1,8 +1,12 @@
 //! The carry flag apart from the others: `inc` and `dec` set those and keep
-//! it, so the two can come from different instructions.
+//! it, `stc`, `clc` and `cmc` set it and keep those, so the two can come from
+//! different instructions.
 
 use super::*;
 use crate::analysis::decompile::expr::{Step, Stepped};
+
+/// The flags that say something of a result, the carry left out.
+const NOT_CARRY: u32 = RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF | RflagsBits::PF;
 
 /// What a block does with the carry it starts with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,15 @@ pub(in crate::analysis::decompile) fn flags_read_after(
     after
 }
 
+/// Returns a condition as a value, 0 or 1, in its simplest form.
+///
+/// # Arguments
+///
+/// * `cond` - The condition.
+fn settled(cond: Cond) -> Expr {
+    cond.simplify().unwrap_or(cond).truth()
+}
+
 impl Exec<'_, '_> {
     /// Returns the carry the current flags hold, 0 or 1.
     ///
@@ -84,8 +97,64 @@ impl Exec<'_, '_> {
             Flags::Step(stepped) => return stepped.carry.clone(),
             Flags::FCmp(..) | Flags::Result(..) | Flags::Truth(..) | Flags::Unknown => return None,
         }
-        let below = self.condition(Cc(ConditionCode::b));
-        Some(below.simplify().unwrap_or(below).truth())
+        Some(settled(self.condition(Cc(ConditionCode::b))))
+    }
+
+    /// Tells whether the carry is the one flag a later reader needs.
+    pub(super) fn carry_only(&self) -> bool {
+        self.flags_needed & RflagsBits::CF != 0 && self.flags_needed & NOT_CARRY == 0
+    }
+
+    /// Lifts `stc`, `clc` and `cmc`, which set, clear and flip the carry and
+    /// keep the other flags.
+    ///
+    /// The others stay known where the flags hold a result. Beside operands
+    /// they are lost, and a reader of them is told so.
+    ///
+    /// # Arguments
+    ///
+    /// * `mn` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was lifted. A carry nothing reads is not: it may be the
+    /// function's answer, which only the instruction shows. Nor is the flip
+    /// of an undecided one.
+    pub(super) fn set_carry(&mut self, mn: Mnemonic) -> bool {
+        let carry = match mn {
+            _ if !self.carry_read => None,
+            Mnemonic::Stc => Some(Expr::Const(1)),
+            Mnemonic::Clc => Some(Expr::Const(0)),
+            Mnemonic::Cmc => self.carry().map(|carry| {
+                settled(Cond {
+                    cc: Cc(ConditionCode::ae),
+                    flags: Flags::Carry(carry),
+                })
+            }),
+            _ => None,
+        };
+        let Some(carry) = carry else {
+            return false;
+        };
+        self.flags = match std::mem::replace(&mut self.flags, Flags::Unknown) {
+            _ if self.carry_only() => Flags::Carry(carry),
+            Flags::Step(stepped) => Flags::Step(Stepped {
+                carry: Some(carry),
+                ..stepped
+            }),
+            Flags::Result(value, bits) | Flags::Shift(value, bits, _) => {
+                Flags::Shift(value, bits, carry)
+            }
+            Flags::Cmp(..)
+            | Flags::Float(..)
+            | Flags::FCmp(..)
+            | Flags::Test(..)
+            | Flags::Add(..)
+            | Flags::Carry(_)
+            | Flags::Truth(..)
+            | Flags::Unknown => Flags::Truth(carry, Cc(ConditionCode::b)),
+        };
+        true
     }
 
     /// Returns the condition a code asks of the current flags

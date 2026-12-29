@@ -890,14 +890,13 @@ impl Exec<'_, '_> {
                 };
                 let x = self.val(instr, 0);
                 let v = fold(op, x.clone(), Expr::Const(1), bits);
-                let others = RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF | RflagsBits::PF;
-                let needed = self.flags_needed;
-                let carry_only = needed & RflagsBits::CF != 0 && needed & others == 0;
-                self.flags = if carry_only && let Some(carry) = self.carry() {
+                self.flags = if self.carry_only()
+                    && let Some(carry) = self.carry()
+                {
                     Flags::Carry(carry)
                 } else if self.carry_read {
                     self.keep_carry(mn, v.clone(), bits)
-                } else if needed & RflagsBits::OF == 0 {
+                } else if self.flags_needed & RflagsBits::OF == 0 {
                     Flags::Result(v.clone(), bits)
                 } else if mn == Mnemonic::Inc {
                     Flags::Add(x, Expr::Const(1), bits)

@@ -871,14 +871,15 @@ pub(super) fn reads_inherited_flags(instrs: &[Instruction]) -> bool {
 /// # Returns
 ///
 /// The code of the first `jcc`, `setcc` or `cmovcc` that reads flags the
-/// block inherited, the carry (`b`) for `adc`/`sbb`/`rcl`/`rcr`, or `None`
-/// when the block does not read them or reads them in another way (`lahf`).
+/// block inherited, the carry (`b`) for `adc`/`sbb`/`rcl`/`rcr`/`cmc`, or
+/// `None` when the block does not read them or reads them in another way
+/// (`lahf`).
 pub(super) fn join_reader_cc(instrs: &[Instruction]) -> Option<Cc> {
     let mut written = 0u32;
     for i in instrs {
         if i.rflags_read() & !written != 0 {
             let cc = match i.mnemonic() {
-                Mnemonic::Adc | Mnemonic::Sbb | Mnemonic::Rcl | Mnemonic::Rcr => {
+                Mnemonic::Adc | Mnemonic::Sbb | Mnemonic::Rcl | Mnemonic::Rcr | Mnemonic::Cmc => {
                     Cc(ConditionCode::b)
                 }
                 _ => Cc(i.condition_code()),

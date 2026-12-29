@@ -262,6 +262,28 @@ fn a_later_block_reads_the_carry_a_long_run_leaves() {
     runs_agree(&p, 0x1_4000_1000);
 }
 
+/// The carry two paths set apart, with `stc` and `clc`, is known where they
+/// meet, to a reader and to a `cmc` before it.
+#[test]
+fn a_carry_two_paths_set_is_known_where_they_meet() {
+    for flip in [&[][..], &[0xf5_u8]] {
+        let mut code = vec![
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0x74, 0x03, // ASM: je to the clc
+            0xf9, // ASM: stc
+            0xeb, 0x01, // ASM: jmp past the clc
+            0xf8, // ASM: clc
+        ];
+        code.extend(flip); // ASM: cmc
+        code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
+        code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
+        code.push(0xc3); // ASM: ret
+        let p = program64(&code);
+        assert_flags_known(&lifted(&p, 0x1_4000_1000));
+        runs_agree(&p, 0x1_4000_1000);
+    }
+}
+
 /// `xor` clears the carry, so the `jae` after it is always taken and the
 /// text holds no branch and nothing of the block it skips.
 #[test]
