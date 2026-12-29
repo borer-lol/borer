@@ -993,7 +993,7 @@ mod tests {
     /// starts over.
     #[test]
     fn an_analysis_with_pack_scripts_stops_with_its_request() {
-        use std::sync::{Arc, OnceLock};
+        use std::sync::Arc;
 
         use borer_engine::cancel::Cancel;
         use borer_engine::pack::{Pack, Packs};
@@ -1015,8 +1015,6 @@ mod tests {
         let (_, analysis) = kept.as_mut().expect("the phases before the scripts");
         assert!(!std::mem::replace(&mut analysis.incomplete, true));
         drop(kept);
-        let stopped = Arc::new(OnceLock::from(None));
-        *super::lock(&server.pending_analysis) = Arc::downgrade(&stopped);
         let whole = server.ensure_analysis().expect("computes it");
         assert_eq!(whole.pack_scripts[0].output, ["ran"]);
         assert!(whole.incomplete, "the kept analysis was computed again");
@@ -1025,6 +1023,38 @@ mod tests {
             &whole,
             &server.ensure_analysis().expect("kept")
         ));
+    }
+
+    /// A reader that waited for a computation another request's deadline
+    /// stopped computes the analysis itself.
+    ///
+    /// The computation ends only once the reader holds its cell, which it
+    /// takes under the lock, so the reader always waits for the stopped one.
+    ///
+    /// # Panics
+    ///
+    /// When the reader is refused for the other request's deadline.
+    #[test]
+    fn a_reader_of_a_stopped_analysis_computes_its_own() {
+        use std::sync::{Arc, OnceLock};
+
+        use borer_engine::program::Arch;
+        let server = crate::testing::code_server(Arch::X86_64, &[0xc3]);
+        let cell = Arc::new(OnceLock::new());
+        *super::lock(&server.pending_analysis) = Arc::downgrade(&cell);
+        let answered = std::thread::scope(|scope| {
+            let mut reader = None;
+            cell.get_or_init(|| {
+                reader = Some(scope.spawn(|| server.ensure_analysis()));
+                while Arc::strong_count(&cell) == 1 {
+                    std::thread::yield_now();
+                }
+                drop(super::lock(&server.pending_analysis));
+                None
+            });
+            reader.expect("spawned").join().expect("the reader ends")
+        });
+        assert_eq!(answered.map(|a| a.functions.len()), Ok(1));
     }
 
     /// A completion names functions from the analysis held and never computes
