@@ -95,7 +95,9 @@ impl Lift<'_, '_> {
         }
         let read: Vec<Key> = regs.iter().map(|&r| Key::Rv(r)).collect();
         self.ex.note_handed(read.iter().copied());
-        let args = self.ex.enter_kernel(&read);
+        let kept = self.ex.enter_kernel(&read);
+        let args: Vec<Expr> = regs.into_iter().map(|r| self.get(r)).collect();
+        self.ex.leave_kernel(&kept);
         let result = self.ex.syscall_line(name, &args, self.word_ty());
         self.ex.unmodeled += 1;
         self.write(Reg::X(rv_abi::FIRST_ARG), result);

@@ -1457,7 +1457,9 @@ impl Exec<'_, '_> {
     /// ([`Exec::store_kernel_stack`]).
     ///
     /// A value read from memory that no later instruction reads stays in the
-    /// call's own line, unless a store is written out in front of it.
+    /// call's own line, unless a store is written out in front of it. The
+    /// registers are read after this, when no assignment is left to stand
+    /// between them and the call, and [`Exec::leave_kernel`] follows.
     ///
     /// # Arguments
     ///
@@ -1465,8 +1467,8 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// What each of them holds, in order.
-    pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) -> Vec<Expr> {
+    /// Those of them no later instruction reads.
+    pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) -> Vec<Key> {
         let kept = self.keep_reads(read.iter().copied());
         self.store_kernel_stack();
         self.note_callee_reads();
@@ -1475,22 +1477,31 @@ impl Exec<'_, '_> {
             (Some(_), floor) => floor.map(Region::From),
         };
         let stores = reached.is_some_and(|region| self.writes_out(region));
-        self.protect_memory_but(if stores { &[] } else { &kept });
+        let last: &[Key] = if stores { &[] } else { &kept };
+        self.protect_memory_but(last);
         if let Some(region) = reached {
             self.write_out_slots(region);
         }
-        let values = read.iter().map(|k| self.assumed(self.env.get(*k), 64));
-        let values = values.collect();
-        self.release_reads(&kept);
         if let Some(p) = &mut self.ctx.probe {
             p.asm();
         }
         if let Some(region) = reached {
             self.settle_region(region, true);
-            self.protect_memory();
+            self.protect_memory_but(last);
         }
         self.end_exposed_tails();
-        values
+        kept
+    }
+
+    /// Forgets what a system call's registers read from memory, once its
+    /// arguments are taken: the kernel may change it.
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What [`Exec::enter_kernel`] returned.
+    pub(in crate::analysis::decompile) fn leave_kernel(&mut self, kept: &[Key]) {
+        self.release_reads(kept);
+        self.protect_memory();
     }
 
     /// Returns the stores an instruction's read writes out.

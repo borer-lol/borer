@@ -420,8 +420,10 @@ impl Lift<'_, '_> {
                 .ex
                 .kernel_arguments(Some(arity), &super::kernel_registers());
             let regs = (0..INT_ARGS).take(shown).map(Reg::X);
-            let read: Vec<Key> = regs.map(Key::A64).collect();
-            let args = self.ex.enter_kernel(&read);
+            let read: Vec<Key> = regs.clone().map(Key::A64).collect();
+            let kept = self.ex.enter_kernel(&read);
+            let args: Vec<Expr> = regs.map(|r| self.read(r)).collect();
+            self.ex.leave_kernel(&kept);
             let result = self.ex.syscall_line(name, &args, Ty::U64);
             self.write(Reg::X(0), 64, result);
             return Some(());
