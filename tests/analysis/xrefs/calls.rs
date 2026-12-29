@@ -13,7 +13,7 @@
 use borer_engine::analysis::render::{calls_tsv, function_summary};
 use borer_engine::analysis::{Analysis, Overlay, RefKind, RefSite};
 use borer_engine::num::{from_usize, lo32};
-use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 /// A raw x64 image whose one function calls an import four times.
 ///
@@ -776,4 +776,48 @@ fn a_caller_that_does_not_decompile_lists_its_call_site() {
         out.contains("(not in the decompiled text: the caller does not decompile)"),
         "{out}"
     );
+}
+
+/// A System V call lists a `double` where its format reads it: before the
+/// integer in `rsi`, and after the sixth integer, which is on the stack.
+#[test]
+fn a_float_argument_keeps_the_place_its_format_gives_it() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0xf2, 0x0f, 0x10, 0x05, 0xfc, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x402008]
+        0xbe, 0x07, 0x00, 0x00, 0x00, // ASM: mov esi,7
+        0xbf, 0x10, 0x20, 0x40, 0x00, // ASM: mov edi,0x402010
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xff, 0x15, 0xdf, 0x0f, 0x00, 0x00, // ASM: call [0x402000]
+        0xf2, 0x0f, 0x10, 0x05, 0xdf, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x402008]
+        0xc7, 0x04, 0x24, 0x06, 0x00, 0x00, 0x00, // ASM: mov dword [rsp],6
+        0x41, 0xb9, 0x05, 0x00, 0x00, 0x00, // ASM: mov r9d,5
+        0x41, 0xb8, 0x04, 0x00, 0x00, 0x00, // ASM: mov r8d,4
+        0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx,3
+        0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx,2
+        0xbe, 0x01, 0x00, 0x00, 0x00, // ASM: mov esi,1
+        0xbf, 0x16, 0x20, 0x40, 0x00, // ASM: mov edi,0x402016
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xff, 0x15, 0xa5, 0x0f, 0x00, 0x00, // ASM: call [0x402000]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let mut data = vec![0u8; 8];
+    data.extend(2.5f64.to_le_bytes());
+    data.extend(b"%f %d\0%d %d %d %d %d %d %f\0");
+    let mut p = crate::raw::image(Arch::X86_64, &code, &data);
+    p.format = BinaryFormat::Elf;
+    p.symbols = vec![Symbol {
+        name: "libc.so.6!printf".to_owned(),
+        addr: 0x40_2000,
+        kind: SymbolKind::Import,
+    }];
+    let a = Analysis::compute(&p);
+    let out = calls_tsv(&p, &a, &Overlay::default(), "printf").expect("calls");
+    for args in [
+        r#"("%f %d", 2.5, 7)"#,
+        r#"("%d %d %d %d %d %d %f", 1, 2, 3, 4, 5, 6, 2.5)"#,
+    ] {
+        assert!(out.contains(args), "{args}\n{out}");
+    }
 }
