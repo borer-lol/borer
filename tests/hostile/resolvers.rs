@@ -31,26 +31,31 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
 }
 
+/// The three functions the images of [`callers_of`] call.
+const CALLEES: [usize; 3] = [0x1000, 0x1010, 0x1020];
+
 /// Returns an image of `count` callers at 0x2000 on, 0x30 bytes apart, each
-/// calling the functions at 0x1000, 0x1010 and 0x1020 with a text at 0x5000.
+/// calling some of [`CALLEES`] with a text at 0x5000.
 ///
 /// # Arguments
 ///
 /// * `count` - How many callers, at most 200.
 /// * `text` - The text, at most 4,095 bytes; empty for calls that pass none.
-fn callers_of_three(count: usize, text: &str) -> Program {
+/// * `calls` - The functions the caller of an index calls.
+fn callers_of(count: usize, text: &str, calls: impl Fn(usize) -> Vec<usize>) -> Program {
     let mut bytes = vec![0xcc; 0x5000];
     let mut ranges = Vec::new();
     let mut put = |at: usize, code: &[u8]| {
         bytes[at - 0x1000..at - 0x1000 + code.len()].copy_from_slice(code);
         ranges.push((from_usize(at), from_usize(at + code.len())));
     };
-    for callee in [0x1000, 0x1010, 0x1020] {
+    for callee in CALLEES {
         put(callee, &[0x8d, 0x41, 0x07, 0xc3]); // ASM: lea eax, [rcx+7]; ret
     }
-    for at in (0..count).map(|k| 0x2000 + 0x30 * k) {
+    for k in 0..count {
+        let at = 0x2000 + 0x30 * k;
         let mut code = Vec::new();
-        for callee in [0x1000, 0x1010, 0x1020] {
+        for callee in calls(k) {
             if !text.is_empty() {
                 let next = at + code.len() + 7;
                 code.extend([0x48, 0x8d, 0x0d]); // ASM: lea rcx, [rip+disp]
@@ -74,14 +79,15 @@ fn callers_of_three(count: usize, text: &str) -> Program {
     p
 }
 
-/// Returns [`callers_of_three`] passing no text, analyzed, with every caller
+/// Returns [`callers_of`] passing no text, analyzed, with every caller
 /// stated to hold 32,000 instructions.
 ///
 /// # Arguments
 ///
 /// * `count` - How many callers, at most 200.
-fn large_callers(count: usize) -> (Program, Analysis) {
-    let p = callers_of_three(count, "");
+/// * `calls` - The functions the caller of an index calls.
+fn large_callers(count: usize, calls: impl Fn(usize) -> Vec<usize>) -> (Program, Analysis) {
+    let p = callers_of(count, "", calls);
     let mut a = Analysis::compute(&p);
     for f in a.functions.iter_mut().filter(|f| f.entry >= 0x2000) {
         f.instr_count = 32_000;
@@ -99,21 +105,31 @@ fn large_callers(count: usize) -> (Program, Analysis) {
 /// caller counted again per candidate would leave 25 of the third. Only the
 /// callers of each callee were counted, so 24 candidates of 200 large
 /// callers each decompiled all 4,800.
+///
+/// Three candidates with 30 callers of their own each fit alone, and the
+/// third is left with the 5 callers the first two leave room for: a total
+/// begun again per candidate would read all 90.
 #[test]
 fn gathered_callers_stop_at_a_total() {
     let _serial = serial();
     let o = Overlay::default();
     let past = "past 2097152 instructions or 524288 blocks in all)";
-    let (p, a) = large_callers(70);
+    let (p, a) = large_callers(70, |_| CALLEES.to_vec());
     let calls = calls_tsv(&p, &a, &o, "0x1000").unwrap();
     let said = format!("# 65 of 70 callers read (5 callers {past}\n");
     assert!(calls.contains(&said), "{calls}");
     let decoded = decoded_tsv(&p, &a, &o, "").unwrap();
     let said = format!("; 65 of 70 callers read (5 callers {past}");
     assert!(decoded.contains(&said), "{decoded}");
-    let (p, a) = large_callers(30);
+    let (p, a) = large_callers(30, |_| CALLEES.to_vec());
     let decoded = decoded_tsv(&p, &a, &o, "").unwrap();
     assert!(!decoded.contains("callers read"), "{decoded}");
+    let (p, a) = large_callers(90, |k| vec![CALLEES[k % CALLEES.len()]]);
+    let calls = calls_tsv(&p, &a, &o, "0x1020").unwrap();
+    assert!(calls.contains(": 30 sites in 30 functions\n"), "{calls}");
+    let decoded = decoded_tsv(&p, &a, &o, "").unwrap();
+    let said = format!("; 65 of 90 callers read (25 callers {past}");
+    assert!(decoded.contains(&said), "{decoded}");
 }
 
 /// A caller of three decoder candidates is decompiled once for all three,
@@ -127,7 +143,7 @@ fn a_caller_of_several_candidates_is_decompiled_once() {
     let _serial = serial();
     let o = Overlay::default();
     let built = |read: &dyn Fn(&Program, &Analysis) -> String| {
-        let (p, a) = large_callers(30);
+        let (p, a) = large_callers(30, |_| CALLEES.to_vec());
         a.derived.set_budget(0);
         let before = a.derived.builds();
         let text = read(&p, &a);
@@ -151,7 +167,7 @@ fn the_decoder_read_keeps_no_argument_text() {
     let o = Overlay::default();
     let read = |len: usize| {
         let analyzed = || {
-            let p = callers_of_three(200, &"decoy ab".repeat(len / 8));
+            let p = callers_of(200, &"decoy ab".repeat(len / 8), |_| CALLEES.to_vec());
             let a = Analysis::compute(&p);
             a.derived.set_budget(0);
             (p, a)
