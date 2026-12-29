@@ -423,8 +423,11 @@ fn a_32_bit_value_c_computes_in_another_type_keeps_its_bits() {
     }
 }
 
-/// A field only its structure types may be an `int`, and so may a parameter of
-/// an unknown type, so a masked value of them keeps the mask.
+/// A parameter of an unknown type may be signed or have 64 bits, so a masked
+/// value of one keeps the mask.
+///
+/// A field only its structure types may be an `int` too, but it is cast to the
+/// `uint32_t` it is loaded as, and a value of it alone needs no mask.
 ///
 /// `kind` 0 less 1 shifts to 0x7fffffff. An `off64_t` has 64 bits in 32-bit
 /// code too, where 0xffffffff and 1 add to 0.
@@ -440,7 +443,7 @@ fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
             "hex:0000000000000000",
             "0x7fffffff",
             "uint32_t f(Item *item)",
-            "((item->kind - 1) & 0xffffffff) >> 1",
+            "return ((uint32_t)item->kind - 1) >> 1;",
         ),
         (
             &[
@@ -452,7 +455,7 @@ fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
             "0xffffffff,hex:0000000000000000",
             "0x7fffffff",
             "uint32_t f(ssize_t base, Item *item)",
-            "((item->kind + base) & 0xffffffff) >> 1",
+            "(((uint32_t)item->kind + base) & 0xffffffff) >> 1",
         ),
         (
             &[
