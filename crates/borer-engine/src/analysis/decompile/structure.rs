@@ -1130,6 +1130,11 @@ fn decision<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, lifted: &Lifted) -> 
     })
 }
 
+/// A test that takes in the call before it ([`call_then_test`]): its block, its
+/// branch, the lines of the tail call that branch makes, and how many lines
+/// stay with the call.
+type CallTest = (usize, Branch, Option<Vec<String>>, (usize, InCond));
+
 /// Finds the test a block ending in a call falls into, when the test
 /// decides on the call's result alone ([`call_in_cond`]).
 ///
@@ -1153,7 +1158,7 @@ pub(super) fn call_then_test<L: Lifter>(
     st: &Emit<'_, L>,
     p: usize,
     out: &BlockOut,
-) -> Option<(usize, Branch, Option<Vec<String>>, (usize, InCond))> {
+) -> Option<CallTest> {
     let &[s] = st.succs.get(p)?.as_slice() else {
         return None;
     };
