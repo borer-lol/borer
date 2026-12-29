@@ -595,6 +595,106 @@ fn a_loop_closed_past_a_tables_cases_ends_as_the_binary_does() {
     runs_agree(&past_its_table(&code, 0x29, 0x07), 0x1_4000_1000);
 }
 
+/// A constant index past one table's cases opens a second one: the edge it
+/// adds makes the second index a constant past its own table.
+///
+/// The store at `0x3f` gets 5 there, not the 0 of the way that skips the
+/// loop.
+#[test]
+fn a_jump_past_a_table_found_by_joining_another_is_joined_too() {
+    const F: u64 = 0x1_4000_1000;
+    const T: u64 = 0x1_4000_2000;
+    let code = [
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x85, 0xff, // ASM: test edi,edi
+        0x74, 0x36, // ASM: je 0x3f
+        0x89, 0x0e, // ASM: mov [rsi],ecx
+        0x83, 0xf9, 0x03, // ASM: cmp ecx,3
+        0x74, 0x17, // ASM: je 0x27
+        0xff, 0xc1, // ASM: inc ecx
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+        0x48, 0x8d, 0x15, 0xe2, 0x0f, 0x00, 0x00, // ASM: lea rdx,[rip+0xfe2]
+        0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xff, 0xe0, // ASM: jmp rax
+        0x41, 0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov r8d,5
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0x48, 0x8d, 0x15, 0xda, 0x0f, 0x00, 0x00, // ASM: lea rdx,[rip+0xfda]
+        0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0xff, 0xe0, // ASM: jmp rax
+        0x44, 0x89, 0x46, 0x04, // ASM: mov [rsi+4],r8d
+        0xc3, // ASM: ret
+    ];
+    let tables = [
+        rel32_entries(T, &[F + 0x43, F + 0x43, T, F + 0x09]),
+        rel32_entries(T + 0x10, &[F + 0x43, F + 0x43, T + 0x10, F + 0x3f]),
+    ];
+    let mut p = program64_with_data(&code, &tables.concat());
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let a = Analysis::compute(&p);
+    let read: Vec<_> = a.jump_tables.values().map(Vec::len).collect();
+    assert_eq!(read, [2, 2]);
+    let text = runs_agree(&p, F);
+    assert!(!text.contains("a way in that is not joined"), "{text}");
+}
+
+/// Nine tests of a counter, each dispatching past its table's cases to the
+/// next one, need a join each: the lift stops short of the last and says so.
+#[test]
+fn a_chain_of_jumps_past_their_tables_says_where_it_stops() {
+    const F: u64 = 0x1_4000_1000;
+    const T: u64 = 0x1_4000_2000;
+    const TESTS: u32 = 9;
+    const TEST: u32 = 20;
+    const DISPATCH: u32 = 18;
+    let out = TESTS * TEST;
+    let dispatch = |i: u32| out + 1 + i * DISPATCH;
+    let mut code = Vec::new();
+    for i in 0..TESTS {
+        let after = (i + 1) * TEST;
+        code.extend([
+            0x83, 0xf9, 0x03, // ASM: cmp ecx,3
+            0x0f, 0x84, // ASM: je the dispatch
+        ]);
+        code.extend((dispatch(i) - after + 11).to_le_bytes());
+        code.extend([
+            0x31, 0xc9, // ASM: xor ecx,ecx
+            0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+            0x0f, 0x84, // ASM: je the ret
+        ]);
+        code.extend((out - after).to_le_bytes());
+    }
+    code.push(0xc3); // ASM: ret
+    let mut data = Vec::new();
+    for i in 0..TESTS {
+        let table = T + u64::from(i) * 0x10;
+        let to = if i + 1 < TESTS { (i + 1) * TEST } else { out };
+        code.extend([
+            0x89, 0xc8, // ASM: mov eax,ecx
+            0x48, 0x8d, 0x15, // ASM: lea rdx,[rip+the table]
+        ]);
+        code.extend((0x1000 + i * 0x10 - dispatch(i) - 9).to_le_bytes());
+        code.extend([
+            0x48, 0x63, 0x04, 0x82, // ASM: movsxd rax,dword [rdx+rax*4]
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xff, 0xe0, // ASM: jmp rax
+        ]);
+        let leaves = F + u64::from(out);
+        data.extend(rel32_entries(
+            table,
+            &[leaves, leaves, table, F + u64::from(to)],
+        ));
+    }
+    let text = decompiled(&program64_with_data(&code, &data), F);
+    assert_eq!(
+        text.matches("a way in that is not joined").count(),
+        1,
+        "{text}"
+    );
+}
+
 /// A jump past a table's cases back to a test makes a loop of the two with
 /// no label, inside a loop whose other tests all go round again.
 ///

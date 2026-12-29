@@ -343,9 +343,10 @@ struct Ctx<'a> {
     /// (`call [__guard_dispatch_icall_fptr]`), which the header leaves
     /// unnamed: what [`replay`] follows a call through.
     pointer_dispatches: BTreeMap<u64, Register>,
-    /// Table jumps whose guard admits more cases than the table lists, by
-    /// the jump's address, each with the header's note saying the cases
-    /// past the list are not in the text (emission pass, [`ladder`]).
+    /// Table jumps the text does not follow whole, by the jump's address,
+    /// each with the header's note: the guard admits more cases than the
+    /// table lists ([`ladder`]), or a way in was left out
+    /// ([`flow::settled`]).
     short_tables: BTreeMap<u64, String>,
     /// Per block: reads flags it did not set itself (a `jcc` at its start).
     /// Shared, as is the next: a kept lift is checked on a copy of this state.
@@ -1317,11 +1318,7 @@ fn decompile_in_run(
 
 /// [`decompile_with`] for one instruction set's lifter.
 ///
-/// A table jump whose target folds to a block discovery gave it no edge to
-/// (`Round::missed`) enters that block with values the dataflow never
-/// joined, so the function is done again with the edge. Once is enough:
-/// every block ran the first time, and one more way in only takes facts
-/// away.
+/// The function is lifted ([`flow::settled`]), then its text is laid out.
 ///
 /// # Arguments
 ///
@@ -1347,11 +1344,7 @@ fn decompile_in<L: Lifter>(
 ) -> Option<Decompiled> {
     let (program, analysis, overlay, entry) = run;
     let traced = kept.has(Kept::ORIGINS);
-    let mut flow = flow::lifted::<L>(run, bitness, assume, traced, &[])?;
-    let missed = flow.missed();
-    if !missed.is_empty() {
-        flow = flow::lifted::<L>(run, bitness, assume, traced, &missed)?;
-    }
+    let flow = flow::settled::<L>(run, bitness, assume, traced)?;
     let mut lap = crate::timing::Lap::new();
     let flow::Flow {
         f,

@@ -61,6 +61,62 @@ pub(super) fn block_at(
     idx.get(va).map(|i| *twins.get(i).unwrap_or(i))
 }
 
+/// Most times [`settled`] lifts one function.
+///
+/// Each lift past the first needs an index that is one constant only on an
+/// edge the lift before found, so code a compiler wrote takes two, and a
+/// file made to chain more costs this many lifts and no more.
+const LIFTS_MAX: usize = 8;
+
+/// Lifts a function until its folded jumps go nowhere its graph lacks.
+///
+/// A table jump whose target folds to a block discovery gave it no edge to
+/// ([`Round::missed`]) enters that block with values the dataflow never
+/// joined, so the function is lifted again with the edge. The values that
+/// come in over it can make another jump's index a constant (`cmp ecx, 3;
+/// je` on a counter that was 0 on the one way in), so this goes on until no
+/// edge is new, at most [`LIFTS_MAX`] times.
+///
+/// # Arguments
+///
+/// * `run` - The loaded image, its discovery results, the user names and
+///   comments, and the function's entry address.
+/// * `bitness` - The register width in bits: 32 or 64.
+/// * `assume` - Parameter slots a scenario fixes, and their values.
+/// * `traced` - Whether to keep which block spells each statement.
+///
+/// # Returns
+///
+/// The last lift, or `None` as [`lifted`]. An edge the last lift allowed
+/// still misses is named in the header ([`Ctx::short_tables`]).
+pub(super) fn settled<'a, L: Lifter>(
+    run: Subject<'a>,
+    bitness: u32,
+    assume: &[(u8, u64)],
+    traced: bool,
+) -> Option<Flow<'a, L>> {
+    let mut joined = Vec::new();
+    for _ in 1..LIFTS_MAX {
+        let flow = lifted::<L>(run, bitness, assume, traced, &joined)?;
+        let missed = flow.missed();
+        if missed.is_empty() {
+            return Some(flow);
+        }
+        joined.extend(missed);
+    }
+    let mut flow = lifted::<L>(run, bitness, assume, traced, &joined)?;
+    for (b, target) in flow.missed() {
+        if let Some((site, _)) = run.1.block_table(&flow.f.blocks[b]) {
+            let note = format!(
+                "the table jump at {site:#x} also goes to {target:#x}, a way in that is not \
+                 joined; the values there may be wrong"
+            );
+            flow.ctx.short_tables.insert(site, note);
+        }
+    }
+    Some(flow)
+}
+
 /// Lifts a function: both rounds of the dataflow over its graph.
 ///
 /// # Arguments
@@ -77,7 +133,7 @@ pub(super) fn block_at(
 ///
 /// The lift, or `None` when there is no such function or the caller's
 /// cancel flag was raised in the register liveness or by the end.
-pub(super) fn lifted<'a, L: Lifter>(
+fn lifted<'a, L: Lifter>(
     run: Subject<'a>,
     bitness: u32,
     assume: &[(u8, u64)],
