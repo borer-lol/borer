@@ -502,11 +502,14 @@ pub fn syscall_sites(p: &Program, a: &Analysis) -> Arc<Vec<SyscallSite>> {
 /// The sites, kept with the analysis once found, and none where
 /// [`syscall_sites`] has none in its blocks.
 pub(crate) fn sites_of(p: &Program, a: &Analysis, f: &Function) -> Arc<Vec<SyscallSite>> {
+    let known = syscall_sites(p, a);
+    if known.is_empty() {
+        return known;
+    }
     a.derived.get_or_build("function_syscalls", f.entry, || {
         let Some(isa) = p.arch.isa() else {
             return Vec::new();
         };
-        let known = syscall_sites(p, a);
         let holds_one = |b: &&BasicBlock| {
             let next = known.partition_point(|s| s.at < b.start);
             known.get(next).is_some_and(|s| s.at < b.end)
