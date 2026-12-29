@@ -2,6 +2,7 @@
 
 use super::*;
 use borer_engine::analysis::protos::Proto;
+use borer_engine::analysis::render::calls_tsv;
 use borer_engine::program::BinaryFormat;
 
 /// arm64 code decompiles under the arm64 procedure call standard.
@@ -79,6 +80,44 @@ fn an_apple_variadic_call_passes_its_stack_words() {
         "g(5, local_20, local_18);",
     ] {
         assert!(out.contains(line), "{line}: {out}");
+    }
+}
+
+/// A ninth declared integer is on the stack, and the double after it still the
+/// one in `d0`: the call and its row list both in order. An Apple platform
+/// packs its stack arguments by size, so there the list ends before them.
+#[test]
+fn a_double_after_a_stack_word_keeps_its_register() {
+    let words = [
+        0x9e78_0000u32, // ASM: fcvtzs x0, d0
+        0xd65f_03c0,    // ASM: ret
+        0xd100_83ff,    // ASM: sub sp, sp, #0x20
+        0xa901_7bfd,    // ASM: stp x29, x30, [sp, #0x10]
+        0xd280_00e8,    // ASM: mov x8, #0x7
+        0xf900_03e8,    // ASM: str x8, [sp]
+        0x1e60_9000,    // ASM: fmov d0, #2.5
+        0x97ff_fff9,    // ASM: bl 0x10000
+        0xa941_7bfd,    // ASM: ldp x29, x30, [sp, #0x10]
+        0x9100_83ff,    // ASM: add sp, sp, #0x20
+        0xd65f_03c0,    // ASM: ret
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut o = Overlay::default();
+    let declared = "long f(long a, long b, long c, long d, long e, long g, long h, long i, \
+                    long j, double x)";
+    let proto = Proto::parse(declared).expect("parses");
+    o.prototypes.insert(BASE, proto);
+    for (format, listed) in [
+        (BinaryFormat::Elf, "a8, 7, 2.5)"),
+        (BinaryFormat::MachO, "a8, ?)"),
+    ] {
+        let len = u64::try_from(code.len()).expect("a small image");
+        let text = Section::mapped(".text", BASE, 0, len, false, true);
+        let mut p = Program::raw(code.clone(), Arch::Arm64, 0, Some(BASE), vec![text]);
+        p.format = format;
+        p.symbols = vec![local("f", BASE), local("caller", BASE + 8)];
+        let rows = calls_tsv(&p, &Analysis::compute(&p), &o, "0x10000").expect("calls");
+        assert!(rows.contains(listed), "{format:?} {rows}");
     }
 }
 

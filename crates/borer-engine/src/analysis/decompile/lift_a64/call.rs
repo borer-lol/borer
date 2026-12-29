@@ -202,25 +202,26 @@ impl Lift<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The register arguments in position order, the indirect result's
-    /// address where the source prototype has it
-    /// ([`abi::indirect_result_position`]), and the stack words of a
-    /// variadic call on an Apple platform after them, with their offsets
-    /// above the stack pointer.
+    /// The arguments in position order, the indirect result's address where
+    /// the source prototype has it ([`abi::indirect_result_position`]), and
+    /// the stack words of a variadic call on an Apple platform after them,
+    /// with their offsets above the stack pointer. An Apple platform packs the
+    /// declared ones on the stack by their sizes, which nothing here tells, so
+    /// there the list ends before the first.
     fn arguments(&mut self, sig: Signature, tail: bool) -> Vec<(ArgAt, Expr)> {
         let (fixed, floats) = sig.args.unwrap_or_default();
-        let mut regs: Vec<Reg> = (0..fixed).filter_map(|p| arg_reg(p, floats)).collect();
-        let ints = regs.iter().filter(|r| matches!(r, Reg::X(_))).count();
-        let fls = regs.len() - ints;
+        let mut regs: Vec<Option<Reg>> = (0..fixed).map(|p| arg_reg(p, floats)).collect();
+        let fls = floats.before(fixed);
+        let ints = fixed - fls;
         let apple = self.ex.ctx.program.format == BinaryFormat::MachO;
         let windows = self.ex.ctx.program.format == BinaryFormat::Pe;
-        let mut stack = Vec::new();
+        let (mut set, mut stack) = (Vec::new(), Vec::new());
         if sig.args.is_none() || (sig.variadic && !apple) {
             let from_x = u8::try_from(ints).unwrap_or(INT_ARGS);
-            regs.extend(self.written_since_call(Reg::X, from_x, INT_ARGS, tail));
+            set.extend(self.written_since_call(Reg::X, from_x, INT_ARGS, tail));
             if !(sig.variadic && windows) {
                 let from_v = u8::try_from(fls).unwrap_or(FLOAT_ARGS);
-                regs.extend(self.written_since_call(Reg::V, from_v, FLOAT_ARGS, tail));
+                set.extend(self.written_since_call(Reg::V, from_v, FLOAT_ARGS, tail));
             }
         } else if sig.variadic
             && let Some(sp) = self.ex.env.sp
@@ -233,21 +234,20 @@ impl Lift<'_, '_> {
                 if !self.ex.env.fresh.contains(&k) {
                     break;
                 }
-                stack.push((ArgAt::Stack(n * word, 64), self.ex.env.get(k)));
+                stack.push(Some((ArgAt::Stack(n * word, 64), self.ex.env.get(k))));
             }
         }
+        regs.extend(set.into_iter().map(Some));
         if let Some(at) = sig.result_at {
-            regs.insert(at.min(regs.len()), Reg::X(RESULT_REG));
+            regs.insert(at.min(regs.len()), Some(Reg::X(RESULT_REG)));
         }
-        let mut out: Vec<(ArgAt, Expr)> = regs
+        let mut args: Vec<Option<(ArgAt, Expr)>> = regs
             .into_iter()
-            .map(|r| (ArgAt::A64(r), self.arg_value(r)))
+            .map(|r| r.map(|r| (ArgAt::A64(r), self.arg_value(r))))
             .collect();
-        out.extend(stack);
-        for (_, e) in &out {
-            self.ex.note_escape(e);
-        }
-        out
+        args.extend(stack);
+        let word = (!apple).then_some(self.ex.ctx.conv.word);
+        self.ex.fill_stack(args, word)
     }
 
     /// The text a call names its callee by, empty in the dataflow, which
