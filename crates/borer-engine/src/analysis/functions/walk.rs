@@ -31,6 +31,7 @@ use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, FlowControl, Instruction, Mnemonic, OpKind, Register, immediate_dword,
 };
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 use smallvec::SmallVec;
 
