@@ -1254,9 +1254,11 @@ impl Expr {
 
 /// Renders the bits of a value read as another type of the same width.
 ///
-/// A name reads through a pointer to it (`*(uint32_t*)&a1`), a load as
-/// wide as the type is the load at that type, and any other value goes through a union
-/// literal, the one C99 spelling of a bit cast that needs no object.
+/// A name reads through a pointer to it (`*(uint32_t*)&a1`), a load as wide as
+/// the type is the load at that type, and any other value goes through a union
+/// literal, the one C99 spelling of a bit cast that needs no object. So does the
+/// name of a global or slot narrower than the type: a pointer to it would read
+/// the bytes after it, where the value is zero above its width.
 ///
 /// # Arguments
 ///
@@ -1281,7 +1283,12 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
         return Expr::Deref(a.clone(), ty).render_prec(n, false, false);
     }
     let (s, p) = e.render_prec(n, false, false);
-    if p == ATOM && s.chars().all(super::line::is_ident_char) {
+    let narrower = match e {
+        Expr::Var(Key::Global(_, bits)) => *bits < ty.bits(),
+        Expr::Var(Key::Slot(at)) => n.slot_types.get(at).is_some_and(|t| t.bits() < ty.bits()),
+        _ => false,
+    };
+    if !narrower && p == ATOM && s.chars().all(super::line::is_ident_char) {
         return (format!("*({}*)&{s}", ty.name()), UNARY);
     }
     (
