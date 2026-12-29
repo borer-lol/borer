@@ -2,6 +2,7 @@
 //! of the function makes.
 
 use super::*;
+use crate::analysis::decompile::new_ctx;
 use crate::analysis::decompile::params::{decode_blocks, sp_move};
 use crate::analysis::{Analysis, Function, RefKind};
 
@@ -82,7 +83,9 @@ pub(in crate::analysis::decompile) struct Exit {
 /// ([`called`]) with the stack pointer back where it stood at the entry.
 /// The parameters, the result's width, what a callee is read to take and
 /// the text all ask this, so none of them lists what another leaves out.
-/// The function is walked once, and only when a branch of it may be one.
+/// The function is walked once, and only when a branch of it may be one,
+/// under a context of its own: a prototype the asker's context looked up
+/// before is no longer noted as read, and the answer would outlive it.
 ///
 /// # Arguments
 ///
@@ -97,41 +100,49 @@ pub(in crate::analysis::decompile) fn conditional_tail<I>(
     ctx: &Ctx<'_>,
     entry: u64,
     exit: Exit,
-    decode: impl FnOnce(&Function) -> Vec<Vec<I>>,
-    read: impl Fn(&I) -> Option<Exit>,
-    mut moved: impl FnMut(&I) -> Option<i64>,
+    decode: impl FnOnce(&Ctx<'_>, &Function) -> Vec<Vec<I>>,
+    read: impl Fn(&Ctx<'_>, &I) -> Option<Exit>,
+    mut moved: impl FnMut(&Ctx<'_>, &I) -> Option<i64>,
 ) -> bool {
+    if !called(ctx.analysis, exit.target) {
+        return false;
+    }
     let find = || {
         let Some(f) = ctx.analysis.function(entry) else {
             return BTreeSet::new();
         };
         let starts: BTreeSet<u64> = f.blocks.iter().map(|b| b.start).collect();
-        let code = decode(f);
+        let own = new_ctx(
+            ctx.program,
+            ctx.analysis,
+            ctx.overlay,
+            f,
+            ctx.bitness,
+            starts.clone(),
+            &[],
+        );
+        let code = decode(&own, f);
         let (succs, first) = edges(f);
-        let depths = depths(&code, &succs, first, &mut moved);
+        let depths = depths(&code, &succs, first, |i| moved(&own, i));
         code.iter()
             .zip(depths)
             .filter_map(|(instrs, depth)| {
-                let exit = read(instrs.last()?).filter(|e| !starts.contains(&e.target))?;
+                let exit = read(&own, instrs.last()?).filter(|e| !starts.contains(&e.target))?;
                 let end = instrs
                     .iter()
-                    .try_fold(depth?, |sp, i| Some(sp + moved(i)?))?;
+                    .try_fold(depth?, |sp, i| Some(sp + moved(&own, i)?))?;
                 (end == 0 && called(ctx.analysis, exit.target)).then_some(exit.at)
             })
             .collect()
     };
-    called(ctx.analysis, exit.target)
-        && ctx
-            .analysis
-            .derived
-            .get_or_build_item(
-                "conditional_tails",
-                ctx.overlay_key,
-                entry,
-                find,
-                |tails: &BTreeSet<u64>| tails.len() * size_of::<u64>(),
-            )
-            .contains(&exit.at)
+    let tails = ctx.analysis.derived.get_or_build_item(
+        "conditional_tails",
+        ctx.overlay_key,
+        entry,
+        find,
+        |tails: &BTreeSet<u64>| tails.len() * size_of::<u64>(),
+    );
+    tails.contains(&exit.at)
 }
 
 /// Tells whether an x86 instruction is a conditional jump that is a tail
@@ -156,19 +167,21 @@ pub(in crate::analysis::decompile) fn tail_branch(
             target: i.near_branch_target(),
         })
     };
-    let pop = |t: u64| stated_pop(ctx, Some(t), None);
-    let pops_alike = |e: &Exit| pop(entry).zip(pop(e.target)).is_none_or(|(a, b)| a == b);
+    let pops_alike = |own: &Ctx<'_>, target: u64| {
+        let pop = |t: u64| stated_pop(own, Some(t), None);
+        pop(entry).zip(pop(target)).is_none_or(|(a, b)| a == b)
+    };
     let mut factory = None;
     exit(instr).is_some_and(|e| {
         conditional_tail(
             ctx,
             entry,
             e,
-            |f| decode_blocks(ctx, f),
-            |i| exit(i).filter(pops_alike),
-            |i| {
+            decode_blocks,
+            |own, i| exit(i).filter(|e| pops_alike(own, e.target)),
+            |own, i| {
                 let factory = factory.get_or_insert_with(InstructionInfoFactory::new);
-                sp_move(ctx, factory, i)
+                sp_move(own, factory, i)
             },
         )
     })
