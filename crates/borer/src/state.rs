@@ -36,9 +36,13 @@ pub(crate) struct ColdProbe {
 /// pack scripts: the next reader starts over in a fresh one.
 pub(crate) type PendingAnalysis = std::sync::Weak<std::sync::OnceLock<Option<Arc<Analysis>>>>;
 
+/// An analysis whose pack scripts did not end, with the program it is of
+/// ([`Analysis::compute_unscripted`]).
+pub(crate) type Unscripted = (Arc<Program>, Box<Analysis>);
+
 /// The refusal of a request stopped while it ran the pack scripts
-/// ([`Analysis::try_compute_with`]).
-const SCRIPTS_CUT: &str = "the request stopped before the analysis and the scripts of its packs ended, so nothing was kept; load the binary without the pack whose script runs long, or raise BORER_DEADLINE_SECS";
+/// ([`Analysis::run_scripts`]).
+const SCRIPTS_CUT: &str = "the request stopped before the scripts of the packs ended; what the analysis found before them is kept, so ask again, load the binary without the pack whose script runs long, or raise BORER_DEADLINE_SECS";
 
 /// The raw layout `load_binary` was asked to map a file by (its `arch`,
 /// `base`, `entry` and `regions`, as given); all `None` when the file's
@@ -194,10 +198,10 @@ impl BorerServer {
     /// every later request, so the deadline of the request that happened
     /// to compute it must not cut it short.
     ///
-    /// A pack's script may run without end, so an analysis that runs one
-    /// stops with the request that computes it. Nothing of it is kept, since
-    /// the clock must not decide what an analysis says, and a request that
-    /// waited for it starts over.
+    /// A pack's script may run without end, so the scripts stop with the
+    /// request that runs them. Nothing they did is kept, since the clock must
+    /// not decide what an analysis says. What the phases before them found
+    /// is, so the next request, or one that waited, runs the scripts alone.
     ///
     /// # Errors
     ///
@@ -218,7 +222,8 @@ impl BorerServer {
     ///
     /// # Returns
     ///
-    /// The analysis, or `None` when the request that computed it stopped.
+    /// The analysis, or `None` when the request that ran its pack scripts
+    /// stopped.
     ///
     /// # Errors
     ///
@@ -262,10 +267,21 @@ impl BorerServer {
                     .starts
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if packs.packs.iter().all(|p| p.scripts.is_empty()) {
-                return Some(Arc::new(Analysis::compute_with(&program, packs)));
+            let kept = lock(&self.unscripted).take_if(|(of, _)| Arc::ptr_eq(of, &program));
+            let unscripted = kept.map_or_else(
+                || Analysis::compute_unscripted(&program, packs),
+                |(_, analysis)| *analysis,
+            );
+            match unscripted.run_scripts(&program) {
+                Ok(whole) => Some(Arc::new(whole)),
+                Err(cut) => {
+                    let pending = lock(&self.pending_analysis);
+                    if pending.ptr_eq(&Arc::downgrade(&shared)) {
+                        *lock(&self.unscripted) = Some((Arc::clone(&program), cut));
+                    }
+                    None
+                }
             }
-            Analysis::try_compute_with(&program, packs).map(Arc::new)
         });
         let Some(a) = computed else { return Ok(None) };
         let loaded = read_lock(&self.program);
@@ -471,6 +487,7 @@ impl BorerServer {
         *write_lock(&self.raw_load) = raw;
         *write_lock(&self.program_packs) = packs;
         *lock(&self.pending_analysis) = PendingAnalysis::new();
+        *lock(&self.unscripted) = None;
         *write_lock(&self.analysis) = None;
         *write_lock(&self.no_code) = None;
         (loaded.replace(program), dropped)
@@ -948,13 +965,14 @@ mod tests {
         assert!(!Arc::ptr_eq(&computed, &second));
     }
 
-    /// An analysis whose pack runs a script stops with the request that
-    /// computes it and is not kept, and a reader that waited for it computes
-    /// it whole.
+    /// The scripts of a pack stop with the request that runs them, and the
+    /// next request runs them over what the phases before them found, which
+    /// it does not compute again.
     ///
     /// # Panics
     ///
-    /// When the stopped request is answered, or the reader after it is not.
+    /// When the stopped request is answered, or the next one is not or
+    /// starts over.
     #[test]
     fn an_analysis_with_pack_scripts_stops_with_its_request() {
         use std::sync::{Arc, OnceLock};
@@ -972,11 +990,20 @@ mod tests {
         let cut = flag.within(|| server.ensure_analysis());
         assert_eq!(cut.err().as_deref(), Some(super::SCRIPTS_CUT));
         assert!(super::read_lock(&server.analysis).is_none());
+        let mut kept = super::lock(&server.unscripted);
+        let (_, analysis) = kept.as_mut().expect("the phases before the scripts");
+        assert!(!std::mem::replace(&mut analysis.incomplete, true));
+        drop(kept);
         let stopped = Arc::new(OnceLock::from(None));
         *super::lock(&server.pending_analysis) = Arc::downgrade(&stopped);
         let whole = server.ensure_analysis().expect("computes it");
         assert_eq!(whole.pack_scripts[0].output, ["ran"]);
-        assert!(Arc::ptr_eq(&whole, &server.ensure_analysis().expect("kept")));
+        assert!(whole.incomplete, "the kept analysis was computed again");
+        assert!(super::lock(&server.unscripted).is_none());
+        assert!(Arc::ptr_eq(
+            &whole,
+            &server.ensure_analysis().expect("kept")
+        ));
     }
 
     /// A program whose architecture has no analysis is answered from one

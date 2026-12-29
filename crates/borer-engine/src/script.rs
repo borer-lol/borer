@@ -1039,8 +1039,12 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
 /// # Returns
 ///
 /// The analysis, named, with a [`PackScript`] per script.
-#[must_use]
-pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
+///
+/// # Errors
+///
+/// The analysis as it was, unnamed, when the cancel flag in force was raised
+/// before the scripts ended.
+pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Result<Analysis, Box<Analysis>> {
     let scripts: Vec<(String, String, String)> = analysis
         .packs
         .packs
@@ -1052,7 +1056,7 @@ pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
         })
         .collect();
     if scripts.is_empty() {
-        return analysis;
+        return Ok(analysis);
     }
     let program = Arc::new(program.clone());
     let shared = Arc::new(analysis);
@@ -1099,8 +1103,11 @@ pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
         })
         .collect();
     let Some(mut analysis) = Arc::into_inner(shared) else {
-        return Analysis::default();
+        return Ok(Analysis::default());
     };
+    if Cancel::raised() {
+        return Err(Box::new(analysis));
+    }
     let mut renamed = false;
     for (mut report, names) in runs {
         for (entry, name) in names {
@@ -1126,7 +1133,7 @@ pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
     if renamed {
         analysis.derived.forget_all();
     }
-    analysis
+    Ok(analysis)
 }
 
 /// What the pack scripts did, as a `#` summary and a row per script;

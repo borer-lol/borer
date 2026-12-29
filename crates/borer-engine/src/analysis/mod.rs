@@ -1677,8 +1677,8 @@ pub struct ClassFacts {
     pub descriptors: BTreeMap<u64, String>,
 }
 
-/// The phases [`Analysis::try_compute_with`] runs, in order: the plan whose
-/// place a [`crate::progress::Progress`] in force reports.
+/// The phases [`Analysis::try_compute_with`] runs, in order, the pack
+/// scripts ([`Analysis::run_scripts`]) last: the plan whose place a [`crate::progress::Progress`] in force reports.
 pub(crate) const COMPUTE_PHASES: &[&str] = &[
     "analysis discover",
     "analysis naming",
@@ -1773,6 +1773,66 @@ impl Analysis {
     /// when the flag was raised before it was whole.
     #[must_use]
     pub fn try_compute_with(program: &Program, packs: Arc<crate::pack::Packs>) -> Option<Analysis> {
+        Self::try_compute_unscripted(program, packs)?
+            .run_scripts(program)
+            .ok()
+    }
+
+    /// Runs every phase of [`Analysis::compute_with`] but the pack scripts,
+    /// under a cancel flag of its own that nothing raises.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded binary.
+    /// * `packs` - The packs, in load order.
+    ///
+    /// # Returns
+    ///
+    /// The analysis [`Analysis::run_scripts`] completes.
+    #[must_use]
+    pub fn compute_unscripted(program: &Program, packs: Arc<crate::pack::Packs>) -> Analysis {
+        crate::cancel::Cancel::new()
+            .within(|| Analysis::try_compute_unscripted(program, packs))
+            .unwrap_or_default()
+    }
+
+    /// Runs the scripts of the analysis's packs under the cancel flag in
+    /// force, the last phase of [`Analysis::compute_with`].
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The binary the analysis is of.
+    ///
+    /// # Returns
+    ///
+    /// The complete analysis.
+    ///
+    /// # Errors
+    ///
+    /// The analysis as it was, for another run, when the flag was raised
+    /// before the scripts ended.
+    pub fn run_scripts(self, program: &Program) -> Result<Analysis, Box<Analysis>> {
+        let mut phases = crate::timing::Phases::new();
+        let mut analysis = crate::script::run_pack_scripts(program, self)?;
+        naming::drop_shadowed_traces(&mut analysis);
+        phases.mark("analysis scripts");
+        Ok(analysis)
+    }
+
+    /// Runs every phase but the pack scripts under the cancel flag in force.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded binary.
+    /// * `packs` - The packs, in load order.
+    ///
+    /// # Returns
+    ///
+    /// The analysis, or `None` when the flag was raised before it was whole.
+    fn try_compute_unscripted(
+        program: &Program,
+        packs: Arc<crate::pack::Packs>,
+    ) -> Option<Analysis> {
         let mut phases = crate::timing::Phases::planned(crate::progress::Plan::Compute);
         let mut ended = |name| (!crate::cancel::Cancel::raised()).then(|| phases.mark(name));
         let (mut analysis, crypto) =
@@ -1814,9 +1874,6 @@ impl Analysis {
         ended("analysis libnames")?;
         recognize::infer(program, &mut analysis);
         ended("analysis recognize")?;
-        let mut analysis = crate::script::run_pack_scripts(program, analysis);
-        naming::drop_shadowed_traces(&mut analysis);
-        ended("analysis scripts")?;
         Some(analysis)
     }
 

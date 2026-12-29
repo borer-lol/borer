@@ -107,6 +107,10 @@ struct BorerServer {
     analysis: Arc<RwLock<Option<Arc<Analysis>>>>,
     /// Cold requests for this load share one computation until it is published.
     pending_analysis: Arc<Mutex<state::PendingAnalysis>>,
+    /// The analysis of the loaded program whose pack scripts were stopped
+    /// with their request, for the next request to run them on; reset by
+    /// `load_binary`.
+    unscripted: Arc<Mutex<Option<state::Unscripted>>>,
     /// Coordinates two readers at the same cold miss in the sharing test.
     #[cfg(test)]
     cold_probe: Option<Arc<state::ColdProbe>>,
