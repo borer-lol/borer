@@ -20,7 +20,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::isa::a32::{Mode, Modes};
 use borer_engine::program::{Arch, BinaryFormat, Feature, Program, Section, Symbol, SymbolKind};
 
-use crate::a32_image::{Code, image};
+use crate::a32_image::{self, Code};
 
 mod conditions;
 mod shifts;
@@ -689,7 +689,7 @@ fn a_thumb_jump_through_a_table_of_import_thunks_stays_a_goto() {
 /// is still the one in `d0`.
 #[test]
 fn a_double_after_a_stack_word_keeps_its_register() {
-    let p = image(
+    let p = a32_image::image(
         BASE,
         Code::Arm(&[
             0xeebd_0bc0, // ASM: vcvt.s32.f64 s0, d0
