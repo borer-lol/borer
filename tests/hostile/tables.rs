@@ -15,6 +15,7 @@ use borer_engine::program::{Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
 use super::discover::{EMPTY_ROWS, behind_empty_rows, load_within_the_bound};
+use super::heap::within_the_heap_bar;
 use super::{
     CODE, DATA, EXPORT_DIR, IMAGE_BASE, IMPORT_DIR, OPTIONAL, PE_AT, Sec, descriptor,
     export_directory, load, measured, pe, pe32, put16, put32, put64, serial, text,
@@ -386,18 +387,6 @@ fn naming_one_run(run: usize, name: impl Fn(usize) -> u32) -> Vec<u8> {
     }
     let size = u32::try_from(NAMING * 20).expect("fits");
     pe(&with_rdata(rdata), &[(IMPORT_DIR, rva(first), size)])
-}
-
-/// Loads `bytes` under [`measured`] and checks the load held at most eight
-/// bytes of heap per file byte beyond the file.
-pub(super) fn within_the_heap_bar(bytes: Vec<u8>) -> Program {
-    let len = bytes.len();
-    let (p, extra) = measured(|| load(bytes));
-    assert!(
-        extra <= 8 * len,
-        "a {len}-byte file held {extra} bytes beyond it"
-    );
-    p
 }
 
 /// [`NAMING`] descriptors naming one module of [`MODULE`] bytes load within
