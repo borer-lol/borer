@@ -56,6 +56,9 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
     options
 }
 
+/// The note of an archive, whose members the load leaves alone.
+const ARCHIVE_UNREAD: &str = "the archive's members are not read or checked, so a truncated archive loads the same; extract a member to analyze it";
+
 /// Loosens a file's headers for the length of a parse: a PE's as
 /// [`loosen_pe`](super::pe::loosen_pe) does, and an ELF's so that no header
 /// names a string table past the file's budget.
@@ -78,6 +81,9 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
 /// When inspecting the ELF headers panics inside the underlying parser.
 pub(super) fn loosen(bytes: &mut [u8]) -> anyhow::Result<(super::pe::Loosened, Vec<String>)> {
     let (mut loosened, mut notes) = super::pe::loosen_pe(bytes);
+    if bytes.starts_with(goblin::archive::MAGIC) {
+        notes.push(ARCHIVE_UNREAD.to_owned());
+    }
     if bytes.starts_with(goblin::elf::header::ELFMAG) {
         let len = bytes.len();
         let mut left = strtab_entries_max(len);

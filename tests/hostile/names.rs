@@ -605,6 +605,21 @@ fn an_archive_index_of_nuls_loads_within_the_heap_bar() {
     assert_eq!(p.format, BinaryFormat::Archive);
 }
 
+/// An archive cut inside its first member loads empty, and a note says no
+/// member was read or checked.
+#[test]
+fn a_truncated_archive_says_its_members_are_unread() {
+    let _one = serial();
+    let bytes = format!("!<arch>\n{:<48}{:<10}`\ncut", "a.o/", 4096).into_bytes();
+    let p = Program::from_bytes(PathBuf::from("cut.a"), bytes).expect("the archive loads");
+    assert_eq!(p.format, BinaryFormat::Archive);
+    let notes = &p.headers.lenient;
+    assert!(
+        notes.iter().any(|n| n.contains("not read or checked")),
+        "{notes:?}"
+    );
+}
+
 /// A 32-bit Mach-O with `43,690` `nlist` records naming one string stays bounded.
 ///
 /// The string is `512 KiB`; the file loads within the heap bar, each
