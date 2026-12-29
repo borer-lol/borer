@@ -8,6 +8,7 @@ use crate::analysis::protos::CallConv;
 use crate::analysis::typelib::Pass;
 use crate::cancel::Cancel;
 use abi::{ArgReads, Elsewhere, Placement};
+use lanes::LaneRead;
 use lift::{Forwarded, Homes};
 
 /// Accesses through one parameter: the widths and offsets seen.
@@ -62,7 +63,7 @@ impl Seen {
 /// names the type; reads at both widths name none, and a parameter the
 /// function also dereferences stays a pointer. A parameter arriving in a
 /// vector register is typed the same way, by the precision the scalar
-/// instructions reading it name ([`vector_read_bytes`]), through whole
+/// instructions reading it name ([`lanes::lane_read`]), through whole
 /// register copies (`movapd xmm2, xmm1`) as well, within the block that
 /// made the copy: blocks are read in address order, not along their
 /// edges, so a copy is not believed in a branch it may not reach.
@@ -117,7 +118,7 @@ pub(super) fn param_types(
     }
     let depths = block_depths(ctx, code, succs, entry);
     let mut seen: BTreeMap<usize, Seen> = BTreeMap::new();
-    let mut floats: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut floats: BTreeMap<usize, BTreeSet<LaneRead>> = BTreeMap::new();
     let mut factory = InstructionInfoFactory::new();
     let mut frame: BTreeMap<Register, i64> = BTreeMap::new();
     for (instrs, depth) in code.iter().zip(&depths) {
@@ -172,17 +173,7 @@ pub(super) fn param_types(
                         at.saturating_add(crate::disasm::displacement(instr, ctx.bitness)),
                     )
                 })
-            } else if matches!(
-                instr.mnemonic(),
-                Mnemonic::Mov
-                    | Mnemonic::Movaps
-                    | Mnemonic::Movapd
-                    | Mnemonic::Movups
-                    | Mnemonic::Movupd
-                    | Mnemonic::Movdqa
-                    | Mnemonic::Movdqu
-            ) && instr.op1_kind() == OpKind::Register
-            {
+            } else if lanes::copies_low_lane(instr) {
                 holds
                     .get(&lift::canon(instr.op1_register(), ctx.bitness))
                     .copied()
@@ -190,14 +181,14 @@ pub(super) fn param_types(
                 None
             };
             let info = factory.info(instr);
-            if let Some(bytes) = vector_read_bytes(instr) {
+            if let Some(read) = lanes::lane_read(instr) {
                 for ur in info.used_registers() {
                     let r = lift::canon(ur.register(), ctx.bitness);
                     if r.is_vector_register()
                         && matches!(ur.access(), OpAccess::Read | OpAccess::ReadWrite)
                         && let Some(&(p, 0)) = holds.get(&r)
                     {
-                        floats.entry(p).or_default().insert(bytes);
+                        floats.entry(p).or_default().insert(read);
                     }
                 }
             }
@@ -209,7 +200,7 @@ pub(super) fn param_types(
                     .any(|m| matches!(m.access(), OpAccess::Read | OpAccess::CondRead))
                 && let Some(p) = address().and_then(position_of)
             {
-                floats.entry(p).or_default().insert(bytes);
+                floats.entry(p).or_default().insert(LaneRead::Worked(bytes));
             }
             for ur in info.used_registers() {
                 if matches!(
@@ -247,20 +238,17 @@ fn finish_param_types(
     code: &[Vec<Instruction>],
     entry: usize,
     seen: BTreeMap<usize, Seen>,
-    floats: BTreeMap<usize, BTreeSet<usize>>,
+    floats: BTreeMap<usize, BTreeSet<LaneRead>>,
 ) -> BTreeMap<usize, String> {
     let mut types: BTreeMap<usize, String> = seen
         .into_iter()
         .filter(|(_, s)| s.addressed)
         .map(|(p, s)| (p, pointee_type(&s.widths, &s.offsets, s.walk).to_owned()))
         .collect();
-    for (p, widths) in floats {
-        let ty = match widths.into_iter().collect::<Vec<_>>().as_slice() {
-            [4] => "float",
-            [8] => "double",
-            _ => continue,
-        };
-        types.entry(p).or_insert_with(|| ty.to_owned());
+    for (p, reads) in &floats {
+        if let Some(ty) = lanes::shown_type(reads) {
+            types.entry(*p).or_insert_with(|| ty.to_owned());
+        }
     }
     for (p, witness) in home_spills(ctx, code, entry) {
         let ty = match witness {
@@ -505,48 +493,6 @@ fn drop_clobbered(
                 .iter()
                 .any(|s| lift::canon(*s, ctx.bitness) == *r)
         });
-    }
-}
-
-/// The precision a scalar float instruction reads its vector registers at,
-/// in bytes.
-///
-/// A conversion names its source after `cvt` or `cvtt` (`cvtsd2ss` reads a
-/// double, `cvtsi2sd` an integer); any other scalar instruction names it
-/// as its suffix (`ucomisd`, `movss`). A packed double instruction names a
-/// double too (`andpd`, `movapd`): no compiler picks one for singles. A
-/// packed single one names none, since compilers use `andps` and `movaps`
-/// on doubles as well, and an integer one names none. A move into another
-/// register reads the width it moves: `movd` a single, `movq` a double.
-///
-/// # Arguments
-///
-/// * `instr` - The instruction.
-fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
-    let to_register = instr.op1_kind() == OpKind::Register
-        && instr.op1_register().is_vector_register()
-        && instr.op0_kind() == OpKind::Register;
-    match instr.mnemonic() {
-        Mnemonic::Movd | Mnemonic::Vmovd if to_register => return Some(4),
-        Mnemonic::Movq | Mnemonic::Vmovq if to_register => return Some(8),
-        _ => {}
-    }
-    let name = format!("{:?}", instr.mnemonic()).to_ascii_lowercase();
-    let name = name
-        .strip_prefix('v')
-        .filter(|n| n.starts_with("cvt"))
-        .unwrap_or(&name);
-    let lane = match name
-        .strip_prefix("cvtt")
-        .or_else(|| name.strip_prefix("cvt"))
-    {
-        Some(rest) => rest.get(..2)?,
-        None => name.get(name.len().checked_sub(2)?..)?,
-    };
-    match lane {
-        "ss" => Some(4),
-        "sd" | "pd" => Some(8),
-        _ => None,
     }
 }
 

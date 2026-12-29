@@ -263,6 +263,22 @@ fn a_system_v_parameter_stored_whole_keeps_the_bits_above_it() {
     }
 }
 
+/// Arithmetic tells a parameter's width where a `movq` copies it first: the `movq`
+/// moves 64 bits whatever the lane holds, and the `addss` works on singles.
+#[test]
+fn a_parameter_a_movq_copies_and_a_single_sum_reads_is_a_float() {
+    let mut p = program64(&[
+        0xf3, 0x0f, 0x7e, 0xd0, // ASM: movq xmm2,xmm0
+        0xf3, 0x0f, 0x58, 0xd1, // ASM: addss xmm2,xmm1
+        0xf3, 0x0f, 0x11, 0x17, // ASM: movss [rdi],xmm2
+        0xc3, // ASM: ret
+    ]);
+    p.format = BinaryFormat::Elf;
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("float a2, float a3)"), "{text}");
+    assert!(!text.contains("double"), "{text}");
+}
+
 /// Where two paths leave a register the merge or the first parameter alone, the
 /// variables that hold either are declared whole, not `double`.
 ///

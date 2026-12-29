@@ -29,6 +29,7 @@
 
 use std::collections::BTreeSet;
 
+pub(super) use shown::{LaneRead, copies_low_lane, lane_read, shown_type};
 pub(super) use taken::{Taken, taken_width};
 pub(super) use upper::read_above;
 
@@ -37,6 +38,7 @@ use crate::isa::x86::{
     FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
 
+mod shown;
 mod taken;
 mod upper;
 
