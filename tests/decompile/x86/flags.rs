@@ -1044,9 +1044,7 @@ fn an_adc_to_itself_and_to_memory_agree_with_the_emulator() {
     agrees_with_the_emulator_64(&code);
     let text = dc64(&code);
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let stored = lines
-        .iter()
-        .position(|l| l.starts_with('*') || l.starts_with("a1->field_0x0 = "));
+    let stored = lines.iter().position(|l| l.starts_with("a1->field_0x0 = "));
     let after = stored.map_or(&[][..], |at| &lines[at + 1..]);
     assert!(!after.is_empty(), "{text}");
     assert!(!after.iter().any(|l| l.contains("a1")), "{text}");
@@ -1080,8 +1078,9 @@ fn a_bit_test_whose_flags_are_read_again_lists_its_members() {
         0x0f, 0x92, 0xc0, // ASM: listed: setb al
         0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax, al; ret
     ]);
-    let text = runs_agree(&p, 0x1_4000_1000).replace("(uint32_t)a1", "a1");
-    let guard = "if (a1 != 2 && a1 != 16 && a1 != 22 && a1 != 24) {";
+    let text = runs_agree(&p, 0x1_4000_1000);
+    let guard = "if ((uint32_t)a1 != 2 && (uint32_t)a1 != 16 \
+                 && (uint32_t)a1 != 22 && (uint32_t)a1 != 24) {";
     let mut lines = text.lines().map(str::trim);
     assert!(lines.any(|line| line == guard), "{text}");
     assert_eq!(lines.next(), Some("return 0;"), "{text}");
