@@ -669,9 +669,55 @@ pub(super) fn goes_through_fs(program: &Program, bitness: u32, f: &Function) -> 
 /// The checker's name, or `None` when the code at `va` does not open like
 /// one.
 pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Option<&'static str> {
+    let (_, jump) = global_guard(program, bitness, va)?;
+    let third = decode_at(program, bitness, jump.next_ip())?;
+    let then = if bitness == 64 {
+        third.mnemonic() == Mnemonic::Rol
+            && third.op0_kind() == OpKind::Register
+            && third.op0_register() == Register::RCX
+    } else {
+        third.flow_control() == FlowControl::Return
+    };
+    then.then_some("__security_check_cookie")
+}
+
+/// Returns where the `/GS` cookie check at `va` jumps when its argument is
+/// not the cookie.
+///
+/// Where the image states its cookie, a check is a function that opens by
+/// comparing with that one. Elsewhere it takes the whole shape
+/// ([`cookie_check_name`]): `if (p != g_current) switch_to(p);` opens the
+/// same way on a global of its own.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - Decoder bitness.
+/// * `va` - The function's entry.
+pub(crate) fn cookie_failure(program: &Program, bitness: u32, va: u64) -> Option<u64> {
+    let (global, jump) = global_guard(program, bitness, va)?;
+    let checks = match program.headers.security_cookie {
+        Some(cookie) => cookie == global,
+        None => cookie_check_name(program, bitness, va).is_some(),
+    };
+    checks.then(|| jump.near_branch_target())
+}
+
+/// Reads the opening `cmp rcx, [global]; jne L`, `ecx` in 32-bit code.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - Decoder bitness.
+/// * `va` - The function's entry.
+///
+/// # Returns
+///
+/// The global's address and the jump, or `None` when the code at `va` opens
+/// otherwise.
+fn global_guard(program: &Program, bitness: u32, va: u64) -> Option<(u64, Instruction)> {
     let first = decode_at(program, bitness, va)?;
     let second = decode_at(program, bitness, first.next_ip())?;
-    let third = decode_at(program, bitness, second.next_ip())?;
     let arg = if bitness == 64 {
         Register::RCX
     } else {
@@ -689,14 +735,7 @@ pub(crate) fn cookie_check_name(program: &Program, bitness: u32, va: u64) -> Opt
         && first.segment_prefix() == Register::None;
     let differs = second.flow_control() == FlowControl::ConditionalBranch
         && second.condition_code() == ConditionCode::ne;
-    let then = if bitness == 64 {
-        third.mnemonic() == Mnemonic::Rol
-            && third.op0_kind() == OpKind::Register
-            && third.op0_register() == Register::RCX
-    } else {
-        third.flow_control() == FlowControl::Return
-    };
-    (compares && differs && then).then_some("__security_check_cookie")
+    (compares && differs).then(|| (first.memory_displacement64(), second))
 }
 
 /// Names a Rust panic entry at `va` by the message it formats.

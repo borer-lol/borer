@@ -10,22 +10,16 @@ struct EntryFact {
     rdx_arg: bool,
     /// Its blocks are in order.
     ordered: bool,
-    /// It hands rax back untouched.
-    rax_kept: bool,
-    /// It hands rdx back untouched.
-    rdx_kept: bool,
-    /// It hands xmm0 back untouched.
-    xmm0_kept: bool,
 }
 
-/// What every function's body says without asking about another function,
-/// one flag per function in each list, in order.
+/// What the functions' bodies say before their call sites are read, one flag
+/// per function in each list, in order.
 pub(super) struct EntryFacts {
     /// Whether it reads `rdx` as an argument ([`reads_rdx_arg`]).
     pub(super) rdx_args: Vec<bool>,
     /// Whether its blocks are in order ([`blocks_ordered`]).
     pub(super) ordered: Vec<bool>,
-    /// Whether it hands rax back untouched ([`preserves`]).
+    /// Whether it hands rax back untouched ([`kept`]).
     pub(super) rax_kept: Vec<bool>,
     /// Whether it hands rdx back untouched, so a caller reading it after
     /// the call reads its own value, not a second result.
@@ -41,32 +35,33 @@ pub(super) struct EntryFacts {
 ///
 /// * `program` - The loaded image.
 /// * `bitness` - Decoder bitness.
-/// * `functions` - Bodies to inspect.
-pub(super) fn entry_facts(program: &Program, bitness: u32, functions: &[Function]) -> EntryFacts {
+/// * `analysis` - The functions to inspect.
+pub(super) fn entry_facts(program: &Program, bitness: u32, analysis: &Analysis) -> EntryFacts {
     let facts: Vec<EntryFact> = striped_with(
-        functions,
+        &analysis.functions,
         CLASSIFY_MIN,
         || RefCell::new(InstructionInfoFactory::new()),
         |factory, f| {
             let factory = &mut *factory.borrow_mut();
             let ordered = blocks_ordered(&f.blocks);
-            let body = Body::new(program, bitness, f);
             EntryFact {
                 rdx_arg: bitness == 64 && reads_rdx_arg(program, factory, bitness, f, ordered),
                 ordered,
-                rax_kept: preserves(&body, factory, ResultReg::Rax),
-                rdx_kept: preserves(&body, factory, ResultReg::Rdx),
-                xmm0_kept: preserves(&body, factory, ResultReg::Xmm0),
             }
         },
     );
     let each = |fact: fn(&EntryFact) -> bool| facts.iter().map(fact).collect();
+    let kept = kept(program, analysis);
+    let among = |kept: &BTreeSet<u64>| {
+        let functions = analysis.functions.iter();
+        functions.map(|f| kept.contains(&f.entry)).collect()
+    };
     EntryFacts {
         rdx_args: each(|f| f.rdx_arg),
         ordered: each(|f| f.ordered),
-        rax_kept: each(|f| f.rax_kept),
-        rdx_kept: each(|f| f.rdx_kept),
-        xmm0_kept: each(|f| f.xmm0_kept),
+        rax_kept: among(&kept.rax),
+        rdx_kept: among(&kept.rdx),
+        xmm0_kept: among(&kept.xmm0),
     }
 }
 
@@ -163,9 +158,8 @@ fn the_rdx_call_site_check_is_specific_to_x64() {
     // ASM: mov eax,edx; ret
     let p = Program::raw_x64(&[0x89, 0xd0, 0xc3]);
     let a = Analysis::compute(&p);
-    let f = std::slice::from_ref(a.function(0x1000).expect("entry"));
-    assert_eq!(entry_facts(&p, 32, f).rdx_args, [false]);
-    assert_eq!(entry_facts(&p, 64, f).rdx_args, [true]);
+    assert_eq!(entry_facts(&p, 32, &a).rdx_args, [false]);
+    assert_eq!(entry_facts(&p, 64, &a).rdx_args, [true]);
 }
 
 /// Checks that overwriting `rdx` on one path leaves it live on the other.
