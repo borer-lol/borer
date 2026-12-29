@@ -482,38 +482,37 @@ fn a_locked_decrement_tests_its_result() {
     runs_under(&dec.after, &held, &freed, "return 1;");
 }
 
-/// The carry of a locked `bts` is the bit read before the store.
+/// A locked `bts`, `btr` or `btc` is one atomic of its bit, and the carry
+/// after it is that bit of the old value the atomic returned.
 #[test]
-fn a_locked_bit_set_tests_the_bit_read_before_its_store() {
-    let text = lifted(
-        &program64(&[
-            0xf0, 0x0f, 0xba, 0x29, 0x03, // ASM: lock bts dword [rcx],3
-            0x72, 0x03, // ASM: jb 0x14000100a
-            0x31, 0xc0, // ASM: xor eax,eax
-            0xc3, // ASM: ret
-            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
-            0xc3, // ASM: ret
-        ]),
-        0x1_4000_1000,
-    );
-    let (before, after) = text.split_once("|= 8;").unwrap_or_default();
-    let lines: Vec<String> = after
-        .lines()
-        .map(|l| l.trim().to_owned())
-        .skip_while(|l| !l.starts_with("if ("))
-        .collect();
-    let bit = lines
-        .first()
-        .and_then(|l| l.strip_prefix("if ("))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_default();
-    let (set, clear) = (format!("{bit} != 0"), format!("{bit} == 0"));
-    runs_under(&lines, &set, &clear, "return 1;");
-    let read = before
-        .lines()
-        .find(|l| l.contains(&format!("{bit} = ")))
-        .unwrap_or("");
-    assert!(read.contains("*(uint32_t*)a1 >> 3"), "{text}");
+fn a_locked_bit_change_tests_the_old_value_its_atomic_returned() {
+    for (form, name, operand) in [
+        (0x29, "atomic_fetch_or32", "8"), // ASM: lock bts dword [rcx],3
+        (0x31, "atomic_fetch_and32", "0xfffffff7"), // ASM: lock btr dword [rcx],3
+        (0x39, "atomic_fetch_xor32", "8"), // ASM: lock btc dword [rcx],3
+    ] {
+        let change = Atomic::in_code(
+            &[
+                0xf0, 0x0f, 0xba, form, 0x03, // ASM: the locked change
+                0x72, 0x03, // ASM: jb 0x14000100a
+                0x31, 0xc0, // ASM: xor eax,eax
+                0xc3, // ASM: ret
+                0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+                0xc3, // ASM: ret
+            ],
+            name,
+        );
+        let (text, old) = (&change.text, &change.result);
+        assert_eq!(change.operands, ["*(uint32_t*)a1", operand], "{text}");
+        assert_eq!(text.matches("*(uint32_t*)a1").count(), 1, "{text}");
+        let bit = if change.test().contains(" & 8") {
+            format!("({old} & 8)")
+        } else {
+            format!("(({old} >> 3) & 1)")
+        };
+        let (set, clear) = (format!("{bit} != 0"), format!("{bit} == 0"));
+        runs_under(&change.after, &set, &clear, "return 1;");
+    }
 }
 
 /// A locked `neg` stays an instruction: no atomic negates, and a plain store
