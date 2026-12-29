@@ -292,6 +292,34 @@ fn a_long_untyped_chain_holds_little_heap() {
     });
 }
 
+/// Slots of one run each read at an index hold heap by their count.
+///
+/// Each starts an array up to the end of the run, and each array held the
+/// names of all its slots, four times the heap for twice the slots. The
+/// deepest slot's name sorts first, so each slot is spelled through that one
+/// array alone and the text grows with the slots.
+#[test]
+fn arrays_of_one_run_of_slots_hold_little_heap() {
+    /// The index of the deepest slot, `local_10000`.
+    const DEEPEST: u64 = 0x1_0000 / 8 - 1;
+    let _serial = serial();
+    let in_arrays = |text: &str| {
+        let out = polished(text);
+        assert!(out.contains("\nuint64_t local_10000["), "{out}");
+        out
+    };
+    polish_grows_linearly(256, in_arrays, |slots| {
+        let names: Vec<String> = (0..slots).map(|k| stack_local(DEEPEST - k)).collect();
+        let reads: String = (names.iter())
+            .map(|name| format!("g(&{name} + a1);\n"))
+            .collect();
+        format!(
+            "// signature: void f(uint64_t a1)\nuint64_t {};\n\n{reads}",
+            names.join(", ")
+        )
+    });
+}
+
 /// Returns the name of the `k`th stack local, eight bytes apart.
 ///
 /// # Arguments

@@ -3,8 +3,9 @@
 
 use super::ctext::{CTy, named_type};
 use super::*;
-use crate::analysis::protos::{local_depth, local_name};
+use crate::analysis::protos::local_depth;
 
+mod arrays;
 mod infer;
 mod regions;
 mod steps;
@@ -1040,7 +1041,7 @@ pub(super) fn stack_arrays(text: &str) -> String {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let named: Vec<i64> = lines
+    let named: BTreeSet<i64> = lines
         .iter()
         .filter(|l| is_declaration(l))
         .flat_map(|l| {
@@ -1053,67 +1054,16 @@ pub(super) fn stack_arrays(text: &str) -> String {
         })
         .collect();
     let indexed = indexed_through(&lines);
-    let mut arrays: Vec<(String, &'static str, Vec<String>, u64)> = Vec::new();
-    for (name, ty) in &declared {
-        let Some(base) = slot_offset(name) else {
-            continue;
-        };
-        if !indexed.contains(name.as_str()) {
-            continue;
-        }
-        let size = slot_size(ty);
-        let mut members = vec![name.clone()];
-        let mut at = base;
-        while let Some(next) = at.checked_sub_unsigned(size) {
-            let next_name = local_name(next);
-            if declared.get(&next_name) != Some(ty) {
-                break;
-            }
-            members.push(next_name);
-            at = next;
-        }
-        let len = if members.len() > 1 {
-            u64::try_from(members.len()).unwrap_or(0)
-        } else {
-            let top = named
-                .iter()
-                .copied()
-                .filter(|&d| d < base)
-                .max()
-                .unwrap_or(0);
-            u64::try_from(base.saturating_sub(top)).map_or(0, |n| n.div_ceil(size))
-        };
-        if len > 1 {
-            arrays.push((name.clone(), ty, members, len));
-        }
-    }
-    let runs: BTreeSet<String> = arrays
-        .iter()
-        .filter(|(_, _, m, _)| m.len() > 1)
-        .flat_map(|(_, _, m, _)| m.iter().cloned())
-        .collect();
-    arrays.retain(|(name, _, m, _)| m.len() > 1 || !runs.contains(name));
+    let arrays = arrays::SlotArrays::of(&declared, &named, &indexed);
     if arrays.is_empty() {
         return text.to_owned();
     }
-    let gone: BTreeSet<&str> = arrays
-        .iter()
-        .flat_map(|(_, _, m, _)| m.iter().map(String::as_str))
-        .collect();
-    let decls = arrays
-        .iter()
-        .map(|(name, ty, _, len)| format!("{ty} {name}[{len}];"))
-        .collect();
-    regions::declare_arrays(&mut lines, &gone, decls);
-    for (name, _, members, _) in &arrays {
-        let places = regions::places(members);
-        for line in lines
-            .iter_mut()
-            .filter(|l| !l.starts_with("//") && !is_declaration(l))
-        {
-            let named = regions::places_named(line, &places);
-            regions::index_members(line, name, members, &named);
-        }
+    arrays.declare(&mut lines);
+    for line in lines
+        .iter_mut()
+        .filter(|l| !l.starts_with("//") && !is_declaration(l))
+    {
+        *line = arrays.spell(line);
     }
     lines.join("\n") + "\n"
 }

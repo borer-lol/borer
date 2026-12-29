@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{regions, stack_arrays};
-use crate::analysis::decompile::line::drawn_lines;
+use super::arrays::SlotArrays;
+use super::stack_arrays;
+use crate::analysis::decompile::line::{drawn_lines, word_positions};
 
 /// Slots a computed index reads through the first one's address are
 /// one array; slots only named directly stay apart.
@@ -68,53 +69,133 @@ fn a_lone_indexed_slot_runs_up_to_the_next_named_one() {
     assert!(out.contains("((uint8_t*)&local_8[1])[a1]"), "{out}");
 }
 
-/// Rewriting only the members a line names rewrites it as every member would.
-///
-/// The names are prefixes of each other, the first member's address, and
-/// names in strings and inside longer words.
+/// Each indexed slot of a run is an array of its own, and a slot is spelled
+/// through every array that holds it, in the order of the arrays' names.
 #[test]
 #[expect(
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
-fn rewriting_the_named_members_agrees_with_rewriting_every_member() {
+fn a_slot_is_spelled_through_each_array_that_holds_it() {
+    let text = [
+        "uint64_t local_28, local_20, local_18, local_10;",
+        "",
+        "sub_1(&local_28 + a1);",
+        "sub_1(&local_20 + a1);",
+        "sub_1(&local_18 + a1);",
+        "sub_1(&local_10 + a1);",
+        "local_20 = local_10;",
+        "",
+    ]
+    .join("\n");
+    let want = [
+        "uint64_t local_18[2];",
+        "uint64_t local_20[3];",
+        "uint64_t local_28[4];",
+        "",
+        "sub_1(local_28 + a1);",
+        "sub_1(local_28[1] + a1);",
+        "sub_1(local_28[1][1] + a1);",
+        "sub_1(&local_28[1][1][1] + a1);",
+        "local_28[1][0] = local_28[1][1][1];",
+        "",
+    ]
+    .join("\n");
+    assert_eq!(stack_arrays(&text), want);
+}
+
+/// Returns a line with the slots of each array written as its elements, one
+/// array after the other: a plain reference for [`SlotArrays::spell`].
+///
+/// # Arguments
+///
+/// * `line` - One line.
+/// * `arrays` - The slots of each array, its own first, in the order of the
+///   arrays' names.
+fn spelled_array_by_array(line: &str, arrays: &[&[&str]]) -> String {
+    let mut line = line.to_owned();
+    for slots in arrays {
+        let name = slots[0];
+        for (k, slot) in slots.iter().enumerate() {
+            for at in word_positions(&line, slot).into_iter().rev() {
+                if k == 0 && line[..at].ends_with('&') {
+                    line.replace_range(at - 1..at + slot.len(), name);
+                } else {
+                    line.replace_range(at..at + slot.len(), &format!("{name}[{k}]"));
+                }
+            }
+        }
+    }
+    line
+}
+
+/// Spelling each slot once agrees with writing the arrays one after the other.
+///
+/// The names sort in another order than their depths, two arrays start past
+/// the first slot of a run, one holds a slot alone, and the lines hold
+/// addresses, names in strings, names that begin another and an address right
+/// after a word.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn spelling_a_slot_once_agrees_with_writing_each_array() {
+    let declared: BTreeMap<String, &'static str> = [
+        ("local_110", "uint64_t"),
+        ("local_108", "uint64_t"),
+        ("local_100", "uint64_t"),
+        ("local_f8", "uint64_t"),
+        ("local_f0", "uint64_t"),
+        ("local_e8", "uint32_t"),
+        ("local_e4", "uint32_t"),
+    ]
+    .map(|(name, ty)| (name.to_owned(), ty))
+    .into();
+    let named = BTreeSet::from([0x110, 0x108, 0x100, 0xf8, 0xf0, 0xe8, 0xe4, 0x10]);
+    let indexed = BTreeSet::from(["local_108", "local_100", "local_f8", "local_f0", "local_e4"]);
+    let arrays = SlotArrays::of(&declared, &named, &indexed);
+    let each: [&[&str]; 4] = [
+        &["local_100", "local_f8", "local_f0"],
+        &["local_108", "local_100", "local_f8", "local_f0"],
+        &["local_e4"],
+        &["local_f8", "local_f0"],
+    ];
     let pool = [
-        "local_28",
-        "local_20",
-        "local_2",
-        "local_200",
-        "&local_28",
-        "&local_20",
-        "\"local_20\"",
-        "x&local_28",
-        "local_18",
+        "local_110",
+        "local_108",
+        "local_100",
+        "local_f8",
+        "local_f0",
+        "local_e8",
+        "local_e4",
+        " &local_110",
+        " &local_108",
+        " &local_100",
+        " &local_f8",
+        " &local_f0",
+        " &local_e4",
+        "\"local_f8\"",
+        "x&local_100",
+        "xlocal_f0",
+        "local_10",
         " = ",
         "[a1]",
         " + ",
         ";",
         "(",
-        ")",
-        "xlocal_20",
         " ",
     ];
-    let members: Vec<String> = ["local_28", "local_20", "local_18"]
-        .map(str::to_owned)
-        .into();
-    let places = regions::places(&members);
-    let all = BTreeSet::from([0, 1, 2]);
     for seed in [0x2545_f491_4f6c_dd1d, 5, 0x9e37_79b9_7f4a_7c15] {
-        for line in drawn_lines(&pool, seed, 300) {
-            let mut every = line.clone();
-            regions::index_members(&mut every, "local_28", &members, &all);
-            let mut named = line.clone();
-            let visit = regions::places_named(&named, &places);
-            regions::index_members(&mut named, "local_28", &members, &visit);
-            assert_eq!(named, every, "{line}");
+        for line in drawn_lines(&pool, seed, 500) {
+            assert_eq!(
+                arrays.spell(&line),
+                spelled_array_by_array(&line, &each),
+                "{line}"
+            );
         }
     }
-    let mut line = String::from("f(&local_28, local_20, local_200, local_18);");
-    let visit = regions::places_named(&line, &places);
-    assert_eq!(visit, all);
-    regions::index_members(&mut line, "local_28", &members, &visit);
-    assert_eq!(line, "f(local_28, local_28[1], local_200, local_28[2]);");
+    let line = "f(&local_100, local_f8, local_e4, &local_e4, local_110, x&local_108);";
+    let want = "f(local_108[1], local_108[1][1], local_e4[0], local_e4, local_110, xlocal_108);";
+    assert_eq!(arrays.spell(line), want);
 }
