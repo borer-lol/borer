@@ -111,8 +111,6 @@ struct Facts {
 enum ResultReg {
     /// `rax`, where an integer or a pointer comes back.
     Rax,
-    /// `rdx`, where a second result comes back.
-    Rdx,
     /// `xmm0`, where a 64-bit target's `float` or `double` comes back.
     Xmm0,
 }
@@ -178,7 +176,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     };
     let shared: &Analysis = analysis;
     let wide = bitness == 64;
-    let entries = args::entry_facts(program, bitness, &shared.functions);
+    let entries = args::entry_facts(program, bitness, shared);
     let callers = Sites {
         program,
         analysis: shared,
@@ -351,19 +349,12 @@ fn writes_rax(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 /// * `factory` - Reused instruction-info factory.
 /// * `i` - The instruction.
 fn writes_rdx(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
-    if is_call(i)
-        || matches!(
-            i.flow_control(),
-            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-        )
-    {
-        return true;
-    }
-    factory.info(i).used_registers().iter().any(|ur| {
-        ur.register().full_register() == Register::RDX
-            && matches!(ur.access(), OpAccess::Write | OpAccess::CondWrite)
-            && full_names(Register::RDX).contains(&ur.register())
-    })
+    is_call(i)
+        || factory.info(i).used_registers().iter().any(|ur| {
+            ur.register().full_register() == Register::RDX
+                && matches!(ur.access(), OpAccess::Write | OpAccess::CondWrite)
+                && full_names(Register::RDX).contains(&ur.register())
+        })
 }
 
 /// The last write of a result register on a path to an exit.
@@ -383,7 +374,7 @@ enum Writer {
 /// From every `ret` the blocks are walked backwards to the last write of
 /// the register on each path; reaching the entry first means the path
 /// writes nothing. A call writes it with its callee's result, except a call
-/// to a callee that hands the register back untouched ([`preserves`]),
+/// to a callee that hands the register back untouched ([`kept`]),
 /// which the walk looks past. A jump out of the function hands over to its
 /// target, whose result is then the function's. The frame idiom `mov rax,
 /// rsp` as the first instruction, rax standing in for the entry stack
@@ -1044,7 +1035,7 @@ fn x87_results(program: &Program, analysis: &Analysis, kept: &BTreeSet<u64>) -> 
 /// # Arguments
 ///
 /// * `analysis` - The functions, in the order of the other arguments.
-/// * `kept` - Whether each one hands rax back untouched ([`preserves`]).
+/// * `kept` - Whether each one hands rax back untouched ([`kept`]).
 /// * `handed` - What their exits hand back ([`handed_back`]).
 /// * `read` - Whether some caller reads each one's result.
 /// * `floats` - The float result each hands back ([`float_results`]).
@@ -1102,120 +1093,206 @@ fn produces_nothing(
     nothing
 }
 
-/// Tells whether a function hands a result register back untouched.
+/// The functions that hand each result register back untouched, by entry.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// Those that leave rax alone.
+    rax: BTreeSet<u64>,
+    /// Those that leave rdx alone.
+    rdx: BTreeSet<u64>,
+    /// Those that leave xmm0 alone.
+    pub(crate) xmm0: BTreeSet<u64>,
+}
+
+/// What one function writes itself, for [`kept`].
+struct Own {
+    /// The function's entry.
+    entry: u64,
+    /// The functions it jumps out to ([`Leaving::targets`]).
+    targets: Vec<u64>,
+    /// It leaves rax alone.
+    rax: bool,
+    /// It leaves rdx alone.
+    rdx: bool,
+    /// It leaves xmm0 alone.
+    xmm0: bool,
+}
+
+/// The functions that hand a result register back untouched.
 ///
-/// On every path to one of its `ret`s nothing writes the register and
-/// nothing is called, so a call to it is not a result and the caller's
-/// value survives it: a stack-cookie check compares `rcx` with the cookie
-/// and returns, jumping to a function that never returns on a mismatch,
-/// and the double a caller computed in xmm0 before checking is still
-/// there. Only functions of at most [`PRESERVE_MAX`] instructions are
-/// checked, and a lone `ret` is a stub that says nothing about its
-/// callers, as for its arity.
+/// On every path out of one nothing writes the register and nothing is
+/// called, so a call to it is not a result and the caller's value survives
+/// it: a stack-cookie check compares `rcx` with the cookie and returns,
+/// jumping to a function that never returns on a mismatch, and the double a
+/// caller computed in xmm0 before checking is still there. A path that jumps
+/// to another function comes back with what that one wrote, so it has to
+/// leave the register alone too ([`closed`]).
+///
+/// Only functions of at most [`PRESERVE_MAX`] instructions are read. One
+/// without a `ret` of its own is not listed, and for rax and xmm0 nor is a
+/// lone `ret`: a stub says nothing about its callers, as for its arity.
+/// Built once per analysis.
+///
+/// # Arguments
+///
+/// * `program` - The image the functions are decoded from.
+/// * `analysis` - The functions, and those known never to return.
+pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
+    analysis.derived.get_or_build("kept_results", (), || {
+        let Some(bitness) = program.arch.bitness() else {
+            return Kept::default();
+        };
+        let own: Vec<Own> = striped_with(
+            &analysis.functions,
+            CLASSIFY_MIN,
+            || RefCell::new(InstructionInfoFactory::new()),
+            |factory, f| {
+                if f.instr_count > PRESERVE_MAX {
+                    return None;
+                }
+                let body = Body::new(program, bitness, f);
+                let out = leaving(&body, analysis)?;
+                let factory = &mut *factory.borrow_mut();
+                let mut free = |writes: fn(&mut InstructionInfoFactory, &Instruction) -> bool| {
+                    let mut code = out.blocks.iter().flat_map(|&b| body.code(b));
+                    code.all(|i| !writes(factory, i))
+                };
+                Some(Own {
+                    entry: f.entry,
+                    rax: free(writes_rax),
+                    rdx: free(writes_rdx),
+                    xmm0: free(|factory, i| is_call(i) || writes_xmm0(factory, i)),
+                    targets: out.targets,
+                })
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        let of = |alone: fn(&Own) -> bool, floor: usize| {
+            let own = own.iter().filter(|o| alone(o));
+            let mut kept = closed(&own.map(|o| (o.entry, &o.targets[..])).collect::<Vec<_>>());
+            kept.retain(|&entry| {
+                analysis.function(entry).is_some_and(|f| {
+                    f.instr_count > floor && f.blocks.iter().any(|b| b.term == BlockTerm::Ret)
+                })
+            });
+            kept
+        };
+        Kept {
+            rax: of(|o| o.rax, 1),
+            rdx: of(|o| o.rdx, 0),
+            xmm0: of(|o| o.xmm0, 1),
+        }
+    })
+}
+
+/// How a function leaves for its caller.
+struct Leaving {
+    /// The blocks on a path to a `ret` or to a jump out, in order.
+    blocks: Vec<usize>,
+    /// The addresses it jumps out to.
+    targets: Vec<u64>,
+}
+
+/// Returns how a function leaves for its caller.
+///
+/// A jump to a function that never returns does not, and nor does the one a
+/// stack-cookie check makes to its failure report
+/// ([`Body::cookie_failure`]), whether or not discovery saw that never to
+/// return.
 ///
 /// # Arguments
 ///
 /// * `body` - The function's body.
-/// * `factory` - Register-access facts.
-/// * `reg` - The result register.
-fn preserves(body: &Body<'_>, factory: &mut InstructionInfoFactory, reg: ResultReg) -> bool {
-    let floor = match reg {
-        ResultReg::Rdx => 0,
-        ResultReg::Rax | ResultReg::Xmm0 => 1,
-    };
-    let instr_count = body.f.instr_count;
-    if instr_count <= floor || instr_count > PRESERVE_MAX {
-        return false;
-    }
-    let Some(reaching) = ret_reaching(body) else {
-        return false;
-    };
-    reaching
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| **r)
-        .all(|(b, _)| {
-            body.code(b).iter().all(|i| match reg {
-                ResultReg::Rax => !writes_rax(factory, i),
-                ResultReg::Rdx => !writes_rdx(factory, i),
-                ResultReg::Xmm0 => !is_call(i) && !writes_xmm0(factory, i),
-            })
-        })
-}
-
-/// Tells whether a function hands xmm0 back untouched ([`preserves`]).
-///
-/// # Arguments
-///
-/// * `program` - The image the function is decoded from.
-/// * `f` - The function.
-pub(crate) fn preserves_float(program: &Program, f: &Function) -> bool {
-    let Some(bitness) = program.arch.bitness() else {
-        return false;
-    };
-    let mut factory = InstructionInfoFactory::new();
-    preserves(
-        &Body::new(program, bitness, f),
-        &mut factory,
-        ResultReg::Xmm0,
-    )
-}
-
-/// Marks the blocks of a function that reach one of its `ret`s.
-///
-/// # Arguments
-///
-/// * `body` - The function's body.
+/// * `analysis` - The functions known never to return.
 ///
 /// # Returns
 ///
-/// One flag per block, in order, or `None` when the function has no `ret`.
-fn ret_reaching(body: &Body<'_>) -> Option<Vec<bool>> {
-    let (f, preds) = (body.f, body.preds());
-    let mut reaching = vec![false; f.blocks.len()];
-    let mut stack: Vec<usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| matches!(b.term, BlockTerm::Ret))
-        .map(|(i, _)| i)
-        .collect();
+/// `None` when the function never returns, or a jump through a register or
+/// memory leaves for where nothing says.
+fn leaving(body: &Body<'_>, analysis: &Analysis) -> Option<Leaving> {
+    let (f, index, preds) = (body.f, body.index(), body.preds());
+    let failure = body.cookie_failure();
+    let mut targets: Vec<u64> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        if failure == Some(block.start) {
+            continue;
+        }
+        if block.term == BlockTerm::Indirect && block.successors.is_empty() {
+            return None;
+        }
+        let known = targets.len();
+        targets.extend(block.successors.iter().filter(|&s| {
+            !index.contains_key(s) && !analysis.noreturn.contains(s) && failure != Some(*s)
+        }));
+        if block.term == BlockTerm::Ret || targets.len() > known {
+            stack.push(b);
+        }
+    }
     if stack.is_empty() {
         return None;
     }
+    let mut blocks = BTreeSet::new();
     while let Some(b) = stack.pop() {
-        let Some(seen) = reaching.get_mut(b) else {
-            continue;
-        };
-        if *seen {
-            continue;
+        if blocks.insert(b) {
+            stack.extend(preds.get(b).into_iter().flatten());
         }
-        *seen = true;
-        stack.extend(preds.get(b).into_iter().flatten().copied());
     }
-    Some(reaching)
+    Some(Leaving {
+        blocks: blocks.into_iter().collect(),
+        targets,
+    })
 }
 
-/// The direct calls a function makes on its way to a `ret`, when nothing
-/// there touches the x87 stack.
+/// Returns the functions whose every callee is one of them too, run to a
+/// fixpoint capped at [`PASS_ROUNDS_MAX`] rounds.
+///
+/// # Arguments
+///
+/// * `links` - Each function's entry and the functions it hands over to.
+fn closed(links: &[(u64, &[u64])]) -> BTreeSet<u64> {
+    let mut kept = BTreeSet::new();
+    for _ in 0..PASS_ROUNDS_MAX {
+        let before = kept.len();
+        for (entry, callees) in links {
+            if callees.iter().all(|c| kept.contains(c)) {
+                kept.insert(*entry);
+            }
+        }
+        if kept.len() == before {
+            break;
+        }
+    }
+    kept
+}
+
+/// The direct calls a function makes on its way out, and the functions it
+/// jumps out to, when nothing there touches the x87 stack.
 ///
 /// # Arguments
 ///
 /// * `body` - The function's body.
+/// * `analysis` - The functions known never to return.
 /// * `factory` - Register-access facts.
 ///
 /// # Returns
 ///
 /// The callees, or `None` when an x87 instruction or a call through a
-/// pointer lies on a path to a `ret`, the function never returns, or it is
-/// an import's thunk.
-fn x87_free_calls(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> Option<Vec<u64>> {
+/// pointer lies on a path out, the function never returns or leaves for
+/// where nothing says ([`leaving`]), or it is an import's thunk.
+fn x87_free_calls(
+    body: &Body<'_>,
+    analysis: &Analysis,
+    factory: &mut InstructionInfoFactory,
+) -> Option<Vec<u64>> {
     if body.f.thunk.is_some() {
         return None;
     }
-    let reaching = ret_reaching(body)?;
-    let mut calls = Vec::new();
-    for (b, _) in reaching.iter().enumerate().filter(|(_, r)| **r) {
+    let out = leaving(body, analysis)?;
+    let mut calls = out.targets;
+    for b in out.blocks {
         for i in body.code(b) {
             if x87::touches(factory, i) {
                 return None;
@@ -1239,13 +1316,12 @@ fn x87_free_calls(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> Opti
 
 /// The functions that leave the x87 stack as their caller left it.
 ///
-/// Such a function runs no x87 instruction on its way to a `ret`, and
-/// every call it makes there goes straight to a function that leaves the
-/// stack alone too, so a value a caller keeps on the stack across a call
-/// to it is still there afterwards: a compiler that sees the whole program
-/// keeps a `0.0` on the stack across a call to a string compare. Chains of
-/// such calls run to a fixpoint, capped at [`PASS_ROUNDS_MAX`] rounds.
-/// Built once per analysis.
+/// Such a function runs no x87 instruction on its way out, and every call
+/// it makes there and every jump out goes straight to a function that
+/// leaves the stack alone too ([`closed`]), so a value a caller keeps on the
+/// stack across a call to it is still there afterwards: a compiler that sees
+/// the whole program keeps a `0.0` on the stack across a call to a string
+/// compare. Built once per analysis.
 ///
 /// # Arguments
 ///
@@ -1265,26 +1341,16 @@ pub(crate) fn x87_kept(program: &Program, analysis: &Analysis) -> Arc<BTreeSet<u
             CLASSIFY_MIN,
             || RefCell::new(InstructionInfoFactory::new()),
             |factory, f| {
-                x87_free_calls(&Body::new(program, bitness, f), &mut factory.borrow_mut())
+                let body = Body::new(program, bitness, f);
+                x87_free_calls(&body, analysis, &mut factory.borrow_mut())
                     .map(|calls| (f.entry, calls))
             },
         )
         .into_iter()
         .flatten()
         .collect();
-        let mut kept = BTreeSet::new();
-        for _ in 0..PASS_ROUNDS_MAX {
-            let before = kept.len();
-            for (entry, callees) in &calls {
-                if callees.iter().all(|c| kept.contains(c)) {
-                    kept.insert(*entry);
-                }
-            }
-            if kept.len() == before {
-                break;
-            }
-        }
-        kept
+        let calls = calls.iter().map(|(entry, calls)| (*entry, &calls[..]));
+        closed(&calls.collect::<Vec<_>>())
     })
 }
 
@@ -1536,7 +1602,7 @@ fn body_lane(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> u8 {
 /// upper half, `lea rax, [rsp+0xf]` puts a callee value there) or a call
 /// replaces those bits with the callee's own, and no caller bit survives.
 /// A function that writes rax nowhere passes it through whole, which
-/// [`preserves`] states instead.
+/// [`kept`] states instead.
 ///
 /// # Arguments
 ///

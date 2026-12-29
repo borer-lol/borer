@@ -1190,9 +1190,9 @@ pub(in crate::analysis::decompile) fn sse_args(sse: Sse) -> impl Iterator<Item =
 /// Tells whether a direct callee hands the float result register back
 /// untouched.
 ///
-/// That is `xmm0` on a 64-bit target, read once per callee
-/// ([`crate::analysis::returns::preserves_float`]), and the x87 stack on a
-/// 32-bit one ([`crate::analysis::returns::x87_kept`]).
+/// That is `xmm0` on a 64-bit target ([`crate::analysis::returns::kept`]),
+/// and the x87 stack on a 32-bit one
+/// ([`crate::analysis::returns::x87_kept`]).
 ///
 /// # Arguments
 ///
@@ -1202,14 +1202,9 @@ pub(in crate::analysis::decompile) fn keeps_float(ctx: &Ctx<'_>, target: u64) ->
     if ctx.bitness == 32 {
         return crate::analysis::returns::x87_kept(ctx.program, ctx.analysis).contains(&target);
     }
-    *ctx.analysis
-        .derived
-        .get_or_build("keeps_float", target, || {
-            ctx.analysis
-                .function(target)
-                .filter(|f| f.entry == target && f.thunk.is_none())
-                .is_some_and(|f| crate::analysis::returns::preserves_float(ctx.program, f))
-        })
+    crate::analysis::returns::kept(ctx.program, ctx.analysis)
+        .xmm0
+        .contains(&target)
 }
 
 /// What a call does to the x87 stack ([`x87::Call`]).

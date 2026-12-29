@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use crate::analysis::Function;
 use crate::analysis::call_returns::{block_index, preds};
-use crate::analysis::functions::decode_block;
+use crate::analysis::functions::{decode_block, helpers};
 use crate::isa::x86::Instruction;
 use crate::program::Program;
 
@@ -49,6 +49,12 @@ impl<'a> Body<'a> {
     /// Returns block starts to their indices in the function's blocks.
     pub(super) fn index(&self) -> &BTreeMap<u64, usize> {
         self.index.get_or_init(|| block_index(self.f))
+    }
+
+    /// Returns where the function jumps on a mismatch when it is a
+    /// stack-cookie check ([`helpers::cookie_failure`]).
+    pub(super) fn cookie_failure(&self) -> Option<u64> {
+        helpers::cookie_failure(self.program, self.bitness, self.f.entry)
     }
 
     /// Returns the predecessor indices of every block, in the order the
