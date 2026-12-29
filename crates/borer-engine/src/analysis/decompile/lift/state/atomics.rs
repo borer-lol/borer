@@ -321,6 +321,23 @@ impl Exec<'_, '_> {
         self.flags = Flags::Carry(bit_at(Expr::Var(old), n, bits));
     }
 
+    /// Writes `lock not [m]` as an atomic exclusive or with every bit set.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `bits` - Operand width.
+    pub(in crate::analysis::decompile::lift) fn locked_not(
+        &mut self,
+        instr: &Instruction,
+        bits: u8,
+    ) {
+        let (addr, ty) = (self.addr(instr, 0), Self::mem_ty(instr));
+        let loc = self.atomic_location(addr, ty, &mut [], None);
+        let every = unary(UnOp::Not, Expr::Const(0), bits);
+        self.atomic_line(None, format_args!("atomic_xor{bits}"), &[&loc, &every]);
+    }
+
     /// Emits a `lock`-prefixed read-modify-write as an atomic intrinsic.
     ///
     /// `lock add [m], v` becomes `tmp = atomic_add32(m, v);`, the temporary
