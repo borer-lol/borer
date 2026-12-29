@@ -197,7 +197,7 @@ pub struct Relocs {
     /// Every slot a Mach-O bind names, sorted by slot and unique; empty for
     /// an ELF, whose bound slots are named through its dynamic symbols.
     pub(crate) binds: Vec<Bind>,
-    /// The symbols [`Relocs::binds`] name, in the table's order.
+    /// The symbols [`Relocs::binds`] name, in the order the binds are read.
     pub(crate) imports: Vec<Import>,
     /// Of the entries applied, each arm64e pointer the loader signs and how,
     /// sorted by its slot: the word reads with its authentication bits
@@ -382,7 +382,7 @@ impl Relocs {
             let why = if how.is_none() {
                 "a slot outside the file-backed image, a word another entry wrote, a malformed DT_RELR table, or more entries than the file has room for"
             } else {
-                "a slot outside its segment or the file-backed image, a word another fixup wrote, a chain running into one already walked, a pointer format or opcode this does not read, an import the table does not hold, or more fixups than the file has words"
+                "a slot outside its segment or the file-backed image, a word another fixup wrote, a chain running into one already walked, a pointer format or opcode this does not read, an import the table does not hold or the file has no room for, or more fixups than the file has words"
             };
             out.push_str(&format!("; {} refused ({why})", self.refused));
         }

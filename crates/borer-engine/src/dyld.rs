@@ -45,6 +45,14 @@ const START_NONE: u16 = 0xffff;
 const START_MULTI: u16 = 0x8000;
 /// Most entries read of an imports table.
 const IMPORTS_MAX: usize = 1 << 20;
+/// Bytes of file for each import kept.
+///
+/// An import takes about 300 bytes of heap: its record, its name, what finds it
+/// again and its slot's symbol. A sound file spends an entry, a name, a slot and
+/// the code that calls it on each, and far more on the rest.
+const FILE_BYTES_PER_IMPORT: usize = 64;
+/// Most imports kept of a file too small for more by its size.
+const IMPORTS_MIN: usize = 1024;
 /// Longest import name read.
 const NAME_MAX: usize = 4096;
 /// `REBASE_TYPE_POINTER` and `BIND_TYPE_POINTER`: a pointer-sized word.
@@ -347,6 +355,33 @@ struct Counts {
     signed: usize,
 }
 
+/// The imports table of a chained fixups payload, whose entries are read as
+/// binds name them.
+#[derive(Default)]
+struct Imports<'a> {
+    /// The payload.
+    data: &'a [u8],
+    /// Where the table starts.
+    at: usize,
+    /// Where the names start.
+    symbols: usize,
+    /// Size of an entry: 4, 8 with an addend or 16 with a wide one.
+    size: usize,
+    /// What each entry came to.
+    read: Vec<Entry>,
+}
+
+/// What reading an entry of an imports table came to.
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+    /// No bind named it yet.
+    Unread,
+    /// Its name or library does not read, or the file has too many imports.
+    Refused,
+    /// Its index in [`Walk::imports`].
+    Named(u32),
+}
+
 /// The fixups one image claims, gathered before they settle.
 struct Walk<'a, 'n> {
     /// The whole file.
@@ -368,6 +403,8 @@ struct Walk<'a, 'n> {
     /// The fixups met so far by a pass that only counts them, `None` in the one that
     /// claims them ([`Walk::twice`]).
     counts: Option<Counts>,
+    /// The imports table the chains' binds index, empty where none is stated.
+    table: Imports<'a>,
     /// The imports named so far.
     imports: Vec<Import>,
     /// Each import's index in [`Walk::imports`], keyed by raw name SHA-256,
@@ -380,7 +417,7 @@ struct Walk<'a, 'n> {
     fuel: usize,
 }
 
-impl Walk<'_, '_> {
+impl<'a> Walk<'a, '_> {
     /// Runs a pass over the fixups to count them, then again to claim them, so the
     /// lists are made at their length and never copied as they grow.
     ///
@@ -439,16 +476,22 @@ impl Walk<'_, '_> {
     ///
     /// # Returns
     ///
-    /// Its index in [`Walk::imports`], zero in a pass that only counts.
-    fn intern(&mut self, name: &str, ordinal: i64, weak: bool) -> u32 {
+    /// Its index in [`Walk::imports`], zero in a pass that only counts, or
+    /// `None` when the file has no room for another
+    /// ([`FILE_BYTES_PER_IMPORT`]).
+    fn intern(&mut self, name: &str, ordinal: i64, weak: bool) -> Option<u32> {
         if self.counts.is_some() {
-            return 0;
+            return Some(0);
         }
         let key = (crate::hashing::sha256(name.as_bytes()), ordinal, weak);
         if let Some(&k) = self.interned.get(&key) {
-            return k;
+            return Some(k);
         }
-        let k = u32::try_from(self.imports.len()).unwrap_or(u32::MAX);
+        let most = (self.file.len() / FILE_BYTES_PER_IMPORT).max(IMPORTS_MIN);
+        if self.imports.len() >= most {
+            return None;
+        }
+        let k = u32::try_from(self.imports.len()).ok()?;
         let before = self.names.cut();
         let kept = self.names.take_c_symbol(name);
         let replaced = self.names.cut() > before;
@@ -459,7 +502,65 @@ impl Walk<'_, '_> {
             weak,
             replaced,
         });
-        k
+        Some(k)
+    }
+
+    /// Finds the import a chained bind names, read the first time one does: a
+    /// table lists as many as it has room for, and one no bind names is no
+    /// import of the image.
+    ///
+    /// # Arguments
+    ///
+    /// * `ordinal` - The entry's index in [`Walk::table`].
+    ///
+    /// # Returns
+    ///
+    /// Its index in [`Walk::imports`] and the entry's addend, both zero in a
+    /// pass that only counts, or `None` when the table has no such entry or
+    /// [`Entry::Refused`] it.
+    fn bound(&mut self, ordinal: u64) -> Option<(u32, i64)> {
+        let k = usize::try_from(ordinal).ok()?;
+        let entry = *self.table.read.get(k)?;
+        if self.counts.is_some() {
+            return Some((0, 0));
+        }
+        let Imports {
+            data,
+            at,
+            symbols,
+            size,
+            ..
+        } = self.table;
+        let at = at.saturating_add(k * size);
+        let (raw, addend) = match size {
+            16 => (u64_le(data, at)?, u64_le(data, at + 8)?.cast_signed()),
+            8 => (
+                u64::from(u32_le(data, at)?),
+                i64::from(u32_le(data, at + 4)?.cast_signed()),
+            ),
+            _ => (u64::from(u32_le(data, at)?), 0),
+        };
+        let index = match entry {
+            Entry::Named(index) => Some(index),
+            Entry::Refused => None,
+            Entry::Unread => {
+                let (ordinal, weak, name) = if size == 16 {
+                    let library = special(bits(raw, 0, 16), 0xfff0, 0x1_0000);
+                    (library, bits(raw, 16, 1) == 1, bits(raw, 32, 32))
+                } else {
+                    let library = special(bits(raw, 0, 8), 0xf0, 0x100);
+                    (library, bits(raw, 8, 1) == 1, bits(raw, 9, 23))
+                };
+                let named = usize::try_from(name)
+                    .ok()
+                    .filter(|_| self.known(ordinal))
+                    .and_then(|n| name_at(data, symbols.checked_add(n)?))
+                    .and_then(|(n, _)| self.intern(&n, ordinal, weak));
+                self.table.read[k] = named.map_or(Entry::Refused, Entry::Named);
+                named
+            }
+        };
+        index.map(|index| (index, addend))
     }
 
     /// Claims one word, or counts it.
@@ -489,16 +590,7 @@ impl Walk<'_, '_> {
     /// * `segment` - The segment the chain must stay in.
     /// * `start` - Its first word's address.
     /// * `format` - The pointer format.
-    /// * `table` - The imports table a bind's ordinal indexes: each entry's
-    ///   index in [`Walk::imports`] and addend, `None` where it names no
-    ///   import this reads.
-    fn chain(
-        &mut self,
-        segment: &Segment,
-        start: u64,
-        format: Format,
-        table: &[Option<(u32, i64)>],
-    ) {
+    fn chain(&mut self, segment: &Segment, start: u64, format: Format) {
         let mut va = start;
         loop {
             if !self.spend() {
@@ -522,10 +614,7 @@ impl Walk<'_, '_> {
                     ordinal,
                     addend,
                     auth,
-                } => match usize::try_from(ordinal)
-                    .ok()
-                    .and_then(|k| table.get(k).copied().flatten())
-                {
+                } => match self.bound(ordinal) {
                     Some((import, own)) => self.claim(
                         va,
                         Some(0),
@@ -566,7 +655,7 @@ impl Walk<'_, '_> {
     ///
     /// The name of the first pointer format read, `None` when no segment
     /// holds a chain.
-    fn chained(&mut self, data: &[u8]) -> Option<&'static str> {
+    fn chained(&mut self, data: &'a [u8]) -> Option<&'static str> {
         let field = |k: usize| u32_le(data, k * 4).and_then(|v| usize::try_from(v).ok());
         let (
             Some(0),
@@ -589,8 +678,8 @@ impl Walk<'_, '_> {
             self.refused += 1;
             return None;
         };
-        let table = self.import_table(data, imports, symbols, count, kind, packed);
-        self.twice(|walk| walk.chains(data, starts, &table))
+        self.import_table(data, imports, symbols, count, kind, packed);
+        self.twice(|walk| walk.chains(data, starts))
     }
 
     /// Walks the chains the page tables of a chained fixups payload start.
@@ -599,18 +688,12 @@ impl Walk<'_, '_> {
     ///
     /// * `data` - The payload.
     /// * `starts` - Where its `dyld_chained_starts_in_image` is.
-    /// * `table` - The imports table ([`Walk::chain`]).
     ///
     /// # Returns
     ///
     /// The name of the first pointer format read, `None` when no segment
     /// holds a chain.
-    fn chains(
-        &mut self,
-        data: &[u8],
-        starts: usize,
-        table: &[Option<(u32, i64)>],
-    ) -> Option<&'static str> {
+    fn chains(&mut self, data: &[u8], starts: usize) -> Option<&'static str> {
         let mut first = None;
         let Some(segments) = field_at(data, starts) else {
             self.refused += 1;
@@ -633,17 +716,15 @@ impl Walk<'_, '_> {
                 self.refused += 1;
                 continue;
             };
-            if let Some(name) = self.segment_chains(data, at, i, table) {
+            if let Some(name) = self.segment_chains(data, at, i) {
                 first.get_or_insert(name);
             }
         }
         first
     }
 
-    /// Reads the imports table of a chained fixups payload.
-    ///
-    /// A small table indexed by name offset remembers the whole first
-    /// word, including ordinal and weak flag. The addend is separate.
+    /// Finds the imports table of a chained fixups payload, whose entries
+    /// [`Walk::bound`] reads.
     ///
     /// # Arguments
     ///
@@ -652,85 +733,37 @@ impl Walk<'_, '_> {
     /// * `symbols` - Where the names start.
     /// * `count` - The entries it states.
     /// * `kind` - `DYLD_CHAINED_IMPORT`, `_ADDEND` or `_ADDEND64`.
-    /// * `packed` - The names' format: `0` plain, else compressed.
-    ///
-    /// # Returns
-    ///
-    /// Each entry's index in [`Walk::imports`] and addend, `None` for one
-    /// whose name or library does not read.
+    /// * `packed` - The names' format: `0` plain, else compressed, which no
+    ///   entry is read of.
     fn import_table(
         &mut self,
-        data: &[u8],
+        data: &'a [u8],
         at: usize,
         symbols: usize,
         count: usize,
         kind: usize,
         packed: usize,
-    ) -> Vec<Option<(u32, i64)>> {
+    ) {
         let size = match kind {
             1 => 4,
             2 => 8,
             3 => 16,
             _ => {
                 self.refused += usize::from(count > 0);
-                return Vec::new();
+                return;
             }
         };
         let held = count
             .min(data.len().saturating_sub(at) / size)
             .min(IMPORTS_MAX);
         self.refused += usize::from(held < count);
-        let mut out = Vec::with_capacity(held);
-        let mut recent = [None; 64];
-        for k in 0..held {
-            let entry = at.saturating_add(k * size);
-            let raw = if size == 16 {
-                u64_le(data, entry)
-            } else {
-                u32_le(data, entry).map(u64::from)
-            };
-            let Some(raw) = raw else {
-                out.push(None);
-                continue;
-            };
-            let (ordinal, weak, name, addend) = match size {
-                16 => {
-                    let lib = bits(raw, 0, 16);
-                    (
-                        special(lib, 0xfff0, 0x1_0000),
-                        bits(raw, 16, 1) == 1,
-                        bits(raw, 32, 32),
-                        u64_le(data, entry + 8).map_or(0, u64::cast_signed),
-                    )
-                }
-                _ => (
-                    special(bits(raw, 0, 8), 0xf0, 0x100),
-                    bits(raw, 8, 1) == 1,
-                    bits(raw, 9, 23),
-                    if size == 8 {
-                        u32_le(data, entry + 4).map_or(0, |a| i64::from(a.cast_signed()))
-                    } else {
-                        0
-                    },
-                ),
-            };
-            let slot = usize::from(name.to_le_bytes()[0]) % recent.len();
-            let index = match recent[slot] {
-                Some((word, index)) if word == raw => index,
-                _ => {
-                    let index = (packed == 0 && self.known(ordinal))
-                        .then(|| usize::try_from(name).ok())
-                        .flatten()
-                        .and_then(|n| symbols.checked_add(n))
-                        .and_then(|n| name_at(data, n))
-                        .map(|(n, _)| self.intern(&n, ordinal, weak));
-                    recent[slot] = Some((raw, index));
-                    index
-                }
-            };
-            out.push(index.map(|k| (k, addend)));
-        }
-        out
+        self.table = Imports {
+            data,
+            at,
+            symbols,
+            size,
+            read: vec![Entry::Unread; if packed == 0 { held } else { 0 }],
+        };
     }
 
     /// Walks the chains one segment's page table starts.
@@ -740,19 +773,12 @@ impl Walk<'_, '_> {
     /// * `data` - The chained fixups payload.
     /// * `at` - Where the segment's `dyld_chained_starts_in_segment` is.
     /// * `index` - The segment's index in load-command order.
-    /// * `table` - The imports table ([`Walk::chain`]).
     ///
     /// # Returns
     ///
     /// The pointer format's name, or `None` when the segment's table does
     /// not read or names a format this does not read.
-    fn segment_chains(
-        &mut self,
-        data: &[u8],
-        at: usize,
-        index: usize,
-        table: &[Option<(u32, i64)>],
-    ) -> Option<&'static str> {
+    fn segment_chains(&mut self, data: &[u8], at: usize, index: usize) -> Option<&'static str> {
         let header = (
             u16_le(data, at.saturating_add(4)),
             u16_le(data, at.saturating_add(6)),
@@ -793,7 +819,7 @@ impl Walk<'_, '_> {
             let va = first
                 .wrapping_add(u64::from(page) * u64::from(page_size))
                 .wrapping_add(u64::from(start));
-            self.chain(&segment, va, format, table);
+            self.chain(&segment, va, format);
         }
         Some(name)
     }
@@ -826,7 +852,7 @@ impl Walk<'_, '_> {
             };
             let va = self.base.wrapping_add(u64::from(start));
             match self.segments.iter().find(|s| s.holds(va)).copied() {
-                Some(segment) => self.chain(&segment, va, format, &[]),
+                Some(segment) => self.chain(&segment, va, format),
                 None => self.refused += 1,
             }
         }
@@ -925,10 +951,15 @@ impl Walk<'_, '_> {
     /// # Arguments
     ///
     /// * `va` - Bound slot virtual address.
-    /// * `import` - Index in [`Walk::imports`].
+    /// * `import` - Index in [`Walk::imports`], `None` for one the file has
+    ///   no room for, whose bind is refused.
     /// * `addend` - Signed addend added to the import's address.
     /// * `lazy` - Whether the slot comes from the lazy bind program.
-    fn bind_slot(&mut self, va: u64, import: u32, addend: i64, lazy: bool) {
+    fn bind_slot(&mut self, va: u64, import: Option<u32>, addend: i64, lazy: bool) {
+        let Some(import) = import else {
+            self.refused += 1;
+            return;
+        };
         let b = Bind {
             slot: va,
             import,
@@ -1162,6 +1193,7 @@ pub(crate) fn read(
         binds: Vec::new(),
         signed: Vec::new(),
         counts: None,
+        table: Imports::default(),
         imports: Vec::new(),
         interned: BTreeMap::new(),
         refused: 0,
@@ -1236,6 +1268,7 @@ fn repeated_import_words_keep_their_addends_and_weak_flags() {
         binds: Vec::new(),
         signed: Vec::new(),
         counts: None,
+        table: Imports::default(),
         imports: Vec::new(),
         interned: BTreeMap::new(),
         refused: 0,
@@ -1248,8 +1281,11 @@ fn repeated_import_words_keep_their_addends_and_weak_flags() {
     }
     let symbols = data.len();
     data.extend_from_slice(b"_sample\0");
+    walk.import_table(&data, 0, symbols, 5, 2, 0);
+    assert!(walk.imports.is_empty(), "no bind names one yet");
+    let bound: Vec<_> = (0..5).map(|k| walk.bound(k)).collect();
     assert_eq!(
-        walk.import_table(&data, 0, symbols, 5, 2, 0),
+        bound,
         [Some((0, 4)), Some((0, -8)), Some((1, 2)), None, None]
     );
     assert_eq!(walk.imports.len(), 2);

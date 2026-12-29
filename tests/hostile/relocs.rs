@@ -7,7 +7,7 @@
 use super::elfgen::{self, A, AX, DYNAMIC, ET_DYN, PROGBITS, Sec, WA};
 use super::machogen::{self, Sect, Seg, Starts};
 use super::tables::within_the_heap_bar;
-use super::{from_usize, serial};
+use super::{SymbolKind, from_usize, serial};
 
 /// `EM_386`.
 const EM_386: u16 = 3;
@@ -21,6 +21,12 @@ const TABLE_AT: u64 = 0x2000;
 const ENTRIES: usize = (1 << 20) + 1;
 /// Size of a plain table in bytes.
 const PLAIN_LEN: usize = 8 * ENTRIES;
+/// Where `__TEXT` of a Mach-O is mapped.
+const TEXT: u64 = 0x1_0000_0000;
+/// The size of `__TEXT`, and where `__DATA` starts in the file.
+const TEXT_LEN: u64 = 0x4000;
+/// The next word of a chain, one stride of eight bytes on.
+const NEXT: u64 = 1 << 51;
 /// The dynamic tags that state a plain table without addends: its address, its size
 /// and the size of an entry.
 const PLAIN: [(u64, u64); 3] = [(17, TABLE_AT), (18, 8 * ((1 << 20) + 1)), (19, 8)];
@@ -142,21 +148,15 @@ fn packed_relocations_load_within_the_heap_bar() {
     }
 }
 
-/// A chain through every word of an arm64e segment loads within the bar, whether its
-/// words are pointers, signed pointers or signed binds.
-#[test]
-fn a_chain_through_a_whole_segment_loads_within_the_heap_bar() {
-    let _one = serial();
-    /// Where `__TEXT` is mapped.
-    const TEXT: u64 = 0x1_0000_0000;
-    /// The size of `__TEXT`, and where `__DATA` starts in the file.
-    const TEXT_LEN: u64 = 0x4000;
-    /// Words of `__DATA`: one more than were once read of it.
-    const WORDS: usize = (1 << 20) + 1;
+/// Builds an arm64e image with one chain, which starts at the first word of `__DATA`.
+///
+/// # Arguments
+///
+/// * `data` - The bytes of `__DATA`.
+/// * `imports` - The imports table: library ordinal, weak flag and name each.
+fn chained(data: Vec<u8>, imports: &[(u8, bool, &str)]) -> Vec<u8> {
     /// `LC_DYLD_CHAINED_FIXUPS`.
     const CHAINED_FIXUPS: u32 = 0x8000_0034;
-    /// The next word of the chain, one stride of eight bytes on.
-    const NEXT: u64 = 1 << 51;
     let segment = |name, vmaddr, fileoff, bytes: Vec<u8>, prot, section, flags| Seg {
         name,
         vmaddr,
@@ -181,9 +181,46 @@ fn a_chain_through_a_whole_segment_loads_within_the_heap_bar() {
         page_size: 0x4000,
         pages: vec![0],
     };
-    let payload = machogen::chained(2, &[starts], &[(1, false, "_f")]);
+    let payload = machogen::chained(2, &[starts], imports);
+    let payload_at = (TEXT_LEN + from_usize(data.len())).next_multiple_of(0x4000);
+    let segments = [
+        segment(
+            "__TEXT",
+            TEXT,
+            0,
+            vec![0; 0x4000],
+            machogen::RX,
+            "__text",
+            machogen::CODE,
+        ),
+        segment(
+            "__DATA",
+            TEXT + TEXT_LEN,
+            TEXT_LEN,
+            data,
+            machogen::RW,
+            "__const",
+            0,
+        ),
+    ];
+    let commands = [
+        machogen::dylib("/usr/lib/libSystem.B.dylib"),
+        machogen::linkedit(CHAINED_FIXUPS, payload_at, payload.len()),
+    ];
+    let mut bytes = machogen::build(machogen::ARM64, machogen::PIE, &segments, &commands);
+    bytes.resize(usize::try_from(payload_at).expect("fits"), 0);
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
+/// A chain through every word of an arm64e segment loads within the bar, whether its
+/// words are pointers, signed pointers or signed binds.
+#[test]
+fn a_chain_through_a_whole_segment_loads_within_the_heap_bar() {
+    let _one = serial();
+    /// Words of `__DATA`: one more than were once read of it.
+    const WORDS: usize = (1 << 20) + 1;
     let data_len = 8 * WORDS;
-    let payload_at = (TEXT_LEN + from_usize(data_len)).next_multiple_of(0x4000);
     for (what, word, binds, signed) in [
         ("pointers", 0, 0, 0),
         ("signed pointers", 1 << 63, 0, WORDS),
@@ -191,34 +228,7 @@ fn a_chain_through_a_whole_segment_loads_within_the_heap_bar() {
     ] {
         let mut data = u64::to_le_bytes(word | NEXT).repeat(WORDS);
         data[data_len - 8..].copy_from_slice(&u64::to_le_bytes(word));
-        let segments = [
-            segment(
-                "__TEXT",
-                TEXT,
-                0,
-                vec![0; 0x4000],
-                machogen::RX,
-                "__text",
-                machogen::CODE,
-            ),
-            segment(
-                "__DATA",
-                TEXT + TEXT_LEN,
-                TEXT_LEN,
-                data,
-                machogen::RW,
-                "__const",
-                0,
-            ),
-        ];
-        let commands = [
-            machogen::dylib("/usr/lib/libSystem.B.dylib"),
-            machogen::linkedit(CHAINED_FIXUPS, payload_at, payload.len()),
-        ];
-        let mut bytes = machogen::build(machogen::ARM64, machogen::PIE, &segments, &commands);
-        bytes.resize(usize::try_from(payload_at).expect("fits"), 0);
-        bytes.extend_from_slice(&payload);
-        let p = within_the_heap_bar(bytes);
+        let p = within_the_heap_bar(chained(data, &[(1, false, "_f")]));
         assert_eq!(p.relocated_words().len(), WORDS - binds, "{what}");
         let last = TEXT + TEXT_LEN + from_usize(data_len) - 8;
         assert_eq!(p.signing(last).is_some(), signed > 0, "{what}");
@@ -226,5 +236,41 @@ fn a_chain_through_a_whole_segment_loads_within_the_heap_bar() {
         let applied = format!("{} rebase(s) and {binds} bind(s) applied", WORDS - binds);
         assert!(summary.contains(&applied), "{summary}");
         assert!(!summary.contains(" refused ("), "{summary}");
+    }
+}
+
+/// An imports table of distinct names loads within the bar, when no bind names an
+/// entry and when each entry has a slot of its own.
+///
+/// An import is kept once a bind names it, and one for each 64 bytes of the file. Each
+/// entry was kept, 140 bytes of heap for the 8 an entry and its name take.
+#[test]
+fn an_imports_table_loads_within_the_heap_bar() {
+    let _one = serial();
+    /// Entries of the table, as many as names of three of 64 characters.
+    const IMPORTS: usize = 1 << 18;
+    /// A slot bound to the import whose index is in its low bits.
+    const BIND: u64 = 1 << 62;
+    let digit = |k: usize| char::from(b'?' + u8::try_from(k % 64).expect("fits"));
+    let names: Vec<String> = (0..IMPORTS)
+        .map(|k| [k >> 12, k >> 6, k].map(digit).iter().collect())
+        .collect();
+    let imports: Vec<_> = names.iter().map(|n| (1, false, n.as_str())).collect();
+    let bound: Vec<u8> = (0..from_usize(IMPORTS))
+        .map(|k| BIND | k | (u64::from(k + 1 < from_usize(IMPORTS)) * NEXT))
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    for (data, rebases, slots) in [(vec![0; 8], 1, 0), (bound, 0, IMPORTS)] {
+        let bytes = chained(data, &imports);
+        let binds = slots.min(bytes.len() / 64);
+        let refused = slots - binds;
+        let p = within_the_heap_bar(bytes);
+        let named = p.symbols.iter().filter(|s| s.kind == SymbolKind::Import);
+        assert_eq!(named.count(), binds);
+        let summary = p.summary();
+        let applied = format!("{rebases} rebase(s) and {binds} bind(s) applied");
+        assert!(summary.contains(&applied), "{summary}");
+        let cut = format!("; {refused} refused (");
+        assert_eq!(summary.contains(&cut), refused > 0, "{summary}");
     }
 }
