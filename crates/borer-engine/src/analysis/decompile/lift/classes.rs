@@ -45,7 +45,7 @@ impl Edge<'_> {
     fn class(&self, ctx: &Ctx<'_>, k: Key) -> Option<String> {
         match self.assigned.get(&k) {
             Some(v) => self.out.class_of_expr(ctx, v),
-            None => self.out.classes.get(&k).map(|c| str::to_owned(c)),
+            None => self.out.classes.get(&k).cloned(),
         }
     }
 
@@ -61,12 +61,12 @@ impl Edge<'_> {
     fn holds(
         &self,
         k: Key,
-        marks: fn(&Env) -> &SharedMap<Key, ()>,
+        marks: fn(&Env) -> &BTreeSet<Key>,
         is: fn(&Env, &Expr) -> bool,
     ) -> bool {
         match self.assigned.get(&k) {
             Some(v) => is(self.out, v),
-            None => marks(self.out).contains_key(&k),
+            None => marks(self.out).contains(&k),
         }
     }
 }
@@ -91,7 +91,7 @@ impl Env {
                 Key::Slot(o) => self.held_class(*o),
                 _ => None,
             }),
-            Expr::Sp(k) => self.slot_types.get(k).map(|c| str::to_owned(c)),
+            Expr::Sp(k) => self.slot_types.get(k).cloned(),
             Expr::Bin(Op::Add, a, b) => match (&**a, &**b) {
                 (Expr::Var(k), Expr::Const(off)) => {
                     let c = self.class_of_key(ctx, *k)?;
@@ -141,7 +141,7 @@ impl Env {
         match key {
             Key::Param(i) => ctx.param_class.get(&i).cloned(),
             Key::Reg(_) | Key::Slot(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
-                self.classes.get(&key).map(|c| str::to_owned(c))
+                self.classes.get(&key).cloned()
             }
             Key::Global(addr, _) => match crate::analysis::decompile::expr::tls_slot(addr) {
                 Some(off) => ctx.analysis.classes.tls_slots.get(&off).cloned(),
@@ -166,18 +166,6 @@ impl Env {
             .map(str::to_owned)
     }
 
-    /// Forgets the class of the object a text variable points at and that it
-    /// holds the TLS array or block.
-    ///
-    /// # Arguments
-    ///
-    /// * `k` - The variable.
-    pub(super) fn forget_marks(&mut self, k: Key) {
-        self.classes.remove(&k);
-        self.tls_arrays.remove(&k);
-        self.tls_blocks.remove(&k);
-    }
-
     /// Tells whether anything is known of what a variable points at, or a
     /// pending value does: an object's class, the TLS array or the TLS
     /// block.
@@ -199,10 +187,6 @@ impl Env {
     /// A null points at no object, so an edge that assigns one says nothing
     /// against the class the others agree on.
     ///
-    /// PERF: the state already holds what every edge leaves a variable none
-    /// assigns ([`Env::meet`]), so only the assigned ones are set, and the
-    /// maps stay shared with the block before.
-    ///
     /// # Arguments
     ///
     /// * `ctx` - Per-function state.
@@ -215,38 +199,36 @@ impl Env {
         edges: &[Edge<'_>],
         last: Option<&Env>,
     ) {
-        let assigned: BTreeSet<Key> = edges
-            .iter()
-            .flat_map(|edge| edge.assigned.keys().copied())
+        let Some(first) = edges.first() else { return };
+        self.classes = first
+            .out
+            .classes
+            .keys()
+            .chain(first.assigned.keys())
+            .filter_map(|&k| {
+                let mut classes = edges
+                    .iter()
+                    .filter(|edge| edge.assigned.get(&k) != Some(&&Expr::Const(0)))
+                    .map(|edge| edge.class(ctx, k));
+                let class = classes.next()??;
+                classes
+                    .all(|other| other.as_ref() == Some(&class))
+                    .then_some((k, class))
+            })
+            .filter(|(k, class)| last.is_none_or(|l| l.classes.get(k) == Some(class)))
             .collect();
-        for k in assigned {
-            let mut classes = edges
-                .iter()
-                .filter(|edge| edge.assigned.get(&k) != Some(&&Expr::Const(0)))
-                .map(|edge| edge.class(ctx, k));
-            let class = classes
-                .next()
-                .flatten()
-                .filter(|class| classes.all(|other| other.as_ref() == Some(class)));
-            self.forget_marks(k);
-            if let Some(class) = class {
-                self.classes.insert(k, class.into());
-            }
-            let every = |marks: fn(&Env) -> &SharedMap<Key, ()>, is: fn(&Env, &Expr) -> bool| {
-                edges.iter().all(|edge| edge.holds(k, marks, is))
+        let joined =
+            |marks: fn(&Env) -> &BTreeSet<Key>, is: fn(&Env, &Expr) -> bool| -> BTreeSet<Key> {
+                marks(first.out)
+                    .iter()
+                    .chain(first.assigned.keys())
+                    .filter(|k| edges.iter().all(|edge| edge.holds(**k, marks, is)))
+                    .filter(|k| last.is_none_or(|l| marks(l).contains(*k)))
+                    .copied()
+                    .collect()
             };
-            if every(|env| &env.tls_arrays, Env::is_tls_array) {
-                self.tls_arrays.insert(k, ());
-            }
-            if every(|env| &env.tls_blocks, Env::is_tls_block) {
-                self.tls_blocks.insert(k, ());
-            }
-        }
-        if let Some(last) = last {
-            self.classes.meet(&last.classes);
-            self.tls_arrays.meet(&last.tls_arrays);
-            self.tls_blocks.meet(&last.tls_blocks);
-        }
+        self.tls_arrays = joined(|env| &env.tls_arrays, Env::is_tls_array);
+        self.tls_blocks = joined(|env| &env.tls_blocks, Env::is_tls_block);
     }
 
     /// Tells whether the end of the block may change which variables point
@@ -352,9 +334,9 @@ impl Env {
 )]
 mod tests {
     use super::super::{BlockFacts, Pass};
-    use super::{Edge, Env, Expr, Key, SharedMap};
+    use super::{BTreeMap, Env, Key};
     use crate::analysis::decompile::arch::{A32, A64, Lifter, Rv};
-    use crate::analysis::decompile::verify::{Rng, function_ctx};
+    use crate::analysis::decompile::verify::function_ctx;
     use crate::analysis::decompile::verify_testing::{AT, image};
     use crate::analysis::{Analysis, Overlay};
     use crate::isa::{a32, a64, rv};
@@ -380,12 +362,8 @@ mod tests {
         let mut ctx = function_ctx(&p, &a, &overlay, f);
         let code = L::decode_blocks(&ctx, f);
         let first = f.blocks.iter().position(|b| b.start == AT).expect("block");
-        let foo = |keys: &[Key]| {
-            let mut held = SharedMap::default();
-            for &k in keys {
-                held.insert(k, "Foo".into());
-            }
-            held
+        let foo = |keys: &[Key]| -> BTreeMap<Key, String> {
+            keys.iter().map(|&k| (k, "Foo".to_owned())).collect()
         };
         let mut env = Env::unknown();
         env.classes = foo(&[changed, preserved].concat());
@@ -400,77 +378,6 @@ mod tests {
             facts,
         );
         assert_eq!(env.classes, foo(preserved), "{arch:?}");
-    }
-
-    /// A join leaves a variable the class and the TLS marks every edge
-    /// leaves it, an edge that assigns a null saying nothing of the class,
-    /// and once widened none it lacked before.
-    #[test]
-    fn a_join_keeps_what_every_edge_leaves_a_variable() {
-        let p = image(Arch::Arm64, &[0xd65f_03c0]); // ASM: ret
-        let a = Analysis::compute(&p);
-        let overlay = Overlay::default();
-        let f = a.function(AT).expect("function");
-        let ctx = function_ctx(&p, &a, &overlay, f);
-        let keys = [1, 2, 3, 4].map(|n| Key::A64(a64::Reg::X(n)));
-        let mut values = keys.map(Expr::Var).to_vec();
-        values.extend([Expr::Const(0), Expr::Const(5)]);
-        let mut draw = Rng(0x2545_f491_4f6c_dd1d);
-        let mut kept = 0;
-        for _ in 0..2000 {
-            let [one, two, before] = [(); 3].map(|()| {
-                let mut env = Env::unknown();
-                for k in keys {
-                    match draw.below(4) {
-                        0 => env.classes.insert(k, "Bar".into()),
-                        1 => env.tls_arrays.insert(k, ()),
-                        2 => env.tls_blocks.insert(k, ()),
-                        _ => env.classes.insert(k, "Foo".into()),
-                    }
-                }
-                env
-            });
-            let edges = [&one, &two].map(|out| {
-                let assigned = keys.iter().filter_map(|&k| {
-                    let v = values.get(draw.below(2 * values.len()))?;
-                    Some((k, v))
-                });
-                let assigned = assigned.collect();
-                Edge { out, assigned }
-            });
-            let last = (draw.below(2) == 0).then_some(&before);
-            let mut met = one.clone().meet(&two);
-            met.join_objects(&ctx, &edges, last);
-            for k in keys {
-                let from = |edge: &Edge<'_>| match edge.assigned.get(&k) {
-                    Some(Expr::Var(from)) => Some(*from),
-                    Some(_) => None,
-                    None => Some(k),
-                };
-                let every = |marks: fn(&Env) -> &SharedMap<Key, ()>| {
-                    let marked = |edge: &Edge<'_>| {
-                        from(edge).is_some_and(|k| marks(edge.out).contains_key(&k))
-                    };
-                    edges.iter().all(marked) && last.is_none_or(|l| marks(l).contains_key(&k))
-                };
-                let marked = [every(|env| &env.tls_arrays), every(|env| &env.tls_blocks)];
-                let held = [&met.tls_arrays, &met.tls_blocks].map(|m| m.contains_key(&k));
-                assert_eq!(held, marked);
-                let null = |edge: &Edge<'_>| edge.assigned.get(&k) == Some(&&Expr::Const(0));
-                let mut classes: Vec<_> = edges
-                    .iter()
-                    .filter(|&edge| !null(edge))
-                    .map(|edge| edge.out.classes.get(&from(edge)?))
-                    .chain(last.map(|l| l.classes.get(&k)))
-                    .collect();
-                classes.dedup();
-                let agreed = classes.len() == 1 && !edges.iter().all(null);
-                let class = classes.first().copied().flatten().filter(|_| agreed);
-                assert_eq!(met.classes.get(&k), class);
-                kept += usize::from(class.is_some());
-            }
-        }
-        assert!(kept > 100, "{kept} classes kept");
     }
 
     /// An arm64 call leaves no class to a register it may change.

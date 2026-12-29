@@ -218,7 +218,7 @@ impl Exec<'_, '_> {
                     let at = first + i * word;
                     let place = match self.env.slot_bits.get(&(sp + at)) {
                         Some(&bits) => ArgAt::Stack(at, bits),
-                        None if self.env.rooms.contains_key(&(sp + at)) => ArgAt::Room(at),
+                        None if self.env.rooms.contains(&(sp + at)) => ArgAt::Room(at),
                         None => ArgAt::Stack(at, full),
                     };
                     (place, e)
@@ -434,7 +434,7 @@ impl Exec<'_, '_> {
         for i in 0..count {
             let o = slot(i);
             let e = match self.slot_arg(o) {
-                _ if self.env.rooms.contains_key(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
+                _ if self.env.rooms.contains(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
                 Some(e) if self.is_save(&e) => break,
                 Some(e) if self.slot_def.contains_key(&o) => e,
                 None if self.forwarding
@@ -2184,7 +2184,7 @@ impl Exec<'_, '_> {
         if result == Some(rax)
             && let Some(c) = self.result_class(target, reached, arg0_class.as_deref())
         {
-            self.env.classes.insert(rax, c.into());
+            self.env.classes.insert(rax, c);
         }
         if let Some(k) = result2.filter(|_| self.bitness() == 64) {
             self.env.clobbered.remove(&k);
@@ -2570,7 +2570,7 @@ impl Exec<'_, '_> {
             };
             let ty = crate::analysis::vtables::object_type(ty);
             if !ty.is_empty() {
-                self.env.slot_types.insert(*k, ty.into());
+                self.env.slot_types.insert(*k, ty.to_owned());
             }
         }
     }

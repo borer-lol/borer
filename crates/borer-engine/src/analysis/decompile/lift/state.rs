@@ -396,7 +396,7 @@ impl<'a> Exec<'_, 'a> {
         let held = self
             .env
             .allocas
-            .values()
+            .iter()
             .find(|(at, n, _)| *at == k && *n == size)
             .map(|(_, _, t)| Expr::Var(*t));
         match held {
@@ -727,15 +727,14 @@ impl<'a> Exec<'_, 'a> {
             format!("{} = alloca({});", n.key(t), asked.render(&n))
         });
         self.record(EffectKind::Assign(t, v.clone(), 64));
-        for (&k, held) in &self.env.vals.clone() {
+        for (k, held) in &mut self.env.vals {
             if held == v {
-                self.env.vals.insert(k, Expr::Var(t));
-                self.shown.remove(&k);
+                *held = Expr::Var(t);
+                self.shown.remove(k);
             }
         }
         if let Some((k, _)) = room_below(v) {
-            let made = self.env.allocas.keys().last().map_or(0, |n| n + 1);
-            self.env.allocas.insert(made, (k, size, t));
+            self.env.allocas.push((k, size, t));
         }
         self.env.vals.insert(sp, Expr::Var(t));
         self.env.sp = None;
@@ -1421,13 +1420,13 @@ impl<'a> Exec<'_, 'a> {
         self.env.forget_object(key);
         self.env.pointers.join(key, pointer);
         if let Some(c) = class {
-            self.env.classes.insert(key, c.into());
+            self.env.classes.insert(key, c);
         }
         if array {
-            self.env.tls_arrays.insert(key, ());
+            self.env.tls_arrays.insert(key);
         }
         if block {
-            self.env.tls_blocks.insert(key, ());
+            self.env.tls_blocks.insert(key);
         }
         if !self.emit {
             return;
@@ -1545,8 +1544,8 @@ impl<'a> Exec<'_, 'a> {
         let held = self.tmp_if(value.clone(), &|e| {
             e.mem_dependent() || (replaces_register(bits) && e.mentions(key))
         });
-        if let Some(v) = self.env.vals.get(&key).map(|v| v.subst(value, &held)) {
-            self.env.vals.insert(key, v);
+        if let Some(pending) = self.env.vals.get_mut(&key) {
+            *pending = pending.subst(value, &held);
         }
         held
     }

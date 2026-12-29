@@ -40,7 +40,6 @@ mod refused;
 pub(super) mod region;
 mod regs;
 mod shared;
-mod shared_map;
 mod shifts;
 mod state;
 pub(crate) mod stated;
@@ -65,11 +64,10 @@ pub(in crate::analysis::decompile) use pack::*;
 use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use refused::{Lifted, Noted};
-use region::{Asked, Escapes, StackWords, WideTail};
+use region::{Asked, Escapes, StackWords, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
-use shared_map::SharedMap;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, shift_right};
 pub(in crate::analysis::decompile) use state::is_register;
@@ -140,36 +138,32 @@ pub(super) enum Pass {
 }
 
 /// Symbolic machine state at one program point.
-///
-/// PERF: a function keeps two of these per block, and a block may add a fact
-/// about a slot of its own to any of them, so each map shares its entries
-/// between the copies ([`SharedMap`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Env {
     /// Known values by text variable; an absent key means "its own text
     /// value", but for a slot in [`Env::rooms`].
-    pub vals: SharedMap<Key, Expr>,
+    pub vals: BTreeMap<Key, Expr>,
     /// Width in bits of the last store to each slot whose value is known.
-    pub slot_bits: SharedMap<i64, u8>,
+    pub slot_bits: BTreeMap<i64, u8>,
     /// How many bytes the widest load of each slot read on some path here,
     /// where that is more than [`Ty::U128`] says: a pending 128-bit read of
     /// the slot may be that load.
-    pub wide_reads: SharedMap<i64, i64>,
+    pub wide_reads: BTreeMap<i64, i64>,
     /// The frame bytes a store longer than [`SLOT_BYTES_MAX`] wrote past
     /// that many on some path here and no later slot store overwrote, by
     /// their first offset: a read of them goes through the stored slot,
     /// since no variable of their own holds them.
-    pub wide_stores: SharedMap<i64, WideTail>,
+    pub wide_stores: BTreeMap<i64, WideTail>,
     /// rsp minus its value at function entry; `None` once it is unknown.
     pub sp: Option<i64>,
     /// rax held this constant at the last call (`__chkstk` keeps it): the
     /// `sub rsp, rax` that follows adjusts the frame by it.
     pub chkstk: Option<u64>,
-    /// The blocks an `alloca` made room for ([`Exec::alloca`]) in the order
-    /// they were made, each as the stack offset it was taken below, its size,
-    /// and the variable holding its address: an address computed as that
-    /// offset less that size is the variable.
-    pub allocas: SharedMap<usize, (i64, Expr, Key)>,
+    /// The blocks an `alloca` made room for ([`Exec::alloca`]), each as the
+    /// stack offset it was taken below, its size, and the variable holding
+    /// its address: an address computed as that offset less that size is
+    /// the variable.
+    pub allocas: Vec<(i64, Expr, Key)>,
     /// Flags left for a successor that reads them before setting any
     /// (`cmp; jae A; ... A: jne B` reuses one compare); Unknown otherwise.
     pub flags: Flags,
@@ -181,7 +175,7 @@ pub(super) struct Env {
     /// Class of the object a text variable points at, from the statement
     /// that last assigned it: the declared return type of a call, or the
     /// value written out. A value only pending in [`Env::vals`] leaves it.
-    pub classes: SharedMap<Key, std::sync::Arc<str>>,
+    pub classes: BTreeMap<Key, String>,
     /// The text variable `rax` holds a value some statement assigned (a
     /// call's result or a write), so `return rax;` means something even
     /// when no instruction of the function computes the result itself.
@@ -189,12 +183,12 @@ pub(super) struct Env {
     /// Type of the object a stack slot holds, from the declared parameter or
     /// by-value return its address was passed for (`Core::Ptr<T>` for a
     /// local smart pointer).
-    pub slot_types: SharedMap<i64, std::sync::Arc<str>>,
+    pub slot_types: BTreeMap<i64, String>,
     /// Text variables holding the thread's TLS array (`gs:[0x58]`), from
     /// the statement that last assigned each, as [`Env::classes`] are.
-    pub tls_arrays: SharedMap<Key, ()>,
+    pub tls_arrays: BTreeSet<Key>,
     /// Text variables holding this module's TLS block, likewise.
-    pub tls_blocks: SharedMap<Key, ()>,
+    pub tls_blocks: BTreeSet<Key>,
     /// Text variables that may hold an address into the stack frame, from
     /// the statement that last assigned each on some path here.
     pub pointers: FramePointers,
@@ -207,7 +201,7 @@ pub(super) struct Env {
     /// provably fits a byte or word ([`known_bits`]: a truth value, a masked
     /// value, a byte load, a small constant); a copy carries it along, and
     /// reads of that lane need no mask.
-    pub narrow: SharedMap<Key, u8>,
+    pub narrow: FxHashMap<Key, u8>,
     /// Registers holding nothing on every path here: `ecx` when never set
     /// since the entry of a function it carries no argument into, or
     /// clobbered by a call since it was. A push of it only makes room on
@@ -223,7 +217,7 @@ pub(super) struct Env {
     /// ([`Exec::makes_room`]) on every path here, by offset, and nothing
     /// wrote since. The text has no name for that, so the slot's own
     /// variable is not its value.
-    pub rooms: SharedMap<i64, ()>,
+    pub rooms: BTreeSet<i64>,
     /// The operands of the last x87 compare whose outcome sits in the
     /// status word (`fcom`, `fcompp`, `ficomp`), until `fnstsw ax; sahf`
     /// moves it into the flags; `None` where paths disagree.
@@ -291,26 +285,26 @@ impl Env {
     /// Returns the state at function entry: nothing known, rsp at offset 0.
     pub(super) fn entry() -> Env {
         Env {
-            vals: SharedMap::default(),
-            slot_bits: SharedMap::default(),
-            wide_reads: SharedMap::default(),
-            wide_stores: SharedMap::default(),
+            vals: BTreeMap::new(),
+            slot_bits: BTreeMap::new(),
+            wide_reads: BTreeMap::new(),
+            wide_stores: BTreeMap::new(),
             sp: Some(0),
             chkstk: None,
-            allocas: SharedMap::default(),
+            allocas: Vec::new(),
             flags: Flags::Unknown,
             df: Some(false),
-            classes: SharedMap::default(),
+            classes: BTreeMap::new(),
             result_in_rax: false,
-            slot_types: SharedMap::default(),
-            tls_arrays: SharedMap::default(),
-            tls_blocks: SharedMap::default(),
+            slot_types: BTreeMap::new(),
+            tls_arrays: BTreeSet::new(),
+            tls_blocks: BTreeSet::new(),
             pointers: FramePointers::default(),
             escapes: Escapes::default(),
-            narrow: SharedMap::default(),
+            narrow: FxHashMap::default(),
             unset: RegSet::default(),
             inherited: RegSet::default(),
-            rooms: SharedMap::default(),
+            rooms: BTreeSet::new(),
             fpu_cmp: None,
             fresh: Written::default(),
             touched: RegSet::default(),
@@ -412,29 +406,40 @@ impl Env {
     ///
     /// * `other` - The state arriving over the other edge.
     pub(super) fn meet(mut self, other: &Env) -> Env {
-        self.slot_bits.meet(&other.slot_bits);
-        self.vals.meet(&other.vals);
-        self.vals
-            .retain(|k, _| !matches!(k, Key::Slot(o) if !self.slot_bits.contains_key(o)));
-        self.wide_reads.join(&other.wide_reads);
-        self.wide_stores.join(&other.wide_stores);
+        self.slot_bits
+            .retain(|k, v| other.slot_bits.get(k) == Some(v));
+        self.vals.retain(|k, v| {
+            other.vals.get(k) == Some(v)
+                && match k {
+                    Key::Slot(o) => self.slot_bits.contains_key(o),
+                    Key::Reg(_)
+                    | Key::Global(..)
+                    | Key::Tmp(_)
+                    | Key::Param(_)
+                    | Key::A64(_)
+                    | Key::A32(_)
+                    | Key::Rv(_) => true,
+                }
+        });
+        raise(&mut self.wide_reads, &other.wide_reads);
+        raise(&mut self.wide_stores, &other.wide_stores);
         self.pointers.meet(&other.pointers);
         self.escapes = self.escapes.join(other.escapes);
-        self.classes.meet(&other.classes);
-        self.slot_types.meet(&other.slot_types);
-        self.tls_arrays.meet(&other.tls_arrays);
-        self.tls_blocks.meet(&other.tls_blocks);
-        for (k, _) in self.narrow.clone().apart(&other.narrow) {
-            match (k, other.narrow.get(k)) {
-                (Key::A64(_) | Key::A32(_) | Key::Rv(_), Some(w)) => self.narrow.raise(*k, *w),
-                _ => {
-                    self.narrow.remove(k);
-                }
+        self.classes.retain(|k, v| other.classes.get(k) == Some(v));
+        self.slot_types
+            .retain(|k, v| other.slot_types.get(k) == Some(v));
+        self.tls_arrays.retain(|k| other.tls_arrays.contains(k));
+        self.tls_blocks.retain(|k| other.tls_blocks.contains(k));
+        self.narrow.retain(|k, v| match (k, other.narrow.get(k)) {
+            (Key::A64(_) | Key::A32(_) | Key::Rv(_), Some(w)) => {
+                *v = (*v).max(*w);
+                true
             }
-        }
+            (_, w) => w == Some(v),
+        });
         self.unset &= other.unset;
         self.inherited |= other.inherited;
-        self.rooms.meet(&other.rooms);
+        self.rooms.retain(|o| other.rooms.contains(o));
         self.fresh.meet(&other.fresh);
         self.touched |= other.touched;
         self.clobbered |= other.clobbered;
@@ -446,11 +451,7 @@ impl Env {
         if self.chkstk != other.chkstk {
             self.chkstk = None;
         }
-        for (n, made) in self.allocas.clone().apart(&other.allocas) {
-            if other.allocas.values().all(|theirs| theirs != made) {
-                self.allocas.remove(n);
-            }
-        }
+        self.allocas.retain(|a| other.allocas.contains(a));
         if self.flags != other.flags {
             self.flags = Flags::Unknown;
         }
@@ -487,14 +488,17 @@ impl Env {
         self.clobbered.insert(k);
     }
 
-    /// Forgets what a text variable points at ([`Env::forget_marks`]) and
-    /// that it points into the frame, once its text value is another.
+    /// Forgets the class of the object a text variable points at, that it
+    /// holds the TLS array or block and that it points into the frame, once
+    /// its text value is another.
     ///
     /// # Arguments
     ///
     /// * `k` - The variable.
     pub(super) fn forget_object(&mut self, k: Key) {
-        self.forget_marks(k);
+        self.classes.remove(&k);
+        self.tls_arrays.remove(&k);
+        self.tls_blocks.remove(&k);
         self.pointers.forget(k);
     }
 
@@ -555,9 +559,9 @@ impl Env {
 ///
 /// * `e` - The value.
 /// * `arrays` - Variables already known to hold the array.
-fn is_tls_array_expr(e: &Expr, arrays: &SharedMap<Key, ()>) -> bool {
+fn is_tls_array_expr(e: &Expr, arrays: &BTreeSet<Key>) -> bool {
     match e {
-        Expr::Var(k) => arrays.contains_key(k),
+        Expr::Var(k) => arrays.contains(k),
         Expr::Deref(a, _) => matches!(
             &**a,
             Expr::Bin(Op::Add, seg, off)
@@ -576,9 +580,9 @@ fn is_tls_array_expr(e: &Expr, arrays: &SharedMap<Key, ()>) -> bool {
 /// * `e` - The value.
 /// * `arrays` - Variables already known to hold the TLS array.
 /// * `blocks` - Variables already known to hold the block.
-fn is_tls_block_expr(e: &Expr, arrays: &SharedMap<Key, ()>, blocks: &SharedMap<Key, ()>) -> bool {
+fn is_tls_block_expr(e: &Expr, arrays: &BTreeSet<Key>, blocks: &BTreeSet<Key>) -> bool {
     match e {
-        Expr::Var(k) => blocks.contains_key(k),
+        Expr::Var(k) => blocks.contains(k),
         Expr::Deref(a, _) => {
             matches!(&**a, Expr::Bin(Op::Add, base, _) if is_tls_array_expr(base, arrays))
         }
