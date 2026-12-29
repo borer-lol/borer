@@ -892,7 +892,8 @@ const PRESERVED_REACH: usize = 32;
 pub(in crate::analysis::decompile) struct OwnWrites {
     /// It leaves by a way no caller can follow: a call or jump to no
     /// function of the image (an import, a register), an indirect jump that
-    /// is no jump table, a trap, or an instruction that does not decode.
+    /// is no jump table, a trap, an instruction that does not decode, or one
+    /// its blocks do not show ([`crate::analysis::returns::leaves_unseen`]).
     leaves: bool,
     /// The registers its instructions write, as canonical keys.
     written: BTreeSet<Key>,
@@ -925,6 +926,9 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
             let Some(f) = ctx.analysis.function(target).filter(|f| f.entry == target) else {
                 return leaves;
             };
+            if crate::analysis::returns::leaves_unseen(ctx.program, ctx.analysis, ctx.bitness, f) {
+                return leaves;
+            }
             let entry_of = |t: u64| Some(ctx.analysis.function(t)?.entry).filter(|e| *e == t);
             let starts: BTreeSet<u64> = f.blocks.iter().map(|b| b.start).collect();
             let mut factory = InstructionInfoFactory::new();
