@@ -40,6 +40,7 @@ mod refused;
 pub(super) mod region;
 mod regs;
 mod shared;
+mod shared_map;
 mod shifts;
 mod state;
 pub(crate) mod stated;
@@ -68,6 +69,7 @@ use region::{Asked, Escapes, StackWords, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
+use shared_map::SharedMap;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, shift_right};
 pub(in crate::analysis::decompile) use state::is_register;
@@ -142,9 +144,9 @@ pub(super) enum Pass {
 pub(super) struct Env {
     /// Known values by text variable; an absent key means "its own text
     /// value", but for a slot in [`Env::rooms`].
-    pub vals: BTreeMap<Key, Expr>,
+    pub vals: SharedMap<Key, Expr>,
     /// Width in bits of the last store to each slot whose value is known.
-    pub slot_bits: BTreeMap<i64, u8>,
+    pub slot_bits: SharedMap<i64, u8>,
     /// How many bytes the widest load of each slot read on some path here,
     /// where that is more than [`Ty::U128`] says: a pending 128-bit read of
     /// the slot may be that load.
@@ -285,8 +287,8 @@ impl Env {
     /// Returns the state at function entry: nothing known, rsp at offset 0.
     pub(super) fn entry() -> Env {
         Env {
-            vals: BTreeMap::new(),
-            slot_bits: BTreeMap::new(),
+            vals: SharedMap::default(),
+            slot_bits: SharedMap::default(),
             wide_reads: BTreeMap::new(),
             wide_stores: BTreeMap::new(),
             sp: Some(0),
@@ -406,20 +408,17 @@ impl Env {
     ///
     /// * `other` - The state arriving over the other edge.
     pub(super) fn meet(mut self, other: &Env) -> Env {
-        self.slot_bits
-            .retain(|k, v| other.slot_bits.get(k) == Some(v));
-        self.vals.retain(|k, v| {
-            other.vals.get(k) == Some(v)
-                && match k {
-                    Key::Slot(o) => self.slot_bits.contains_key(o),
-                    Key::Reg(_)
-                    | Key::Global(..)
-                    | Key::Tmp(_)
-                    | Key::Param(_)
-                    | Key::A64(_)
-                    | Key::A32(_)
-                    | Key::Rv(_) => true,
-                }
+        self.slot_bits.meet(&other.slot_bits);
+        self.vals.meet(&other.vals);
+        self.vals.retain(|k, _| match k {
+            Key::Slot(o) => self.slot_bits.contains_key(o),
+            Key::Reg(_)
+            | Key::Global(..)
+            | Key::Tmp(_)
+            | Key::Param(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_) => true,
         });
         raise(&mut self.wide_reads, &other.wide_reads);
         raise(&mut self.wide_stores, &other.wide_stores);

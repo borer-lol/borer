@@ -189,6 +189,52 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
     super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
+/// Twice the blocks that each fill a stack slot of their own take at most
+/// three times the heap to decompile.
+///
+/// The function is `sub rsp, frame`, then per block a constant stored to a
+/// fresh slot and a branch to the one exit. A block's state knows every slot
+/// stored before it, and a copy of them all per block took four times the
+/// heap for twice the blocks, 3.6 GB for 4,096 of them.
+#[test]
+fn a_slot_filled_per_block_decompiles_in_little_heap() {
+    let _serial = super::serial();
+    let filled = |blocks: u32| {
+        let frame = (8 * blocks + 0x28).to_le_bytes();
+        let mut code = vec![0x48, 0x81, 0xec]; // ASM: sub rsp, frame
+        code.extend(frame);
+        for i in 0..blocks {
+            code.extend([0xc7, 0x84, 0x24]); // ASM: mov dword [rsp + 8 * i], i + 7
+            code.extend((8 * i).to_le_bytes());
+            code.extend((i + 7).to_le_bytes());
+            code.extend([0xf7, 0xc1]); // ASM: test ecx, 1 << (i % 31)
+            code.extend((1u32 << (i % 31)).to_le_bytes());
+            code.extend([0x0f, 0x85]); // ASM: jnz to the add below
+            code.extend((23 * (blocks - 1 - i)).to_le_bytes());
+        }
+        code.extend([0x48, 0x81, 0xc4]); // ASM: add rsp, frame
+        code.extend(frame);
+        code.push(0xc3); // ASM: ret
+        let size = u64::try_from(code.len()).unwrap();
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        let a = Analysis::compute(&p);
+        (p, a)
+    };
+    let [short, long] = [256, 512].map(|blocks| {
+        let (_, text, peak) = super::comparable(
+            || filled(blocks),
+            |(p, a)| decompile(p, a, &Overlay::default(), 0x1000),
+        );
+        assert!(text.is_some(), "{blocks} blocks do not decompile");
+        peak
+    });
+    assert!(
+        long < 3 * short,
+        "{short} bytes for 256 blocks, {long} for 512"
+    );
+}
+
 /// Builds a 32-bit image of a caller above `levels` functions of tail
 /// jumps, the last one jumping to a lone `ret 4`.
 ///

@@ -578,9 +578,10 @@ fn an_aligned_entry_block_compares_its_stores() {
 
         let mut out = Verified::default();
         let mut ran = sweep.run(&mut ctx, 0x1000, block, &mut out).expect("run");
-        for (k, v) in &mut ran.env.vals {
+        for (&k, v) in &ran.env.vals.clone() {
             if matches!(k, Key::Slot(_)) {
-                *v = Expr::Un(UnOp::Not, Box::new(v.clone()));
+                let wrong = Expr::Un(UnOp::Not, Box::new(v.clone()));
+                ran.env.vals.insert(k, wrong);
             }
         }
         ran.compare(&mut out);

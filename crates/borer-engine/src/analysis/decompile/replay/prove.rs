@@ -2423,13 +2423,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             .and_then(|b| self.succs.get(b))
             .map_or(&[][..], Vec::as_slice)
         {
-            for k in self
-                .w
-                .ins
-                .get(s)
-                .map_or(&BTreeMap::new(), |e| &e.vals)
-                .keys()
-            {
+            for k in self.w.ins.get(s).into_iter().flat_map(|e| e.vals.keys()) {
                 if let Key::Global(a, bits) = *k {
                     kept.extend((0..u64::from(bits / 8).max(1)).map(|i| a.wrapping_add(i) & mask));
                 }
