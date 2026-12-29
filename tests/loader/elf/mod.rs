@@ -19,6 +19,7 @@ use borer_engine::program::{Feature, Program, SymbolKind};
 mod dwarf;
 mod lsda;
 mod reloc;
+mod tables;
 
 /// Builds the fixture as a real dynamically linked executable.
 ///
@@ -1309,6 +1310,45 @@ fn a_unit_without_signatures_states_no_parameters() {
         assert_eq!(library, !signed, "{text}");
         let why = why_tsv(&p, &a, &o, "0x1000").expect("it is found");
         assert!(why.contains(&format!(" strlen{listed}")), "{why}");
+    }
+}
+
+/// A type that does not resolve is said to be unread, not `void`.
+///
+/// The return type is `int`, or stands at an offset no entry has, and the
+/// parameter is a pointer to the same. Either way the one parameter is stated,
+/// so the function does not take the library's prototype for its name. The code
+/// reads a byte through its argument as `strlen` does. Abbreviations: 1 a base
+/// type, 2 a pointer, 3 a prototyped function with children, 4 a parameter.
+#[test]
+fn a_type_that_does_not_resolve_is_not_void() {
+    use borer_engine::analysis::render::why_tsv;
+    let abbrev = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x0f, 0x00, 0x49,
+        0x13, 0x00, 0x00, 0x03, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49, 0x13, 0x27, 0x19, 0x00,
+        0x00, 0x04, 0x05, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x00,
+    ];
+    for (to, signature) in [
+        (12u32, " int strlen(int *x)\n"),
+        (0x7777, " (return unresolved) strlen(x)\n"),
+    ] {
+        let mut dies = b"\x01int\0\x04\x05\x02".to_vec();
+        dies.extend_from_slice(&to.to_le_bytes());
+        dies.extend(named_die(0x03, b"strlen", false));
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        dies.extend_from_slice(&to.to_le_bytes());
+        dies.extend_from_slice(b"\x04x\0\x13\0\0\0\0");
+        let code = vec![
+            0x0f, 0xb6, 0x07, // ASM: movzx eax, byte [rdi]
+            0xc3, // ASM: ret
+        ];
+        let p = debug_elf(code, abbrev.clone(), &dies);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let why = why_tsv(&p, &a, &o, "0x1000").expect("it is found");
+        assert!(why.contains(signature), "{why}");
+        let text = decompile(&p, &a, &o, 0x1000).expect("it decompiles");
+        assert!(!text.contains("size_t strlen(const char *a1)"), "{text}");
     }
 }
 

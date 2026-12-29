@@ -727,11 +727,14 @@ fn dwarf_functions_and_types_stay_within_the_heap_bar() {
 }
 
 /// Parameters and strings stay within `LOAD_HEAP_PER_BYTE`, and the load
-/// says entries were left out.
+/// says so where it left out something it would have shown.
 ///
-/// One file states a function of a million parameters in three bytes each,
-/// the other a quarter of a million names at as many offsets of a string
-/// section of zeros.
+/// One file states a function of a million parameters in three bytes each. They
+/// do not fit, and the load says entries were left out.
+///
+/// The other states a quarter of a million parameters outside any function, named
+/// at as many offsets of a string section of zeros. No answer has a place for
+/// them and their names take no heap, so nothing is left out and no note stands.
 ///
 /// Abbreviations: 1 a subprogram with children, 2 a parameter named in place,
 /// 3 a parameter named by its offset in `.debug_str`.
@@ -755,7 +758,7 @@ fn dwarf_parameters_and_strings_stay_within_the_heap_bar() {
         spread.extend_from_slice(&at.to_le_bytes());
     }
     let zeros = usize::try_from(STRINGS).expect("fits");
-    for (dies, text, functions) in [(crowded, 1, 1), (spread, zeros, 0)] {
+    for (dies, text, functions, notes) in [(crowded, 1, 1, 1), (spread, zeros, 0, 0)] {
         let length = u32::try_from(dies.len() + 8).expect("fits");
         let header = [0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00];
         let info = [&length.to_le_bytes()[..], &header, &dies].concat();
@@ -781,12 +784,14 @@ fn dwarf_parameters_and_strings_stay_within_the_heap_bar() {
         );
         assert_eq!(p.debug_functions.len(), functions);
         assert!(p.debug_functions.iter().all(|f| f.parameters.is_empty()));
-        let note = "debug info entries past";
-        assert!(
-            p.headers.lenient.iter().any(|l| l.contains(note)),
-            "{:?}",
-            p.headers.lenient
-        );
+        let lenient = &p.headers.lenient;
+        let noted: Vec<_> = lenient
+            .iter()
+            .filter(|l| l.contains("debug info"))
+            .collect();
+        assert_eq!(noted.len(), notes, "{lenient:?}");
+        let past = "debug info entries past";
+        assert!(noted.iter().all(|l| l.contains(past)), "{lenient:?}");
     }
 }
 

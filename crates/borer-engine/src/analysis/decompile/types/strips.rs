@@ -92,10 +92,13 @@ pub(super) fn strip_casts<'l>(
         return names;
     }
     let mut groups = masked_groups(line, declared);
-    groups.retain(|Group { start, mask, .. }| {
+    groups.retain(|group| {
+        let Group { start, mask, .. } = group;
         let apart =
             |strip: &Strip<'_>| strip.span.end <= mask.start || mask.end <= strip.span.start;
-        cast.iter().any(|at| (*start..mask.start).contains(at)) && found.iter().all(apart)
+        group.operand == Operand::Group
+            && cast.iter().any(|at| (*start..mask.start).contains(at))
+            && found.iter().all(apart)
     });
     if groups.is_empty() {
         return names;
@@ -204,6 +207,13 @@ fn written<'l>(line: &'l str, strips: &[Strip<'_>], fates: &[Option<Fate>]) -> C
 /// What follows a parenthesized value cut to 32 bits.
 pub(super) const MASKED_GROUP: &str = ") & 0xffffffff";
 
+/// What a value C may compute in `unsigned int` holds where no name in it is
+/// declared so.
+///
+/// A cast, a global and a helper spell the width (`uint32_t`, `g32_140002000`,
+/// `mulhi32`), and a field has the type its layout line gives.
+const MAY_BE_UINT: [&str; 2] = ["32", "->"];
+
 /// A change of a line: the bytes from the first place to the second, and the
 /// text they become.
 type Edit<'t> = (usize, usize, &'t str);
@@ -217,6 +227,8 @@ struct Group {
     parens: Option<(usize, usize)>,
     /// The bytes of the mask.
     mask: Range<usize>,
+    /// What the mask is of, [`Operand::Group`] or [`Operand::Settled`].
+    operand: Operand<'static>,
 }
 
 impl Group {
@@ -260,8 +272,11 @@ impl Group {
     }
 }
 
-/// Finds the values of a line that a 32-bit mask cuts and that name something
-/// narrow: any other is as the text computed it from the start.
+/// Finds the values of a line that a 32-bit mask cuts and that C may compute in
+/// `unsigned int`.
+///
+/// They name something narrow or hold a 32-bit value ([`MAY_BE_UINT`]), as
+/// `*(uint32_t*)a1 * *(uint32_t*)a2` does.
 ///
 /// Parentheses that are a call's, or whose value a cast or a load takes first
 /// (`*(int16_t*)(v + 4) & 0xffffffff`), are not what the mask cuts
@@ -284,14 +299,25 @@ fn masked_groups(line: &str, declared: &Declared) -> Vec<Group> {
         };
         let head = line.get(..open).unwrap_or("");
         let head = head.trim_end_matches(['~', '-']);
-        let mut names = tokens(line.get(open..at).unwrap_or(""));
-        if starts_operand(head) && names.any(|name| declared.narrow(name)) {
-            groups.push(Group {
-                start: head.len(),
-                parens: Some((open, at)),
-                mask: at + 1..end,
-            });
+        if !starts_operand(head) {
+            continue;
         }
+        let value = line.get(open..at).unwrap_or("");
+        let operand = if tokens(value).any(|name| declared.narrow(name)) {
+            Operand::Group
+        } else if MAY_BE_UINT.iter().any(|held| value.contains(held))
+            || tokens(value).any(|name| declared.holds_uint(name))
+        {
+            Operand::Settled
+        } else {
+            continue;
+        };
+        groups.push(Group {
+            start: head.len(),
+            parens: Some((open, at)),
+            mask: at + 1..end,
+            operand,
+        });
     }
     groups
 }
@@ -321,7 +347,7 @@ impl Strip<'_> {
             text: "",
             cut: Some(Cut {
                 span: group.mask.clone(),
-                operand: Operand::Group,
+                operand: group.operand,
             }),
             group: Some(group),
         }
@@ -424,6 +450,7 @@ fn strips<'t>(
                 start: named.start - 1,
                 parens: None,
                 mask: named.end..masked.end,
+                operand: Operand::Group,
             };
             strips.push(Strip {
                 span: named.clone(),

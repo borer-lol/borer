@@ -7,13 +7,18 @@
     reason = "assertions are the point of a test"
 )]
 
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::decompile::verify::{Fact, verify, verify_tsv};
+use borer_engine::analysis::protos::Proto;
+use borer_engine::analysis::render::run_tsv;
+use borer_engine::analysis::utypes::{build_enum, build_struct, parse_type};
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Arch;
 
 use crate::a32::thumb::agreed_in;
 use crate::a32_image::Code;
 use crate::decompiled::{decompiled, program64, runs_agree};
+use crate::program32;
 use crate::rv_image::{AT, assemble, image};
 
 /// Decompiles `code` as a 64-bit function, requires its text to hold
@@ -114,6 +119,20 @@ fn wide_shifts_joined_in_32_bits_are_no_rotate() {
     assert!(!text.contains("rotl") && !text.contains("rotr"), "{text}");
 }
 
+/// Two 32-bit shifts joined in 32 bits are a rotate, though the register the
+/// value came in is 64 bits wide.
+#[test]
+fn shifts_of_the_low_half_of_a_register_are_a_rotate() {
+    let code = [
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0xc1, 0xe0, 0x05, // ASM: shl eax,5
+        0xc1, 0xe9, 0x1b, // ASM: shr ecx,27
+        0x09, 0xc8, 0xc3, // ASM: or eax,ecx; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("rotl32(a1, 5)"), "{text}");
+}
+
 /// The 32-bit shifts of a 32-bit machine joined by its or are a rotate.
 #[test]
 fn shifts_of_a_32_bit_machine_are_a_rotate() {
@@ -167,6 +186,305 @@ fn a_variable_count_of_one_register_is_a_rotate() {
     ] {
         let text = decompiled(&program64(code), 0x1_4000_1000);
         assert!(!text.contains("rotl") && !text.contains("rotr"), "{text}");
+    }
+}
+
+/// A rotate whose second count the code computes as `31 - n` is one too.
+#[test]
+fn a_rotate_by_a_count_and_its_difference_is_a_rotate() {
+    let code = [
+        0x41, 0x89, 0xc8, // ASM: mov r8d,ecx
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0xd1, 0xe8, // ASM: shr eax,1
+        0x89, 0xd1, // ASM: mov ecx,edx
+        0x41, 0xd3, 0xe0, // ASM: shl r8d,cl
+        0x83, 0xe2, 0x1f, // ASM: and edx,31
+        0xb9, 0x1f, 0x00, 0x00, 0x00, // ASM: mov ecx,31
+        0x29, 0xd1, // ASM: sub ecx,edx
+        0xd3, 0xe8, // ASM: shr eax,cl
+        0x44, 0x09, 0xc0, 0xc3, // ASM: or eax,r8d; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("rotl32(a1, a2)"), "{text}");
+}
+
+/// The carry of a 32-bit `shr` is a bit of the low half of its register.
+#[test]
+fn the_carry_of_a_shift_of_a_wide_register_is_its_bit() {
+    let code = [
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0xc1, 0xe8, 0x05, // ASM: shr eax,5
+        0x0f, 0x92, 0xc0, // ASM: setb al
+        0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax,al; ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// A 32-bit operand shifted right brings none of its register's upper half
+/// down into the result.
+///
+/// `mov rax, rcx` leaves all of `rcx` in `rax`, and `edx` is the low half of
+/// a whole parameter. `shld` shifts its source right, `shrd` and `rcr` their
+/// destination. A destination in memory takes the low half of `rax`, and
+/// `sets` reads the top bit of the result.
+#[test]
+fn a_double_shift_reads_only_the_width_of_its_operands() {
+    let cases: &[&[u8]] = &[
+        &[0x0f, 0xa4, 0xd0, 0x05],       // ASM: shld eax, edx, 5
+        &[0x0f, 0xac, 0xd0, 0x05],       // ASM: shrd eax, edx, 5
+        &[0x0f, 0xa5, 0xd0],             // ASM: shld eax, edx, cl
+        &[0x0f, 0xad, 0xd0],             // ASM: shrd eax, edx, cl
+        &[0x66, 0x0f, 0xa4, 0xd0, 0x05], // ASM: shld ax, dx, 5
+        &[0x66, 0x0f, 0xac, 0xd0, 0x05], // ASM: shrd ax, dx, 5
+        &[0x39, 0xd1, 0xd1, 0xd8],       // ASM: cmp ecx, edx; rcr eax, 1
+        &[0x0f, 0xa4, 0x02, 0x09],       // ASM: shld [rdx], eax, 9
+        &[
+            0x0f, 0xa4, 0xd0, 0x09, // ASM: shld eax, edx, 9
+            0x0f, 0x98, 0xc0, // ASM: sets al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        ],
+    ];
+    for &shift in cases {
+        let whole = &[0x48, 0x89, 0xc8][..]; // ASM: mov rax, rcx
+        let p = program64(&[whole, shift, &[0xc3][..]].concat());
+        runs_agree(&p, 0x1_4000_1000);
+    }
+}
+
+/// A double shift shows no mask where its operands are 32-bit values, and a
+/// 64-bit one, or one of a single register, reads as it does without one.
+#[test]
+fn a_double_shift_of_values_of_its_width_shows_no_mask() {
+    let load = [
+        0x8b, 0x01, // ASM: mov eax, [rcx]
+        0x8b, 0x12, // ASM: mov edx, [rdx]
+    ];
+    let whole = [0x48, 0x89, 0xc8]; // ASM: mov rax, rcx
+    let cases: &[(&[u8], &[u8], &str)] = &[
+        (&load, &[0x0f, 0xa4, 0xd0, 0x05], " | "), // ASM: shld eax, edx, 5
+        (&load, &[0x0f, 0xac, 0xd0, 0x05], " | "), // ASM: shrd eax, edx, 5
+        (
+            &whole,
+            &[0x48, 0x0f, 0xa4, 0xd0, 0x05], // ASM: shld rax, rdx, 5
+            "(a1 << 5) | (a2 >> 0x3b)",
+        ),
+        (
+            &whole,
+            &[0x48, 0x0f, 0xac, 0xd0, 0x05], // ASM: shrd rax, rdx, 5
+            "(a1 >> 5) | (a2 << 0x3b)",
+        ),
+        (&whole, &[0x0f, 0xa4, 0xc0, 0x05], "rotl32(a1, 5)"), // ASM: shld eax, eax, 5
+        (&whole, &[0x0f, 0xac, 0xc0, 0x05], "rotr32(a1, 5)"), // ASM: shrd eax, eax, 5
+    ];
+    for &(before, shift, want) in cases {
+        let p = program64(&[before, shift, &[0xc3][..]].concat());
+        let text = runs_agree(&p, 0x1_4000_1000);
+        assert!(text.contains(want), "{want}: {text}");
+        assert!(!text.contains("0xffffffff"), "{text}");
+    }
+}
+
+/// A double shift of two registers by `cl` is written where it is read, not
+/// to a variable first.
+#[test]
+fn a_double_shift_by_a_variable_count_is_one_expression() {
+    let cases = [
+        [0x89, 0xc8, 0x0f, 0xa5, 0xd0, 0xc3], // ASM: mov eax,ecx; shld eax,edx,cl; ret
+        [0x89, 0xc8, 0x0f, 0xad, 0xd0, 0xc3], // ASM: mov eax,ecx; shrd eax,edx,cl; ret
+    ];
+    for code in &cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains("~a1 & 0x1f"), "{text}");
+        assert!(!text.contains(" = "), "{text}");
+    }
+}
+
+/// In 32-bit code a double shift shows no mask: neither in the 64-bit shifts
+/// it is half of, nor after a shift whose overflow C drops itself. None is
+/// written to a variable first.
+#[test]
+fn a_double_shift_in_32_bit_code_shows_no_mask() {
+    let load = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx, [esp+8]
+        0x8b, 0x4c, 0x24, 0x0c, // ASM: mov ecx, [esp+12]
+    ];
+    let cases: &[&[u8]] = &[
+        &[
+            0x0f, 0xa5, 0xc2, // ASM: shld edx, eax, cl
+            0xd3, 0xe0, // ASM: shl eax, cl
+        ],
+        &[
+            0x0f, 0xad, 0xd0, // ASM: shrd eax, edx, cl
+            0xd3, 0xea, // ASM: shr edx, cl
+        ],
+        &[
+            0xc1, 0xe0, 0x08, // ASM: shl eax, 8
+            0x0f, 0xac, 0xd0, 0x10, // ASM: shrd eax, edx, 16
+        ],
+    ];
+    for &shifts in cases {
+        let p = program32(&[&load[..], shifts, &[0xc3][..]].concat());
+        let text = runs_agree(&p, 0x40_1000);
+        assert!(!text.contains("0xffffffff"), "{text}");
+        assert!(!text.contains(" = "), "{text}");
+    }
+}
+
+/// The low half of a product of two 32-bit loads shows no mask under a right
+/// shift, of one register or of the product's two halves (the tick count of
+/// Windows), and is written where it is read.
+#[test]
+fn a_shifted_product_of_32_bit_loads_shows_no_mask() {
+    let halves = [0x0f, 0xac, 0xd0, 0x18]; // ASM: shrd eax, edx, 24
+    let low = [0xc1, 0xe8, 0x18]; // ASM: shr eax, 24
+    let whole = [
+        0x8b, 0x01, // ASM: mov eax, [rcx]
+        0xf7, 0x22, // ASM: mul dword [rdx]
+    ];
+    let word = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx, [esp+8]
+        0x8b, 0x00, // ASM: mov eax, [eax]
+        0xf7, 0x21, // ASM: mul dword [ecx]
+    ];
+    let cases: &[(&[u8], &str)] = &[(&halves, ") >> 0x18) | ((mulhi32(*"), (&low, ") >> 24;")];
+    for &(shift, want) in cases {
+        let wide = program64(&[&whole[..], shift, &[0xc3][..]].concat());
+        let narrow = program32(&[&word[..], shift, &[0xc3][..]].concat());
+        for (p, entry) in [(wide, 0x1_4000_1000), (narrow, 0x40_1000)] {
+            let text = runs_agree(&p, entry);
+            let line = text.lines().find(|l| l.contains(want));
+            let line = line.unwrap_or_else(|| panic!("{want}: {text}"));
+            assert!(line.trim_start().starts_with("return "), "{text}");
+            assert!(!line.contains("0xffffffff"), "{text}");
+        }
+    }
+}
+
+/// A 32-bit value C does not compute in `unsigned int`, or one read past its
+/// 32 bits, is still the machine's.
+#[test]
+fn a_32_bit_value_c_computes_in_another_type_keeps_its_bits() {
+    let cases: &[(&[u8], &str)] = &[
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax, [rcx]
+                0x0f, 0xaf, 0xc2, // ASM: imul eax, edx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "(*(uint32_t*)a1 * a2)",
+        ),
+        (
+            &[
+                0x0f, 0xb7, 0x01, // ASM: movzx eax, word [rcx]
+                0x0f, 0xb7, 0x12, // ASM: movzx edx, word [rdx]
+                0x0f, 0xaf, 0xc2, // ASM: imul eax, edx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "(uint32_t)*(uint16_t*)a1 * *(uint16_t*)a2) >> 3;",
+        ),
+        (
+            &[
+                0x0f, 0xbf, 0x01, // ASM: movsx eax, word [rcx]
+                0x0f, 0xbf, 0x12, // ASM: movsx edx, word [rdx]
+                0x0f, 0xaf, 0xc2, // ASM: imul eax, edx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "return ((*(int16_t*)a1 * *(int16_t*)a2) & 0xffffffff) >> 3;",
+        ),
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax, [rcx]
+                0x8b, 0x12, // ASM: mov edx, [rdx]
+                0x48, 0xc1, 0xe2, 0x20, // ASM: shl rdx, 32
+                0x48, 0x09, 0xd0, // ASM: or rax, rdx
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ][..],
+            "return *(uint32_t*)a1 >> 3;",
+        ),
+        (
+            &[
+                0x8b, 0x01, // ASM: mov eax, [rcx]
+                0x0f, 0xaf, 0x02, // ASM: imul eax, [rdx]
+                0x48, 0x8d, 0x04, 0x00, // ASM: lea rax, [rax+rax]
+            ][..],
+            "*(uint32_t*)a1 * *(uint32_t*)a2",
+        ),
+    ];
+    for &(code, want) in cases {
+        let text = runs_agree(&program64(&[code, &[0xc3][..]].concat()), 0x1_4000_1000);
+        assert!(text.contains(want), "{want}: {text}");
+        assert_eq!(
+            text.matches("_t*)a1").count(),
+            1,
+            "one load is read once: {text}"
+        );
+    }
+}
+
+/// A field only its structure types may be an `int`, and so may a parameter of
+/// an unknown type, so a masked value of them keeps the mask.
+///
+/// `kind` 0 less 1 shifts to 0x7fffffff. An `off64_t` has 64 bits in 32-bit
+/// code too, where 0xffffffff and 1 add to 0.
+#[test]
+fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
+    let cases: &[(&[u8], &str, &str, &str, &str)] = &[
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+                0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
+                0x48, 0xd1, 0xe8, 0xc3, // ASM: dec eax; shr eax, 1; ret
+            ],
+            "hex:0000000000000000",
+            "0x7fffffff",
+            "uint32_t f(Item *item)",
+            "((item->kind - 1) & 0xffffffff) >> 1",
+        ),
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x08, // ASM: mov eax, [esp+8]
+                0x8b, 0x40, 0x04, // ASM: mov eax, [eax+4]
+                0x03, 0x44, 0x24, 0x04, // ASM: add eax, [esp+4]
+                0xd1, 0xe8, 0xc3, // ASM: shr eax, 1; ret
+            ],
+            "0xffffffff,hex:0000000000000000",
+            "0x7fffffff",
+            "uint32_t f(ssize_t base, Item *item)",
+            "((item->kind + base) & 0xffffffff) >> 1",
+        ),
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+                0x8b, 0x00, // ASM: mov eax, [eax]
+                0x03, 0x44, 0x24, 0x08, // ASM: add eax, [esp+8]
+                0xd1, 0xe8, 0xc3, // ASM: shr eax, 1; ret
+            ],
+            "hex:ffffffff,1",
+            "0",
+            "uint32_t f(uint32_t *words, off64_t extra)",
+            "words + extra) & 0xffffffff) >> 1",
+        ),
+    ];
+    let mut o = Overlay::default();
+    let kinds = [(0, "None".to_owned()), (7, "Last".to_owned())];
+    let kinds = build_enum("Kind", 4, &kinds).unwrap();
+    o.types.insert("Kind".to_owned(), kinds);
+    let kind = (4, "kind".to_owned(), parse_type("Kind").unwrap());
+    let item = build_struct("Item", None, &[kind], &o.types, 4).unwrap();
+    o.types.insert("Item".to_owned(), item);
+    for &(code, input, returned, proto, want) in cases {
+        let p = program32(code);
+        let a = Analysis::compute(&p);
+        let run = run_tsv(&p, &a, &Overlay::default(), &format!("0x401000/{input}"));
+        let run = run.expect("runs");
+        assert!(run.contains(&format!("\t{returned}\treturned\t")), "{run}");
+        assert!(run.contains("\tagrees\n"), "{run}");
+        let proto = Proto::parse(proto).expect("a prototype");
+        o.prototypes.insert(0x40_1000, proto);
+        let text = decompile(&p, &a, &o, 0x40_1000).unwrap_or_default();
+        assert!(text.contains(want), "{text}");
     }
 }
 

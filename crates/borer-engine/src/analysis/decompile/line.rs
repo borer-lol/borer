@@ -184,14 +184,23 @@ impl<'a> WordLines<'a> {
     }
 }
 
+/// Where [`IndexedLines`] has its index from.
+#[derive(Debug)]
+enum Words<'a> {
+    /// The lines themselves, read the first time a reader asks.
+    Read(OnceCell<WordLines<'a>>),
+    /// An index the caller keeps over several texts of one function.
+    Kept(&'a WordLines<'a>),
+}
+
 /// A function's lines, with the lines each word is on read the first time
 /// a reader asks for them.
 #[derive(Debug)]
 pub(super) struct IndexedLines<'a> {
     /// The function, header lines included.
     lines: &'a [String],
-    /// Each word with the lines it is on, once read.
-    words: OnceCell<WordLines<'a>>,
+    /// Each word with the lines it is on.
+    words: Words<'a>,
 }
 
 impl<'a> IndexedLines<'a> {
@@ -203,7 +212,25 @@ impl<'a> IndexedLines<'a> {
     pub(super) fn new(lines: &'a [String]) -> Self {
         Self {
             lines,
-            words: OnceCell::new(),
+            words: Words::Read(OnceCell::new()),
+        }
+    }
+
+    /// Returns a function's lines under an index kept from an earlier text of
+    /// it.
+    ///
+    /// Each line must still hold every indexed word it held and be a
+    /// declaration or not as it was. A word written since is not found there,
+    /// so one that is asked for must not be new to its line.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function, header lines included.
+    /// * `words` - The index, of as many lines.
+    pub(super) fn kept(lines: &'a [String], words: &'a WordLines<'a>) -> Self {
+        Self {
+            lines,
+            words: Words::Kept(words),
         }
     }
 
@@ -223,7 +250,10 @@ impl<'a> IndexedLines<'a> {
     ///
     /// The index of [`Self::lines()`].
     pub(super) fn words(&self) -> &WordLines<'a> {
-        self.words.get_or_init(|| WordLines::of(self.lines))
+        match &self.words {
+            Words::Read(words) => words.get_or_init(|| WordLines::of(self.lines)),
+            Words::Kept(words) => words,
+        }
     }
 
     /// Returns the lines that name `word` as a word, in order.

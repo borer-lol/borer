@@ -128,6 +128,64 @@ return strlen(a2) + (uint64_t)a10;
     }
 }
 
+/// Several parameters typed over one index of the lines are typed as over a
+/// fresh one for each, on drawn bodies.
+///
+/// # Panics
+///
+/// When two texts differ, or too few bodies have two parameters written.
+#[test]
+fn parameters_typed_over_one_index_agree_with_a_fresh_one_for_each() {
+    const TYPES: [&str; 6] = ["W", "uint32_t", "int32_t", "uint8_t", "void *", "int16_t"];
+    let pool = [
+        "a1",
+        "a2",
+        "a3",
+        "a1->field_0x0",
+        "a2->field_0x0",
+        "(uint64_t)a1",
+        "(uint64_t)a2",
+        "(int32_t)a1",
+        "(int64_t)(int32_t)a2",
+        "(uint32_t)a3",
+        "(a1 & 0xff)",
+        "(a2 & 0xffffffff)",
+        "(uint8_t)a3",
+        "*(uint8_t*)a1",
+        "*(uint32_t*)(a2 + 4)",
+        "x = ",
+        "local_10 = ",
+        "local_10",
+        "a3 = ",
+        "return ",
+        "strlen(a1)",
+        "strlen(a2)",
+        " + ",
+        " + ",
+        ", ",
+        ";",
+        ";",
+    ];
+    let mut several = 0;
+    for word in ["uint32_t", "uint64_t"] {
+        for seed in 1..=1_200 {
+            let [t1, t2, t3] = [seed, seed / 6, seed / 36]
+                .map(|at| TYPES[usize::try_from(at % 6).expect("a small number")]);
+            let sig = format!("// signature: W f({t1} a1, {t2} a2, {t3} a3)").replace('W', word);
+            let body = drawn_lines(&pool, seed, 8).join(";\n");
+            let text = format!("{sig}\n{word} x;\nint32_t local_10;\n\n{body};\n");
+            let typed = super::type_parameters(&text, word, &BTreeSet::new());
+            assert_eq!(typed, typed_per_parameter(&text, word), "{text}");
+            let (was, now) = (
+                declared_params(&lines(&text)),
+                declared_params(&lines(&typed)),
+            );
+            several += usize::from(was.iter().zip(&now).filter(|(a, b)| a != b).count() > 1);
+        }
+    }
+    assert!(several > 20, "{several}");
+}
+
 /// A parameter whose typing changes no line has nothing to write, so
 /// the casts read for it serve the next parameter.
 ///

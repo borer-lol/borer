@@ -2,6 +2,7 @@
 //! x86 shifts, and the flags of the bit scans and counts.
 
 use super::*;
+use crate::analysis::decompile::expr::rotate::rest_of_count;
 
 /// Returns one bit of a value, as 1 or 0.
 ///
@@ -17,6 +18,38 @@ pub(super) fn bit_at(v: Expr, at: Expr, bits: u8) -> Expr {
         Expr::Const(1),
         bits,
     )
+}
+
+/// Shifts the low `bits` bits of a value right, zeros coming in.
+///
+/// A register read may hold bits above the operand's width, and a right shift
+/// would bring them down into the result, so the value is cut first.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+/// * `by` - The count under [`count_mask`]. An 8-bit or 16-bit shift may take
+///   one at the width or past it (`shr al, cl`), which leaves 0.
+/// * `bits` - Operand width in bits.
+pub(super) fn shift_right(v: Expr, by: Expr, bits: u8) -> Expr {
+    fold(Op::Shr(bits), mask(v, mask_bits(bits)), by, bits)
+}
+
+/// Applies an operation, a logical right shift to the low `bits` bits of its
+/// operand alone ([`shift_right`]).
+///
+/// # Arguments
+///
+/// * `op` - The operation.
+/// * `l` - Left operand, the value a shift moves.
+/// * `r` - Right operand.
+/// * `bits` - Operand width in bits.
+pub(super) fn at_width(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
+    if matches!(op, Op::Shr(_)) {
+        shift_right(l, r, bits)
+    } else {
+        fold(op, l, r, bits)
+    }
 }
 
 /// The bits of its count a shift, a rotate or a double shift takes.
@@ -158,23 +191,17 @@ pub(super) fn double_shift_value(
     bits: u8,
 ) -> Expr {
     let left = mn == Mnemonic::Shld;
-    let (near, far) = if left {
-        (Op::Shl, Op::Shr(bits))
-    } else {
-        (Op::Shr(bits), Op::Shl)
+    let shift = |left: bool, v: Expr, by: Expr| {
+        let op = if left { Op::Shl } else { Op::Shr(bits) };
+        at_width(op, v, by, bits)
     };
     match (bits, cnt) {
         (_, Expr::Const(0)) => dst.clone(),
         (16, Expr::Const(16)) => mask(src, 0xffff),
         (_, &Expr::Const(n)) => fold(
             Op::Or,
-            fold(near, dst.clone(), Expr::Const(n), bits),
-            fold(
-                far,
-                src,
-                Expr::Const(u64::from(bits).saturating_sub(n)),
-                bits,
-            ),
+            shift(left, dst.clone(), Expr::Const(n)),
+            shift(!left, src, Expr::Const(u64::from(bits).saturating_sub(n))),
             bits,
         ),
         (16, _) => {
@@ -198,11 +225,11 @@ pub(super) fn double_shift_value(
             mask(raw, 0xffff)
         }
         _ => {
-            let rest = fold(Op::Sub, Expr::Const(u64::from(bits) - 1), cnt.clone(), bits);
+            let first = shift(!left, src, Expr::Const(1));
             fold(
                 Op::Or,
-                fold(near, dst.clone(), cnt.clone(), bits),
-                fold(far, fold(far, src, Expr::Const(1), bits), rest, bits),
+                shift(left, dst.clone(), cnt.clone()),
+                shift(!left, first, rest_of_count(cnt.clone(), bits)),
                 bits,
             )
         }

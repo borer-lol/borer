@@ -864,8 +864,8 @@ impl<'a> Exec<'_, 'a> {
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
         let again = scalar && self.ahead.reads(key) >= 2;
-        let early = v.size() > MAX_EXPR
-            || again && (v.size() > INLINE_MAX || Self::saved_time(&v)) && !v.partial_idiom();
+        let early = again && (v.size() > INLINE_MAX || Self::saved_time(&v)) && !v.partial_idiom()
+            || v.shows_more_than(MAX_EXPR);
         if early {
             self.big_written.insert(key, v.clone());
         }
@@ -1137,7 +1137,7 @@ impl<'a> Exec<'_, 'a> {
         }
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
-        let written = v.size() > MAX_EXPR || self.ctx.handler_slots.contains(&k);
+        let written = self.ctx.handler_slots.contains(&k) || v.shows_more_than(MAX_EXPR);
         self.set(Key::Slot(k), v);
         if written {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);

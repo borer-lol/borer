@@ -4,6 +4,8 @@ use crate::program::Arch;
 /// Bytes an x86-64 call pushes, the target of a test that names none.
 const X64_PUSHED: i64 = 8;
 
+mod budget;
+
 /// Runs [`super::read_in`] with a fresh [`super::Text`] budget for a test.
 fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
     super::read_in(
@@ -11,7 +13,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
         abbrev,
         strings,
         X64_PUSHED,
-        &mut super::Text::new(strings, info.len()),
+        &mut super::Text::new(strings, info.len() + abbrev.len()),
     )
 }
 
@@ -1061,7 +1063,9 @@ fn one_long_name_named_everywhere_stops_at_the_budget() {
     let budget = text.intern_left;
     let mut read = 0usize;
     for k in 0..name_len {
-        read += text.at(&strings, false, k).map_or(0, |s| s.len());
+        read += text
+            .at(&strings, false, k, super::TAG_SUBPROGRAM)
+            .map_or(0, |s| s.len());
     }
     assert!(read <= budget, "{read} bytes read past {budget}");
     let tails = read_in(&unit(&dies), &abbrev, &strings).subprograms;
@@ -1089,17 +1093,22 @@ fn a_shared_abbreviation_table_is_parsed_once() {
         abbrev.extend_from_slice(&[0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00]);
     }
     abbrev.push(0);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 16 * abbrev.len());
     let mut tables = super::Abbrevs::new(&abbrev);
-    let first = tables.at(0).expect("the table parses");
+    let first = tables.at(0, &mut text).expect("the table parses");
     assert_eq!(first.len(), entries);
     let left = tables.left;
     for _ in 0..1000 {
-        assert!(tables.at(0).is_some());
+        assert!(tables.at(0, &mut text).is_some());
     }
     assert_eq!(tables.left, left, "a second unit parses nothing again");
     let mut parsed = 0usize;
     for offset in (1..abbrev.len()).step_by(3) {
-        parsed += tables.at(offset).map_or(0, |t| t.len());
+        parsed += tables.at(offset, &mut text).map_or(0, |t| t.len());
     }
     assert!(
         parsed <= 2 * entries,
@@ -1115,12 +1124,27 @@ fn a_shared_abbreviation_table_is_parsed_once() {
     for _ in 0..4000 {
         info.extend_from_slice(&unit(&die));
     }
+    let found = read_in(&info, &abbrev, &strings).subprograms;
+    assert_eq!(found.len(), 1, "every unit names f at one address");
+}
+
+/// An entry its unit ends inside is not finished with the next unit's bytes.
+///
+/// The first unit ends after two letters of a function's name, and the bytes
+/// after it would end the name and state an address.
+#[test]
+fn an_entry_cut_by_its_unit_s_end_names_nothing() {
+    let mut whole = b"\x01kept\0".to_vec();
+    whole.extend_from_slice(&0x2000u64.to_le_bytes());
+    whole.push(0x00);
     let strings = Strings {
         text: &[],
         lines: &[],
     };
-    let found = read_in(&info, &abbrev, &strings).subprograms;
-    assert_eq!(found.len(), 1, "every unit names f at one address");
+    let info = [unit(b"\x01ab"), unit(&whole)].concat();
+    let found = read_in(&info, &abbrev(), &strings).subprograms;
+    let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["kept"]);
 }
 
 /// A unit whose stated length runs to the top of the offset space
@@ -1286,7 +1310,7 @@ fn a_unit_past_the_file_s_cap_says_what_it_left_out() {
 
 /// Entries that are no type take none of the heap a unit's types may hold.
 ///
-/// The file may hold 88 types, and between `int` and the pointer to it stand
+/// The file may hold 80 types, and between `int` and the pointer to it stand
 /// 100 entries of each such tag. Abbreviations: 1 a base type, 2 a pointer, 3
 /// a variable, then one with no attribute for each tag: an imported
 /// declaration and module, a template's type and value parameter, and a call
@@ -1330,7 +1354,7 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
 
 /// Parameters a unit drops leave their heap to the units after it.
 ///
-/// The smallest file's heap holds one function and 60 parameters, or 66
+/// The smallest file's heap holds one function and 66 parameters, or 60
 /// functions. The first unit's function has too many parameters, or is a
 /// declaration with nearly as many as fit; the second unit names 40.
 /// Abbreviations: 1 a subprogram with children, 2 a parameter, 3 a
@@ -1363,10 +1387,85 @@ fn dropped_parameters_leave_their_heap_to_later_units() {
     }
 }
 
+/// A local's name is held to the length every other name of the text is.
+#[test]
+fn a_local_s_name_is_as_long_as_an_identifier_may_be() {
+    let longest = "n".repeat(crate::text::OUTSIDE_MAX);
+    assert!(super::local_name_ok(&longest));
+    assert!(!super::local_name_ok(&format!("{longest}n")));
+}
+
+/// A chain of types is charged for the name it ends in, whatever names its
+/// links state, and one that costs more than is left is not spelled.
+///
+/// Entry 1 is a `volatile` named `v` around entry 2, a `const` around entry 3,
+/// whose name is 84 bytes: three links of 100 bytes.
+#[test]
+fn a_type_past_the_work_budget_is_not_spelled() {
+    let node = |tag, name: Option<&str>, inner| super::TypeNode {
+        tag,
+        name: name.map(std::sync::Arc::from),
+        inner,
+        scalar: None,
+    };
+    let base = "b".repeat(84);
+    let nodes = std::collections::BTreeMap::from([
+        (1, node(super::TAG_VOLATILE, Some("v"), Some(2))),
+        (2, node(super::TAG_CONST, None, Some(3))),
+        (3, node(super::TAG_TYPEDEF, Some(&base), None)),
+    ]);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.work_left = 599;
+    let spelled = super::spell(&nodes, Some(1), &mut text);
+    assert_eq!(spelled, Some(format!("volatile const {base}")));
+    assert_eq!(text.work_left, 299);
+    assert_eq!(super::spell(&nodes, Some(1), &mut text), None);
+    assert!(text.spent());
+}
+
+/// A function the walk stops inside for its work lists no parameters, and the
+/// one read before it stays whole.
+///
+/// Of the 16 bytes of work, 8 read `g` and its parameter, 5 read `f` and 3 its
+/// first parameter.
+#[test]
+fn a_function_the_walk_stops_inside_lists_no_parameters() {
+    let mut dies = b"\x01g\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02x\0\0\x01f\0");
+    dies.extend_from_slice(&0x2000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02p\0\x02q\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.work_left = 16;
+    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, X64_PUSHED, &mut text);
+    let listed: Vec<(&str, super::Extent, usize)> = debug
+        .subprograms
+        .iter()
+        .map(|f| (f.name.as_str(), f.extent, f.parameters.len()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("g", super::Extent::Whole, 1),
+            ("f", super::Extent::NameOnly, 0)
+        ]
+    );
+    let note = debug.note().expect("the walk stopped");
+    assert!(note.starts_with("debug info past the work"), "{note}");
+}
+
 /// A function whose parameters do not all fit the walk's heap lists none, and
 /// says so, rather than the ones read first.
 ///
-/// The smallest file's heap holds 59 beside the function and the type it
+/// The smallest file's heap holds 65 beside the function and the type it
 /// returns. Abbreviations: 1 a base type, 2 a
 /// subprogram with children that returns it, 3 a parameter.
 #[test]
@@ -1377,7 +1476,7 @@ fn parameters_past_the_file_s_cap_are_all_left_out() {
     ];
     for (count, extent, listed, skipped) in [
         (50, super::Extent::Whole, 50, 0),
-        (70, super::Extent::NameOnly, 0, 11),
+        (70, super::Extent::NameOnly, 0, 5),
     ] {
         let mut dies = b"\x01int\0\x02f\0".to_vec();
         dies.extend_from_slice(&0x1000u64.to_le_bytes());

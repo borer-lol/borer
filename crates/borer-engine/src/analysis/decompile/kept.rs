@@ -176,6 +176,17 @@ impl Declared {
         let ty = self.stated(name, ALL_BITS);
         ty.is_some_and(|ty| !ty.is_ptr() && matches!(ty.base, Base::Int(bits, _) if bits <= 32))
     }
+
+    /// Tells whether the text declares a name a `uint32_t`, a pointer to one or
+    /// an array of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    pub(super) fn holds_uint(&self, name: &str) -> bool {
+        let ty = self.stated(name, ALL_BITS);
+        ty.is_some_and(|ty| ty.base == UINT.base)
+    }
 }
 
 impl Given {
@@ -302,8 +313,12 @@ pub(super) enum Operand<'t> {
         /// or the wider one the text took the name for.
         was: Wide,
     },
-    /// A 32-bit mask of the value before it.
+    /// A 32-bit mask of the value before it, which names something narrow the
+    /// text took for a word.
     Group,
+    /// A 32-bit mask of a value the text computed from the start in the type C
+    /// gives it: where that is `unsigned int`, the mask changes nothing.
+    Settled,
 }
 
 /// A read of a line that a narrow type may change: a mask or a cast that goes,
@@ -323,6 +338,7 @@ impl Cut<'_> {
         match self.operand {
             Operand::Name { was, .. } => was.cast(),
             Operand::Group => Wide::Uint64.cast(),
+            Operand::Settled => Wide::Uint.cast(),
         }
     }
 }
@@ -600,11 +616,11 @@ fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
         let chooses = callee.and_then(Helper::parse).is_some();
         let cast = match cut.operand {
             Operand::Name { was, .. } => chooses || was != Wide::Int && !whole(),
-            Operand::Group => false,
+            Operand::Group | Operand::Settled => false,
         };
         Fate {
             cast: cast.then(|| cut.cast()),
-            stays: cut.operand == Operand::Group,
+            stays: matches!(cut.operand, Operand::Group | Operand::Settled),
         }
     };
     cuts.iter().map(fate).collect()
@@ -661,6 +677,7 @@ fn judged(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Option<Vec<Fate>
         declared,
         bits: 32,
         result: UINT,
+        masked: false,
         open: false,
         cast: Vec::new(),
         stays: cast.clone(),
@@ -722,7 +739,7 @@ fn marked_tokens(line: &str, cuts: &[Cut<'_>]) -> Option<Vec<Tok>> {
                 toks.extend(masked);
                 toks.push(Tok::Punct(")"));
             }
-            Operand::Group => toks.extend(masked),
+            Operand::Group | Operand::Settled => toks.extend(masked),
         }
         from = cut.span.end;
     }
@@ -802,8 +819,11 @@ struct Line<'t> {
     /// The bits this reading takes for a `long` and for a value the text does
     /// not type.
     bits: u8,
-    /// The type it takes for what an unknown callee returns.
+    /// The type it takes for what an unknown callee returns, and under a mask
+    /// for any value the text does not type.
     result: CTy,
+    /// Whether the value being read is under a 32-bit mask.
+    masked: bool,
     /// Whether it took either: one that did not is the same as any other.
     open: bool,
     /// Whether each mask or cast becomes a cast in this reading.
@@ -819,9 +839,10 @@ impl Line<'_> {
     ///
     /// A call, a field without a layout line, an undeclared name and a `long`
     /// may have 32 bits or 64, so 64-bit text is read at both. A callee may
-    /// return a signed type of either width too. A line with none of these
-    /// gives the same answer in every reading, so one is enough. Whether it has
-    /// one does not depend on `cast`, so all calls note the same readers.
+    /// return a signed type of either width too, and so may a masked field have
+    /// one. A line with none of these gives the same answer in every reading, so
+    /// one is enough. Whether it has one does not depend on `cast`, so all calls
+    /// note the same readers.
     ///
     /// # Arguments
     ///
@@ -858,6 +879,11 @@ impl Line<'_> {
 
     /// Returns any value of the type C gives an expression.
     ///
+    /// One the text does not type may be signed: `a1->kind` reads an `enum` or
+    /// a `LONG` that only a declaration elsewhere types. That matters under a
+    /// mask, which has to stay over an `int`. Anywhere else the text read it as
+    /// unsigned, with the masks and without them.
+    ///
     /// # Arguments
     ///
     /// * `e` - The expression.
@@ -866,9 +892,31 @@ impl Line<'_> {
             Some(field) => self.declared.of(&format!("{name}->{field}"), self.bits),
             None => self.declared.of(name, self.bits),
         };
-        let ty = type_of(e, self.declared.word, &named);
+        let ty = type_of(e, self.declared.word, &named).map(|ty| self.known(ty));
         self.open |= ty.is_none() || !self.declared.given().long.is_empty();
-        Typed::whole(ty.unwrap_or(CTy::int(self.bits, false)))
+        let untyped = if self.masked {
+            self.result
+        } else {
+            CTy::int(self.bits, false)
+        };
+        Typed::whole(ty.unwrap_or(untyped))
+    }
+
+    /// Returns the type a value of a type the text spells is read at.
+    ///
+    /// Of a type this reader does not know (`off64_t`, `ssize_t`) it has the
+    /// name alone. That may be signed, or have 64 bits in 32-bit text too, so
+    /// under a mask it is an `int64_t`, over which the mask stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type.
+    fn known(&self, ty: CTy) -> CTy {
+        if self.masked && !ty.is_ptr() && ty.base == Base::Opaque {
+            Wide::Int64.ty()
+        } else {
+            ty
+        }
     }
 
     /// Returns how many low bits an operation in a type reads of its
@@ -991,7 +1039,7 @@ impl Line<'_> {
             }
             Ast::Cast(ty, x) => {
                 let x = self.value(x);
-                self.converted(x, *ty)
+                self.converted(x, self.known(*ty))
             }
             Ast::Un(Un::Bitcast(_), x) => {
                 let x = self.value(x);
@@ -1075,8 +1123,9 @@ impl Line<'_> {
     /// Returns the value of one of the masks and casts being decided.
     ///
     /// The text took a name as a word, cut by its mask or cast if it has one,
-    /// and a group as a word its mask cut. A group C computes in another type
-    /// than `unsigned int` keeps its mask.
+    /// and a group as a word its mask cut, or as C computes it where nothing in
+    /// it was a word. A group C computes in another type than `unsigned int`
+    /// keeps its mask.
     ///
     /// # Arguments
     ///
@@ -1096,6 +1145,10 @@ impl Line<'_> {
                 (was.ty(), Typed::whole(ty), same)
             }
             Operand::Group => self.group(k, x),
+            Operand::Settled => {
+                let (_, now, same) = self.group(k, x);
+                (now.ty, now, same)
+            }
         };
         let cast = was != now.ty && self.cast.get(k) == Some(&true);
         let now = if cast { now.convert(was) } else { now };
@@ -1115,7 +1168,9 @@ impl Line<'_> {
     /// * `k` - The mask's place among the cuts.
     /// * `x` - The group.
     fn group(&mut self, k: usize, x: &Ast) -> (CTy, Typed, u8) {
+        let outer = std::mem::replace(&mut self.masked, true);
         let x = self.value(x);
+        self.masked = outer;
         let mut now = x.now;
         if now.ty != UINT {
             let mask = Typed::literal(mask_bits(32), UINT);
