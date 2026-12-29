@@ -57,6 +57,7 @@ pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
+pub(crate) use kernel::is_linux_gate;
 pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail, stack_passed};
 pub(in crate::analysis::decompile) use memo::*;
 use needs::Walk;
