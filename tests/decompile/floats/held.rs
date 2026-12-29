@@ -294,3 +294,30 @@ fn a_compared_double_loaded_from_four_bytes_reads_four() {
     assert!(text.contains("*(uint32_t*)a1"), "{text}");
     assert!(!text.contains("*(double*)a1"), "{text}");
 }
+
+/// A `comisd` of four bytes loaded from a global or a stack word reads no more
+/// than those four, though the bytes after the global are the upper half of 1.0.
+#[test]
+fn a_compared_double_loaded_from_a_narrow_variable_reads_it_alone() {
+    let load_global = [0x66, 0x0f, 0x6e, 0x05, 0xf8, 0x0f, 0x00, 0x00]; // ASM: movd xmm0,[0x140002000]
+    let load_word = [0x66, 0x0f, 0x6e, 0x44, 0x24, 0x28]; // ASM: movd xmm0,[rsp+0x28]
+    let compare = [
+        0x66, 0x0f, 0x57, 0xc9, // ASM: xorpd xmm1,xmm1
+        0x66, 0x0f, 0x2f, 0xc1, // ASM: comisd xmm0,xmm1
+        0x89, 0x11, // ASM: mov [rcx],edx
+        0x77, 0x03, // ASM: ja over the next two
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xc3, // ASM: ret
+    ];
+    for load in [&load_global[..], &load_word] {
+        let mut p = program64_with_data(
+            &[load, &compare].concat(),
+            &0x3ff0_0000_0000_0000_u64.to_le_bytes(),
+        );
+        p.sections[1].writable = true;
+        let text = runs_agree(&p, 0x1_4000_1000);
+        assert!(!text.contains("(double*)&"), "{text}");
+    }
+}
