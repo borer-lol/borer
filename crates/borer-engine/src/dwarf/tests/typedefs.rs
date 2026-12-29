@@ -108,13 +108,15 @@ fn a_unit_longer_than_its_section_leaves_every_name_uncertain() {
 }
 
 /// A typedef refused for heap that says what the known one does leaves its name
-/// certain where the unit's map has its type, and uncertain where that had no
-/// room either.
+/// certain where the unit's map has its type.
+///
+/// It is uncertain where the map had no room either. The name may stand in
+/// `.debug_str`.
 #[test]
 fn a_typedef_refused_for_heap_is_compared_with_the_known_one() {
     use dwarf::Meaning::{Type, Unsettled};
     let strings = Strings {
-        text: &[],
+        text: b"T\0",
         lines: &[],
     };
     let base = ("unsigned int", [0x07, 4]);
@@ -123,7 +125,13 @@ fn a_typedef_refused_for_heap_is_compared_with_the_known_one() {
     let mut types_last = vec![0x03; 100];
     types_last.extend(typedefs_after(base.0, base.1, 0, &[]));
     types_last.extend_from_slice(b"\x01T\0\x70\0\0\0");
-    for (again, meaning) in [(types_first, Type("unsigned int")), (types_last, Unsettled)] {
+    let mut stored = typedefs_after(base.0, base.1, 100, &[]);
+    stored.extend_from_slice(b"\x06\0\0\0\0\x0c\0\0\0");
+    for (again, meaning) in [
+        (types_first, Type("unsigned int")),
+        (stored, Type("unsigned int")),
+        (types_last, Unsettled),
+    ] {
         let info = [&*first, &unit(&again)].concat();
         let mut text = dwarf::Text::new(&strings, 0);
         let debug = dwarf::read_in(&info, &GAPS, &strings, X64_PUSHED, &mut text);

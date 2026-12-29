@@ -560,7 +560,9 @@ impl Text {
     /// # Returns
     ///
     /// The string, or why [`string_at`] or a budget gives none. The search for
-    /// its end is work each time it is not shared.
+    /// its end is work each time it is not shared. A type's is returned unshared
+    /// where the heap has no room for it, which has none for its entry either
+    /// ([`own_name_heap`]), so what the entry says of the name is still known.
     pub(super) fn at(
         &mut self,
         strings: &Strings<'_>,
@@ -600,7 +602,11 @@ impl Text {
             self.fits(heap, 0)
         };
         if !held {
-            return Err(NameMissing::Unread);
+            return if function {
+                Err(NameMissing::Unread)
+            } else {
+                Ok(Arc::from(found))
+            };
         }
         self.intern_left = left;
         let s: Arc<str> = Arc::from(found);
