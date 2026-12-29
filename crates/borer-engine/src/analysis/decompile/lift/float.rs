@@ -443,7 +443,7 @@ impl Exec<'_, '_> {
             Expr::Bin(op, l, r) if op.is_float() => self.float_width(l).max(self.float_width(r)),
             Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, x) => self.float_width(x),
             Expr::Ternary(_, a, b) => self.float_width(a).max(self.float_width(b)),
-            Expr::Helper(Helper::Fabs, args) => args.first().and_then(|x| self.float_width(x)),
+            Expr::Helper(h, args) => h.float_width(args, |x| self.float_width(x)),
             Expr::Call(name, _) => libm_width(name).or_else(|| float_lane(v)),
             _ => float_lane(v),
         }

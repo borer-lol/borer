@@ -182,6 +182,31 @@ fn a_compared_sine_a_store_may_change_keeps_its_fraction() {
         0x1_4000_1000,
     );
     assert_eq!(declared(&text, "double"), 2, "{text}");
+    assert!(text.contains("= sin(*(double*)a1);"), "{text}");
+}
+
+/// The rounded `double` an x87 compare read before a store changed its argument
+/// is held as the number, not as its bits.
+#[test]
+fn a_compared_rounding_a_store_may_change_is_held_as_a_double() {
+    let text = decompiled(
+        &program64(&[
+            0xdd, 0x01, // ASM: fld qword [rcx]
+            0xd9, 0xfc, // ASM: frndint
+            0xdd, 0x02, // ASM: fld qword [rdx]
+            0xdf, 0xf1, // ASM: fcomip st0,st1
+            0xdd, 0xd8, // ASM: fstp st0
+            0x4c, 0x89, 0x01, // ASM: mov [rcx],r8
+            0x76, 0x06, // ASM: jbe 0x140001015
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert_eq!(declared(&text, "double"), 2, "{text}");
+    assert!(text.contains("= rint(*(double*)a1);"), "{text}");
 }
 
 /// Both vectors a `ptest` read before a store changed one are held whole.

@@ -645,6 +645,39 @@ impl Helper {
         }
     }
 
+    /// Tells whether the helper returns a float.
+    pub(super) fn returns_float(self) -> bool {
+        matches!(
+            self,
+            Helper::Sqrt | Helper::Fabs | Helper::Rint | Helper::Sin | Helper::Cos | Helper::Tan
+        )
+    }
+
+    /// Returns the width in bits of the float a call to the helper is.
+    ///
+    /// A root and a magnitude are as wide as the argument. The x87 rounding and
+    /// trigonometry are `double`, as C declares those functions.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The call's arguments.
+    /// * `width` - Returns the width of the float an argument is.
+    ///
+    /// # Returns
+    ///
+    /// The width, or `None` for an integer and where the argument has none.
+    pub(super) fn float_width(
+        self,
+        args: &[Expr],
+        width: impl FnOnce(&Expr) -> Option<u8>,
+    ) -> Option<u8> {
+        if matches!(self, Helper::Sqrt | Helper::Fabs) {
+            args.first().and_then(width)
+        } else {
+            self.returns_float().then_some(64)
+        }
+    }
+
     /// Computes the helper's value.
     ///
     /// # Arguments
