@@ -1445,24 +1445,32 @@ impl Exec<'_, '_> {
     /// The stack words it may take arguments from are stored first
     /// ([`Exec::store_kernel_stack`]).
     ///
-    /// The registers it reads are read after this, since a value read from
-    /// memory is written out here.
+    /// A value read from memory that no later instruction reads stays in the
+    /// call's own line, unless a store is written out in front of it.
     ///
     /// # Arguments
     ///
     /// * `read` - The registers the text shows it reading.
-    pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) {
+    ///
+    /// # Returns
+    ///
+    /// What each of them holds, in order.
+    pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) -> Vec<Expr> {
         let kept = self.keep_reads(read.iter().copied());
         self.store_kernel_stack();
-        self.protect_memory();
         self.note_callee_reads();
         let reached = match (self.env.sp, self.ctx.escape_floor) {
             (None, _) => Some(Region::Any(i64::MIN)),
             (Some(_), floor) => floor.map(Region::From),
         };
+        let stores = reached.is_some_and(|region| self.writes_out(region));
+        self.protect_memory_but(if stores { &[] } else { &kept });
         if let Some(region) = reached {
             self.write_out_slots(region);
         }
+        let values = read.iter().map(|k| self.assumed(self.env.get(*k), 64));
+        let values = values.collect();
+        self.release_reads(&kept);
         if let Some(p) = &mut self.ctx.probe {
             p.asm();
         }
@@ -1471,7 +1479,7 @@ impl Exec<'_, '_> {
             self.protect_memory();
         }
         self.end_exposed_tails();
-        self.release_reads(&kept);
+        values
     }
 
     /// Returns the stores an instruction's read writes out.
