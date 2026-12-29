@@ -5,6 +5,7 @@
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::next_steps_for;
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::num::from_usize;
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 /// A push, a pop, a `leave`, stores, loads and calls at a stack offset the
@@ -213,7 +214,6 @@ fn blocks_that_fill_take_little_heap(
     fill: impl Fn(u32) -> Vec<u8>,
     tail: &[u8],
 ) {
-    let _serial = super::serial();
     let filled = |blocks: u32| {
         let mut code = head.to_vec();
         for i in 0..blocks {
@@ -222,11 +222,11 @@ fn blocks_that_fill_take_little_heap(
             code.extend([0xf7, 0xc7]); // ASM: test edi, 1 << (i % 31)
             code.extend((1u32 << (i % 31)).to_le_bytes());
             code.extend([0x0f, 0x85]); // ASM: jnz to the tail
-            let block = u32::try_from(code.len() + 4 - start).unwrap();
+            let block = u32::try_from(code.len() + 4 - start).unwrap_or(u32::MAX);
             code.extend((block * (blocks - 1 - i)).to_le_bytes());
         }
         code.extend(tail);
-        let size = u64::try_from(code.len()).unwrap();
+        let size = from_usize(code.len());
         let text = Section::mapped(".text", 0x1000, 0, size, false, true);
         let p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
         let a = Analysis::compute(&p);
@@ -260,6 +260,7 @@ fn with_dword(opcode: &[u8], last: u32) -> Vec<u8> {
 /// sixteen a block or one.
 #[test]
 fn a_slot_filled_per_block_decompiles_in_little_heap() {
+    let _serial = super::serial();
     for (short, fills) in [(128, 16), (256, 1)] {
         blocks_that_fill_take_little_heap(
             Arch::X86_64,
@@ -282,6 +283,7 @@ fn a_slot_filled_per_block_decompiles_in_little_heap() {
 /// heap.
 #[test]
 fn a_room_pushed_per_block_decompiles_in_little_heap() {
+    let _serial = super::serial();
     blocks_that_fill_take_little_heap(
         Arch::X86,
         &[
@@ -304,6 +306,7 @@ fn a_room_pushed_per_block_decompiles_in_little_heap() {
 /// own decompile in little heap.
 #[test]
 fn a_wide_access_per_block_decompiles_in_little_heap() {
+    let _serial = super::serial();
     blocks_that_fill_take_little_heap(
         Arch::X86_64,
         &[0x48, 0x81, 0xec, 0x00, 0x00, 0x04, 0x00], // ASM: sub rsp, 0x40000
@@ -325,6 +328,7 @@ fn a_wide_access_per_block_decompiles_in_little_heap() {
 /// little heap.
 #[test]
 fn an_alloca_per_block_decompiles_in_little_heap() {
+    let _serial = super::serial();
     blocks_that_fill_take_little_heap(
         Arch::X86_64,
         &[
