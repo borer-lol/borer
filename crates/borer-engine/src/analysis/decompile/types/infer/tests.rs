@@ -448,7 +448,10 @@ fn zeroed_names_read_once_agree_with_a_search() {
         "var2",
     ];
     for seed in [3, 0x51_7cc1_b727_220a] {
-        for lines in drawn_lines(&pool, seed, 400).iter().map(|l| vec![l.clone()]) {
+        for lines in drawn_lines(&pool, seed, 400)
+            .iter()
+            .map(|l| vec![l.clone()])
+        {
             let casts = Casts::of(&lines);
             for index in ["var1", "var10", "var2", "var"] {
                 let searched = lines.iter().any(|l| {
@@ -489,7 +492,10 @@ fn stores_past_the_field_offsets_read_the_declarations_once() {
         DECLARATIONS_READ.with(std::cell::Cell::get)
     };
     let (once, twice) = (read(100), read(200));
-    assert!((100..=2 * once).contains(&twice), "{once} and {twice} lines");
+    assert!(
+        (100..=2 * once).contains(&twice),
+        "{once} and {twice} lines"
+    );
 }
 
 /// A copy read only as a byte reads as one, and a longer name that
