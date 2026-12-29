@@ -14,6 +14,91 @@ pub(in crate::analysis::decompile) struct Status {
     pub read: bool,
 }
 
+/// What an instruction does with the outcome in the status word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) enum StatusUse {
+    /// Fetches it.
+    Reads,
+    /// Leaves an outcome of its own there.
+    Sets,
+    /// Leaves the function, for good or for a callee that compares too.
+    Ends,
+    /// Nothing.
+    Keeps,
+}
+
+/// Tells for each instruction of a block whether it or a later one may fetch
+/// the outcome in the status word once it has run. Past the block one may.
+///
+/// # Arguments
+///
+/// * `instrs` - The block's instructions.
+/// * `used` - What one of them does with the outcome.
+pub(in crate::analysis::decompile) fn status_needed<I>(
+    instrs: &[I],
+    used: impl Fn(&I) -> StatusUse,
+) -> Vec<bool> {
+    let mut later = true;
+    let mut needed: Vec<bool> = instrs
+        .iter()
+        .rev()
+        .map(|i| match used(i) {
+            StatusUse::Reads => {
+                later = true;
+                true
+            }
+            StatusUse::Sets => std::mem::replace(&mut later, false),
+            StatusUse::Ends => {
+                later = false;
+                false
+            }
+            StatusUse::Keeps => later,
+        })
+        .collect();
+    needed.reverse();
+    needed
+}
+
+/// Returns what an x86 instruction does with the outcome in the status word.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+pub(super) fn status_use(instr: &Instruction) -> StatusUse {
+    match instr.flow_control() {
+        FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => StatusUse::Ends,
+        _ if matches!(instr.mnemonic(), Mnemonic::Fnstsw | Mnemonic::Fstsw)
+            && instr.op0_register() == Register::AX =>
+        {
+            StatusUse::Reads
+        }
+        _ if writes_status(instr) => StatusUse::Sets,
+        _ => StatusUse::Keeps,
+    }
+}
+
+/// Tells whether an instruction writes the condition bits of the status word:
+/// a compare, `fxam` and `fprem` leave an outcome of their own there,
+/// `fsincos` clears `C2`, `fninit` and `fldenv` replace them all. The decoder
+/// lists no flag for the ones that load the whole x87 state.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+pub(super) fn writes_status(instr: &Instruction) -> bool {
+    let written = instr.rflags_written() | instr.rflags_cleared();
+    written & (RflagsBits::C0 | RflagsBits::C2 | RflagsBits::C3) != 0
+        || matches!(
+            instr.mnemonic(),
+            Mnemonic::Fxrstor
+                | Mnemonic::Fxrstor64
+                | Mnemonic::Xrstor
+                | Mnemonic::Xrstor64
+                | Mnemonic::Xrstors
+                | Mnemonic::Xrstors64
+        )
+}
+
 impl Status {
     /// Returns the outcome of a compare nothing has read.
     ///
@@ -56,9 +141,7 @@ impl Env {
     }
 
     /// Forgets the compare an instruction writes the condition bits of the
-    /// status word over: `fxam` and `fprem` leave an outcome of their own
-    /// there, `fsincos` clears `C2`, `fninit` and `fldenv` replace them all.
-    /// The decoder lists no flag for the ones that load the whole x87 state.
+    /// status word over ([`writes_status`]).
     ///
     /// PERF: this runs for every instruction, so the decoder's tables are
     /// asked only while a compare waits.
@@ -67,20 +150,7 @@ impl Env {
     ///
     /// * `instr` - The instruction about to run.
     pub(super) fn overwrite_status(&mut self, instr: &Instruction) {
-        if self.status.is_none() {
-            return;
-        }
-        let written = instr.rflags_written() | instr.rflags_cleared();
-        let loaded = matches!(
-            instr.mnemonic(),
-            Mnemonic::Fxrstor
-                | Mnemonic::Fxrstor64
-                | Mnemonic::Xrstor
-                | Mnemonic::Xrstor64
-                | Mnemonic::Xrstors
-                | Mnemonic::Xrstors64
-        );
-        if loaded || written & (RflagsBits::C0 | RflagsBits::C2 | RflagsBits::C3) != 0 {
+        if self.status.is_some() && writes_status(instr) {
             self.status = None;
         }
     }
