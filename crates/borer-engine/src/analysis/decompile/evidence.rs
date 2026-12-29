@@ -16,10 +16,11 @@
 //! are spelling: no line reads anything else for them.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 
 use super::lexer::{Lex, Line};
 use super::vars::source::written;
-use super::vars::{Parts, declaration, is_var_name, parts};
+use super::vars::{PREFIX, Parts, declaration, is_var_name, parts};
 use super::*;
 use crate::analysis::typelib::{self, Decl, Os, Pass};
 use crate::program::BinaryFormat;
@@ -165,14 +166,32 @@ pub(super) fn argument_of<'t>(l: &Line<'t>, k: usize) -> Option<(&'t str, usize,
 ///
 /// # Arguments
 ///
-/// * `l` - The line.
+/// * `line` - The line.
 ///
 /// # Returns
 ///
 /// The variable and the right side, or `None`.
-fn assignment<'t>(l: &Line<'t>) -> Option<(&'t str, &'t str)> {
-    let (lhs, rhs) = l.text.trim().strip_suffix(';')?.split_once(" = ")?;
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = line.trim().strip_suffix(';')?.split_once(" = ")?;
     (is_var_name(lhs) && !rhs.contains(" = ")).then_some((lhs, rhs))
+}
+
+/// The handle or pointer type a declared API hands back.
+///
+/// # Arguments
+///
+/// * `call` - One call and nothing else ([`lone_call`]).
+/// * `formats` - The formats whose declarations the calls read, first
+///   match wins ([`any_decl`]).
+///
+/// # Returns
+///
+/// The type, or `None` for any other result and any other callee.
+fn pointer_result(call: &str, formats: &[BinaryFormat]) -> Option<&'static str> {
+    let (callee, _) = call.split_once('(')?;
+    any_decl(callee, formats)
+        .map(|(d, _)| d.ret)
+        .filter(|r| VOID_POINTERS.contains(r) || typelib::struct_pointer(r))
 }
 
 /// Names and types the variables the webs pass made from the evidence the
@@ -202,6 +221,9 @@ pub(super) fn name_vars(text: &str, word: u8, format: Option<BinaryFormat>) -> S
 /// Types the variables and names them ([`retype`], [`names`]) on one
 /// reading of the body, whose lines the typing leaves as they are.
 ///
+/// The body is split into tokens whole only for a text that changes: the
+/// evidence is on few of its lines, and most texts hold none.
+///
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
@@ -217,13 +239,14 @@ fn type_and_name(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Strin
     if rename_candidates(p.head.get(p.decls..)?).0.is_empty() {
         return None;
     }
-    let lines: Vec<Line<'_>> = p.body.iter().map(|t| Line::of(t)).collect();
-    let retyped = retype(&p, &lines, word, formats);
+    let retyped = retype(&p, word, formats);
     let head: Vec<&str> = match &retyped {
         Some(head) => head.iter().map(String::as_str).collect(),
         None => p.head,
     };
-    let names = names(&head, &lines, formats);
+    let lines: LazyCell<Vec<Line<'_>>, _> =
+        LazyCell::new(|| p.body.iter().map(|t| Line::of(t)).collect());
+    let names = names(&head, &p.body, formats, || taken_names(&head, &lines));
     if retyped.is_none() && names.is_empty() {
         return None;
     }
@@ -253,10 +276,12 @@ fn type_and_name(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Strin
 /// the same way: no line reads its fields, so their layout is never
 /// claimed.
 ///
+/// Only a variable some line assigns such a result can take a type, so
+/// only the lines that name one are split into tokens.
+///
 /// # Arguments
 ///
 /// * `p` - A decompiled function.
-/// * `lines` - Its body's lines.
 /// * `word` - The machine word in bits.
 /// * `formats` - The formats whose declarations the calls read, first
 ///   match wins ([`any_decl`]).
@@ -264,18 +289,17 @@ fn type_and_name(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Strin
 /// # Returns
 ///
 /// The header and the declarations retyped, or `None` when none changes.
-fn retype<'t>(
-    p: &Parts<'t>,
-    lines: &[Line<'t>],
-    word: u8,
-    formats: &[BinaryFormat],
-) -> Option<Vec<String>> {
+fn retype(p: &Parts<'_>, word: u8, formats: &[BinaryFormat]) -> Option<Vec<String>> {
     let word_ty = if word == 32 { "uint32_t" } else { "uint64_t" };
+    let handed: BTreeSet<&str> = (p.body.iter().filter_map(|t| assignment(t)))
+        .filter(|(_, rhs)| lone_call(rhs) && pointer_result(rhs, formats).is_some())
+        .map(|(var, _)| var)
+        .collect();
     let mut found: BTreeMap<&str, Option<&'static str>> = BTreeMap::new();
     for d in p.head.get(p.decls..)? {
         if let Some((_, items)) = declaration(d).filter(|(ty, _)| *ty == word_ty) {
             for (stars, n) in items {
-                if stars.is_empty() && is_var_name(n) {
+                if stars.is_empty() && handed.contains(n) {
                     found.insert(n, None);
                 }
             }
@@ -285,8 +309,12 @@ fn retype<'t>(
         return None;
     }
     let mut refused: BTreeSet<&str> = BTreeSet::new();
-    for l in lines {
-        let def = assignment(l).filter(|(_, rhs)| lone_call(rhs));
+    let names_one = |t: &&&str| tokens(t).any(|w| found.contains_key(w));
+    let lines: Vec<Line<'_>> = (p.body.iter().filter(names_one))
+        .map(|t| Line::of(t))
+        .collect();
+    for l in &lines {
+        let def = assignment(l.text).filter(|(_, rhs)| lone_call(rhs));
         for (k, tok) in l.toks.iter().enumerate() {
             let Some(w) = l
                 .text
@@ -296,10 +324,7 @@ fn retype<'t>(
                 continue;
             };
             if k == 0 && def.is_some_and(|(v, _)| v == w) {
-                let ret = def
-                    .and_then(|(_, rhs)| rhs.split_once('('))
-                    .and_then(|(callee, _)| any_decl(callee, formats).map(|(d, _)| d.ret))
-                    .filter(|r| VOID_POINTERS.contains(r) || typelib::struct_pointer(r));
+                let ret = def.and_then(|(_, rhs)| pointer_result(rhs, formats));
                 match (ret, found.get(w).copied().flatten()) {
                     (Some(r), None) => {
                         found.insert(w, Some(r));
@@ -411,6 +436,23 @@ fn holds_comment(line: &str) -> bool {
     line.split('/').skip(1).any(|rest| rest.starts_with('*'))
 }
 
+/// Tells whether a line may pass a word asked for as a whole argument, as
+/// every line [`argument_of`] answers for does.
+///
+/// # Arguments
+///
+/// * `line` - The line. One with a comment inside may always.
+/// * `asked` - Whether a word is asked for.
+fn may_pass(line: &str, asked: impl Fn(&str) -> bool) -> bool {
+    let whole = |(at, _): (usize, &str)| {
+        let argument = line.get(at + 1..).unwrap_or("").trim_start();
+        let rest = argument.trim_start_matches(is_ident_char);
+        let word = argument.strip_suffix(rest).unwrap_or("");
+        asked(word) && rest.trim_start().starts_with([')', ','])
+    };
+    line.match_indices(['(', ',']).any(whole) || holds_comment(line)
+}
+
 /// Tells whether a line may pass a number or a named constant as a whole
 /// argument, as every line [`name_constants`] rewrites does.
 ///
@@ -418,13 +460,38 @@ fn holds_comment(line: &str) -> bool {
 ///
 /// * `line` - The line. One with a comment inside may always.
 fn passes_constant(line: &str) -> bool {
-    let whole = |(at, _): (usize, &str)| {
-        let argument = line.get(at + 1..).unwrap_or("").trim_start();
-        let rest = argument.trim_start_matches(is_ident_char).trim_start();
-        argument.starts_with(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase())
-            && rest.starts_with([')', ','])
-    };
-    line.match_indices(['(', ',']).any(whole) || holds_comment(line)
+    may_pass(line, |w| {
+        w.starts_with(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase())
+    })
+}
+
+/// Splits a line into tokens when it may pass a name asked for as a whole
+/// argument ([`argument_of`]).
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `asked` - Whether a name is asked for.
+///
+/// # Returns
+///
+/// The line, or `None` when it passes no such name.
+///
+/// # Panics
+///
+/// In a debug build, when a line it leaves unread passes one.
+fn passing(line: &str, asked: impl Fn(&str) -> bool) -> Option<Line<'_>> {
+    if may_pass(line, &asked) {
+        return Some(Line::of(line));
+    }
+    debug_assert!(
+        {
+            let l = Line::of(line);
+            (0..l.toks.len()).all(|k| !asked(l.word(k)) || argument_of(&l, k).is_none())
+        },
+        "a line left unread passes a name: {line}"
+    );
+    None
 }
 
 /// Names the constants a declared API takes by the group its parameter
@@ -653,17 +720,20 @@ fn rename_candidates<'t>(
 /// # Arguments
 ///
 /// * `head` - The header and declaration lines.
-/// * `lines` - The body's lines.
+/// * `body` - The body's lines.
 /// * `formats` - The formats whose declarations the calls read, first
 ///   match wins ([`any_decl`]).
+/// * `taken` - Returns the names the text spells ([`taken_names`]), asked
+///   for once some variable may take a name.
 ///
 /// # Returns
 ///
 /// Each variable that takes a name, with it.
 fn names<'t>(
     head: &[&'t str],
-    lines: &[Line<'t>],
+    body: &[&'t str],
     formats: &[BinaryFormat],
+    taken: impl FnOnce() -> BTreeSet<String>,
 ) -> BTreeMap<&'t str, String> {
     let decls = head.get(header_len(head)..).unwrap_or_default();
     let (mut vars, sole_local) = rename_candidates(decls);
@@ -675,12 +745,12 @@ fn names<'t>(
             *slot = Some((rank, name.to_owned()));
         }
     };
-    offer_names(decls, lines, formats, &mut offer);
-    let counters = loop_counters(lines, sole_local);
+    offer_names(decls, body, formats, &mut offer);
+    let counters = loop_counters(body, sole_local);
     if counters.is_empty() && vars.values().all(Option::is_none) {
         return BTreeMap::new();
     }
-    let mut taken = taken_names(head, lines);
+    let mut taken = taken();
     let mut order: Vec<(usize, &str)> = vars
         .iter()
         .filter(|(_, e)| e.is_some())
@@ -721,13 +791,13 @@ fn names<'t>(
 /// # Arguments
 ///
 /// * `decls` - The declaration lines.
-/// * `lines` - The body's lines.
+/// * `body` - The body's lines.
 /// * `formats` - The formats whose declarations the calls read, first
 ///   match wins ([`any_decl`]).
 /// * `offer` - Takes a variable, the evidence's rank and the name.
 fn offer_names(
     decls: &[&str],
-    lines: &[Line<'_>],
+    body: &[&str],
     formats: &[BinaryFormat],
     offer: &mut impl FnMut(&str, Rank, &str),
 ) {
@@ -737,12 +807,11 @@ fn offer_names(
         .filter(|(ty, _)| *ty == "HANDLE")
         .flat_map(|(_, items)| items.into_iter().map(|(_, n)| n))
         .collect();
-    for l in lines {
-        for (k, tok) in l.toks.iter().enumerate() {
-            let Some(w) = l.text.get(tok.at..tok.end).filter(|w| is_var_name(w)) else {
-                continue;
-            };
-            let Some((callee, i, _)) = argument_of(l, k) else {
+    for line in body.iter().filter(|l| l.contains(PREFIX)) {
+        let passing = passing(line, is_var_name);
+        for (l, k) in (passing.iter()).flat_map(|l| (0..l.toks.len()).map(move |k| (l, k))) {
+            let w = l.word(k);
+            let Some((callee, i, _)) = argument_of(l, k).filter(|_| is_var_name(w)) else {
                 continue;
             };
             if let Some(param) = decl(callee, formats).and_then(|d| d.params.get(i)) {
@@ -755,14 +824,14 @@ fn offer_names(
                 offer(w, Rank::Type, "fp");
             }
         }
-        if let Some((var, rhs)) = assignment(l)
+        if let Some((var, rhs)) = assignment(line)
             && let Some((_, field)) = rhs.rsplit_once("->")
             && !rhs.contains(['(', ' ', '['])
             && !field.starts_with("field_")
         {
             offer(var, Rank::Field, field);
         }
-        if let Some((var, rhs)) = assignment(l).filter(|(_, rhs)| lone_call(rhs))
+        if let Some((var, rhs)) = assignment(line).filter(|(_, rhs)| lone_call(rhs))
             && let Some((callee, _)) = rhs.split_once('(')
             && let Some((d, _)) = any_decl(callee, formats)
         {
@@ -838,17 +907,20 @@ fn handle_name(callee: &str) -> String {
 ///
 /// # Arguments
 ///
-/// * `lines` - The body's lines.
+/// * `body` - The body's lines.
 /// * `sole_local` - The function's sole `int32_t` stack slot, when it has only one.
 ///
 /// # Returns
 ///
 /// The counters in the order their loops open.
-fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t str, usize)> {
+fn loop_counters<'t>(body: &[&'t str], sole_local: Option<&str>) -> Vec<(&'t str, usize)> {
     let mut loops: Vec<(&'t str, usize, usize)> = Vec::new();
-    for (a, l) in lines.iter().enumerate() {
-        let t = l.text.trim();
-        let Some(header) = t.strip_prefix("for (").and_then(|h| h.strip_suffix(") {")) else {
+    for (a, l) in body.iter().enumerate() {
+        let Some(header) = l
+            .trim()
+            .strip_prefix("for (")
+            .and_then(|h| h.strip_suffix(") {"))
+        else {
             continue;
         };
         let clauses: Vec<&str> = header.split("; ").collect();
@@ -865,11 +937,10 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
         if !(stepped && named) || word_positions(cond, var).is_empty() {
             continue;
         }
-        let pad = indent_of(l.text);
-        let Some(b) = (a + 1..lines.len()).find(|&b| {
-            lines
-                .get(b)
-                .is_some_and(|e| indent_of(e.text) == pad && e.text.trim_start().starts_with('}'))
+        let pad = indent_of(l);
+        let Some(b) = (a + 1..body.len()).find(|&b| {
+            body.get(b)
+                .is_some_and(|e| indent_of(e) == pad && e.trim_start().starts_with('}'))
         }) else {
             continue;
         };
@@ -878,14 +949,13 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
     if loops.is_empty() {
         return Vec::new();
     }
-    let texts: Vec<&str> = lines.iter().map(|l| l.text).collect();
     let counters: Vec<String> = loops.iter().map(|(var, ..)| (*var).to_owned()).collect();
-    let uses = WordLines::of_words(&texts, &counters);
+    let uses = WordLines::of_words(body, &counters);
     loops.retain(|&(var, a, b)| {
         uses.on(var).iter().all(|&k| {
             let returned = Some(var) == sole_local
                 && k == b + 1
-                && texts[k].trim_start().starts_with("return ");
+                && body[k].trim_start().starts_with("return ");
             (a..=b).contains(&k) || returned
         })
     });
@@ -908,8 +978,8 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
 )]
 mod tests {
     use super::{
-        ANY_FORMAT, Lex, Line, argument_of, loop_counters, name_vars, parts, passes_constant,
-        retype, tests_call, type_and_name, written,
+        ANY_FORMAT, Lex, Line, argument_of, loop_counters, may_pass, name_vars, parts,
+        passes_constant, retype, tests_call, type_and_name, written,
     };
     use crate::analysis::decompile::line::word_positions;
     use crate::analysis::decompile::verify::Rng;
@@ -972,9 +1042,8 @@ mod tests {
         assert!(unknown.contains("MaxCharCount"), "{unknown}");
     }
 
-    /// A line the constant and the truth rewrites leave unread holds no
-    /// token either would write: no number or named constant that is a whole
-    /// argument, and no closing parenthesis compared with zero.
+    /// A line left unread holds no token its reader would write: no constant
+    /// passed whole, no call compared with zero, no name asked for.
     #[test]
     fn a_line_left_unread_holds_nothing_to_respell() {
         const PIECES: [&str; 18] = [
@@ -982,7 +1051,7 @@ mod tests {
             "\"s(0)\"", "/* 1 */", "&&",
         ];
         let mut rng = Rng(0x756e_7265);
-        let (mut constants, mut calls) = (0, 0);
+        let (mut constants, mut calls, mut names) = (0, 0, 0);
         for _ in 0..20_000 {
             let line: String = (0..1 + rng.below(12)).map(|_| rng.pick(&PIECES)).collect();
             let l = Line::of(&line);
@@ -994,12 +1063,17 @@ mod tests {
                 let compared = l.is(k + 1, "==") || l.is(k + 1, "!=");
                 l.is(k, ")") && compared && l.word(k + 2) == "0"
             });
+            let named =
+                (0..l.toks.len()).any(|k| l.word(k) == "a1" && argument_of(&l, k).is_some());
             assert!(passes_constant(&line) || !passed, "{line}");
+            assert!(may_pass(&line, |w| w == "a1") || !named, "{line}");
             assert!(tests_call(&line) || !tested, "{line}");
             constants += usize::from(passed);
             calls += usize::from(tested);
+            names += usize::from(named);
         }
         assert!(constants > 100 && calls > 100, "{constants} {calls}");
+        assert!(names > 5, "{names}");
     }
 
     /// The lines the naming reads after the typing are those of the typed
@@ -1027,7 +1101,7 @@ mod tests {
             let text = function(&["uint64_t var1, var2, var3;", "int32_t local_8;"], &body);
             let p = parts(&text).expect("a header and a body");
             let lines: Vec<Line<'_>> = p.body.iter().map(|t| Line::of(t)).collect();
-            let Some(head) = retype(&p, &lines, WORD, &ANY_FORMAT) else {
+            let Some(head) = retype(&p, WORD, &ANY_FORMAT) else {
                 continue;
             };
             let after = written(head.clone(), &lines, true, |_| None);
@@ -1046,6 +1120,25 @@ mod tests {
             );
         }
         assert!(typed > 100 && named > 100, "{typed} typed, {named} named");
+    }
+
+    /// A variable a handle API assigns takes its type only when no other
+    /// line refuses it, wherever that line is: one in a string or a longer
+    /// name is no use of it.
+    #[test]
+    fn every_line_naming_a_handle_has_its_say() {
+        let typed = |line: &str| {
+            let body = ["var2 = sub_1(a1);", "var1 = GetProcessHeap();", line];
+            let text = function(&["uint64_t var1, var2;"], &body);
+            let p = parts(&text).expect("a header and a body");
+            retype(&p, WORD, &ANY_FORMAT).is_some()
+        };
+        for line in ["sub_2(var1);", "var2 = var11 + 1;", "sub_2(\"var1 + 1\");"] {
+            assert!(typed(line), "{line}");
+        }
+        for line in ["var2 = var1 + 1;", "var1 = 7;", "var1 = sub_2(a1);"] {
+            assert!(!typed(line), "{line}");
+        }
     }
 
     /// A variable passed whole to a declared API takes the parameter's
@@ -1167,8 +1260,7 @@ HANDLE hProcessHeap;"
                     want.push(var);
                 }
             }
-            let lines: Vec<Line<'_>> = text.iter().map(|t| Line::of(t)).collect();
-            let found: Vec<&str> = loop_counters(&lines, sole)
+            let found: Vec<&str> = loop_counters(&text, sole)
                 .into_iter()
                 .map(|(var, _)| var)
                 .collect();
