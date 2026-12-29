@@ -1191,7 +1191,10 @@ pub(crate) fn kept(program: &Program, analysis: &Analysis) -> Arc<Kept> {
         .collect();
         let of = |alone: fn(&Own) -> bool, floor: usize| {
             let own = own.iter().filter(|o| alone(o));
-            let mut kept = closed(&own.map(|o| (o.entry, &o.targets[..])).collect::<Vec<_>>());
+            let mut kept = closed(
+                &own.map(|o| (o.entry, o.targets.as_slice()))
+                    .collect::<Vec<_>>(),
+            );
             kept.retain(|&entry| {
                 analysis.function(entry).is_some_and(|f| {
                     f.instr_count > floor && f.blocks.iter().any(|b| b.term == BlockTerm::Ret)
@@ -1386,7 +1389,9 @@ pub(crate) fn x87_kept(program: &Program, analysis: &Analysis) -> Arc<BTreeSet<u
         .into_iter()
         .flatten()
         .collect();
-        let calls = calls.iter().map(|(entry, calls)| (*entry, &calls[..]));
+        let calls = calls
+            .iter()
+            .map(|(entry, calls)| (*entry, calls.as_slice()));
         closed(&calls.collect::<Vec<_>>())
     })
 }
