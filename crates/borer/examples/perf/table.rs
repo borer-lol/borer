@@ -8,7 +8,8 @@ use borer_engine::analysis::decompile::{Detail, answer, decompile_shown_all};
 use borer_engine::analysis::find::{Query, everywhere};
 use borer_engine::analysis::libnames::find_library_names;
 use borer_engine::analysis::render::{
-    GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph, symbol_rows,
+    FunctionOrder, GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph,
+    function_rows, symbol_rows,
 };
 use borer_engine::analysis::stats::string_density;
 use borer_engine::analysis::{Analysis, Analyzed, Overlay, resolve};
@@ -38,6 +39,7 @@ pub(crate) fn all() -> Vec<Scenario> {
         sweeps(),
         indexes(),
         searches(),
+        function_pages(),
         string_pages(),
         symbol_lookups(),
         class_queries(),
@@ -527,6 +529,30 @@ fn searches() -> Vec<Scenario> {
             Sizes::Of("functions", &[1_000, 4_000, 16_000]),
             |n| ready(programs::family(n)),
             |r| everywhere(&r.p, &r.a, &r.o, &Query::parse("f0001"), PAGE),
+            shown,
+        ),
+    ]
+}
+
+/// Measures how a page or a count scales with the number of functions.
+fn function_pages() -> Vec<Scenario> {
+    let sizes = || Sizes::Of("functions", &[1_000, 4_000, 16_000]);
+    let setup = |n| ready(programs::family(n));
+    vec![
+        scenario(
+            "search/function-count",
+            "the function count with largest-first ordering requested",
+            sizes(),
+            setup,
+            |r| function_rows(&r.a, &r.o, None, FunctionOrder::Size, 0, 0),
+            shown,
+        ),
+        scenario(
+            "search/function-largest",
+            "one page of the largest functions",
+            sizes(),
+            setup,
+            |r| function_rows(&r.a, &r.o, None, FunctionOrder::Size, 0, PAGE),
             shown,
         ),
     ]

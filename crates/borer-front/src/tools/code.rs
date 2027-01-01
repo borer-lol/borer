@@ -73,7 +73,7 @@ pub fn functions(h: &dyn Held, p: &FunctionsParams) -> Result<String, Failure> {
     run(h, Need::Code(Feature::Discover), |s| {
         let (a, o) = (s.analysis(), s.overlay());
         let rows =
-            render::function_rows(a, o, p.filter.as_deref(), order, page.offset, page.limit.n);
+            render::function_rows(a, o, p.filter.as_deref(), order, page.offset, page.rows());
         Ok(if page.count_only {
             rows.counted()
         } else {
