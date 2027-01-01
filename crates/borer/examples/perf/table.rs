@@ -486,6 +486,22 @@ fn indexes() -> Vec<Scenario> {
 fn searches() -> Vec<Scenario> {
     vec![
         scenario(
+            "search/annotation-page",
+            "one page of findings with questions counted separately",
+            Sizes::Of("comments", &[10_000, 40_000, 160_000]),
+            programs::comments,
+            |o| {
+                borer_engine::analysis::render::annotations_tsv(
+                    o,
+                    &borer_engine::text::Filter::new(None),
+                    0,
+                    PAGE,
+                    false,
+                )
+            },
+            shown,
+        ),
+        scenario(
             "search/bytes",
             "a byte pattern with a wildcard",
             Sizes::Of("KiB", &[1_024, 4_096, 16_384]),
