@@ -14,11 +14,14 @@
 //! what makes a partial reader safe: a form this does not interpret still
 //! has a known length.
 //!
-//! DWARF 2 through 5 are read. On a stripped image the section names are
-//! gone, so the sections are found by the shape of their bytes
-//! ([`crate::headers::sniff_section`]) rather than by name.
+//! DWARF 2 through 5 are read, the strings and addresses a DWARF 5 unit states
+//! by index through its own part of `.debug_str_offsets` and `.debug_addr`. On
+//! a stripped image the section names are gone, so the sections are found by
+//! the shape of their bytes ([`crate::headers::sniff_section`]) rather than by
+//! name.
 
 mod budget;
+mod index;
 
 use crate::analysis::utypes::{
     ARRAY_LEN_MAX, CONTROL_WORDS, ENUM_VALUES_MAX, FIELDS_MAX, TypeExpr, UserField, UserStruct,
@@ -27,12 +30,13 @@ use crate::analysis::utypes::{
 use crate::isa::Isa;
 use crate::num::from_usize;
 use crate::program::{Arch, Section};
-use crate::text::OUTSIDE_MAX;
+use crate::text::{Names, OUTSIDE_MAX};
 use budget::{
     ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, MEMBER_HEAP, Missed, NODE_HEAP,
     PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
     UNPARSED_HEAP, boxes_heap, keep,
 };
+use index::{IndexSections, UnitTables, fixed_address, form_index, indexed, unit_tables};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -151,9 +155,6 @@ const TAG_GNU_CALL_SITE_PARAMETER: u64 = 0x410a;
 const AT_UPPER_BOUND: u64 = 0x2f;
 /// `DW_AT_count`: a subrange's element count.
 const AT_COUNT: u64 = 0x37;
-/// `DW_OP_addr`: the one location opcode that places a variable at a
-/// fixed address, followed by that address.
-const OP_ADDR: u8 = 0x03;
 /// Most globals one program's debug information states.
 ///
 /// Past this the reader stops taking them, as it does for types.
@@ -1018,6 +1019,17 @@ struct Sizes {
     ref_addr: usize,
 }
 
+/// What the forms of one unit's entries are read by.
+#[derive(Clone, Copy)]
+struct Unit<'a> {
+    /// The section offset of the unit's header, which references count from.
+    base: u64,
+    /// How wide its sized forms are.
+    sizes: Sizes,
+    /// What its index forms read.
+    tables: UnitTables<'a>,
+}
+
 /// Reads one attribute's value, or passes over it by form.
 ///
 /// A form this does not interpret still has a known length, which is what
@@ -1031,11 +1043,19 @@ struct Sizes {
 /// * `form` - `DW_FORM_*`.
 /// * `implicit` - The value for `DW_FORM_implicit_const`.
 /// * `sizes` - How wide the unit's sized forms are.
+/// * `tables` - What the unit's index forms read.
 ///
 /// # Returns
 ///
-/// The value, or `None` when the form is unknown or the bytes run out.
-fn value<'a>(c: &mut Cursor<'a>, form: u64, implicit: i64, sizes: Sizes) -> Option<Value<'a>> {
+/// The value, [`Value::Skipped`] for an index that does not resolve, or `None`
+/// when the form is unknown or the bytes run out.
+fn value<'a>(
+    c: &mut Cursor<'a>,
+    form: u64,
+    implicit: i64,
+    sizes: Sizes,
+    tables: UnitTables<'_>,
+) -> Option<Value<'a>> {
     Some(match form {
         0x01 => Value::Int(c.uint(sizes.address)?),
         0x09 | 0x18 => {
@@ -1060,10 +1080,9 @@ fn value<'a>(c: &mut Cursor<'a>, form: u64, implicit: i64, sizes: Sizes) -> Opti
             c.skip(usize::from(n))?;
             Value::Skipped
         }
-        0x0b | 0x0c | 0x11 | 0x25 | 0x29 => Value::Int(c.uint(1)?),
-        0x05 | 0x12 | 0x26 | 0x2a => Value::Int(c.uint(2)?),
-        0x27 | 0x2b => Value::Int(c.uint(3)?),
-        0x06 | 0x13 | 0x1c | 0x28 | 0x2c => Value::Int(c.uint(4)?),
+        0x0b | 0x0c | 0x11 => Value::Int(c.uint(1)?),
+        0x05 | 0x12 => Value::Int(c.uint(2)?),
+        0x06 | 0x13 | 0x1c => Value::Int(c.uint(4)?),
         0x07 | 0x14 | 0x20 | 0x24 => Value::Int(c.uint(8)?),
         0x1e => {
             c.skip(16)?;
@@ -1072,7 +1091,17 @@ fn value<'a>(c: &mut Cursor<'a>, form: u64, implicit: i64, sizes: Sizes) -> Opti
         FORM_REF_ADDR => Value::Int(c.uint(sizes.ref_addr)?),
         0x17 | 0x1d => Value::Int(c.uint(sizes.offset)?),
         0x0d => Value::Int(c.sleb()?.cast_unsigned()),
-        0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 => Value::Int(c.uleb()?),
+        0x0f | 0x15 | 0x22 | 0x23 => Value::Int(c.uleb()?),
+        0x1a | 0x25..=0x28 => {
+            let index = form_index(c, form)?;
+            indexed(tables.str_offsets, index, sizes.offset)
+                .and_then(|at| usize::try_from(at).ok())
+                .map_or(Value::Skipped, |at| Value::Stored { lines: false, at })
+        }
+        0x1b | 0x29..=0x2c => {
+            let index = form_index(c, form)?;
+            indexed(tables.addresses, index, sizes.address).map_or(Value::Skipped, Value::Int)
+        }
         0x08 => Value::Text(c.cstr()?),
         0x0e | 0x1f => Value::Stored {
             lines: form == 0x1f,
@@ -1152,8 +1181,7 @@ impl<'a> Entry<'a> {
 ///
 /// * `c` - The cursor, after the entry's abbreviation code.
 /// * `abbreviation` - The entry's shape.
-/// * `sizes` - How wide the unit's sized forms are.
-/// * `unit_base` - The section offset of the unit's header.
+/// * `unit` - What the entry's forms are read by.
 /// * `strings` - The string sections.
 /// * `text` - The walk's budgets, charged for the abbreviation and the name.
 ///
@@ -1164,8 +1192,7 @@ impl<'a> Entry<'a> {
 fn read_entry<'a>(
     c: &mut Cursor<'a>,
     abbreviation: &Abbreviation<'_>,
-    sizes: Sizes,
-    unit_base: u64,
+    unit: Unit<'_>,
     strings: &Strings<'_>,
     text: &mut Text,
 ) -> Option<Entry<'a>> {
@@ -1177,14 +1204,14 @@ fn read_entry<'a>(
     let mut shape = Cursor::new(abbreviation.attributes, 0);
     while let Some(a) = Attribute::read(&mut shape) {
         stated |= a.at == AT_NAME;
-        match (a.at, value(c, a.form, a.implicit, sizes)?) {
+        match (a.at, value(c, a.form, a.implicit, unit.sizes, unit.tables)?) {
             (AT_NAME, Value::Text(name)) if name.len() <= STRING_MAX => {
                 entry.name = text.own(name);
             }
             (AT_NAME, Value::Stored { lines, at }) => {
                 entry.name = text.at(strings, lines, at, abbreviation.tag);
             }
-            (_, v) => entry.take(&a, v, unit_base),
+            (_, v) => entry.take(&a, v, unit.base),
         }
     }
     entry.name_unread = stated && entry.name.is_none();
@@ -1599,6 +1626,26 @@ fn fbreg(expr: &[u8]) -> Option<i64> {
         .filter(|_| c.done(expr.len()))
 }
 
+/// Returns the slot a variable's location places it at in its function.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `expr` - The bytes of the variable's location.
+/// * `pushed` - Bytes a call pushes.
+///
+/// # Returns
+///
+/// The slot offset, or `None` when the location is no frame offset, the
+/// function's frame base is not read, or no frame holds the slot.
+fn local_slot(f: &Walked, expr: &[u8], pushed: i64) -> Option<i64> {
+    let off = fbreg(expr)?;
+    match f.frame_base? {
+        FrameBase::Caller => slot_held(off.checked_add(pushed)?),
+        FrameBase::FramePointer => frame_slot(i32::try_from(off).ok()?, true, pushed, 0),
+    }
+}
+
 /// The scalar a base type states, in the language the user types spell.
 ///
 /// # Arguments
@@ -1683,8 +1730,7 @@ fn type_expr(
 /// * `c` - The cursor, after the code.
 /// * `code` - The code, or `None` when the unit ends inside it.
 /// * `table` - The unit's abbreviations.
-/// * `sizes` - How wide the unit's sized forms are.
-/// * `unit_base` - The section offset of the unit's header.
+/// * `unit` - What the entries' forms are read by.
 /// * `strings` - The string sections.
 /// * `text` - The walk's budgets.
 ///
@@ -1696,13 +1742,12 @@ fn next_entry<'t, 'a, 's>(
     c: &mut Cursor<'a>,
     code: Option<u64>,
     table: &'t Table<'s>,
-    sizes: Sizes,
-    unit_base: u64,
+    unit: Unit<'_>,
     strings: &Strings<'_>,
     text: &mut Text,
 ) -> Option<(&'t Abbreviation<'s>, Entry<'a>)> {
     let shape = code.and_then(|code| table.get(&code));
-    let entry = shape.and_then(|shape| read_entry(c, shape, sizes, unit_base, strings, text));
+    let entry = shape.and_then(|shape| read_entry(c, shape, unit, strings, text));
     if entry.is_none() {
         text.leave_unit();
     }
@@ -1733,6 +1778,30 @@ impl Stated {
     }
 }
 
+/// Reads the length that opens a unit and a unit's part of the index sections.
+///
+/// # Arguments
+///
+/// * `c` - A cursor at the length; left past it.
+///
+/// # Returns
+///
+/// How wide a section offset is, four in 32-bit DWARF and eight in 64-bit, and
+/// where what the length counts ends; `None` for a length of zero or one past
+/// the offset space.
+fn initial_length(c: &mut Cursor<'_>) -> Option<(usize, usize)> {
+    let mut length = c.uint(4)?;
+    let mut offset = 4usize;
+    if length == 0xffff_ffff {
+        offset = 8;
+        length = c.uint(8)?;
+    }
+    if length == 0 {
+        return None;
+    }
+    Some((offset, usize::try_from(length).ok()?.checked_add(c.at)?))
+}
+
 /// Reads one unit's header, returning what walking its entries needs.
 ///
 /// DWARF 5 puts the unit's kind before the address size, and after the
@@ -1748,16 +1817,7 @@ impl Stated {
 /// `(end offset, abbreviation offset, sizes)`, or `None` when the header does
 /// not parse or the version is not read.
 fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
-    let mut length = c.uint(4)?;
-    let mut offset = 4usize;
-    if length == 0xffff_ffff {
-        offset = 8;
-        length = c.uint(8)?;
-    }
-    if length == 0 {
-        return None;
-    }
-    let end = usize::try_from(length).ok()?.checked_add(c.at)?;
+    let (offset, end) = initial_length(c)?;
     let version = c.uint(2)?;
     let (address, abbrev_offset) = if version >= 5 {
         let kind = c.u8()?;
@@ -1804,6 +1864,7 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 /// * `info` - `.debug_info`.
 /// * `abbrev` - `.debug_abbrev`.
 /// * `strings` - The string sections.
+/// * `indexes` - The sections the units' index forms read.
 /// * `pushed` - Bytes a call pushes, by which a frame's slots are counted.
 /// * `text` - The interned-string and copy budgets for this read.
 ///
@@ -1814,6 +1875,7 @@ fn read_in(
     info: &[u8],
     abbrev: &[u8],
     strings: &Strings<'_>,
+    indexes: IndexSections<'_>,
     pushed: i64,
     text: &mut Text,
 ) -> Debug {
@@ -1841,6 +1903,11 @@ fn read_in(
         let Some(table) = offset.and_then(|o| tables.at(o, text)) else {
             continue;
         };
+        let unit = Unit {
+            base: from_usize(at_start),
+            sizes,
+            tables: unit_tables(indexes, Cursor::new(c.bytes, c.at), &table, sizes, text),
+        };
         let first = out.len();
         let mut signed = false;
         let mut depth: Vec<bool> = Vec::new();
@@ -1853,7 +1920,6 @@ fn read_in(
         let mut unit_globals: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
         let mut array_scopes: Vec<Option<u64>> = Vec::new();
         let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
-        let unit_base = u64::try_from(at_start).unwrap_or(0);
         let reserve = text.copy_left / 4;
         let skipped = text.skipped;
         while !text.spent() && !c.done(end) {
@@ -1871,7 +1937,7 @@ fn read_in(
                 array_scopes.pop();
                 continue;
             }
-            let read = next_entry(&mut c, code, &table, sizes, unit_base, strings, text);
+            let read = next_entry(&mut c, code, &table, unit, strings, text);
             let Some((abbreviation, entry)) = read else {
                 break;
             };
@@ -1880,11 +1946,9 @@ fn read_in(
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && text.copy_above(name.len(), reserve)
             {
-                let word = sizes.address;
-                let addr = entry.location.and_then(|e| match e.split_first() {
-                    Some((&OP_ADDR, rest)) if rest.len() == word => Cursor::new(rest, 0).uint(word),
-                    Some(_) | None => None,
-                });
+                let addr = entry
+                    .location
+                    .and_then(|e| fixed_address(e, sizes.address, unit.tables.addresses));
                 if (addr.is_some() || (open.is_empty() && entry.location.is_none()))
                     && text.lists(globals.len() + unit_globals.len(), GLOBALS_MAX)
                     && text.takes_global()
@@ -1944,16 +2008,7 @@ fn read_in(
                 && let (Some(name), Some(expr)) = (&entry.name, entry.location)
                 && let Some(owner) = open.last().copied()
             {
-                let slot = out
-                    .get(owner)
-                    .and_then(|f| f.frame_base)
-                    .zip(fbreg(expr))
-                    .and_then(|(base, off)| match base {
-                        FrameBase::Caller => slot_held(off.checked_add(pushed)?),
-                        FrameBase::FramePointer => {
-                            frame_slot(i32::try_from(off).ok()?, true, pushed, 0)
-                        }
-                    });
+                let slot = out.get(owner).and_then(|f| local_slot(f, expr, pushed));
                 if local_name_ok(name)
                     && text.copy_above(name.len(), reserve)
                     && let (Some(f), Some(slot)) = (out.get_mut(owner), slot)
@@ -1982,8 +2037,7 @@ fn read_in(
             let at = usize::try_from(at).ok()?;
             let mut c = Cursor::new(unit_bytes, at);
             let shape = c.uleb().and_then(|code| table.get(&code));
-            let entry =
-                shape.and_then(|shape| read_entry(&mut c, shape, sizes, unit_base, strings, text));
+            let entry = shape.and_then(|shape| read_entry(&mut c, shape, unit, strings, text));
             let paid = text.works(c.at.saturating_sub(at));
             shape.map(|shape| shape.tag).zip(entry).filter(|_| paid)
         };
@@ -2283,6 +2337,24 @@ fn collect_user_types(
     }
 }
 
+/// Tells whether a section's name is a debug section's in its file format.
+///
+/// A Mach-O keeps `.debug_info` as `__debug_info` in its `__DWARF` segment, and
+/// a section name to 16 bytes: `.debug_str_offsets` is `__debug_str_offs`.
+///
+/// # Arguments
+///
+/// * `name` - The section's name, a Mach-O's behind its segment's.
+/// * `want` - The name an ELF or a PE gives the debug section.
+fn named_debug(name: &str, want: &str) -> bool {
+    /// Bytes a Mach-O section name has past its two underscores.
+    const NAME_MAX: usize = 14;
+    name == want
+        || name
+            .strip_prefix("__DWARF,__")
+            .is_some_and(|n| n.bytes().eq(want.bytes().skip(1).take(NAME_MAX)))
+}
+
 /// Finds a debug section by name, or by the shape of its bytes.
 ///
 /// A stripped image loses the long section names, so `.debug_info` arrives as
@@ -2304,14 +2376,16 @@ fn debug_section<'a>(sections: &[&Section], bytes: &'a [u8], want: &str) -> &'a 
         let end = usize::try_from(s.file_off.0.saturating_add(s.file_size)).unwrap_or(usize::MAX);
         bytes.get(start..end.min(bytes.len())).unwrap_or(&[])
     };
-    if let Some(s) = sections.iter().find(|s| s.name == want) {
+    if let Some(s) = sections.iter().find(|s| named_debug(&s.name, want)) {
         return body(s);
     }
     let mut fallback: Option<&Section> = None;
     for &s in sections.iter().filter(|s| s.name.starts_with('/')) {
         match crate::headers::sniff_section(body(s)) {
             Some(guess) if guess == want => return body(s),
-            Some(guess) if guess.contains(want) && fallback.is_none() => fallback = Some(s),
+            Some(guess) if guess.split(" or ").any(|g| g == want) && fallback.is_none() => {
+                fallback = Some(s);
+            }
             _ => {}
         }
     }
@@ -2410,13 +2484,8 @@ impl Debug {
 /// carries no debug information.
 #[must_use]
 pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8], arch: Arch) -> Debug {
-    read_budgeted(
-        sections,
-        unmapped,
-        bytes,
-        arch,
-        &mut crate::text::Names::with_budget(TEXT_MAX),
-    )
+    let mut names = Names::with_budget(TEXT_MAX);
+    read_budgeted(sections, unmapped, bytes, arch, (0, 0), &mut names)
 }
 
 /// Reads what a program's debug information states within `names`'s budget.
@@ -2427,6 +2496,8 @@ pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8], arch: Arch
 /// * `unmapped` - Sections the file holds that no segment maps.
 /// * `bytes` - The whole file.
 /// * `arch` - The architecture its functions are for.
+/// * `held` - How many symbols and how many function ranges the load holds, whose
+///   heap the walk leaves to them.
 /// * `names` - The load's remaining name budget, charged with what DWARF copies.
 ///
 /// # Returns
@@ -2437,7 +2508,8 @@ pub(crate) fn read_budgeted(
     unmapped: &[Section],
     bytes: &[u8],
     arch: Arch,
-    names: &mut crate::text::Names,
+    held: (usize, usize),
+    names: &mut Names,
 ) -> Debug {
     let all: Vec<&Section> = sections.iter().chain(unmapped).collect();
     let info = debug_section(&all, bytes, ".debug_info");
@@ -2449,12 +2521,17 @@ pub(crate) fn read_budgeted(
         text: debug_section(&all, bytes, ".debug_str"),
         lines: debug_section(&all, bytes, ".debug_line_str"),
     };
+    let indexes = IndexSections {
+        str_offsets: debug_section(&all, bytes, ".debug_str_offsets"),
+        addresses: debug_section(&all, bytes, ".debug_addr"),
+    };
     let mut text = Text::new(&strings, bytes.len());
+    text.leaves(held);
     let cap = names.left().min(TEXT_MAX);
     text.copy_left = cap;
     text.stopped = cap == 0;
     let pushed = i64::from(arch.isa().map_or(0, Isa::pushed_by_call));
-    let out = read_in(info, abbrev, &strings, pushed, &mut text);
+    let out = read_in(info, abbrev, &strings, indexes, pushed, &mut text);
     names.spend(cap - text.copy_left);
     out
 }

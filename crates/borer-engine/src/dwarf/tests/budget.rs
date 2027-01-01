@@ -1,7 +1,7 @@
 //! What the walk's budgets keep and leave out ([`crate::dwarf::budget`]).
 
 use super::{X64_PUSHED, abbrev, named, read_in, unit};
-use crate::dwarf::{self, Strings};
+use crate::dwarf::{self, IndexSections, Strings};
 
 /// Only a string an entry is named by takes heap.
 ///
@@ -30,7 +30,14 @@ fn a_string_that_names_no_entry_takes_no_heap() {
         lines: &[],
     };
     let mut text = dwarf::Text::new(&strings, 0);
-    let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+    let debug = dwarf::read_in(
+        &unit(&dies),
+        &abbrev,
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    );
     let names: Vec<&str> = debug.subprograms.iter().map(|f| &*f.name).collect();
     assert_eq!(names, ["kept"]);
     assert_eq!(debug.skipped, 0);
@@ -148,7 +155,14 @@ impl Built {
             lines: &[],
         };
         let mut text = dwarf::Text::new(&strings, file_len);
-        dwarf::read_in(&self.info, &abbrev, &strings, X64_PUSHED, &mut text)
+        dwarf::read_in(
+            &self.info,
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        )
     }
 }
 
@@ -277,7 +291,14 @@ fn a_walk_that_stops_early_says_so() {
     ] {
         let mut text = dwarf::Text::new(&strings, 0);
         text.copy_left = copy_left;
-        let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        let debug = dwarf::read_in(
+            &unit(&dies),
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        );
         assert_eq!(debug.unread, unread, "{} entries", dies.len());
         assert_eq!(debug.note().is_some(), unread);
     }
@@ -288,12 +309,13 @@ fn a_walk_that_stops_early_says_so() {
 #[test]
 fn the_charged_sizes_cover_the_real_ones() {
     use crate::analysis::utypes::{TypeExpr, UserField};
-    use dwarf::budget::{CHILDREN_SIZE, FIELD_SIZE, LOCAL_SIZE, TYPE_EXPR_SIZE};
+    use dwarf::budget::{CHILDREN_SIZE, FIELD_SIZE, LOCAL_SIZE, SYMBOL_SIZE, TYPE_EXPR_SIZE};
     let sizes = [
         (TYPE_EXPR_SIZE, size_of::<TypeExpr>()),
         (FIELD_SIZE, size_of::<(u64, UserField)>()),
         (LOCAL_SIZE, size_of::<(i64, String)>()),
         (CHILDREN_SIZE, size_of::<dwarf::Children>()),
+        (SYMBOL_SIZE, size_of::<crate::program::Symbol>()),
     ];
     for (charged, real) in sizes {
         assert!(charged >= real, "{sizes:?}");
@@ -351,7 +373,14 @@ fn a_struct_with_a_member_unread_is_left_out() {
     }
     dies.pop();
     let mut text = dwarf::Text::new(&strings, 0);
-    let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+    let debug = dwarf::read_in(
+        &unit(&dies),
+        &abbrev,
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    );
     let names: Vec<&str> = debug.types.keys().map(String::as_str).collect();
     assert_eq!(names, ["small"]);
     assert_eq!(debug.skipped, 1);
@@ -552,7 +581,14 @@ fn a_member_whose_type_had_no_room_is_read_again_or_its_struct_left_out() {
         dies.extend_from_slice(&[8, 0x00]);
         dies.extend([0x06, 0x0c, 0, 0, 0].repeat(400));
         let mut text = dwarf::Text::new(&strings, 8334);
-        let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        let debug = dwarf::read_in(
+            &unit(&dies),
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        );
         assert!(debug.skipped > 0);
         let fields = match debug.types.get("s") {
             Some(UserType::Struct(s)) => s.fields.values().map(|f| f.ty.clone()).collect(),
@@ -698,7 +734,14 @@ fn members_and_variables_past_the_most_are_said_to_be_left_out() {
         dies.push(0x00);
         dies.extend(b"\x03v\0".repeat(variables));
         let mut text = dwarf::Text::new(&strings, 1 << 24);
-        let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        let debug = dwarf::read_in(
+            &unit(&dies),
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        );
         assert_eq!((debug.capped, debug.skipped), (capped, 0));
         assert_eq!(debug.note().as_deref(), capped.then_some(said));
     }
@@ -744,7 +787,14 @@ fn a_string_refused_for_heap_is_read_later() {
     };
     let mut text = dwarf::Text::new(&strings, 0);
     let mut read = |dies: &[u8]| {
-        let debug = dwarf::read_in(&unit(dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        let debug = dwarf::read_in(
+            &unit(dies),
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        );
         (debug.subprograms, text.interned.len())
     };
     let types = [vec![0x01; 100], [0x02, 0, 0, 0, 0].repeat(3)].concat();

@@ -12,6 +12,7 @@ pub(crate) mod common;
 pub(crate) mod counting;
 pub(crate) mod decompiled;
 pub(crate) mod drawn;
+pub(crate) mod dwarf5_unit;
 pub(crate) mod dwarf_unit;
 pub(crate) mod elf_image;
 pub(crate) mod elfgen;

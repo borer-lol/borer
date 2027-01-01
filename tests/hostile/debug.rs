@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use borer_engine::num::from_usize;
 use borer_engine::program::Program;
 
-use super::{LOAD_HEAP_PER_BYTE, counting::counted, elfgen, measured, serial};
+use super::{LOAD_HEAP_PER_BYTE, counting::counted, elfgen, machogen, measured, serial};
 
 /// Bytes a load may allocate in all, freed ones too, per byte of the file.
 const LOAD_ALLOCATED_PER_BYTE: usize = 64;
@@ -38,21 +38,96 @@ fn unit(dies: &[u8]) -> Vec<u8> {
 /// * `info` - `.debug_info`.
 /// * `strings` - `.debug_str`.
 fn debug_elf(abbrev: &[u8], info: Vec<u8>, strings: &[u8]) -> Vec<u8> {
+    sections_elf([
+        (".debug_abbrev", abbrev.to_vec()),
+        (".debug_str", strings.to_vec()),
+        (".debug_info", info),
+    ])
+}
+
+/// Builds an ELF of 16 bytes of code and the debug sections given, one after
+/// the other from 0x2000.
+///
+/// # Arguments
+///
+/// * `debug` - The sections' names and bytes.
+fn sections_elf<const N: usize>(debug: [(&'static str, Vec<u8>); N]) -> Vec<u8> {
     let section =
         |name, flags, va, bytes| elfgen::Sec::new(name, elfgen::PROGBITS, flags, va, bytes);
-    let strings_at = 0x2000 + from_usize(abbrev.len());
-    let info_at = strings_at + from_usize(strings.len());
-    elfgen::build(
-        elfgen::ET_EXEC,
-        elfgen::EM_X86_64,
-        0x1000,
-        &[
-            section(".text", elfgen::AX, 0x1000, vec![0xc3; 16]),
-            section(".debug_abbrev", 0, 0x2000, abbrev.to_vec()),
-            section(".debug_str", 0, strings_at, strings.to_vec()),
-            section(".debug_info", 0, info_at, info),
-        ],
-    )
+    let mut sections = vec![section(".text", elfgen::AX, 0x1000, vec![0xc3; 16])];
+    let mut va = 0x2000;
+    for (name, bytes) in debug {
+        let size = from_usize(bytes.len());
+        sections.push(section(name, 0, va, bytes));
+        va += size;
+    }
+    elfgen::build(elfgen::ET_EXEC, elfgen::EM_X86_64, 0x1000, &sections)
+}
+
+/// Functions of [`indexed_sections`].
+const INDEXED: u16 = 20_000;
+
+/// Builds a DWARF 5 unit of functions that state name and address by index:
+/// four bytes each, and eight of an address.
+///
+/// Abbreviations: 1 the unit with both bases, 2 a function.
+///
+/// # Returns
+///
+/// `.debug_abbrev`, `.debug_info`, `.debug_str_offsets`, `.debug_str` and
+/// `.debug_addr`. The functions share 256 names and begin at `0x10_0000`, two
+/// bytes apart.
+///
+/// # Panics
+///
+/// When a section is longer than 32 bits state.
+fn indexed_sections() -> [Vec<u8>; 5] {
+    let with_length = |body: Vec<u8>| {
+        let length = u32::try_from(body.len()).expect("fits");
+        [&length.to_le_bytes()[..], &body].concat()
+    };
+    let abbrev = vec![
+        0x01, 0x11, 0x01, 0x72, 0x17, 0x73, 0x17, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x25, 0x11,
+        0x2a, 0x00, 0x00, 0x00,
+    ];
+    let mut info = vec![5, 0, 1, 8, 0, 0, 0, 0, 0x01, 8, 0, 0, 0, 8, 0, 0, 0];
+    let mut addresses = vec![5, 0, 8, 0];
+    for k in 0..INDEXED {
+        let [low, high] = k.to_le_bytes();
+        info.extend_from_slice(&[0x02, low, low, high]);
+        addresses.extend_from_slice(&(0x10_0000 + 2 * u64::from(k)).to_le_bytes());
+    }
+    info.push(0);
+    let mut offsets = vec![5, 0, 0, 0];
+    let mut strings = Vec::new();
+    for k in 0..=u8::MAX {
+        offsets.extend_from_slice(&(4 * u32::from(k)).to_le_bytes());
+        strings.extend_from_slice(format!("f{k:02x}\0").as_bytes());
+    }
+    [
+        abbrev,
+        with_length(info),
+        with_length(offsets),
+        strings,
+        with_length(addresses),
+    ]
+}
+
+/// Checks that a file of [`indexed_sections`] names many of its functions, and
+/// says that it left some out.
+///
+/// # Arguments
+///
+/// * `p` - The program loaded.
+///
+/// # Panics
+///
+/// When it does not.
+fn assert_part_of_indexed(p: &Program) {
+    let named = p.debug_functions.len();
+    assert!((1000..usize::from(INDEXED)).contains(&named), "{named}");
+    assert_eq!(p.debug_functions[1].name, "f01");
+    assert!(left_out(p), "{:?}", p.headers.lenient);
 }
 
 /// Loads a file and checks what the load allocated in all against its size.
@@ -73,7 +148,7 @@ fn load_counted(bytes: Vec<u8>) -> Program {
         "a {size} byte file allocated {} bytes in all",
         counts.bytes
     );
-    loaded.expect("the ELF loads")
+    loaded.expect("the file loads")
 }
 
 /// Loads a file and checks the most heap the load held against its size.
@@ -92,7 +167,7 @@ fn load_measured(bytes: Vec<u8>) -> Program {
         extra <= LOAD_HEAP_PER_BYTE * size,
         "a {size} byte file took {extra} bytes of heap"
     );
-    loaded.expect("the ELF loads")
+    loaded.expect("the file loads")
 }
 
 /// Returns whether the load says debug information was left out.
@@ -511,4 +586,81 @@ fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
         functions[1] > 0 && globals[2] > 0,
         "{functions:?} {globals:?}"
     );
+}
+
+/// Functions named by index stay within the heap bar.
+///
+/// A function takes 12 bytes of the file and 192 of the walk's heap.
+#[test]
+fn indexed_names_stay_within_the_heap_bar() {
+    let _one = serial();
+    let [abbrev, info, offsets, strings, addresses] = indexed_sections();
+    let p = load_measured(sections_elf([
+        (".debug_abbrev", abbrev),
+        (".debug_info", info),
+        (".debug_str_offsets", offsets),
+        (".debug_str", strings),
+        (".debug_addr", addresses),
+    ]));
+    assert_part_of_indexed(&p);
+}
+
+/// The debug information of a Mach-O and its symbols share the heap bar.
+///
+/// A symbol takes 16 bytes of the file and 40 of a list, which is held twice
+/// while the debug information's functions join it.
+#[test]
+fn debug_functions_and_symbols_share_the_heap_bar() {
+    let _one = serial();
+    /// Entries of the symbol table.
+    const SYMBOLS: usize = 1 << 15;
+    /// Where the debug sections begin, in the file and in memory.
+    const DEBUG: u64 = 0x1000;
+    let [abbrev, info, offsets, strings, addresses] = indexed_sections();
+    let mut bytes = Vec::new();
+    let sections = [
+        ("__debug_abbrev", abbrev),
+        ("__debug_info", info),
+        ("__debug_str_offs", offsets),
+        ("__debug_str", strings),
+        ("__debug_addr", addresses),
+    ]
+    .map(|(name, section)| {
+        let addr = DEBUG + from_usize(bytes.len());
+        bytes.extend_from_slice(&section);
+        machogen::Sect {
+            name,
+            addr,
+            size: from_usize(section.len()),
+            flags: 0,
+        }
+    });
+    let segment = |name, at, bytes, prot, sections| machogen::Seg {
+        name,
+        vmaddr: at,
+        fileoff: at,
+        bytes,
+        prot,
+        sections,
+    };
+    let code = machogen::Sect {
+        name: "__text",
+        addr: 0x800,
+        size: 0x800,
+        flags: machogen::CODE,
+    };
+    let segments = [
+        segment("__TEXT", 0, vec![0xc3; 0x1000], machogen::RX, vec![code]),
+        segment("__DWARF", DEBUG, bytes, machogen::R, Vec::from(sections)),
+    ];
+    let names = b"\0_a\0";
+    let end = segments.iter().map(|s| s.bytes.len()).sum();
+    let symtab = machogen::symtab(end, SYMBOLS, names.len());
+    let mut file = machogen::build(machogen::X86_64, 0, &segments, &[symtab]);
+    assert_eq!(file.len(), end);
+    file.extend(machogen::nlists(0x800, SYMBOLS));
+    file.extend_from_slice(names);
+    let p = load_measured(file);
+    assert_part_of_indexed(&p);
+    assert!(p.symbols.len() > SYMBOLS, "{}", p.symbols.len());
 }
