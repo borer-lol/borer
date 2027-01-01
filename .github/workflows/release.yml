@@ -445,7 +445,8 @@ jobs:
           prev=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
           range="${prev:+$prev..}$GITHUB_REF_NAME"
           git log --format=%s "$range" | awk '
-            { t = $0; sub(/:.*/, "", t); s = $0; sub(/^[^:]*: /, "", s)
+            { t = $0; sub(/:.*/, "", t); gsub(/[()]/, "", t)
+              s = $0; sub(/^[^:]*: /, "", s)
               s = toupper(substr(s, 1, 1)) substr(s, 2)
               k = (t == "add") ? "Added" : (t == "improve" || t == "perf") ? "Improved" : (t == "fix") ? "Fixed" : "Other"
               g[k] = g[k] "- " s "\n" }
