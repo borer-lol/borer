@@ -92,13 +92,14 @@ impl Expr {
     /// # Arguments
     ///
     /// * `ty` - The type read; an integer one changes nothing.
-    pub(in crate::analysis::decompile) fn float_load_at(self, ty: Ty) -> Expr {
-        match self {
-            Expr::Deref(at, from) if ty.is_float() && from.bits() == ty.bits() => {
-                Expr::Deref(at, ty)
-            }
-            v => v,
+    pub(in crate::analysis::decompile) fn float_load_at(mut self, ty: Ty) -> Expr {
+        if let Expr::Deref(_, from) = &mut self
+            && ty.is_float()
+            && from.bits() == ty.bits()
+        {
+            *from = ty;
         }
+        self
     }
 }
 
@@ -532,7 +533,16 @@ impl Exec<'_, '_> {
             Expr::Ternary(_, a, b) => self.float_width(a).max(self.float_width(b)),
             Expr::Helper(h, args) => h.float_width(args, |x| self.float_width(x)),
             Expr::Call(name, _) => libm_width(name).or_else(|| float_lane(v)),
-            _ => float_lane(v),
+            Expr::Deref(..) | Expr::Cast(..) | Expr::Bitcast(..) | Expr::FConst(..) => {
+                float_lane(v)
+            }
+            Expr::Const(_)
+            | Expr::Str(_)
+            | Expr::Sp(_)
+            | Expr::Bin(..)
+            | Expr::Un(..)
+            | Expr::Cond(_)
+            | Expr::Sext(..) => None,
         }
     }
 
@@ -629,17 +639,33 @@ impl Exec<'_, '_> {
     pub(super) fn text_ty(&self, v: &Expr, bits: u8) -> Option<Ty> {
         let integer = Ty::from_bits(bits);
         let ty = match v {
-            Expr::Const(0) | Expr::Var(Key::Global(..)) => return None,
+            Expr::Const(0) | Expr::Var(Key::Global(..)) | Expr::Str(_) | Expr::Sp(_) => {
+                return None;
+            }
             Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).copied().unwrap_or(integer),
             Expr::Var(k) if self.declared_float(*k) => self.declared_ty(*k),
             Expr::Var(k) if self.ctx.reg_ty.get(k).is_some_and(|ty| ty.is_float()) => return None,
-            Expr::Var(_) => integer,
-            _ if v.is_float() => match float_lane(v) {
-                Some(lane) if lane != bits => return None,
-                Some(_) | None => Ty::from_size(usize::from(bits / 8), true),
-            },
-            _ if integer_bits(v) => integer,
-            _ => return None,
+            Expr::Var(_) | Expr::Const(_) | Expr::Cond(_) | Expr::Sext(..) => integer,
+            Expr::Bin(..)
+            | Expr::Un(..)
+            | Expr::Deref(..)
+            | Expr::Ternary(..)
+            | Expr::Cast(..)
+            | Expr::Bitcast(..)
+            | Expr::Call(..)
+            | Expr::Helper(..)
+            | Expr::FConst(..) => {
+                if v.is_float() {
+                    if float_lane(v).is_some_and(|lane| lane != bits) {
+                        return None;
+                    }
+                    Ty::from_size(usize::from(bits / 8), true)
+                } else if integer_bits(v) {
+                    integer
+                } else {
+                    return None;
+                }
+            }
         };
         (ty.bits() == bits).then_some(ty)
     }
