@@ -91,6 +91,18 @@ fn polishing_checks_for_do_loops_before_the_loop_passes() {
     assert!(!out.contains("do {") && out.contains("while ("), "{out}");
 }
 
+/// A short-circuit expression alone needs select cleanup even without a
+/// branch, a conditional assignment or a helper call.
+#[test]
+fn a_returned_flag_chain_still_loses_its_zero_tests() {
+    let packs = borer_engine::pack::Packs::default();
+    for op in ["&&", "||"] {
+        let raw = format!("return (g8_10 == 0 {op} g8_20 != 0);");
+        let out = polish(&raw, 64, &packs);
+        assert_eq!(out, format!("return (!g8_10 {op} g8_20);\n"));
+    }
+}
+
 /// Names and strings outside ASCII stay byte for byte, on the line whose
 /// pointer test becomes `nullptr` and on a line without one.
 #[test]

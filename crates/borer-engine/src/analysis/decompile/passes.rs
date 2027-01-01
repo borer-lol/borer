@@ -305,14 +305,27 @@ impl Pass {
     ///
     /// [`Passes::apply`] hands a text that holds none of them back unread,
     /// and in a debug build runs the pass there to check that it agrees.
+    ///
+    /// A select rule starts at an `if`, a choice or a min/max helper,
+    /// and its flag cleanup needs a short-circuit chain. Constant stores
+    /// write either a frame slot or a typed dereference. A copy must
+    /// read through a pointer even when it writes a frame slot.
     const fn needs(self) -> &'static [&'static str] {
         match self {
+            Self::SplitReturns => &["if ("],
             Self::NameOwnFields => &["this->"],
             Self::SourceFile => &["\"", "// at "],
             Self::WireFormat => &[">::operator ->("],
             Self::DecidedLoops | Self::GuardedLoops => &["do {"],
+            Self::LaneLocals => &["uint64_t "],
             Self::NormalizeTemps => &["tmp_"],
+            Self::GuardedCompares => &["(uint32_t)"],
+            Self::SelectStatements => &["if (", "?", " && ", " || ", "min(", "max("],
             Self::SpellIndex => &[")[", "int8_t*)"],
+            Self::SpellOwnEnum => &["// enum values of "],
+            Self::StoreStrings => &["*(", "local_"],
+            Self::CopyRuns => &["*("],
+            Self::FloatBitCopies => &["float", "double"],
             Self::InlineTables => &["; // @ 0x", "*)0x"],
             Self::FloatParamBits
             | Self::FoldJumps
@@ -342,11 +355,9 @@ impl Pass {
             | Self::RenameTyped
             | Self::UserEnums
             | Self::NameFields
-            | Self::SplitReturns
             | Self::SplitWebs
             | Self::ApplyLayouts
             | Self::FloatLanes
-            | Self::LaneLocals
             | Self::CalleeTypes
             | Self::TypeParameters
             | Self::TypeLocals
@@ -354,18 +365,12 @@ impl Pass {
             | Self::ByteArithmetic
             | Self::NameVars
             | Self::QuietZeroTests
-            | Self::GuardedCompares
             | Self::DropRepeatedAssignments
-            | Self::SelectStatements
             | Self::CompoundAssign
             | Self::Elvis
-            | Self::SpellOwnEnum
             | Self::SpellNullptr
-            | Self::StoreStrings
-            | Self::CopyRuns
             | Self::StackArrays
             | Self::CallablePointers
-            | Self::FloatBitCopies
             | Self::RefoldJumps
             | Self::SpellFloatRelations
             | Self::UnitClosure
@@ -514,6 +519,32 @@ mod tests {
         assert!(Pass::ALL.len() <= 128);
         assert_eq!(Passes::after(0), seen);
         assert!(Passes::after(Pass::ALL.len()).is_empty());
+    }
+
+    /// Straight-line arithmetic needs none of these rewrites.
+    ///
+    /// # Panics
+    ///
+    /// When a pass replaces the input buffer even though its phrases are absent.
+    #[test]
+    fn straight_line_arithmetic_keeps_its_buffer() {
+        let raw = "// signature: int sum(int x, int y)\r\n\r\nreturn x + y;";
+        for pass in [
+            Pass::SplitReturns,
+            Pass::LaneLocals,
+            Pass::GuardedCompares,
+            Pass::SelectStatements,
+            Pass::SpellOwnEnum,
+            Pass::StoreStrings,
+            Pass::CopyRuns,
+            Pass::FloatBitCopies,
+        ] {
+            let text = super::Traced::new(raw.to_owned(), None);
+            let buffer = text.as_ptr();
+            let out = Passes::NONE.apply(pass, text, str::to_owned);
+            assert_eq!(out.as_ptr(), buffer, "{}", pass.name());
+            assert_eq!(&*out, raw);
+        }
     }
 
     /// A debug build names the pass whose rewrite changes a text that holds

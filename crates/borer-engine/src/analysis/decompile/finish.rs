@@ -342,9 +342,8 @@ fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject
         text,
         drop_repeated_assignments,
     );
-    let taken = helper_names_taken(callers);
     let text = skip.apply(Pass::SelectStatements, text, |t| {
-        selects::select_statements(t, word, &taken)
+        selects::select_statements(t, word, &helper_names_taken(callers))
     });
     let text = text.respell(|text| {
         let mut out = String::with_capacity(text.len() + 1);
