@@ -6,6 +6,7 @@
 )]
 
 use borer_engine::program::{Arch, Program, Section};
+use borer_engine::search::form::CHUNK;
 use borer_engine::search::{HITS_MAX, Lane, PATTERN_MAX, Pattern, find_masked, parse_masked};
 
 /// Builds a one-section program at 0x1000 holding `48 8b` at 0x00, `41 8b`
@@ -62,6 +63,20 @@ fn a_pattern_without_a_whole_byte_walks_every_window() {
     let p = opcodes();
     assert_eq!(vas(&p, "4? ?b"), vec![0x1000, 0x1010, 0x1030]);
     assert_eq!(vas(&p, "?? ?b"), vec![0x1000, 0x1010, 0x1020, 0x1030]);
+}
+
+/// A fixed byte inside a masked pattern finds every overlapping start
+/// once, even when the anchor lies in the next chunk.
+#[test]
+fn dense_overlaps_cross_a_chunk_boundary_once() {
+    let bytes = vec![0x5a; CHUNK + 7];
+    let p = Program::raw(bytes, Arch::Unknown, 0, None, Vec::new());
+    let pattern = parse_masked("5? ?? 5a ?a").expect("one fixed interior byte");
+    let skip = CHUNK - 3;
+    let page = find_masked(&p, &pattern, skip).expect("the search answers");
+    assert_eq!(page.total, CHUNK + 4);
+    let offsets = page.hits.iter().map(|h| h.file_off);
+    assert!(offsets.eq((skip..page.total).map(borer_engine::num::from_usize)));
 }
 
 /// Tokens read as lanes: whole bytes, both nibbles, and both wildcard
