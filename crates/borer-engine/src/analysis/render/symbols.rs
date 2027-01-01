@@ -219,6 +219,14 @@ fn page_of<'p>(
     filter: Option<&str>,
     (offset, limit): (usize, usize),
 ) -> (usize, Vec<(&'p Symbol, Option<String>)>) {
+    if kind.is_none() && filter.is_none_or(str::is_empty) {
+        if crate::cancel::Cancel::raised() {
+            return (0, Vec::new());
+        }
+        let rows = symbols.get(offset..).unwrap_or_default();
+        let page = rows.iter().take(limit).map(|s| (s, None)).collect();
+        return (symbols.len(), page);
+    }
     let (mut total, mut page) = (0, Vec::new());
     let mut list = |s: &'p Symbol, name: Option<String>| {
         if total >= offset && page.len() < limit {
@@ -273,6 +281,32 @@ fn page_of<'p>(
     (total, page)
 }
 
+/// Indexes slots referenced through a thunk only when direct references
+/// cannot answer the question for a visible import.
+///
+/// # Arguments
+///
+/// * `a` - The analysis owning both the thunks and their references.
+///
+/// # Returns
+///
+/// Referenced slots in address order, shared by subsequent pages.
+fn called_slots(a: &Analysis) -> Arc<Vec<u64>> {
+    a.derived.get_or_build("called_slots", (), || {
+        let mut slots: Vec<_> = a
+            .functions
+            .iter()
+            .take_while(|_| !crate::cancel::Cancel::raised())
+            .filter_map(|f| {
+                let slot = f.thunk?;
+                (!a.xrefs_to(f.entry).is_empty()).then_some(slot)
+            })
+            .collect();
+        crate::analysis::dedup_sorted(&mut slots);
+        slots
+    })
+}
+
 /// Returns one page of the symbol table as rows.
 ///
 /// An import nothing references is a redirected or leftover slot, the
@@ -311,13 +345,7 @@ pub fn symbol_rows(
     let q = filter.map(str::to_lowercase);
     let (total, matched) = page_of(&p.symbols, kind, q.as_deref(), (offset, limit));
     let held = a.held();
-    let called_slots: BTreeSet<u64> = held.map_or_else(BTreeSet::new, |a| {
-        a.functions
-            .iter()
-            .filter(|f| a.xrefs.get(&f.entry).is_some_and(|v| !v.is_empty()))
-            .filter_map(|f| f.thunk)
-            .collect()
-    });
+    let mut indirect = None;
     let rows = matched
         .into_iter()
         .map(|(s, name)| {
@@ -327,8 +355,11 @@ pub fn symbol_rows(
                 _ if s.kind != SymbolKind::Import || s.addr == 0 => SlotUse::NoSlot,
                 None => SlotUse::Unchecked,
                 Some(a)
-                    if a.xrefs.get(&s.addr).is_some_and(|v| !v.is_empty())
-                        || called_slots.contains(&s.addr) =>
+                    if !a.xrefs_to(s.addr).is_empty()
+                        || indirect
+                            .get_or_insert_with(|| called_slots(a))
+                            .binary_search(&s.addr)
+                            .is_ok() =>
                 {
                     SlotUse::Referenced
                 }
@@ -651,6 +682,36 @@ mod tests {
         })
         .collect();
         p
+    }
+
+    /// Direct references, exports and counts do not need a thunk lookup.
+    ///
+    /// # Panics
+    ///
+    /// If unrelated pages build the index or a later import rebuilds it.
+    #[test]
+    fn only_indirect_import_pages_need_the_thunk_index() {
+        let p = tabled();
+        let mut a = Analysis::default();
+        a.xrefs.insert(
+            0x2000,
+            vec![RefSite {
+                va: 0x1050,
+                kind: RefKind::Data,
+                from_entry: None,
+            }],
+        );
+        let page = |offset, limit| symbol_rows(&p, &Analyzed::Held(&a), None, None, offset, limit);
+        assert_eq!(page(0, 0).counted(), "# 5 symbols\n");
+        assert_eq!(page(0, 1).rows[0].slot, SlotUse::Referenced);
+        assert_eq!(page(4, 1).rows[0].slot, SlotUse::NoSlot);
+        assert!(page(usize::MAX, 1).rows.is_empty());
+        assert_eq!(a.derived.held("called_slots"), 0);
+        assert_eq!(page(1, 1).rows[0].slot, SlotUse::Unreferenced);
+        assert_eq!(a.derived.held("called_slots"), 1);
+        let builds = a.derived.builds();
+        assert_eq!(page(2, 1).rows[0].slot, SlotUse::Unreferenced);
+        assert_eq!(a.derived.builds(), builds);
     }
 
     /// Only the page is kept, but the count includes every match.

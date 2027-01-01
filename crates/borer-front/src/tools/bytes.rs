@@ -339,7 +339,6 @@ pub fn strings(h: &dyn Held, p: &StringsParams) -> Result<String, Failure> {
     let encoding = p.encoding.unwrap_or_default().into();
     let page = Page::new(p.offset, p.limit, p.count_only, 200, 500)?;
     run(h, Need::Best(Feature::Discover), |s| {
-        let limit = if page.count_only { 0 } else { page.limit.n };
         let rows = string_rows(
             s.program(),
             s.analysis(),
@@ -347,7 +346,7 @@ pub fn strings(h: &dyn Held, p: &StringsParams) -> Result<String, Failure> {
             min,
             p.filter.as_deref(),
             page.offset,
-            limit,
+            page.rows(),
         );
         Ok(if page.count_only {
             rows.counted()
@@ -382,7 +381,7 @@ pub fn symbols(h: &dyn Held, p: &SymbolsParams) -> Result<String, Failure> {
             want,
             p.filter.as_deref(),
             page.offset,
-            page.limit.n,
+            page.rows(),
         );
         Ok(if page.count_only {
             rows.counted()
