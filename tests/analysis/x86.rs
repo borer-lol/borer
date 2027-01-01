@@ -650,15 +650,21 @@ fn an_i386_plt_entry_is_named_for_its_import() {
 /// A PE export whose bytes are an integer is not seeded as a function.
 ///
 /// msvcrt exports `_sys_nerr` from `.text`; walked as code it made a
-/// 7,500-byte function of the error-string table. The export beside it
-/// that is code stays a function.
+/// 7,500-byte function of the error-string table. The number 195 opens with
+/// the byte of a `ret`. The exports beside them that are code stay functions,
+/// one with zero bytes behind its `ret` too.
 #[test]
 fn a_pe_export_holding_an_integer_is_no_function() {
-    // ASM: mov eax,1; ret
-    let mut code = vec![0x2bu8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    code.resize(0x10, 0xcc);
-    code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
-    code.resize(0x1000, 0xcc);
+    const EXPORTS: [(&str, [u8; 8]); 4] = [
+        ("_sys_nerr", [0x2b, 0, 0, 0, 0, 0, 0, 0]),
+        ("one", [0xb8, 0x01, 0, 0, 0, 0xc3, 0xcc, 0xcc]), // ASM: mov eax,1; ret
+        ("count", [0xc3, 0, 0, 0, 0, 0, 0, 0]),
+        ("zero", [0x33, 0xc0, 0xc3, 0, 0, 0, 0, 0]), // ASM: xor eax,eax; ret
+    ];
+    let mut code = vec![0xccu8; 0x1000];
+    for (k, (_, bytes)) in EXPORTS.iter().enumerate() {
+        code[k * 0x10..k * 0x10 + 8].copy_from_slice(bytes);
+    }
     let mut p = Program::raw(
         code,
         Arch::X86,
@@ -667,20 +673,16 @@ fn a_pe_export_holding_an_integer_is_no_function() {
         vec![Section::mapped(".text", 0x401000, 0, 0x1000, false, true)],
     );
     p.format = BinaryFormat::Pe;
-    for (name, addr) in [("_sys_nerr", 0x401000), ("one", 0x401010)] {
+    for ((name, _), addr) in EXPORTS.iter().zip((0x401000..).step_by(0x10)) {
         p.symbols.push(Symbol {
-            name: name.to_owned(),
+            name: (*name).to_owned(),
             addr,
             kind: SymbolKind::Export,
         });
     }
     let a = Analysis::compute(&p);
-    assert!(
-        a.function(0x401000).is_none(),
-        "{:x?}",
-        a.function(0x401000).map(|f| f.entry)
-    );
-    assert_eq!(a.function(0x401010).map(|f| f.entry), Some(0x401010));
+    let found = [0x401000, 0x401010, 0x401020, 0x401030].map(|va| a.function(va).is_some());
+    assert_eq!(found, [false, true, false, true]);
 }
 
 /// Builds an image whose 0x401000 references `"alpha one"` and `"beta two"`

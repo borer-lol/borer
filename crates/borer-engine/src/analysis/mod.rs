@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex};
 use cell::{Cell, Publish, Shared};
 
 use crate::isa::Isa;
-use crate::isa::x86::OpKind;
+use crate::isa::x86::{FlowControl, OpKind};
 
 use crate::fxmap::FxHashMap;
 
@@ -2560,6 +2560,9 @@ pub(crate) fn seeds(program: &Program) -> Vec<u64> {
 /// the first instructions is `add [eax], al`, the two zero bytes of an
 /// integer's high half.
 ///
+/// Zero bytes behind a return or a jump are the padding after a short function, but
+/// for one that comes first: the number 195 opens with `ret`.
+///
 /// msvcrt exports `_sys_nerr` (the int 43, `2b 00 00 00`) from `.text`;
 /// seeded as a function it walked 7,500 bytes of the error-string table as
 /// code, read as 109 `in` instructions and an anti-analysis verdict.
@@ -2577,7 +2580,16 @@ fn opens_as_data(program: &Program, va: u64) -> bool {
     };
     let mut d =
         crate::isa::x86::Decoder::with_ip(bits, code, va, crate::isa::x86::DecoderOptions::NONE);
-    d.iter().take(LOOK).any(|i| {
+    let runs_on = |i: &crate::isa::x86::Instruction| {
+        i.ip() == va
+            || !matches!(
+                i.flow_control(),
+                FlowControl::Return
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+            )
+    };
+    d.iter().take(LOOK).take_while(runs_on).any(|i| {
         i.code() == crate::isa::x86::Code::Add_rm8_r8
             && program.read_va_upto(i.ip(), 2) == Some(&[0, 0][..])
     })
