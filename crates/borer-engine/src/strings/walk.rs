@@ -824,7 +824,9 @@ mod tests {
             literals: std::array::from_fn(|_| OnceLock::new()),
         });
         let borrowed = held.rows(StringEncoding::Both, WALK_MIN).nth(1);
-        assert!(matches!(borrowed, Some(Cow::Borrowed(row)) if std::ptr::eq(row, &held.user[0])));
+        assert!(
+            matches!(borrowed, Some(Cow::Borrowed(row)) if std::ptr::eq(row, &raw const held.user[0]))
+        );
         for (enc, expected) in [
             (StringEncoding::Ascii, 2),
             (StringEncoding::Utf16, 3),
