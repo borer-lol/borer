@@ -375,6 +375,11 @@ impl Exec<'_, '_> {
     /// only ARM32 takes one, whose members' bodies are read for stack
     /// arguments; an RV32 body's are not, and a call would drop them.
     ///
+    /// A tail call gives the stack back first, so a jump made with the stack
+    /// pointer known to be anywhere but where the function found it is none. One
+    /// that is not known says nothing: `__chkstk` takes a page or more by a
+    /// register the call writes over.
+    ///
     /// # Arguments
     ///
     /// * `entries` - The table's functions ([`Self::function_table`]).
@@ -389,7 +394,8 @@ impl Exec<'_, '_> {
         entries: &[u64],
         args: impl Fn(u64) -> Option<(Vec<Key>, Returns)>,
     ) -> Option<u64> {
-        if !self.ctx.program.is_64 && self.ctx.program.arch != crate::program::Arch::Arm {
+        let words = self.ctx.program.is_64 || self.ctx.program.arch == crate::program::Arch::Arm;
+        if !words || self.env.sp.is_some_and(|sp| sp != 0) {
             return None;
         }
         let shapes: Vec<(u64, Vec<Key>, Returns)> = entries
