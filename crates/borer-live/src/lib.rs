@@ -19,7 +19,10 @@
     reason = "the process API is foreign; every call is wrapped here with its invariants"
 )]
 
-pub use os::{Process, Tether, process_cpu_ticks, processes, run_at_full_speed, run_below_normal};
+pub use os::{
+    Process, Tether, process_cpu_ticks, process_worker_limit, processes, run_at_full_speed,
+    run_below_normal,
+};
 
 use libmimalloc_sys as _;
 
@@ -99,6 +102,7 @@ pub fn release_free_memory() {
 #[cfg(windows)]
 mod os {
     use core::ffi::c_void;
+    use std::num::NonZeroUsize;
     use std::os::windows::io::AsRawHandle as _;
     use std::process::Child;
 
@@ -124,8 +128,9 @@ mod os {
         PAGE_WRITECOPY, VirtualQueryEx,
     };
     use windows_sys::Win32::System::Threading::{
-        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetExitCodeProcess, IsWow64Process,
-        MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_INFORMATION, OpenProcess, OpenThread,
+        BELOW_NORMAL_PRIORITY_CLASS, GetActiveProcessorGroupCount, GetCurrentProcess,
+        GetExitCodeProcess, GetProcessAffinityMask, IsWow64Process, MEMORY_PRIORITY_BELOW_NORMAL,
+        MEMORY_PRIORITY_INFORMATION, OpenProcess, OpenThread,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
         ProcessMemoryPriority, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
@@ -265,6 +270,54 @@ mod os {
                 size,
             )
         };
+    }
+
+    /// Returns a worker limit when Windows restricts this process to part of a processor group.
+    ///
+    /// The processor count Rust reports on Windows can include logical
+    /// processors outside the affinity mask inherited from the launcher.
+    ///
+    /// # Returns
+    ///
+    /// The number of allowed logical processors, or `None` when unrestricted,
+    /// the query fails or a single mask cannot describe the machine.
+    #[must_use]
+    pub fn process_worker_limit() -> Option<NonZeroUsize> {
+        let (mut process, mut system) = (0, 0);
+        // SAFETY: the group count takes no arguments. The pseudo-handle names
+        // this process and each pointer names a separate live mask to write.
+        let (groups, read) = unsafe {
+            (
+                GetActiveProcessorGroupCount(),
+                GetProcessAffinityMask(GetCurrentProcess(), &raw mut process, &raw mut system),
+            )
+        };
+        if read == 0 {
+            return None;
+        }
+        affinity_limit(groups, process, system)
+    }
+
+    /// Counts a restricted mask only when it describes the whole process.
+    ///
+    /// # Arguments
+    ///
+    /// * `groups` - Active processor groups on this machine.
+    /// * `process` - Mask of logical processors available to this process.
+    /// * `system` - Mask of active logical processors in the group.
+    ///
+    /// # Returns
+    ///
+    /// A positive cap, or `None` for an unrestricted, invalid or partial view.
+    pub(super) fn affinity_limit(
+        groups: u16,
+        process: usize,
+        system: usize,
+    ) -> Option<NonZeroUsize> {
+        if groups != 1 || process == system || process & !system != 0 {
+            return None;
+        }
+        NonZeroUsize::new(usize::try_from(process.count_ones()).ok()?)
     }
 
     /// Returns the processor time this process has spent, in every thread it
@@ -834,6 +887,16 @@ mod os {
     /// one), and no slowdown was measured there to opt out of.
     pub fn run_at_full_speed() {}
 
+    /// Leaves the worker count to the engine off Windows.
+    ///
+    /// # Returns
+    ///
+    /// Always `None` so the standard library supplies the processor count.
+    #[must_use]
+    pub const fn process_worker_limit() -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
     /// Returns the processor time this process has spent, in every thread it
     /// ran, ended ones too, in user and in kernel mode (`getrusage` of
     /// `RUSAGE_SELF`).
@@ -1018,6 +1081,7 @@ mod tests {
         PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
     };
 
+    use super::os::affinity_limit;
     use super::{
         MIMALLOC_3_3, PAGE_COMMIT_ON_DEMAND, PURGE_DELAY, PURGE_DELAY_MS, Process, Tether,
         mi_version, release_free_memory, run_at_full_speed, run_below_normal, tune_allocator,
@@ -1037,6 +1101,29 @@ mod tests {
             peak_commit: *mut usize,
             page_faults: *mut usize,
         );
+    }
+
+    /// Checks that a pinned process counts only its allowed processors.
+    #[test]
+    fn affinity_counts_single_and_sparse_masks() {
+        assert_eq!(
+            affinity_limit(1, 0x80, 0xff),
+            std::num::NonZeroUsize::new(1)
+        );
+        assert_eq!(
+            affinity_limit(1, 0x52, 0xff),
+            std::num::NonZeroUsize::new(3)
+        );
+    }
+
+    /// Checks that default scheduling survives unrestricted or incomplete masks.
+    #[test]
+    fn affinity_leaves_unrestricted_and_ambiguous_counts_alone() {
+        assert_eq!(affinity_limit(1, 0x55, 0x55), None);
+        assert_eq!(affinity_limit(1, 0, 0xff), None);
+        assert_eq!(affinity_limit(1, 0x80, 0x7f), None);
+        assert_eq!(affinity_limit(0, 1, 0xff), None);
+        assert_eq!(affinity_limit(2, 1, 0xff), None);
     }
 
     /// The linked mimalloc is the 3.3 whose option indexes are written
