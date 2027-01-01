@@ -62,7 +62,7 @@ pub const PATH_MAX: usize = 512;
 /// most [`OUTSIDE_MAX`] characters wide, ending in `...` where it was cut.
 #[must_use]
 pub fn one_line(text: &str) -> String {
-    escaped(text, OUTSIDE_MAX)
+    escaped(text, OUTSIDE_MAX).into_owned()
 }
 
 /// Returns `text` written out for a person to read.
@@ -320,7 +320,9 @@ impl Names {
     ///
     /// [`one_line`] of what [`Names::take`] returns.
     pub(crate) fn take_line(&mut self, raw: &str) -> String {
-        one_line(&self.take(raw))
+        let mut line = self.take(raw);
+        escape_in_place(&mut line, OUTSIDE_MAX);
+        line
     }
 
     /// Copies a Mach-O symbol name keeping any leading `_` plus [`head`] of its
@@ -460,6 +462,19 @@ fn retained_bytes(s: &str) -> usize {
     s.len().max(bytes)
 }
 
+/// Keeps the loader's allocation when the text already fits its line.
+///
+/// # Arguments
+///
+/// * `text` - The name or type spelling to escape.
+/// * `max` - The width limit passed to [`escaped`].
+fn escape_in_place(text: &mut String, max: usize) {
+    match escaped(text, max) {
+        std::borrow::Cow::Borrowed(_) => text.shrink_to_fit(),
+        std::borrow::Cow::Owned(line) => *text = line,
+    }
+}
+
 /// Escapes the text a program holds out of its file, so that each piece
 /// renders as one bounded line ([`one_line`]).
 ///
@@ -489,8 +504,8 @@ fn retained_bytes(s: &str) -> usize {
 /// * `program` - The program a loader built from a file, before the names
 ///   it escapes itself are added.
 pub(crate) fn adopt(program: &mut Program) {
-    let line = |text: &mut String| *text = one_line(text);
-    let spelling = |text: &mut String| *text = escaped(text, usize::MAX);
+    let line = |text: &mut String| escape_in_place(text, OUTSIDE_MAX);
+    let spelling = |text: &mut String| escape_in_place(text, usize::MAX);
     program.sections.iter_mut().for_each(|s| line(&mut s.name));
     program.symbols.iter_mut().for_each(|s| line(&mut s.name));
     let headers = &mut program.headers;
@@ -542,12 +557,11 @@ pub fn short_path(path: &str) -> String {
         && let Some((head, _)) = chars.nth(keep)
         && let Some((tail, _)) = chars.nth_back(keep - 1)
     {
-        return escaped(
-            &format!("{}...{}", &path[..head], &path[tail..]),
-            PATH_MAX + 3,
-        );
+        let mut short = format!("{}...{}", &path[..head], &path[tail..]);
+        escape_in_place(&mut short, PATH_MAX + 3);
+        return short;
     }
-    escaped(path, PATH_MAX)
+    escaped(path, PATH_MAX).into_owned()
 }
 
 /// Escapes `text` to one line of at most `max` characters.
@@ -560,12 +574,12 @@ pub fn short_path(path: &str) -> String {
 ///
 /// * `text` - The outside text.
 /// * `max` - Widest result, before the `...` that marks a cut.
-fn escaped(text: &str, max: usize) -> String {
+fn escaped(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     let text = fenced(text);
     if (text.len() <= max || text.strip_suffix("...").unwrap_or(&text).chars().count() <= max)
         && !text.chars().any(needs_escape)
     {
-        return text.into_owned();
+        return text;
     }
     let mut out = String::with_capacity(text.len().min(max) + 4);
     let mut room = max;
@@ -586,10 +600,10 @@ fn escaped(text: &str, max: usize) -> String {
         room -= width;
     }
     out.shrink_to_fit();
-    match fenced(&out) {
+    std::borrow::Cow::Owned(match fenced(&out) {
         std::borrow::Cow::Borrowed(_) => out,
-        std::borrow::Cow::Owned(again) => escaped(&again, max),
-    }
+        std::borrow::Cow::Owned(again) => escaped(&again, max).into_owned(),
+    })
 }
 
 /// Returns the number a text writes: decimal or `0x`-hex, with an
@@ -1504,6 +1518,38 @@ mod tests {
         let name = "public: void __cdecl FMOD::Studio::System::release(void)";
         assert_eq!(one_line(name), name);
         assert_eq!(one_line("café_init"), "café_init");
+    }
+
+    /// Checks that adopting a program reuses plain names and full type spellings.
+    ///
+    /// # Panics
+    ///
+    /// When a buffer is copied or text needing a cut or an escape survives unchanged.
+    #[test]
+    fn adopting_names_reuses_unchanged_buffers() {
+        use crate::program::{Arch, Program, Symbol, SymbolKind};
+
+        let mut p = Program::raw(Vec::new(), Arch::Unknown, 0, None, Vec::new());
+        p.symbols.push(Symbol {
+            name: "café_init".to_owned(),
+            addr: 1,
+            kind: SymbolKind::Local,
+        });
+        let long = "x".repeat(OUTSIDE_MAX + 1);
+        p.headers.libraries = vec![long.clone(), "a\nb".to_owned()];
+        p.debug_typedefs.insert("alias".to_owned(), long);
+        let name = p.symbols[0].name.as_ptr();
+        let spelling = p.debug_typedefs["alias"].as_ptr();
+        super::adopt(&mut p);
+        assert_eq!(p.symbols[0].name.as_ptr(), name);
+        assert_eq!(p.symbols[0].name, "café_init");
+        assert_eq!(p.debug_typedefs["alias"].as_ptr(), spelling);
+        assert_eq!(p.debug_typedefs["alias"].len(), OUTSIDE_MAX + 1);
+        assert_eq!(
+            p.headers.libraries[0],
+            format!("{}...", "x".repeat(OUTSIDE_MAX))
+        );
+        assert_eq!(p.headers.libraries[1], "a\\x0ab");
     }
 
     /// A newline in a name cannot end the row it is printed in.
