@@ -283,25 +283,9 @@ fn macho_nlists_naming_one_long_string_load_within_the_heap_bar() {
             flags: machogen::CODE,
         }],
     };
-    let symoff = 0x1000u32;
-    let nsyms = u32::try_from(SYMBOLS).expect("fits");
-    let stroff = symoff + nsyms * 16;
-    let strsize = u32::try_from(NAME_LEN + 3).expect("fits");
-    let mut symtab = vec![0u8; 24];
-    put32(&mut symtab, 0, 0x2);
-    put32(&mut symtab, 4, 24);
-    put32(&mut symtab, 8, symoff);
-    put32(&mut symtab, 12, nsyms);
-    put32(&mut symtab, 16, stroff);
-    put32(&mut symtab, 20, strsize);
+    let symtab = machogen::symtab(0x1000, SYMBOLS, NAME_LEN + 3);
     let mut bytes = machogen::build(machogen::X86_64, machogen::PIE, &[seg], &[symtab]);
-    for k in 0..SYMBOLS {
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.push(0x0e);
-        bytes.push(1);
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&(TEXT + 0x400 + from_usize(k)).to_le_bytes());
-    }
+    bytes.extend(machogen::nlists(TEXT + 0x400, SYMBOLS));
     bytes.extend_from_slice(b"\0_");
     bytes.resize(bytes.len() + NAME_LEN, b'A');
     bytes.push(0);

@@ -641,6 +641,9 @@ pub fn sniff_section(bytes: &[u8]) -> Option<&'static str> {
         if address_size_at(6) && bytes.get(7) == Some(&0) {
             return Some(".debug_rnglists or .debug_loclists");
         }
+        if u16_le(bytes, 6) == Some(0) {
+            return offsets_or_names(bytes);
+        }
     }
     if matches!(version, Some(2..=4)) && address_size_at(10) {
         return Some(".debug_info");
@@ -668,6 +671,49 @@ pub fn sniff_section(bytes: &[u8]) -> Option<&'static str> {
         });
     }
     None
+}
+
+/// Tells `.debug_str_offsets` from `.debug_names`, which open alike: a length,
+/// version 5 and two zero bytes.
+///
+/// The names header goes on with six counts and sizes, then the size of an
+/// augmentation string and that string (DWARF 5, 6.1.1.4.1), so 36 bytes at
+/// least. LLVM writes `LLVM0700` and GDB `GDB` with a digit or a zero. Read as
+/// the seventh and eighth string offsets, those would be a small offset before
+/// one of two megabytes or more.
+///
+/// # Arguments
+///
+/// * `bytes` - The section's file bytes, from its start.
+///
+/// # Returns
+///
+/// The section's name, or `None` when it may be either, as the string is empty or
+/// the section ends before its size, or is neither: string offsets have a length
+/// of four bytes for the version and four for each, of which there is one at
+/// least.
+fn offsets_or_names(bytes: &[u8]) -> Option<&'static str> {
+    /// Bytes of a names header before its augmentation string.
+    const NAMES_HEADER: u32 = 36;
+    /// Longest augmentation string taken for one.
+    const AUGMENTATION_MAX: u32 = 255;
+    let length = u32_le(bytes, 0)?;
+    let offsets = (length >= 8 && length.is_multiple_of(4)).then_some(".debug_str_offsets");
+    if length < NAMES_HEADER - 4 {
+        return offsets;
+    }
+    let size = u32_le(bytes, 32)?;
+    if size == 0 {
+        return None;
+    }
+    let text = bytes.get(36..39);
+    let augmented =
+        size <= AUGMENTATION_MAX && text.is_some_and(|text| text.iter().all(u8::is_ascii_graphic));
+    if augmented {
+        Some(".debug_names")
+    } else {
+        offsets
+    }
 }
 
 /// Names the container a file is from the magic at its start.
@@ -1959,6 +2005,43 @@ mod tests {
             sniff_section(&rnglists),
             Some(".debug_rnglists or .debug_loclists")
         );
+    }
+
+    /// Two sections of DWARF 5 that open with the same eight bytes are told
+    /// apart by what follows, and not named where it fits both.
+    ///
+    /// The string offsets and the LLVM names header are Clang 23.1.5's for one
+    /// file built for MinGW. The names header with type units is that one with
+    /// the counts a file built with `-fdebug-types-section` states. A location
+    /// list of a 32-bit file may go from 0 or 4 to 5, which is neither.
+    #[test]
+    fn string_offsets_are_told_from_a_names_index() {
+        let section = |words: &[u32], text: &[u8]| {
+            let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            [words.as_slice(), text].concat()
+        };
+        let offsets = [
+            0x2c, 5, 0, 0x65, 0x6d, 0xb3, 0xb9, 0xc6, 0xce, 0xd4, 0xd8, 0xdf,
+        ];
+        let names = [0xbc, 5, 1, 0, 0, 5, 5, 0x21, 8];
+        let typed = [0xbc, 5, 1, 3, 2, 5, 5, 0x21, 8];
+        for (bytes, name) in [
+            (section(&offsets, &[]), Some(".debug_str_offsets")),
+            (
+                section(&[0x0c, 5, 0, 0x65], &[]),
+                Some(".debug_str_offsets"),
+            ),
+            (section(&names, b"LLVM0700"), Some(".debug_names")),
+            (section(&typed, b"LLVM0700"), Some(".debug_names")),
+            (section(&names, b"GDB\0\0\0\0\0"), Some(".debug_names")),
+            (section(&[0xb4, 5, 1, 0, 0, 5, 5, 0x21, 0], &[0; 8]), None),
+            (section(&offsets[..5], &[]), None),
+            (section(&[0, 5, 0x9c51_0001, 0], &[]), None),
+            (section(&[4, 5, 0x9c51_0001, 0], &[]), None),
+            (section(&[0x0e, 5, 0, 0x65], &[]), None),
+        ] {
+            assert_eq!(sniff_section(&bytes), name, "{bytes:x?}");
+        }
     }
 
     /// A table of names reads apart from a table of paths.

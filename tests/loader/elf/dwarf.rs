@@ -1,7 +1,8 @@
 //! DWARF read from bytes a compiler wrote, not from bytes built with the
 //! reader's own constants.
 //!
-//! The sections are a compiler's own ([`crate::dwarf_unit`]).
+//! The sections are a compiler's own ([`crate::dwarf_unit`],
+//! [`crate::dwarf5_unit`]).
 
 #![expect(
     clippy::missing_panics_doc,
@@ -9,7 +10,8 @@
 )]
 
 use crate::dwarf_unit::{ABBREV, INFO, STR, TEXT};
-use crate::elfgen::{self, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
+use crate::dwarf5_unit;
+use crate::elfgen::{self, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec, WA};
 use borer_engine::program::Program;
 
 /// Builds an image holding `scale` and the given debug sections.
@@ -104,4 +106,45 @@ fn a_caller_frame_base_counts_as_the_architecture_does() {
         let locals = &p.debug_functions[0].locals;
         assert_eq!(locals.keys().copied().next(), slot, "{locals:?}");
     }
+}
+
+/// The names and addresses clang states by index read as it wrote them: a
+/// function with its parameter and local, a typedef, and a variable.
+///
+/// A reader that takes an index for a number names none of them.
+#[test]
+fn a_compiled_unit_resolves_its_indexes() {
+    let debug = |name, addr, bytes: &[u8]| Sec::new(name, PROGBITS, 0, addr, bytes.to_vec());
+    let bytes = elfgen::build(
+        ET_EXEC,
+        EM_X86_64,
+        0x1000,
+        &[
+            Sec::new(".text", PROGBITS, AX, 0x1000, dwarf5_unit::TEXT.to_vec()),
+            Sec::new(".data", PROGBITS, WA, 0x2000, dwarf5_unit::DATA.to_vec()),
+            debug(".debug_abbrev", 0x3000, &dwarf5_unit::ABBREV),
+            debug(".debug_info", 0x4000, &dwarf5_unit::INFO),
+            debug(".debug_str_offsets", 0x5000, &dwarf5_unit::STR_OFFSETS),
+            debug(".debug_str", 0x6000, dwarf5_unit::STR),
+            debug(".debug_addr", 0x7000, &dwarf5_unit::ADDR),
+        ],
+    );
+    let p = Program::from_bytes("scale.elf".into(), bytes).expect("it loads");
+    let [f] = p.debug_functions.as_slice() else {
+        panic!("one function: {:?}", p.debug_functions);
+    };
+    assert_eq!((f.low_pc, f.name.as_str()), (0x1000, "scale"));
+    assert_eq!(f.parameters.len(), 1);
+    assert_eq!(f.parameters[0].name, "amount");
+    assert_eq!(f.return_type.as_deref(), Some("int"));
+    assert_eq!(f.locals, [(-0x10, "doubled".to_owned())].into());
+    assert_eq!(
+        p.debug_typedefs,
+        [("width_t".to_owned(), "unsigned int".to_owned())].into()
+    );
+    let [limit] = p.debug_globals.as_slice() else {
+        panic!("one variable: {:?}", p.debug_globals);
+    };
+    assert_eq!((limit.name.as_str(), limit.addr), ("limit", Some(0x2000)));
+    assert_eq!(limit.type_name.as_deref(), Some("width_t"));
 }

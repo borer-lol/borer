@@ -406,3 +406,64 @@ fn indirect_pointer_sections_cap_walked_slots_and_per_nlist_copies() {
         .count();
     assert_eq!(shared_count, 16);
 }
+
+/// The debug sections of a Mach-O are read by the names its format gives them,
+/// `.debug_str_offsets` cut to `__debug_str_offs`.
+///
+/// The unit is a compiler's own ([`crate::dwarf5_unit`]), at its addresses.
+#[test]
+fn a_macho_s_debug_sections_are_read() {
+    use crate::dwarf5_unit::{ABBREV, ADDR, INFO, STR, STR_OFFSETS, TEXT};
+    use crate::machogen::{self, CODE, R, RX, Sect, Seg, X86_64};
+    let mut code = vec![0; 0x1000];
+    code.extend_from_slice(&TEXT);
+    let mut debug = Vec::new();
+    let sections = [
+        ("__debug_abbrev", &ABBREV[..]),
+        ("__debug_info", &INFO[..]),
+        ("__debug_str_offs", &STR_OFFSETS[..]),
+        ("__debug_str", &STR[..]),
+        ("__debug_addr", &ADDR[..]),
+    ]
+    .map(|(name, bytes)| {
+        let addr = 0x3000 + from_usize(debug.len());
+        debug.extend_from_slice(bytes);
+        Sect {
+            name,
+            addr,
+            size: from_usize(bytes.len()),
+            flags: 0,
+        }
+    });
+    let segments = [
+        Seg {
+            name: "__TEXT",
+            vmaddr: 0,
+            fileoff: 0,
+            bytes: code,
+            prot: RX,
+            sections: vec![Sect {
+                name: "__text",
+                addr: 0x1000,
+                size: from_usize(TEXT.len()),
+                flags: CODE,
+            }],
+        },
+        Seg {
+            name: "__DWARF",
+            vmaddr: 0x3000,
+            fileoff: 0x2000,
+            bytes: debug,
+            prot: R,
+            sections: Vec::from(sections),
+        },
+    ];
+    let bytes = machogen::build(X86_64, 0, &segments, &[]);
+    let p = Program::from_bytes("scale.macho".into(), bytes).expect("it loads");
+    let functions: Vec<_> = p.debug_functions.iter().collect();
+    assert_eq!(functions.len(), 1, "{functions:?}");
+    assert_eq!(functions[0].low_pc, 0x1000);
+    assert_eq!(functions[0].name, "scale");
+    let globals: Vec<_> = p.debug_globals.iter().map(|g| (&*g.name, g.addr)).collect();
+    assert_eq!(globals, [("limit", Some(0x2000))]);
+}
