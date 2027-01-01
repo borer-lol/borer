@@ -743,10 +743,13 @@ fn close_binary(binary: &Entity<Binary>, window: &mut Window, cx: &mut Context<'
     let settled = binary.update(cx, |binary, cx| binary.settled("closing it", cx));
     let binary = binary.clone();
     cx.spawn_in(window, async move |workspace, cx| {
-        if !settled.await {
+        let Some(approval) = settled.await else {
             return Ok(());
-        }
+        };
         workspace.update_in(cx, |workspace, window, cx| {
+            if !approval.allows(binary.read(cx)) {
+                return;
+            }
             binary.update(cx, Binary::close);
             for spec in PANELS {
                 (spec.remove)(workspace, window, cx);
@@ -1163,7 +1166,7 @@ pub(crate) mod tests {
 
     /// Renames the sample's callee to `name` through the edit path and waits for every
     /// view to settle.
-    fn rename_callee(binary: &Entity<Binary>, name: &str, cx: &mut VisualTestContext) {
+    pub(crate) fn rename_callee(binary: &Entity<Binary>, name: &str, cx: &mut VisualTestContext) {
         let rename = borer_engine::analysis::edit::Edit::Name {
             at: CALLEE,
             name: name.to_owned(),

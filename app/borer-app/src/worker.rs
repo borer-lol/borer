@@ -1807,7 +1807,7 @@ pub(crate) mod tests {
     }
 
     /// Every module of the crate but this one, by path under `src`, with its text.
-    const SOURCES: [(&str, &str); 80] = [
+    const SOURCES: [(&str, &str); 81] = [
         ("actions.rs", include_str!("actions.rs")),
         ("annotate.rs", include_str!("annotate.rs")),
         ("annotate/tests.rs", include_str!("annotate/tests.rs")),
@@ -1816,6 +1816,10 @@ pub(crate) mod tests {
         ("app_settings.rs", include_str!("app_settings.rs")),
         ("app_view.rs", include_str!("app_view.rs")),
         ("binary.rs", include_str!("binary.rs")),
+        (
+            "binary/dialog_tests.rs",
+            include_str!("binary/dialog_tests.rs"),
+        ),
         ("binary/log.rs", include_str!("binary/log.rs")),
         ("call_tree.rs", include_str!("call_tree.rs")),
         ("call_tree_panel.rs", include_str!("call_tree_panel.rs")),
@@ -1909,7 +1913,7 @@ pub(crate) mod tests {
     ];
 
     /// Returns every module of the crate but this one, by path under `src`, with its text.
-    const fn sources() -> [(&'static str, &'static str); 80] {
+    const fn sources() -> [(&'static str, &'static str); 81] {
         SOURCES
     }
 
