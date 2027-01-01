@@ -242,7 +242,7 @@ fn page_of(
         total += 1;
     };
     let (mut rest, mut demangled) = (symbols, 0);
-    while let Some((s, after)) = rest.split_first() {
+    'scan: while let Some((s, after)) = rest.split_first() {
         if crate::cancel::Cancel::raised() {
             break;
         }
@@ -278,6 +278,9 @@ fn page_of(
             for (block, listed) in window.iter().zip(answers) {
                 for (at, s) in block.iter().enumerate() {
                     if (listed >> at) & 1 == 1 {
+                        if crate::cancel::Cancel::raised() {
+                            break 'scan;
+                        }
                         list(s, None);
                     }
                 }
@@ -717,6 +720,82 @@ mod tests {
         });
         assert_eq!(total, 2);
         assert_eq!(rows.len(), 1);
+    }
+
+    /// Once the filter switches to blocks, a cancel still stops at the next match.
+    ///
+    /// # Panics
+    ///
+    /// If any more matches are counted or rendered after cancellation.
+    #[test]
+    fn a_filtered_symbol_page_stops_inside_a_matched_block() {
+        let p = tabled();
+        let symbols = vec![p.symbols[4].clone(); DEMANGLED_MIN + BLOCK];
+        let sample = symbol_rows(&p, &Analyzed::NotYet(NOT_YET), None, None, 4, 1);
+        let cancel = crate::cancel::Cancel::new();
+        let (total, rows) = cancel.within(|| {
+            page_of(
+                &symbols,
+                None,
+                Some("foo::bar"),
+                (DEMANGLED_MIN, 3),
+                |_, _| {
+                    cancel.raise();
+                    sample.rows[0].clone()
+                },
+            )
+        });
+        assert_eq!((total, rows.len()), (DEMANGLED_MIN + 1, 1));
+    }
+
+    /// Duplicate names have distinct slots, while repeated references share one index entry.
+    ///
+    /// # Panics
+    ///
+    /// If pages repeat or skip an import, or the index is duplicated or rebuilt.
+    #[test]
+    fn repeated_imports_share_one_index_across_pages() {
+        let mut p = tabled();
+        p.symbols[2].name = "KERNEL32.dll!Sleep".to_owned();
+        let mut a = Analysis::default();
+        for (entry, slot) in [(0x1100, 0x2008), (0x1110, 0x2000), (0x1120, 0x2008)] {
+            let mut thunk = bare(entry, None);
+            thunk.thunk = Some(slot);
+            a.functions.push(thunk);
+            a.xrefs.insert(
+                entry,
+                vec![RefSite {
+                    va: entry + 0x100,
+                    kind: RefKind::Call,
+                    from_entry: None,
+                }],
+            );
+        }
+        let page = |offset, limit| {
+            symbol_rows(&p, &Analyzed::Held(&a), None, Some("sleep"), offset, limit)
+        };
+        assert_eq!(page(0, 0).total, 2);
+        assert_eq!(a.derived.held("called_slots"), 0);
+        let first = page(0, 1);
+        assert_eq!(a.derived.held("called_slots"), 1);
+        let cached = called_slots(&a);
+        assert_eq!(cached.as_slice(), &[0x2000, 0x2008]);
+        let builds = a.derived.builds();
+        let second = page(1, 1);
+        assert_eq!((first.total, second.total), (2, 2));
+        let slots = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|row| (row.addr, row.slot));
+        assert!(slots.eq([
+            (Some(0x2008), SlotUse::Referenced),
+            (Some(0x2010), SlotUse::Unreferenced),
+        ]));
+        assert!(page(2, 1).rows.is_empty());
+        assert_eq!(page(0, 1), first);
+        assert!(Arc::ptr_eq(&cached, &called_slots(&a)));
+        assert_eq!(a.derived.builds(), builds);
     }
 
     /// Direct references, exports and counts do not need a thunk lookup.
