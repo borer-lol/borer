@@ -239,6 +239,28 @@ fn closing_during_a_save_drops_its_continuation(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A pending Open cannot replace a fresh open of the same file. A new picker still works.
+#[gpui::test]
+fn a_binary_picker_belongs_to_one_open(cx: &mut TestAppContext) {
+    let dir = scratch("pending-binary");
+    let path = dir.join("binary.exe");
+    std::fs::write(&path, tiny_pe()).unwrap();
+    let (binary, cx) = binary(cx);
+    open(&binary, &path, cx);
+    binary.update(cx, Binary::prompt_open);
+    open(&binary, &path, cx);
+    let current = binary.read_with(cx, |b, _| b.loaded().unwrap().clone());
+    let keeps_current = |cx: &mut VisualTestContext| {
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        cx.run_until_parked();
+        binary.read_with(cx, |b, _| Arc::ptr_eq(b.loaded().unwrap(), &current))
+    };
+    assert!(keeps_current(cx));
+    binary.update(cx, Binary::prompt_open);
+    assert!(!keeps_current(cx));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A project picked, read or dropped before the binary reopens cannot replace the
 /// fresh document's edits.
 #[gpui::test]
