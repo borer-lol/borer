@@ -1480,7 +1480,7 @@ fn a_type_past_the_work_budget_is_not_spelled() {
 }
 
 /// A function the walk stops inside for its work lists no parameters, and the
-/// one read before it stays whole.
+/// one read before it keeps its own.
 ///
 /// Of the 16 bytes of work, 8 read `g` and its parameter, 5 read `f` and 3 its
 /// first parameter.
@@ -1513,7 +1513,7 @@ fn a_function_the_walk_stops_inside_lists_no_parameters() {
     assert_eq!(
         listed,
         [
-            ("g", super::Extent::Whole, 1),
+            ("g", super::Extent::ReturnUnread, 1),
             ("f", super::Extent::NameOnly, 0)
         ]
     );
@@ -1552,5 +1552,56 @@ fn parameters_past_the_file_s_cap_are_all_left_out() {
         assert_eq!((f.extent, f.parameters.len()), (extent, listed));
         assert_eq!(f.return_type.as_deref(), Some("int"));
         assert_eq!(debug.skipped, skipped);
+    }
+}
+
+/// An entry without a type states `void` only where nothing else can say what
+/// the function returns.
+///
+/// Abbreviations: 1 a base type, 2 a prototyped function without a type, 3 one
+/// with a type, 4 one that refers to another entry and has no type. The last
+/// three cases put a second function at the address of the first, as a linker
+/// that folds equal code does.
+#[test]
+fn a_function_without_a_type_is_void_only_where_no_entry_may_state_one() {
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x27,
+        0x19, 0x00, 0x00, 0x03, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x27, 0x19, 0x49, 0x13, 0x00,
+        0x00, 0x04, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x27, 0x19, 0x47, 0x13, 0x00, 0x00, 0x00,
+    ];
+    let int = 12u32.to_le_bytes();
+    let function = |code: u8, name: &[u8], refers: &[u8]| {
+        [&[code][..], name, b"\0", &0x1000u64.to_le_bytes(), refers].concat()
+    };
+    let call = function(2, b"call", &[]);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (functions, extent) in [
+        (vec![call.clone()], super::Extent::Whole),
+        (
+            vec![function(4, b"call", &int)],
+            super::Extent::ReturnUnread,
+        ),
+        (
+            vec![call.clone(), function(2, b"run", &[])],
+            super::Extent::Whole,
+        ),
+        (
+            vec![call.clone(), function(4, b"get", &int)],
+            super::Extent::ReturnUnread,
+        ),
+        (
+            vec![call, function(3, b"get", &int)],
+            super::Extent::ReturnUnread,
+        ),
+    ] {
+        let dies = [b"\x01int\0".to_vec(), functions.concat()].concat();
+        let debug = read_in(&unit(&dies), &abbrev, &strings);
+        assert_eq!(debug.subprograms.len(), 1);
+        let f = &debug.subprograms[0];
+        assert_eq!((f.name.as_str(), f.extent), ("call", extent));
+        assert_eq!(f.return_type, None);
     }
 }

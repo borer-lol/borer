@@ -208,8 +208,10 @@ fn a_cdecl_decoration_names_its_c_function() {
 }
 
 /// A function the debug information records is no library function's
-/// copy, though the record says only `void clock(void)`: no result type
-/// and no parameters.
+/// copy, though the record says only `void clock(void)`.
+///
+/// The text returns nothing then, and what the body returns where the
+/// type did not read.
 #[test]
 fn a_debug_entry_rules_out_the_library() {
     let code = [
@@ -229,19 +231,65 @@ fn a_debug_entry_rules_out_the_library() {
         library.contains("// signature: clock_t clock()\n"),
         "{library}"
     );
-    p.debug_functions.push(Subprogram {
-        low_pc: T,
-        name: "clock".to_owned(),
-        extent: Extent::Whole,
-        parameters: Vec::new(),
-        return_type: None,
-        locals: std::collections::BTreeMap::new(),
-    });
-    let debug = render(&p, T, None);
-    assert!(
-        debug.contains("// signature: uint32_t clock()\n"),
-        "{debug}"
+    for (extent, ret, signature, returns) in [
+        (Extent::Whole, None, "// signature: void clock()\n", false),
+        (
+            Extent::Whole,
+            Some("void"),
+            "// signature: void clock()\n",
+            false,
+        ),
+        (
+            Extent::ReturnUnread,
+            None,
+            "// signature: uint32_t clock()\n",
+            true,
+        ),
+    ] {
+        p.debug_functions = vec![Subprogram {
+            low_pc: T,
+            name: "clock".to_owned(),
+            extent,
+            parameters: Vec::new(),
+            return_type: ret.map(str::to_owned),
+            locals: std::collections::BTreeMap::new(),
+        }];
+        let debug = render(&p, T, None);
+        assert!(debug.contains(signature), "{debug}");
+        assert_eq!(debug.contains("return "), returns, "{debug}");
+    }
+}
+
+/// A caller that reads the result outweighs a record of `void`: the linker
+/// may have folded a function that returns one into the same code.
+#[test]
+fn a_recorded_void_a_caller_reads_keeps_its_result() {
+    let code = [
+        0x8b, 0x05, 0xfa, 0x0f, 0x00, 0x00, // ASM: mov eax, [rip+0xffa]
+        0xc3, // ASM: ret
+        0xe8, 0xf4, 0xff, 0xff, 0xff, // ASM: call get
+        0x83, 0xc0, 0x04, // ASM: add eax, 4
+        0xc3, // ASM: ret
+    ];
+    let mut p = image(
+        Arch::X86_64,
+        BinaryFormat::Elf,
+        &code,
+        &[("get", T, Local), ("caller", T + 7, Local)],
     );
+    for ret in [None, Some("void")] {
+        p.debug_functions = vec![Subprogram {
+            low_pc: T,
+            name: "get".to_owned(),
+            extent: Extent::Whole,
+            parameters: Vec::new(),
+            return_type: ret.map(str::to_owned),
+            locals: std::collections::BTreeMap::new(),
+        }];
+        let text = render(&p, T, None);
+        assert!(text.contains("// signature: uint32_t get()\n"), "{text}");
+        assert!(text.contains("return "), "{text}");
+    }
 }
 
 /// Microsoft x64 passes `log`'s `double` in `xmm0`; code reading `rcx`

@@ -252,7 +252,7 @@ fn a_function_its_unit_ends_inside_lists_no_parameters() {
         unit(&dies)
     };
     for (end, extent, listed) in [
-        (&[0x00][..], dwarf::Extent::Whole, 1),
+        (&[0x00][..], dwarf::Extent::ReturnUnread, 1),
         (&[][..], dwarf::Extent::NameOnly, 0),
         (&[0x80][..], dwarf::Extent::NameOnly, 0),
     ] {
@@ -263,7 +263,7 @@ fn a_function_its_unit_ends_inside_lists_no_parameters() {
             .iter()
             .map(|f| (f.name.as_str(), f.extent, f.parameters.len()))
             .collect();
-        let expected = [("f", extent, listed), ("g", dwarf::Extent::Whole, 1)];
+        let expected = [("f", extent, listed), ("g", dwarf::Extent::ReturnUnread, 1)];
         assert_eq!(read, expected, "a unit that ends with {end:x?}");
         assert_eq!(debug.unparsed, listed == 0);
     }

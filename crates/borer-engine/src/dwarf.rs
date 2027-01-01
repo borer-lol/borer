@@ -124,6 +124,8 @@ const TYPE_DEPTH: u32 = 16;
 /// Bytes one link of a type chain adds to the type's spelling at most
 /// (`volatile`, a space).
 const LINK_TEXT: usize = 16;
+/// `DW_TAG_unspecified_type`: a type the producer knows nothing about.
+const TAG_UNSPECIFIED: u64 = 0x3b;
 /// `DW_TAG_variable`: a local or global variable's own entry.
 const TAG_VARIABLE: u64 = 0x34;
 /// `DW_TAG_member`: one field of a struct, class or union.
@@ -251,8 +253,9 @@ pub enum Extent {
     /// The entry and its children, so what they do not list, such as a
     /// parameter, the compiler states is not there.
     Whole,
-    /// The same, but for the type it returns: the entry states one that did not
-    /// resolve.
+    /// The same, but for what it returns: the type did not resolve, may stand
+    /// on the entry this one refers to, or none is stated where that says
+    /// nothing.
     ReturnUnread,
     /// Not its parameters: the entry only refers to the one with the name, its
     /// unit states no signatures, or they did not fit the walk's heap.
@@ -271,8 +274,8 @@ pub struct Subprogram {
     pub extent: Extent,
     /// Declared parameters in order; empty when none were recorded.
     pub parameters: Vec<Parameter>,
-    /// The return type as C source, `None` for `void` and, where
-    /// [`Subprogram::extent`] says so, for one that is not read.
+    /// The return type as C source. PDB spells `void` explicitly. DWARF
+    /// omits it, as does either reader for an unread type ([`Subprogram::extent`]).
     pub return_type: Option<String>,
     /// The frame-relative locals the debug information states for the
     /// function, by their slot offset: bytes from the stack pointer at
@@ -280,6 +283,13 @@ pub struct Subprogram {
     /// stated; every reader inserts through [`take_local`], which keeps
     /// one slot and one name for one local.
     pub locals: BTreeMap<i64, String>,
+}
+
+impl Subprogram {
+    /// Tells whether the entry states that the function returns nothing.
+    pub(crate) fn returns_nothing(&self) -> bool {
+        self.extent == Extent::Whole && matches!(self.return_type.as_deref(), None | Some("void"))
+    }
 }
 
 /// Where the walk stands on the name of a subprogram's entry.
@@ -292,8 +302,8 @@ enum Naming {
 
 /// Where the walk stands on what a subprogram returns.
 enum Returning {
-    /// The type at this section offset, `None` for an entry that states none,
-    /// not spelled yet or at all.
+    /// The type at this section offset, not spelled yet or at all; `None`
+    /// where the entry does not say what it returns.
     At(Option<u64>),
     /// What [`Subprogram::return_type`] says.
     Is(Option<String>),
@@ -353,7 +363,10 @@ impl Walked {
                 Naming::Of(_) => Extent::NameOnly,
             },
             name,
-            returns: Returning::At(entry.type_ref),
+            returns: match (entry.type_ref, entry.origin) {
+                (None, None) => Returning::Is(None),
+                (ty, _) => Returning::At(ty),
+            },
             children: None,
             frame_base: entry.frame_base.and_then(|expr| frame_base(expr, pushed)),
             defined: entry.low_pc.is_some(),
@@ -366,6 +379,28 @@ impl Walked {
             Naming::Is(name) => Some(name),
             Naming::Of(_) => None,
         }
+    }
+
+    /// Takes in another entry at this one's address, and tells whether it is at
+    /// this one's address at all.
+    ///
+    /// Where this one states `void` and the other does not, what the function
+    /// returns is left open: a linker folds functions of equal code into one,
+    /// and callers of the other may read a result.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other entry.
+    fn absorb(&mut self, other: &Self) -> bool {
+        if self.low_pc != other.low_pc {
+            return false;
+        }
+        let void = |f: &Self| f.extent == Extent::Whole && matches!(f.returns, Returning::Is(None));
+        if void(self) && !void(other) {
+            self.returns = Returning::At(None);
+            self.extent = Extent::ReturnUnread;
+        }
+        true
     }
 
     /// Returns the function as the file states it.
@@ -441,6 +476,40 @@ fn parameters_heap(children: &Children) -> usize {
     children.parameters.len() * PARAMETER_HEAP
 }
 
+/// What the subprograms of a unit read so far say of their signatures.
+#[derive(Clone, Copy, Default)]
+struct Signatures {
+    /// One states a prototype, or two state different types.
+    stated: bool,
+    /// The section offset of the first type one states.
+    first: Option<u64>,
+}
+
+impl Signatures {
+    /// Counts in what one more subprogram states.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The subprogram's attributes.
+    fn note(&mut self, entry: &Entry<'_>) {
+        let other = |at| *self.first.get_or_insert(at) != at;
+        self.stated |= entry.type_ref.is_some_and(other) || entry.prototyped;
+    }
+
+    /// Tells whether the unit states signatures.
+    ///
+    /// The GNU assembler gives every function of a unit one return type,
+    /// an unspecified one that stands at the unit's end, which says nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `nodes` - The unit's type entries, by section offset.
+    fn any(self, nodes: &BTreeMap<u64, TypeNode>) -> bool {
+        let known = |at| nodes.get(&at).is_none_or(|n| n.tag != TAG_UNSPECIFIED);
+        self.stated || self.first.is_some_and(known)
+    }
+}
+
 /// Returns the entry of a unit at a section offset, when it states its own
 /// name.
 ///
@@ -456,10 +525,12 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// Gives a unit's definitions the names their origins state and the types
 /// their own entries do, then marks the ones whose parameters are unread.
 ///
-/// A compiler told to write line tables only (`-g1`), an assembler and Go
-/// name a function and leave its signature out. None of them states a type or
-/// a prototype on any subprogram, so in such a unit a function that lists no
-/// parameters may still take some.
+/// A compiler told to write line tables only (`-g1`) and an assembler name a
+/// function and leave its signature out. Go lists the parameters, the results
+/// among them, and never says what a function returns. None of them states a
+/// known type or a prototype on any subprogram, so in such a unit a function
+/// that lists no parameters may still take some, and one without a type may
+/// still return a value.
 ///
 /// # Arguments
 ///
@@ -467,13 +538,13 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// * `nodes` - The unit's type entries, by section offset, which receive those a
 ///   function needs ([`fetch_type`]).
 /// * `read` - Reads an entry of the unit again ([`fetch_type`]).
-/// * `signed` - Some subprogram of the unit states a type or a prototype.
+/// * `signatures` - What the unit's subprograms say of their signatures.
 /// * `text` - Budget charged for the names and the types' spelling.
 fn resolve_unit(
     unit: &mut [Walked],
     nodes: &mut BTreeMap<u64, TypeNode>,
     read: Option<&Reread<'_, '_>>,
-    signed: bool,
+    signatures: Signatures,
     text: &mut Text,
 ) {
     for k in 0..unit.len() {
@@ -486,11 +557,7 @@ fn resolve_unit(
         }
     }
     for f in unit.iter_mut() {
-        if let Returning::At(ty) = f.returns {
-            if ty.is_none() {
-                f.returns = Returning::Is(None);
-                continue;
-            }
+        if let Returning::At(ty @ Some(_)) = f.returns {
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
             if stated {
                 fetch_type(nodes, ty, read, Need::Signature, text);
@@ -501,7 +568,11 @@ fn resolve_unit(
             }
         }
     }
+    let signed = signatures.any(nodes);
     for f in unit {
+        if !signed && matches!(f.returns, Returning::Is(None)) {
+            f.returns = Returning::At(None);
+        }
         let whole = f
             .children
             .as_deref()
@@ -1909,7 +1980,7 @@ fn read_in(
             tables: unit_tables(indexes, Cursor::new(c.bytes, c.at), &table, sizes, text),
         };
         let first = out.len();
-        let mut signed = false;
+        let mut signatures = Signatures::default();
         let mut depth: Vec<bool> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
@@ -1967,7 +2038,7 @@ fn read_in(
                 && entry.low_pc.is_some()
                 && entry.name.is_some();
             if abbreviation.tag == TAG_SUBPROGRAM {
-                signed |= entry.prototyped || entry.type_ref.is_some();
+                signatures.note(&entry);
                 let name = match (&entry.name, entry.origin) {
                     (Some(name), _) => Some(Naming::Is(Arc::clone(name))),
                     (None, Some(origin)) if entry.low_pc.is_some() => Some(Naming::Of(origin)),
@@ -2043,7 +2114,7 @@ fn read_in(
         };
         let read = Reread { missed, at: &read };
         let read = partial.then_some(&read);
-        resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
+        resolve_unit(&mut out[first..], &mut nodes, read, signatures, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
@@ -2069,7 +2140,7 @@ fn read_in(
             .then_with(|| l.name().cmp(&r.name()))
             .then_with(|| key(l).cmp(&key(r)))
     });
-    out.dedup_by(|l, r| l.low_pc == r.low_pc);
+    out.dedup_by(|dropped, kept| kept.absorb(dropped));
     globals.sort_by(|l, r| l.addr.cmp(&r.addr).then_with(|| l.name.cmp(&r.name)));
     globals.dedup_by(|l, r| l.addr == r.addr && l.name == r.name);
     Debug {

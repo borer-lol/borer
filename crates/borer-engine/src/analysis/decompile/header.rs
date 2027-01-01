@@ -493,7 +493,9 @@ pub(super) fn library(ctx: &Ctx<'_>, f: &Function, shape: &Shape) -> Option<Libr
 /// a value left in the result register is a result.
 ///
 /// The stated prototype says it, else the library prototype the function
-/// follows ([`library`], kept in [`Ctx::library`]); with neither, the
+/// follows ([`library`], kept in [`Ctx::library`]), else debug information
+/// that states `void` where the function has no signature and no caller
+/// reads a result. With none, the
 /// signature's `void` or the callers' verdict decides alone.
 ///
 /// # Arguments
@@ -504,8 +506,8 @@ pub(super) fn library(ctx: &Ctx<'_>, f: &Function, shape: &Shape) -> Option<Libr
 ///
 /// # Returns
 ///
-/// What the stated prototype returns, and what the stated or the library
-/// prototype returns.
+/// What the stated prototype returns, and what whichever declaration
+/// applies returns.
 pub(super) fn returns(
     ctx: &mut Ctx<'_>,
     f: &Function,
@@ -517,7 +519,10 @@ pub(super) fn returns(
         None => lift::Returns::Nothing,
         Some(ty) => lift::Returns::of(ty.pass(&ctx.overlay.types, word, ctx.program.format), word),
     });
-    let declared = stated.or(ctx.library.as_ref().map(|l| l.returns));
+    let recorded = (ctx.debug_void && f.signature.is_none()).then_some(lift::Returns::Nothing);
+    let declared = stated
+        .or(ctx.library.as_ref().map(|l| l.returns))
+        .or(recorded);
     ctx.unused_result = match (declared, &f.signature) {
         (Some(r), _) => r == lift::Returns::Nothing,
         (None, Some(s)) => s.ret == "void",
@@ -727,7 +732,7 @@ fn result_type(ctx: &Ctx<'_>, f: &Function, value_return: bool) -> String {
             None => f
                 .ret_hint
                 .as_ref()
-                .filter(|_| f.ret_float.is_none())
+                .filter(|_| f.ret_float.is_none() && !ctx.debug_void)
                 .map_or(ret_ty.to_owned(), |c| format!("{c} *")),
         },
         |s| s.ret.clone(),
