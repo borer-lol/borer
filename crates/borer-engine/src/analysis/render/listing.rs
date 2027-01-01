@@ -376,6 +376,10 @@ impl FunctionRows {
 /// Returns one page of the function table as rows: the functions a filter
 /// selects ([`select_functions`]), in an order.
 ///
+/// Address pages collect visible rows as they pass. Size pages trim the
+/// candidates to the requested prefix whenever twice that many accumulate.
+/// The original table index breaks ties between duplicate entries.
+///
 /// # Arguments
 ///
 /// * `a` - The analysis.
@@ -413,8 +417,6 @@ pub fn function_rows(
             }
             return;
         }
-        // The original index preserves stable order even on a duplicate entry.
-        // Keep only the best prefix whenever twice that many have accumulated.
         ranked.push((std::cmp::Reverse(f.size()), f.entry, index));
         if ranked.len() / 2 >= end {
             ranked.select_nth_unstable(end);

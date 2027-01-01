@@ -180,6 +180,10 @@ impl StringWalks {
     /// * `a` - Its analysis, whose ranges include instruction padding.
     /// * `encoding` - Which runs to find.
     /// * `min` - Shortest run kept.
+    ///
+    /// # Returns
+    ///
+    /// The selected runs with empty page indexes.
     fn read(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) -> Self {
         let owners = std::cell::LazyCell::new(|| crate::program::Owners::of(p));
         let (mut utf16, user) = if encoding == StringEncoding::Ascii {
@@ -223,6 +227,10 @@ impl StringWalks {
     /// # Arguments
     ///
     /// * `encoding` - Which walks the page includes.
+    ///
+    /// # Returns
+    ///
+    /// The total including any user strings in the wide walk.
     fn count(&self, encoding: StringEncoding) -> usize {
         let wide = self.utf16.len() + self.user.len();
         match encoding {
@@ -238,6 +246,10 @@ impl StringWalks {
     ///
     /// * `encoding` - Which walks to include.
     /// * `min` - Shortest run kept.
+    ///
+    /// # Returns
+    ///
+    /// Runs in file order, excluding the separate user string heap.
     fn runs(&self, encoding: StringEncoding, min: usize) -> impl Iterator<Item = RawStringSpan> {
         let (ascii, wide): (&[RawStringSpan], &[RawStringSpan]) = match encoding {
             StringEncoding::Ascii => (&self.ascii, &[]),
@@ -297,6 +309,10 @@ impl StringWalks {
 ///
 /// * `bytes` - The file the runs refer to.
 /// * `runs` - All eligible spans in offset order, before filtering or paging.
+///
+/// # Returns
+///
+/// Only multiline and truncated literals, in file order.
 fn page_literals(bytes: &[u8], runs: impl Iterator<Item = RawStringSpan>) -> Vec<RawStringSpan> {
     let mut runs = runs.peekable();
     let mut kept = Vec::new();

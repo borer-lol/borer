@@ -169,6 +169,9 @@ impl RawStringSpan {
 
     /// Reuses a literal's token positions for consecutive rows of one page.
     ///
+    /// The page index can omit short single lines. Only reuse a preceding
+    /// literal if it covers this entire line in the same encoding.
+    ///
     /// # Arguments
     ///
     /// * `bytes` - The bytes walked.
@@ -194,8 +197,6 @@ impl RawStringSpan {
             .checked_sub(1)
             .and_then(|k| literals.get(k))
             .filter(|l| {
-                // A page index omits short single lines. Its predecessor
-                // can belong to a different literal, even a different walk.
                 let delta = self.off.saturating_sub(l.off);
                 l.encoding == self.encoding
                     && delta.is_multiple_of(unit)
