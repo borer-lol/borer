@@ -422,6 +422,27 @@ impl Names {
     }
 }
 
+/// Returns whether a byte can start a tag, a marker or a turn break in [`scan`].
+///
+/// # Arguments
+///
+/// * `b` - One byte of outside text.
+fn may_fence(b: u8) -> bool {
+    matches!(b, b'<' | b'[' | b':')
+}
+
+/// Recognizes printable ASCII that needs neither fencing nor escaping.
+///
+/// # Arguments
+///
+/// * `s` - A name or line of text.
+/// * `max` - Its width limit in characters.
+fn plain_line(s: &str, max: usize) -> bool {
+    s.len() <= max
+        && s.bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && !may_fence(b))
+}
+
 /// Returns the byte budget `s` consumes once [`adopt`] escapes it with
 /// [`one_line`].
 ///
@@ -434,6 +455,9 @@ impl Names {
 /// Larger of `s.len()` and the escaped [`one_line`] byte length, computed
 /// without heap allocation on plain text.
 fn retained_bytes(s: &str) -> usize {
+    if plain_line(s, OUTSIDE_MAX) {
+        return s.len();
+    }
     let mut room = OUTSIDE_MAX;
     let mut bytes = 0usize;
     for c in s.chars() {
@@ -456,7 +480,7 @@ fn retained_bytes(s: &str) -> usize {
         room -= width;
         bytes += len;
     }
-    if s.bytes().any(|b| matches!(b, b'<' | b'[' | b':')) {
+    if s.bytes().any(may_fence) {
         bytes = bytes.saturating_add(scan(s).1.len());
     }
     s.len().max(bytes)
@@ -575,6 +599,9 @@ pub fn short_path(path: &str) -> String {
 /// * `text` - The outside text.
 /// * `max` - Widest result, before the `...` that marks a cut.
 fn escaped(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if plain_line(text, max) {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let text = fenced(text);
     if (text.len() <= max || text.strip_suffix("...").unwrap_or(&text).chars().count() <= max)
         && !text.chars().any(needs_escape)
@@ -1518,6 +1545,30 @@ mod tests {
         let name = "public: void __cdecl FMOD::Studio::System::release(void)";
         assert_eq!(one_line(name), name);
         assert_eq!(one_line("café_init"), "café_init");
+    }
+
+    /// Only short, printable names without possible control tokens skip the scan.
+    ///
+    /// # Panics
+    ///
+    /// When a name skips a required check or its budget misses an escape.
+    #[test]
+    fn plain_names_skip_only_unneeded_scans() {
+        assert!(super::plain_line("entry_1.2", 9));
+        assert!(!super::plain_line("entry_1.2", 8));
+        for name in [
+            "[INST]",
+            "<|system|>",
+            "Human: data",
+            "a\x7fb",
+            "a\nb",
+            "a\u{202e}b",
+        ] {
+            assert!(!super::plain_line(name, OUTSIDE_MAX));
+            let line = one_line(name);
+            assert_ne!(name, line);
+            assert_eq!(super::retained_bytes(name), line.len());
+        }
     }
 
     /// Checks that adopting a program reuses plain names and full type spellings.
