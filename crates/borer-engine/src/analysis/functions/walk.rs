@@ -9,8 +9,8 @@ use std::sync::Arc;
 use super::frame::{FrameFacts, FrameStep, frame_step};
 use super::guess::{
     after_padding, byte_add, declared_interior, int3_end, is_padding, jumps_back, misplaced_site,
-    mnemonic_name, odd_instruction, opens_a_function, opens_on_frame, past_endbr, plausible_entry,
-    prologue_like, slot_jump, thunk_slot,
+    mnemonic_name, odd_instruction, opens_a_function, opens_on_data, opens_on_frame, past_endbr,
+    plausible_entry, prologue_like, slot_jump, thunk_slot,
 };
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
@@ -124,8 +124,9 @@ pub(super) struct Walked {
     /// entry, walked as the function's own code.
     pub(super) near_handlers: BTreeSet<u64>,
     /// The entry's own bytes are not code: they do not decode, sit on a
-    /// relocation, or decode into an instruction no compiler emits. No
-    /// witness outweighs that, a call or an export included.
+    /// relocation, or decode into an instruction no compiler emits and no
+    /// hand-written code opens with ([`opens_on_data`]). No witness outweighs
+    /// that, a call or an export included.
     pub(super) bad_entry: bool,
     /// The entry opens by undoing a frame (`pop`, `leave`): a label inside
     /// a function, past its body.
@@ -1855,9 +1856,9 @@ pub(super) fn walk_function(
             let flow = walk_flow(&instr, user_mode);
             let target = near_target(&instr).filter(|&t| t != next || flow != FlowControl::Next);
             if odd_instruction(&instr, bitness, pe) && !in_handlers {
+                bad_entry |= recs.is_empty() && opens_on_data(program, &instr);
                 zero_bytes = true;
                 surely_data |= !byte_add(&instr);
-                bad_entry |= recs.is_empty();
                 if odd.is_none() {
                     odd = Some(mnemonic_name(instr.mnemonic()));
                 }
