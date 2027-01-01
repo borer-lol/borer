@@ -1241,8 +1241,9 @@ fn a_loaded_register_nothing_reads_again_is_not_written_out() {
 /// # Arguments
 ///
 /// * `names` - The two functions' names.
+/// * `before` - The instruction before the jump, 4 bytes long.
 /// * `o` - The overlay the decompile reads.
-fn rv64_table(names: [&str; 2], o: &Overlay) -> String {
+fn rv64_table(names: [&str; 2], before: u32, o: &Overlay) -> String {
     let mut code = assemble(&[
         (0x0000_0317, 4), // ASM: auipc t1, 0
         (0x1003_0313, 4), // ASM: addi t1, t1, 0x100
@@ -1251,14 +1252,15 @@ fn rv64_table(names: [&str; 2], o: &Overlay) -> String {
         (0x0003_3303, 4), // ASM: ld t1, 0(t1)
         (0x0005_8513, 4), // ASM: mv a0, a1
         (0x0006_0593, 4), // ASM: mv a1, a2
+        (before, 4),
         (0x0003_0067, 4), // ASM: jr t1
-        (0x00b5_0533, 4), // ASM: add a0, a0, a1     (0x10020)
+        (0x00b5_0533, 4), // ASM: add a0, a0, a1     (0x10024)
         (0x0000_8067, 4), // ASM: ret
-        (0x40b5_0533, 4), // ASM: sub a0, a0, a1     (0x10028)
+        (0x40b5_0533, 4), // ASM: sub a0, a0, a1     (0x1002c)
         (0x0000_8067, 4), // ASM: ret
     ]);
     code.resize(0x100, 0);
-    let entries = [AT + 0x20, AT + 0x28];
+    let entries = [AT + 0x24, AT + 0x2c];
     code.extend(entries.iter().flat_map(|w| w.to_le_bytes()));
     let mut p = image(&code, Arch::RiscV64);
     p.symbols = names
@@ -1282,11 +1284,17 @@ fn rv64_table(names: [&str; 2], o: &Overlay) -> String {
 /// when the functions are stated to take a variable list, or are named
 /// after library functions that do: no parameter names those arguments, and
 /// a call through the table would guess them from the registers set before
-/// it.
+/// it. It stays one too when the function has not given its stack back, as in
+/// a computed `goto` to its own labels.
 #[test]
 fn an_rv64_jump_through_a_function_table_is_a_tail_call() {
+    /// `nop`.
+    const NOP: u32 = 0x0000_0013;
     let plain = ["op_add", "op_sub"];
-    let out = rv64_table(plain, &Overlay::default());
+    let lower = 0xff01_0113; // ASM: addi sp, sp, -0x10
+    let out = rv64_table(plain, lower, &Overlay::default());
+    assert!(out.contains("goto *"), "{out}");
+    let out = rv64_table(plain, NOP, &Overlay::default());
     assert!(!out.contains("goto"), "{out}");
     assert!(
         out.contains("return ((uint64_t (*)(uint64_t, uint64_t))"),
@@ -1294,13 +1302,13 @@ fn an_rv64_jump_through_a_function_table_is_a_tail_call() {
     );
     assert!(out.contains("(a2, a3);"), "{out}");
     let mut listed = Overlay::default();
-    for (name, at) in plain.iter().zip([AT + 0x20, AT + 0x28]) {
+    for (name, at) in plain.iter().zip([AT + 0x24, AT + 0x2c]) {
         let p = Proto::parse(&format!("uint64_t {name}(uint64_t tag, ...)")).expect("parses");
         listed.prototypes.insert(at, p);
     }
-    let out = rv64_table(plain, &listed);
+    let out = rv64_table(plain, NOP, &listed);
     assert!(out.contains("goto *"), "{out}");
-    let out = rv64_table(["printf", "sprintf"], &Overlay::default());
+    let out = rv64_table(["printf", "sprintf"], NOP, &Overlay::default());
     assert!(out.contains("goto *"), "{out}");
 }
 
