@@ -40,7 +40,8 @@ use crate::decompile_item::{TabMode, code_row_height};
 use crate::panels::{PanelSpec, spec_panel};
 use crate::places::{Opening, Place, open_later};
 use crate::table::{
-    Column, Columns, Fit, Ink, aligned, count_text, fit_width, row_cells, scrollbar_room, widths,
+    Column, Columns, Ink, aligned, count_text, fit_width, measured_widths, row_cells,
+    scrollbar_room,
 };
 use crate::worker::{Job, LoadedBinary, Referent};
 
@@ -295,6 +296,8 @@ pub fn cycled<R>(sort: Option<Sort>, columns: &[Column<R>]) -> Option<Sort> {
 enum Then {
     /// It stays on the place of the row highlighted then ([`RowsPanel::kept_row`]).
     Kept,
+    /// Appending a page leaves both the highlight and the scroll position alone.
+    More,
     /// It goes back to the first row, highlighted only if a row was.
     First,
     /// It goes to the first row and highlights it, as the person typed a filter, so Enter
@@ -410,6 +413,8 @@ struct Filtered<K: RowKind> {
     query: SharedString,
     /// The engine's rows for it.
     rows: Arc<K::Shown>,
+    /// Widest cell or header in characters, measured once for the current column set.
+    chars: Option<Vec<Option<usize>>>,
     /// [`LoadedBinary::fingerprint`] of the state the rows were selected from.
     revision: u64,
 }
@@ -573,6 +578,10 @@ impl<K: RowKind> RowsPanel<K> {
     /// * `cx` - Panel context.
     fn relayout(&mut self, cx: &mut Context<'_, Self>) {
         self.palette = CodePalette::from_theme(cx.theme());
+        let Some(filtered) = &mut self.rows else {
+            cx.notify();
+            return;
+        };
         let settings = ThemeSettings::get_global(cx);
         let (font, size) = (
             settings.buffer_font.clone(),
@@ -586,18 +595,16 @@ impl<K: RowKind> RowsPanel<K> {
             cx.set_global(SettingsNotice(Some(why.into())));
             size
         });
-        let rows = self.rows().map_or(&[][..], |rows| rows.rows());
         let shown = K::columns(self.columns);
-        let widths = widths(shown, rows, ch, pad, self.table_width);
-        self.capped = shown
+        let rows = filtered.rows.rows();
+        let chars = filtered
+            .chars
+            .get_or_insert_with(|| shown.iter().map(|column| column.chars(rows)).collect());
+        let widths = measured_widths(shown, chars.iter().copied(), ch, pad, self.table_width);
+        self.capped = chars
             .iter()
             .zip(&widths)
-            .map(|(column, width)| {
-                matches!(column.fit, Fit::UpTo(..))
-                    && column
-                        .chars(rows)
-                        .is_some_and(|chars| fit_width(chars, ch, pad) > *width)
-            })
+            .map(|(chars, width)| chars.is_some_and(|chars| fit_width(chars, ch, pad) > *width))
             .collect();
         let cols = widths.len();
         let resize = vec![TableResizeBehavior::None; cols];
@@ -641,6 +648,9 @@ impl<K: RowKind> RowsPanel<K> {
     /// * `cx` - Panel context.
     pub fn toggle_columns(&mut self, cx: &mut Context<'_, Self>) {
         self.columns = self.columns.toggled();
+        if let Some(filtered) = &mut self.rows {
+            filtered.chars = None;
+        }
         if self.sort.take().is_some() {
             self.request(Then::First, cx);
         }
@@ -820,6 +830,7 @@ impl<K: RowKind> RowsPanel<K> {
         self.rows = Some(Filtered {
             query: SharedString::default(),
             rows,
+            chars: None,
             revision: loaded.fingerprint,
         });
         self.shown = Some(loaded);
@@ -949,15 +960,19 @@ impl<K: RowKind> RowsPanel<K> {
             .run(K::FILTERING, cx, work, move |panel, rows, cx| {
                 match then {
                     Then::Kept => panel.selected = panel.kept_row(&rows),
+                    Then::More => {}
                     Then::First => panel.selected = 0,
                     Then::Typed => (panel.selected, panel.lit) = (0, !rows.rows().is_empty()),
                 }
                 panel.rows = Some(Filtered {
                     query,
                     rows,
+                    chars: None,
                     revision,
                 });
-                panel.scroll_to_selected(cx);
+                if then != Then::More {
+                    panel.scroll_to_selected(cx);
+                }
                 panel.relayout(cx);
             });
     }
@@ -996,7 +1011,7 @@ impl<K: RowKind> RowsPanel<K> {
         let more = len < shown.total() && len == self.limit && self.sort.is_none();
         if more && !self.filter_job.is_running() && end.saturating_add(PAGE_ROWS / 4) >= len {
             self.limit = self.limit.saturating_add(PAGE_ROWS);
-            self.request(Then::Kept, cx);
+            self.request(Then::More, cx);
         }
     }
 

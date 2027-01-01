@@ -135,11 +135,33 @@ pub fn widths<R>(
     pad: Pixels,
     table: Pixels,
 ) -> Vec<Pixels> {
+    let chars = shown.iter().map(|column| column.chars(rows));
+    measured_widths(shown, chars, ch, pad, table)
+}
+
+/// Returns the widths for a table whose cells have already been measured.
+///
+/// # Arguments
+///
+/// * `shown` - The columns shown.
+/// * `chars` - One [`Column::chars`] result per column, in order.
+/// * `ch` - Advance of one character of the table's font.
+/// * `pad` - Horizontal padding of a cell, both sides together.
+/// * `table` - Width of the table.
+#[must_use]
+pub(crate) fn measured_widths<R>(
+    shown: &[Column<R>],
+    chars: impl Iterator<Item = Option<usize>>,
+    ch: Pixels,
+    pad: Pixels,
+    table: Pixels,
+) -> Vec<Pixels> {
     let width = |chars: usize| fit_width(chars, ch, pad);
     let fitted: Vec<Option<Pixels>> = shown
         .iter()
-        .map(|column| {
-            let fit = column.chars(rows).map(width);
+        .zip(chars)
+        .map(|(column, chars)| {
+            let fit = chars.map(width);
             match column.fit {
                 Fit::UpTo(_, share) => fit.map(|w| w.min(table * share)),
                 Fit::Widest(_) | Fit::Fill => fit,

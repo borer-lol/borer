@@ -262,9 +262,11 @@ pub fn judge(running: Version, answer: Option<(u16, &[u8])>) -> Outcome {
     let Some((status, body)) = answer else {
         return Outcome::Unreachable;
     };
-    let read = (status == 200 && body.len() <= MAX_BODY_BYTES)
-        .then(|| serde_json::from_slice::<Latest>(body).ok())
-        .flatten()
+    if status != 200 || body.len() > MAX_BODY_BYTES || !body.trim_ascii_start().starts_with(b"{") {
+        return Outcome::Unusable(status);
+    }
+    let read = serde_json::from_slice::<Latest>(body)
+        .ok()
         .and_then(|latest| Some((Version::parse(latest.tag_name.strip_prefix('v')?)?, latest)));
     match read {
         None => Outcome::Unusable(status),
@@ -402,6 +404,15 @@ mod tests {
         assert_eq!(judge(RUNNING, Some((200, &prerelease))), current);
         let draft = answer("v9.0.0", url, false, true);
         assert_eq!(judge(RUNNING, Some((200, &draft))), current);
+    }
+
+    /// Release fields must be named in an object, even when an array has them in order.
+    #[test]
+    fn a_release_requires_a_json_object() {
+        let array = br#"["v9.0.0",false,false]"#;
+        assert_eq!(judge(RUNNING, Some((200, array))), Outcome::Unusable(200));
+        let object = b" \t\r\n{\"tag_name\":\"v9.0.0\"}";
+        assert_eq!(judge(RUNNING, Some((200, object))), released("v9.0.0"));
     }
 
     /// A malformed tag, a status other than 200 (a redirect among them), a body that is too

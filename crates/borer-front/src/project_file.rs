@@ -93,10 +93,17 @@ pub fn write(path: &Path, file: &Project, existing: Existing) -> Result<(), Stri
 ///
 /// * `path` - Destination path.
 fn staging(path: &Path) -> PathBuf {
+    /// A 255-byte component less four dots, a 10-digit PID, a 20-digit save number and `tmp`.
+    const NAME_MAX: usize = 255 - (4 + 10 + 20 + 3);
     /// Saves this process has staged.
     static SAVES: AtomicU64 = AtomicU64::new(0);
     let save = SAVES.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = if name.len() > NAME_MAX {
+        "borer"
+    } else {
+        &name
+    };
     path.with_file_name(format!(".{name}.{}.{save}.tmp", std::process::id()))
 }
 
@@ -232,6 +239,22 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(left.len(), 1);
+    }
+
+    /// A project whose name fills a 255-byte component can still stage beside it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the save fails or changes the project's bytes.
+    #[test]
+    fn a_full_length_project_name_leaves_room_to_stage() {
+        let dir = scratch("long");
+        let path = dir.join(format!("{}.json", "a".repeat(250)));
+        let project = empty();
+        write(&path, &project, Existing::Keep).unwrap();
+        let saved = bytes(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved, project.to_json().unwrap());
     }
 
     /// A staged file that cannot land leaves what is at its destination as it was and is

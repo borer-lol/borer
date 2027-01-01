@@ -11,11 +11,8 @@ use borer_engine::program::checked_metadata;
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{App, BorrowAppContext as _, Global, SharedString, Task};
-use settings::{
-    ParseStatus, Settings as _, SettingsContent, SettingsFile, SettingsStore, ThemeAppearanceMode,
-};
-use theme::{ActiveTheme as _, Appearance, ThemeRegistry};
-use theme_settings::ThemeSettings;
+use settings::{ParseStatus, SettingsContent, SettingsFile, SettingsStore, ThemeAppearanceMode};
+use theme::{Appearance, SystemAppearance, ThemeRegistry};
 
 use crate::actions::{FollowSystemTheme, ToggleTheme};
 use crate::binary::SettingsNotice;
@@ -29,14 +26,20 @@ pub const BORER_THEME: &[u8] = include_bytes!("../themes/borer.json");
 /// Most bytes a person's settings file may hold before the app refuses to read it.
 const MAX_SETTINGS_BYTES: u64 = 1 << 20;
 
-/// What a theme action makes of the theme mode the person's settings file holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The edit a theme action makes to the person's settings file.
+#[derive(Debug)]
 pub(crate) enum ThemeChange {
-    /// Dark becomes light and light dark; following the system becomes the other of what
-    /// is shown.
+    /// Switches light and dark, using the system appearance when following it.
     Flip,
     /// Follow the system's appearance.
     FollowSystem,
+    /// Sets the chosen theme in the slot for its appearance.
+    Select {
+        /// The registered theme's name.
+        name: SharedString,
+        /// The chosen theme's appearance.
+        appearance: Appearance,
+    },
 }
 
 /// Loads borer's theme, applies the app's settings and the person's settings file, starts
@@ -184,49 +187,18 @@ pub(crate) fn file_applied(cx: &App) -> bool {
     cx.global::<SettingsStore>().raw_user_settings().is_some() && file_notice(cx).is_none()
 }
 
-/// Writes `change` of the theme mode to the person's settings file through Zed's settings
+/// Writes `change` to the person's settings file through Zed's settings
 /// store, which applies it, and puts any failure on the status line.
 ///
-/// Each change reads the mode the file holds when its write runs, so quick changes in a
-/// row each see the one before. A single theme the settings name, with no dark and light
-/// pair, stays, and the status line says so.
+/// Each change edits the selection the file holds when its write runs, so quick changes in
+/// a row each see the one before and keep the other slot of a dark and light pair.
 ///
 /// # Arguments
 ///
-/// * `change` - What to make of the stored mode.
+/// * `change` - Which theme or mode to set.
 /// * `cx` - Application context.
 pub(crate) fn change_theme(change: ThemeChange, cx: &mut App) {
-    let theme_settings::ThemeSelection::Dynamic { mode, light, dark } =
-        ThemeSettings::get_global(cx).theme.clone()
-    else {
-        let why = "the settings name one theme, not a dark and light pair; nothing to switch";
-        cx.set_global(SettingsNotice(Some(why.into())));
-        return;
-    };
-    let other = match cx.theme().appearance {
-        Appearance::Dark => ThemeAppearanceMode::Light,
-        Appearance::Light => ThemeAppearanceMode::Dark,
-    };
-    let done = write_settings(
-        move |content| {
-            let stored = match &content.theme.theme {
-                Some(settings::ThemeSelection::Dynamic { mode, .. }) => *mode,
-                Some(settings::ThemeSelection::Static(_)) | None => mode,
-            };
-            let next = match (change, stored) {
-                (ThemeChange::FollowSystem, _) => ThemeAppearanceMode::System,
-                (ThemeChange::Flip, ThemeAppearanceMode::Light) => ThemeAppearanceMode::Dark,
-                (ThemeChange::Flip, ThemeAppearanceMode::Dark) => ThemeAppearanceMode::Light,
-                (ThemeChange::Flip, ThemeAppearanceMode::System) => other,
-            };
-            content.theme.theme = Some(settings::ThemeSelection::Dynamic {
-                mode: next,
-                light,
-                dark,
-            });
-        },
-        cx,
-    );
+    let done = write_theme(change, cx);
     cx.spawn(async move |cx| {
         let done = done.await;
         cx.update(|cx| {
@@ -240,6 +212,51 @@ pub(crate) fn change_theme(change: ThemeChange, cx: &mut App) {
     .detach();
 }
 
+impl ThemeChange {
+    /// Updates the stored selection, falling back to the merged settings without picker previews.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - The settings read for this write.
+    /// * `cx` - Application context supplying the fallback and system appearance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the app has no theme or a mode change has no pair to switch.
+    fn apply(self, content: &mut SettingsContent, cx: &App) -> anyhow::Result<()> {
+        let system = SystemAppearance::global(cx).0;
+        let selection = &mut content.theme.theme;
+        if selection.is_none() {
+            selection.clone_from(&cx.global::<SettingsStore>().merged_settings().theme.theme);
+        }
+        let selection = selection
+            .as_mut()
+            .context("the app settings have no theme")?;
+        match (self, selection) {
+            (Self::Select { name, appearance }, _) => {
+                theme_settings::set_theme(content, name, appearance, system);
+            }
+            (Self::FollowSystem, settings::ThemeSelection::Dynamic { mode, .. }) => {
+                *mode = ThemeAppearanceMode::System;
+            }
+            (Self::Flip, settings::ThemeSelection::Dynamic { mode, .. }) => {
+                *mode = match *mode {
+                    ThemeAppearanceMode::Light => ThemeAppearanceMode::Dark,
+                    ThemeAppearanceMode::Dark => ThemeAppearanceMode::Light,
+                    ThemeAppearanceMode::System => match system {
+                        Appearance::Dark => ThemeAppearanceMode::Light,
+                        Appearance::Light => ThemeAppearanceMode::Dark,
+                    },
+                };
+            }
+            (Self::Flip | Self::FollowSystem, settings::ThemeSelection::Static(_)) => {
+                anyhow::bail!("the settings name one theme, so there is nothing to switch");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The person's settings writes, newest last: each waits for the one before, so it reads
 /// the file that one wrote.
 #[derive(Default)]
@@ -247,27 +264,24 @@ struct SettingsWrites(Option<Shared<Task<Result<(), SharedString>>>>);
 
 impl Global for SettingsWrites {}
 
-/// Writes `edit` to the person's settings file in the app's config directory and applies
+/// Writes `change` to the person's settings file in the app's config directory and applies
 /// the file's new text as Zed's user layer, after the writes started before it.
 ///
 /// Zed's own writer writes the settings file of Zed's config directory, which the app does
 /// not keep its settings in ([`crate::app_dirs`]), so the app writes its file itself with
-/// the same edit Zed makes: the text the file holds, changed only where `edit` changes it,
+/// the same edit Zed makes: the text the file holds, changed only where the theme changes,
 /// written where a link at the file's path leads, as Zed's writer does, so the link stays.
 ///
 /// # Arguments
 ///
-/// * `edit` - The change to the settings file's content.
+/// * `change` - Which theme or mode to set.
 /// * `cx` - Application context.
 ///
 /// # Returns
 ///
 /// The write, which says why when the file is refused or does not read or write; once the
 /// file is written, how its new text applied is [`file_notice`]'s to say.
-fn write_settings(
-    edit: impl FnOnce(&mut SettingsContent) + 'static,
-    cx: &mut App,
-) -> Shared<Task<Result<(), SharedString>>> {
+fn write_theme(change: ThemeChange, cx: &mut App) -> Shared<Task<Result<(), SharedString>>> {
     let fs = <dyn fs::Fs>::global(cx);
     let before = cx.default_global::<SettingsWrites>().0.take();
     let write = cx.spawn(async move |cx| {
@@ -286,8 +300,11 @@ fn write_settings(
                 ),
                 None => (String::new(), path.clone()),
             };
-            let new =
-                cx.read_global(|store: &SettingsStore, _| store.new_text_for_update(old, edit))?;
+            let mut result = Ok(());
+            let new = cx.read_global(|store: &SettingsStore, cx| {
+                store.new_text_for_update(old, |content| result = change.apply(content, cx))
+            })?;
+            result?;
             (fs.atomic_write(target.clone(), new.clone()).await)
                 .with_context(|| format!("writing {}", target.display()))?;
             cx.update_global(|store: &mut SettingsStore, cx| {
@@ -300,33 +317,6 @@ fn write_settings(
     let write = write.shared();
     cx.default_global::<SettingsWrites>().0 = Some(write.clone());
     write
-}
-
-/// Writes `edit` to the person's settings file with [`write_settings`], and puts a failure
-/// on the status line as `what` not saved.
-///
-/// # Arguments
-///
-/// * `what` - What the edit saves, to name in a failure.
-/// * `edit` - The change to the settings file's content.
-/// * `cx` - Application context.
-pub(crate) fn save_settings(
-    what: &'static str,
-    edit: impl FnOnce(&mut SettingsContent) + 'static,
-    cx: &mut App,
-) {
-    let done = write_settings(edit, cx);
-    cx.spawn(async move |cx| {
-        let done = done.await;
-        cx.update(|cx| {
-            let notice = match done {
-                Ok(()) => file_notice(cx),
-                Err(err) => Some(format!("{what} not saved: {err}").into()),
-            };
-            cx.set_global(SettingsNotice(notice));
-        });
-    })
-    .detach();
 }
 
 /// Returns `current` with `name` chosen as Zed's theme selector chooses it.

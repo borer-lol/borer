@@ -580,6 +580,14 @@ impl Binary {
         })
     }
 
+    /// Releases the open binary and its undo log on close or before a replacement loads.
+    fn discard_loaded(&mut self) {
+        self.loaded = None;
+        self.history.clear();
+        self.rechecked.clear();
+        self.facts.clear();
+    }
+
     /// Starts loading and analyzing `path` as [`Self::open_path`] does, unasked.
     ///
     /// # Arguments
@@ -603,9 +611,7 @@ impl Binary {
             return false;
         }
         self.busy = Some(path.clone());
-        self.loaded = None;
-        self.rechecked.clear();
-        self.facts.clear();
+        self.discard_loaded();
         self.project = None;
         self.restoring.clear();
         self.restored.clear();
@@ -652,9 +658,7 @@ impl Binary {
     pub fn close(&mut self, cx: &mut Context<'_, Self>) {
         self.load_flag.raise();
         self.reading = None;
-        self.facts.clear();
-        self.loaded = None;
-        self.rechecked.clear();
+        self.discard_loaded();
         self.error = None;
         self.status = NO_BINARY.to_owned();
         cx.emit(BinaryEvent::Closed);
@@ -1889,6 +1893,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(opened, edited, "{status}");
         assert!(!title.contains(UNSAVED), "{title}");
+    }
+
+    /// Closing a binary or starting a replacement releases its undo log immediately, even
+    /// if the replacement fails to open.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture fails or the log keeps entries or bytes after the binary goes.
+    #[gpui::test]
+    fn closing_or_replacing_a_binary_releases_its_undo_log(cx: &mut TestAppContext) {
+        let dir = scratch("undo-log");
+        let (binary, cx) = binary(cx);
+        let held = |cx: &mut VisualTestContext| {
+            binary.read_with(cx, |b, _| (b.changes().len(), b.history.bytes()))
+        };
+        let (exe, ..) = renamed_and_saved(&binary, &dir, cx);
+        assert!(held(cx).1 > 0);
+        binary.update(cx, Binary::close);
+        assert_eq!(held(cx), (0, 0));
+        open(&binary, &exe, cx);
+        rename(&binary, cx);
+        assert!(held(cx).1 > 0);
+        let missing = dir.join("missing.exe");
+        assert!(binary.update(cx, |b, cx| b.open_path(missing, cx)));
+        assert_eq!(held(cx), (0, 0));
+        cx.run_until_parked();
+        assert!(binary.read_with(cx, |b, _| b.load_error().is_some()));
+        assert_eq!(held(cx), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Opening a project forgets the edits Undo could take back and says so; opening one

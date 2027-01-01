@@ -149,11 +149,13 @@ jobs:
           key: ${{ matrix.part }}
 
       - name: gate tools
+        if: matrix.part != 'sweeps'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          tool: typos@1.50.3,cargo-deny@0.20.2
+          tool: ${{ matrix.part == 'checks' && 'typos@1.50.3,' || '' }}cargo-deny@0.20.2
 
       - name: ruff
+        if: matrix.part == 'checks'
         run: python -m pip install ruff==0.16.10
 
       # --check: verify only, and a tool the gate needs that is missing is

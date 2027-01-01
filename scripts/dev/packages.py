@@ -146,7 +146,7 @@ def unpack(assets: Path, name: str, digest: str) -> dict[str, bytes]:
             return {Path(i).name: z.read(i) for i in z.namelist() if not i.endswith("/")}
     files: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        for member in t.getmembers():
+        for member in t:
             if member.isfile() and (f := t.extractfile(member)):
                 files[Path(member.name).name] = f.read()
     return files
