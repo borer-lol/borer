@@ -216,42 +216,74 @@ impl StringWalks {
         &self.user
     }
 
+    /// Counts all rows at the minimum used to build the walks.
+    ///
+    /// # Arguments
+    ///
+    /// * `encoding` - Which walks the page includes.
+    fn count(&self, encoding: StringEncoding) -> usize {
+        let wide = self.utf16.len() + self.user.len();
+        match encoding {
+            StringEncoding::Ascii => self.ascii.len(),
+            StringEncoding::Utf16 => wide,
+            StringEncoding::Both => self.ascii.len() + wide,
+        }
+    }
+
+    /// Merges the two sorted span lists, taking ASCII first on ties.
+    ///
+    /// # Arguments
+    ///
+    /// * `encoding` - Which walks to include.
+    /// * `min` - Shortest run kept.
+    fn runs(&self, encoding: StringEncoding, min: usize) -> impl Iterator<Item = RawStringSpan> {
+        let (ascii, wide) = (self.ascii.as_slice(), self.utf16.as_slice());
+        let (ascii, wide) = match encoding {
+            StringEncoding::Ascii => (ascii, &[][..]),
+            StringEncoding::Utf16 => (&[][..], wide),
+            StringEncoding::Both => (ascii, wide),
+        };
+        let (mut left, mut right) = (ascii.iter(), wide.iter());
+        std::iter::from_fn(
+            move || match (left.as_slice().first(), right.as_slice().first()) {
+                (Some(l), Some(r)) if l.off <= r.off => left.next(),
+                (_, Some(_)) => right.next(),
+                _ => left.next(),
+            },
+        )
+        .copied()
+        .filter(move |s| usize::try_from(s.len).unwrap_or(usize::MAX) >= min)
+    }
+
     /// Returns the rows one encoding asks for, cut to runs of `min` or more.
     ///
     /// # Arguments
     ///
     /// * `encoding` - Which walks' rows, or both merged by offset.
-    /// * `min` - Shortest run kept, at least [`WALK_MIN`] so the cut only
-    ///   drops rows the caller's own minimum excludes.
+    /// * `min` - Shortest run kept, at least the minimum used to build the walks.
     ///
     /// # Returns
     ///
-    /// The rows in offset order, an ASCII row before a UTF-16LE one at the
-    /// same offset.
-    fn rows(&self, encoding: StringEncoding, min: usize) -> Vec<StringRow> {
-        let picked = |spans: &[RawStringSpan]| {
-            spans
-                .iter()
-                .filter(|s| usize::try_from(s.len).unwrap_or(usize::MAX) >= min)
-                .map(|&s| StringRow::Span(s))
-                .collect::<Vec<_>>()
-        };
-        let user = self.user.iter().cloned().map(StringRow::Hit);
-        match encoding {
-            StringEncoding::Ascii => picked(&self.ascii),
-            StringEncoding::Utf16 => {
-                let mut all = picked(&self.utf16);
-                all.extend(user);
-                all
+    /// Combined pages follow file order, with user strings last on ties.
+    /// Wide-only pages keep their original order, runs then user strings.
+    fn rows(&self, encoding: StringEncoding, min: usize) -> impl Iterator<Item = StringRow> {
+        let mut runs = self.runs(encoding, min).peekable();
+        let mut user = self.user.iter().filter(move |h| h.len >= min).peekable();
+        std::iter::from_fn(move || {
+            if encoding == StringEncoding::Both
+                && let (Some(s), Some(h)) = (runs.peek(), user.peek())
+                && h.off < s.off
+            {
+                return user.next().cloned().map(StringRow::Hit);
             }
-            StringEncoding::Both => {
-                let mut all = picked(&self.ascii);
-                all.extend(picked(&self.utf16));
-                all.extend(user);
-                all.sort_by_key(StringRow::off);
-                all
-            }
-        }
+            runs.next().map(StringRow::Span).or_else(|| {
+                if encoding == StringEncoding::Ascii {
+                    None
+                } else {
+                    user.next().cloned().map(StringRow::Hit)
+                }
+            })
+        })
     }
 }
 
@@ -283,17 +315,16 @@ pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
 /// `(start, end)` file offsets per string, end exclusive, in start order;
 /// two may overlap.
 pub(crate) fn string_extents(p: &Program, a: &Analysis) -> Vec<(u64, u64)> {
-    walks(p, a)
-        .rows(StringEncoding::Both, WALK_MIN)
-        .iter()
-        .map(|row| {
-            let bytes = match row {
-                StringRow::Span(s) => s.raw_bytes(&p.bytes).len(),
-                StringRow::Hit(h) => h.len.saturating_mul(h.encoding.unit()),
-            };
-            (row.off(), row.off().saturating_add(from_usize(bytes)))
-        })
-        .collect()
+    let w = walks(p, a);
+    let mut extents = Vec::with_capacity(w.count(StringEncoding::Both));
+    extents.extend(w.rows(StringEncoding::Both, WALK_MIN).map(|row| {
+        let bytes = match &row {
+            StringRow::Span(s) => s.raw_bytes(&p.bytes).len(),
+            StringRow::Hit(h) => h.len.saturating_mul(h.encoding.unit()),
+        };
+        (row.off(), row.off().saturating_add(from_usize(bytes)))
+    }));
+    extents
 }
 
 /// Visits every string the memoized walks hold, both encodings, as spans
@@ -520,33 +551,38 @@ pub fn string_rows(
     offset: usize,
     limit: usize,
 ) -> StringRows {
+    let held;
+    let fresh;
     let walk = if min >= WALK_MIN {
-        walks(p, a)
+        held = walks(p, a);
+        held.as_ref()
     } else {
-        Arc::new(StringWalks::read(p, a, encoding, min))
+        fresh = StringWalks::read(p, a, encoding, min);
+        &fresh
     };
-    let rows = walk.rows(encoding, min);
-    let lowered = filter.map(Needle::new);
-    let needle = lowered.as_ref();
+    let rows = walk
+        .rows(encoding, min)
+        .take_while(|_| !crate::cancel::Cancel::raised());
+    let needle = filter.filter(|s| !s.is_empty()).map(Needle::new);
     let mut page = Vec::new();
     let mut total = 0;
-    for row in rows
-        .iter()
-        .take_while(|_| !crate::cancel::Cancel::raised())
-        .filter(|row| row_matches(p, row, needle))
-    {
-        if total >= offset && page.len() < limit {
-            page.push(row);
+    if min <= WALK_MIN && needle.is_none() {
+        if !crate::cancel::Cancel::raised() {
+            total = walk.count(encoding);
+            if offset < total && limit != 0 {
+                page.reserve_exact(limit.min(total - offset));
+                page.extend(rows.skip(offset).take(limit));
+            }
         }
-        total += 1;
+    } else {
+        for row in rows.filter(|row| row_matches(p, row, needle.as_ref())) {
+            if total >= offset && page.len() < limit {
+                page.push(row);
+            }
+            total += 1;
+        }
     }
-    let grouped = || {
-        let spans = rows.iter().filter_map(|row| match row {
-            StringRow::Span(s) => Some(*s),
-            StringRow::Hit(_) => None,
-        });
-        super::literals(&p.bytes, spans.collect())
-    };
+    let grouped = || super::literals(&p.bytes, walk.runs(encoding, min).collect());
     let local;
     let literals: &[RawStringSpan] = if page.is_empty() {
         &[]
@@ -661,7 +697,6 @@ mod tests {
             for min in WALK_MIN..9 {
                 let cached: Vec<(u64, usize)> = walks
                     .rows(encoding, min)
-                    .iter()
                     .map(|r| (r.off(), r.char_len()))
                     .collect();
                 let walked: Vec<(u64, usize)> = match encoding {
@@ -680,6 +715,59 @@ mod tests {
                 assert_eq!(cached, walked, "{encoding:?} min {min}");
             }
         }
+    }
+
+    /// The heap sits between walked runs. Ties follow the previous stable
+    /// order, and raising the minimum excludes short heap strings too.
+    ///
+    /// # Panics
+    ///
+    /// When a merged page drops, reorders or counts an extra entry.
+    #[test]
+    fn merged_pages_keep_ties_and_respect_the_minimum() {
+        let p = raw(vec![0; 64]);
+        let a = Analysis::default();
+        let span = |off, encoding| RawStringSpan {
+            off,
+            len: 6,
+            encoding,
+        };
+        let hit = |off| StringHit {
+            off,
+            len: 5,
+            encoding: Encoding::DotnetUs,
+            text: "hello".to_owned(),
+        };
+        let held = a.derived.get_or_build("string_walks", (), || StringWalks {
+            ascii: vec![span(0, Encoding::Ascii), span(24, Encoding::Ascii)],
+            utf16: vec![span(24, Encoding::Utf16)],
+            user: vec![hit(12), hit(24)],
+            literals: std::array::from_fn(|_| OnceLock::new()),
+        });
+        for (enc, expected) in [
+            (StringEncoding::Ascii, 2),
+            (StringEncoding::Utf16, 3),
+            (StringEncoding::Both, 5),
+        ] {
+            let count = string_rows(&p, &a, enc, WALK_MIN, None, usize::MAX, 0);
+            assert_eq!(count.total, expected);
+            assert!(count.rows.is_empty());
+            assert!(held.literals[enc as usize].get().is_none());
+            assert_eq!(held.rows(enc, WALK_MIN).count(), expected);
+        }
+        let page = string_rows(&p, &a, StringEncoding::Both, WALK_MIN, None, 1, 4);
+        let order: Vec<_> = page.rows.iter().map(|r| (r.off, r.encoding)).collect();
+        assert_eq!(
+            order,
+            [
+                (12, Encoding::DotnetUs),
+                (24, Encoding::Ascii),
+                (24, Encoding::Utf16),
+                (24, Encoding::DotnetUs)
+            ]
+        );
+        let longer = string_rows(&p, &a, StringEncoding::Both, 6, None, 0, 0);
+        assert_eq!(longer.total, 3);
     }
 
     /// A raised cancel in force stops the scan: the page and the total
