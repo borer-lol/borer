@@ -1459,11 +1459,10 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
         }
     }
 
-    /// Charges the result for `key` read under `names` anew, when it is
-    /// still `held`: a part of it that held `from` bytes was replaced by one
-    /// that holds `to`. The item results are shrunk to the budget after.
-    /// A result an edit moved to other names ([`Derived::moved`]) is not
-    /// found under `names` and keeps the charge it had.
+    /// Replaces part of the result for `key` and adjusts its charge under
+    /// one lock. An edit ([`Derived::moved`]) that moved `held` to other
+    /// names leaves both the part and its charge unchanged. Each counter
+    /// changes by the difference so a budget check never counts both parts.
     ///
     /// # Arguments
     ///
@@ -1471,15 +1470,16 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
     /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
     /// * `key` - The item.
     /// * `held` - The result the caller holds.
-    /// * `from`, `to` - The bytes of the replaced part, as `weigh` counted
-    ///   them, and of the part in its place.
+    /// * `replace` - Swaps the parts and returns their weights as counted
+    ///   by `weigh`, old then new. Runs under the kind's lock and must not
+    ///   call back into the store.
     pub(crate) fn recharge(
         &self,
         derived: &Derived,
         names: u64,
         key: K,
         held: &Arc<T>,
-        (from, to): (usize, usize),
+        replace: impl FnOnce() -> (usize, usize),
     ) {
         let Some(cells) = derived.cells::<K, T>(self.name, Find::Held) else {
             return;
@@ -1488,10 +1488,16 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
             && let Some(cell) = cells.get(&(Scope::Item(names), key))
             && cell.holds(held)
         {
+            let (from, to) = replace();
             for bytes in [&cell.weight, &derived.item_bytes] {
-                bytes.fetch_add(to, Ordering::Relaxed);
-                bytes.fetch_sub(from, Ordering::Relaxed);
+                if to > from {
+                    bytes.fetch_add(to - from, Ordering::Relaxed);
+                } else {
+                    bytes.fetch_sub(from - to, Ordering::Relaxed);
+                }
             }
+        } else {
+            return;
         }
         derived.shrink();
     }

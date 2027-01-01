@@ -255,14 +255,16 @@ pub(super) fn polished_for_callers(
         && let Some(filed) = FILINGS.peek(&analysis.derived, names, entry)
         && let Some(body) = &filed.body
     {
-        let polished = Arc::new(Body::Polished {
+        let mut replacement = Arc::new(Body::Polished {
             names,
             text: (*text).to_owned(),
             read,
         });
-        let to = polished.bytes();
-        let from = std::mem::replace(&mut *lock(body), polished).bytes();
-        FILINGS.recharge(&analysis.derived, names, entry, &filed, (from, to));
+        let to = replacement.bytes();
+        FILINGS.recharge(&analysis.derived, names, entry, &filed, || {
+            std::mem::swap(&mut *lock(body), &mut replacement);
+            (replacement.bytes(), to)
+        });
     }
     text
 }
