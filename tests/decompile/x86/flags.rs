@@ -953,3 +953,44 @@ fn jcxz_reads_only_the_low_word_in_32_bit_code() {
         assert_eq!(emu.register("rax"), Some(expected));
     }
 }
+
+/// `adc`, `sbb`, `rcl` and `rcr` take in the carry every setter that decides
+/// one leaves: none after a logic operation, so `adc` is a plain addition
+/// whose own flags are an addition's.
+#[test]
+fn an_add_with_the_carry_a_setter_decides_agrees_with_the_emulator() {
+    for code in [
+        &[0x31, 0xc2, 0x11, 0xd0, 0xc3][..], // ASM: xor edx, eax; adc eax, edx
+        &[0x21, 0xd1, 0x19, 0xc8, 0xc3],     // ASM: and ecx, edx; sbb eax, ecx
+        &[0x09, 0xd1, 0x11, 0xc8, 0xc3],     // ASM: or ecx, edx; adc eax, ecx
+        &[0x85, 0xd1, 0x19, 0xd0, 0xc3],     // ASM: test ecx, edx; sbb eax, edx
+        &[0x31, 0xd1, 0xd1, 0xd0, 0xc3],     // ASM: xor ecx, edx; rcl eax, 1
+        &[0x31, 0xd1, 0xd1, 0xd8, 0xc3],     // ASM: xor ecx, edx; rcr eax, 1
+        &[0x31, 0xd1, 0x11, 0xd0, 0x0f, 0x97, 0xc1, 0xc3], // ASM: xor ecx, edx; adc eax, edx; seta cl
+        &[0x31, 0xd1, 0x19, 0xd0, 0x0f, 0x9c, 0xc1, 0xc3], // ASM: xor ecx, edx; sbb eax, edx; setl cl
+        &[0xf7, 0xd9, 0x11, 0xd0, 0xc3],                   // ASM: neg ecx; adc eax, edx
+        &[0x0f, 0xba, 0xe1, 0x03, 0x11, 0xd0, 0xc3],       // ASM: bt ecx, 3; adc eax, edx
+        &[0xc1, 0xe1, 0x03, 0x19, 0xd0, 0xc3],             // ASM: shl ecx, 3; sbb eax, edx
+        &[0xf7, 0xe1, 0x83, 0xd2, 0x00, 0xc3],             // ASM: mul ecx; adc edx, 0
+    ] {
+        agrees_with_the_emulator(code);
+        let text = dc(code);
+        assert!(!text.contains("asm:"), "{text}");
+    }
+}
+
+/// A locked `adc` or `sbb` stays an instruction, since a read and a store of
+/// its own lose what the lock promises other threads.
+#[test]
+fn a_locked_add_with_a_known_carry_is_no_plain_store() {
+    for (kept, modrm) in [("asm: lock adc", 0x12), ("asm: lock sbb", 0x1a)] {
+        let code = [
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0xf0, 0x83, modrm, 0x01, // ASM: lock adc dword [edx], 1; lock sbb dword [edx], 1
+            0xc3, // ASM: ret
+        ];
+        let text = dc(&code);
+        assert!(text.contains(kept), "{kept}: {text}");
+        assert!(!text.contains("*(uint32_t*)"), "{kept}: {text}");
+    }
+}

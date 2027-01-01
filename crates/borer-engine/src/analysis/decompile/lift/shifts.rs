@@ -162,11 +162,7 @@ pub(super) fn count_flags(mn: Mnemonic, src: Expr, v: &Expr, bits: u8, needed: u
         cc: Cc(ConditionCode::e),
         flags: Flags::Test(zero.clone(), zero, bits),
     };
-    let truth = match is_zero.eval() {
-        Some(b) => Expr::Const(u64::from(b)),
-        None => Expr::Cond(Box::new(is_zero)),
-    };
-    Flags::Truth(truth, Cc(cc))
+    Flags::Truth(is_zero.truth(), Cc(cc))
 }
 
 /// Builds the shifted value of a three-operand `shld` or `shrd`.
