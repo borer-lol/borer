@@ -16,6 +16,7 @@ use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 
 mod cast;
+mod flags;
 pub(super) mod reach;
 pub(super) mod rotate;
 mod select;
@@ -1180,22 +1181,14 @@ impl Cond {
     /// * `from` - The subtree to find.
     /// * `to` - Its replacement.
     pub(super) fn subst(&self, from: &Expr, to: &Expr) -> Cond {
-        let flags = match &self.flags {
-            Flags::Cmp(l, r, b) => Flags::Cmp(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Float(l, r, b) => Flags::Float(l.subst(from, to), r.subst(from, to), *b),
-            Flags::FCmp(p, l, r, b) => Flags::FCmp(*p, l.subst(from, to), r.subst(from, to), *b),
-            Flags::Test(l, r, b) => Flags::Test(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Result(e, b) => Flags::Result(e.subst(from, to), *b),
-            Flags::Add(l, r, b) => Flags::Add(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Carry(e) => Flags::Carry(e.subst(from, to)),
-            Flags::Shift(e, b, c) => Flags::Shift(e.subst(from, to), *b, c.subst(from, to)),
-            Flags::Truth(e, cc) => Flags::Truth(e.subst(from, to), *cc),
-            Flags::Unknown => Flags::Unknown,
-        };
-        Cond { cc: self.cc, flags }
+        Cond {
+            cc: self.cc,
+            flags: self.flags.subst(from, to),
+        }
     }
 
-    /// Evaluates the condition when every operand is a constant.
+    /// Evaluates the condition when every operand is a constant, or when the
+    /// flags answer it whatever the operands: a `test` clears the carry.
     ///
     /// # Returns
     ///
@@ -1220,13 +1213,13 @@ impl Cond {
                 };
                 return Some(self.fcmp()?.0.holds(of(*l), of(*r)));
             }
+            Flags::Test(_, _, bits) if matches!(cc, C::b | C::ae) => (0, 0, *bits),
             Flags::Test(Expr::Const(l), Expr::Const(r), bits) => (l & r, 0, *bits),
             Flags::Result(Expr::Const(e), bits) if matches!(cc, C::e | C::ne | C::s | C::ns) => {
                 (*e, 0, *bits)
             }
             Flags::Shift(e, bits, c) => match (self.cc.0, e, c) {
-                (C::b, _, Expr::Const(c)) => return Some(*c != 0),
-                (C::ae, _, Expr::Const(c)) => return Some(*c == 0),
+                (C::b | C::ae, _, Expr::Const(c)) => return Some((cc == C::b) == (*c != 0)),
                 (C::be, Expr::Const(e), Expr::Const(c)) => {
                     return Some(*c != 0 || e & mask_bits(*bits) == 0);
                 }

@@ -2054,7 +2054,7 @@ impl Exec<'_, '_> {
             self.assign(k, next);
         }
         if self.flags_needed != 0 {
-            let next = subst_flags(&self.flags, helper, name);
+            let next = self.flags.subst(helper, name);
             if next != self.flags {
                 self.flags = next;
             }
@@ -2177,7 +2177,7 @@ fn holds(v: &Expr, helper: &Expr) -> bool {
 
 /// Whether `flags` contains `helper`.
 fn flags_hold(helper: &Expr, flags: &Flags) -> bool {
-    subst_flags(flags, helper, &Expr::Const(0)) != *flags
+    flags.subst(helper, &Expr::Const(0)) != *flags
 }
 
 /// Appends each distinct timestamp helper in `v` to `out`.
@@ -2231,34 +2231,6 @@ fn timestamp_flags(flags: &Flags, out: &mut Vec<Expr>) {
             timestamp_calls(carried, out);
         }
         Flags::Unknown => {}
-    }
-}
-
-/// Replaces `from` with `to` in `flags`.
-fn subst_flags(flags: &Flags, from: &Expr, to: &Expr) -> Flags {
-    match flags {
-        Flags::Cmp(left, right, bits) => {
-            Flags::Cmp(left.subst(from, to), right.subst(from, to), *bits)
-        }
-        Flags::Float(left, right, bits) => {
-            Flags::Float(left.subst(from, to), right.subst(from, to), *bits)
-        }
-        Flags::FCmp(pred, left, right, bits) => {
-            Flags::FCmp(*pred, left.subst(from, to), right.subst(from, to), *bits)
-        }
-        Flags::Test(left, right, bits) => {
-            Flags::Test(left.subst(from, to), right.subst(from, to), *bits)
-        }
-        Flags::Result(inner, bits) => Flags::Result(inner.subst(from, to), *bits),
-        Flags::Add(left, right, bits) => {
-            Flags::Add(left.subst(from, to), right.subst(from, to), *bits)
-        }
-        Flags::Carry(inner) => Flags::Carry(inner.subst(from, to)),
-        Flags::Shift(inner, bits, carried) => {
-            Flags::Shift(inner.subst(from, to), *bits, carried.subst(from, to))
-        }
-        Flags::Truth(inner, cc) => Flags::Truth(inner.subst(from, to), *cc),
-        Flags::Unknown => Flags::Unknown,
     }
 }
 
