@@ -4,6 +4,7 @@
 //! A base directory variable (`APPDATA`, `LOCALAPPDATA`, `XDG_*`, `HOME`) or
 //! `BORER_SYMCACHE` set to the empty string counts as unset: an empty `APPDATA` names no
 //! directory, and joined with `borer` it would name one relative to the working directory.
+//! A relative XDG base directory also counts as unset.
 //!
 //! The pack directories are `BORER_PACK_DIRS` when it is set (set empty, it lists none,
 //! which turns them off), else the user's
@@ -45,7 +46,8 @@ fn var(env: Env<'_>, name: &str) -> Option<OsString> {
     env(name).filter(|value| !value.is_empty())
 }
 
-/// Returns the first of `vars` that is set, else `$HOME` joined with `home`.
+/// Returns the first of `vars` that is set, skipping relative XDG paths, else `$HOME`
+/// joined with `home`.
 ///
 /// # Arguments
 ///
@@ -54,7 +56,9 @@ fn var(env: Env<'_>, name: &str) -> Option<OsString> {
 /// * `home` - The base's path under `$HOME`.
 fn base(env: Env<'_>, vars: &[&str], home: &[&str]) -> Option<PathBuf> {
     vars.iter()
-        .find_map(|name| var(env, name))
+        .find_map(|name| {
+            var(env, name).filter(|dir| !name.starts_with("XDG_") || Path::new(dir).is_absolute())
+        })
         .map(PathBuf::from)
         .or_else(|| var(env, "HOME").map(|h| home.iter().fold(PathBuf::from(h), |p, d| p.join(d))))
 }
@@ -343,5 +347,36 @@ mod tests {
                 .chain(cache.iter().flatten())
                 .all(|d| d.is_absolute())
         );
+    }
+
+    /// Relative XDG bases fall back to home while explicit relative paths still work.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a default or an explicit directory resolves elsewhere.
+    #[test]
+    fn relative_xdg_bases_count_as_unset() {
+        let home = if cfg!(windows) { r"C:\home" } else { "/home/p" };
+        let relative = [
+            ("XDG_CONFIG_HOME", "cfg"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("HOME", home),
+        ];
+        let defaults = env(&relative);
+        let root = Path::new(home);
+        assert_eq!(dirs_in(&defaults, None), [root.join(".config/borer/packs")]);
+        let cache = cache_dir_with(&defaults, "BORER_SYMCACHE", "symsrv", "the symbol cache");
+        assert_eq!(cache, Ok(Some(root.join(".cache/borer/symsrv"))));
+
+        let overrides = [
+            ("XDG_CONFIG_HOME", home),
+            ("XDG_CACHE_HOME", home),
+            ("BORER_PACK_DIRS", "packs"),
+            ("BORER_SYMCACHE", "symbols"),
+        ];
+        let explicit = env(&overrides);
+        assert_eq!(dirs_in(&explicit, None), [PathBuf::from("packs")]);
+        let cache = cache_dir_with(&explicit, "BORER_SYMCACHE", "symsrv", "the symbol cache");
+        assert_eq!(cache, Ok(Some(PathBuf::from("symbols"))));
     }
 }

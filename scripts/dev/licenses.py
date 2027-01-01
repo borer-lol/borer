@@ -23,9 +23,10 @@ themes Zed's `assets` crate embeds from its repository's `assets/`). borer's own
 (path dependencies, under borer's license) are not listed. Each crate gets its
 name, version, SPDX license expression, where its source is published (which
 MPL-2.0 asks a binary to say) and the text of every license, copying, notice
-or copyright file at its root. A crate that ships none is listed with its
-expression, its authors and the text of each license the expression names
-(from `rust-docs`), and is named on stderr.
+or copyright file at its root and any license file it declares within the
+crate. For a crate without such a file, the entry lists its authors and
+available texts from `rust-docs`. The entry and the warning on stderr name
+any texts missing from `rust-docs`.
 
 The layout is the checked-in template `scripts/dev/licenses.tmpl`: its text,
 with `{{package}}`, `{{target}}`, `{{std}}` and `{{crates}}` replaced. The output is
@@ -86,6 +87,15 @@ def shipped(meta: dict, name: str) -> list[dict]:
     )
 
 
+def crate_file(directory: Path, path: Path) -> Path | None:
+    """Returns the resolved regular file if it lies within the resolved crate directory."""
+    try:
+        path = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return path if path.is_relative_to(directory) and path.is_file() else None
+
+
 def license_files(directory: Path) -> list[Path]:
     """The license-like files at a directory's root, sorted by name."""
     if not directory.is_dir():
@@ -130,31 +140,48 @@ def source(package: dict) -> str:
 
 def crate_section(package: dict, bundled: list[str], missing: list[str], known: Path) -> str:
     """One crate's entry: what it is, where its source is, and its license texts."""
-    name, version = package["name"], package["version"]
-    directory = Path(package["manifest_path"]).parent
-    expression = package.get("license") or package.get("license_file") or "not stated"
+    label = f"{package['name']} {package['version']}"
+    directory = Path(package["manifest_path"]).parent.resolve()
+    expression = package.get("license") or ""
+    files = license_files(directory)
+    file_label = "not stated"
+    if declared := package.get("license_file"):
+        path = crate_file(directory, directory / declared)
+        file_label = path.relative_to(directory).as_posix() if path else "declared file unavailable"
+        if path and not any(path.samefile(f) for f in files):
+            files.append(path)
     head = [
         RULE,
-        f"{name} {version}",
-        f"license: {expression}",
+        label,
+        f"license: {expression or file_label}",
         f"source: {source(package)}",
     ]
     if package.get("repository"):
         head.append(f"repository: {package['repository']}")
-    files = license_files(directory)
     for rel in bundled:
         path = directory / rel
         if not path.is_file():
-            sys.exit(f"licenses: {name} {version} has no {rel}; fix the [bundled] line")
-        files.append(path)
+            sys.exit(f"licenses: {label} has no {rel}; fix the [bundled] line")
+        if path not in files:
+            files.append(path)
     if files:
         return NL.join(head) + NL + NL + texts(files, directory)
-    missing.append(f"{name} {version}")
     head.append(f"authors: {', '.join(package.get('authors') or []) or 'not stated'}")
-    head.append("The crate ships no license file; the texts of the licenses it states follow.")
+    head.append("No matching license file was found in the crate.")
     ids = sorted(set(re.findall(r"[A-Za-z0-9.+-]+", expression)) - {"OR", "AND", "WITH"})
-    named = [known / f"{i.removesuffix('+')}.txt" for i in ids]
-    return NL.join(head) + NL + NL + texts([f for f in named if f.is_file()], known)
+    absent = []
+    for identifier in ids:
+        path = known / f"{identifier.removesuffix('+')}.txt"
+        if path.is_file():
+            files.append(path)
+        else:
+            absent.append(identifier)
+    if absent:
+        note = f"rust-docs has no text for {', '.join(absent)}"
+        head.append(f"{note}.")
+        label += f" ({note})"
+    missing.append(label)
+    return NL.join(head) + NL + NL + texts(files, known)
 
 
 def std_section(rust_docs: Path, cwd: Path) -> str:
@@ -209,7 +236,7 @@ def main() -> None:
     args.out.write_text(out.rstrip() + NL, encoding="utf-8", newline=NL)
     shutil.copyfile(rust_docs / "COPYRIGHT-library.html", args.out.with_name(STD_NOTICE))
     if missing:
-        print(f"licenses: no license file in {', '.join(missing)}", file=sys.stderr)
+        print(f"licenses: no matching license file in {', '.join(missing)}", file=sys.stderr)
 
 
 if __name__ == "__main__":
