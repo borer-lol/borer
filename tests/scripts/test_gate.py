@@ -50,8 +50,21 @@ class SharedTarget(Fixture):
                 mock.patch.object(gate, "ROOT", root),
                 mock.patch.object(gate, "git", side_effect=[str(git_dir), str(common)]),
             ):
-                expected = common.parent / "target-worktrees" / name
+                expected = common.parent / "target" / "gate-worktrees" / name
                 self.assertEqual(gate.shared_target(), str(expected))
+
+    def test_builds_stay_out_of_the_worktree_source_directory(self) -> None:
+        main = self.tmp / "main"
+        root = main / "target-worktrees" / "topic"
+        common = main / ".git"
+        git_dir = common / "worktrees" / root.name
+        with (
+            mock.patch.object(gate, "ROOT", root),
+            mock.patch.object(gate, "git", side_effect=[str(git_dir), str(common)]),
+        ):
+            target = Path(gate.shared_target())
+        self.assertFalse(target.is_relative_to(root))
+        self.assertTrue(target.is_relative_to(main / "target"))
 
     def test_main_checkout_keeps_the_default_target(self) -> None:
         with mock.patch.object(gate, "git", return_value=str(self.tmp / ".git")):
