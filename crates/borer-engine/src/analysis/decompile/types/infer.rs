@@ -145,9 +145,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
     #[cfg(test)]
     retyped::note(&[], &lines);
     lines.retain(|l| !l.starts_with("// formats ") && !l.starts_with("// callee "));
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    terminated_lines(&lines)
 }
 
 /// What the reads of one parameter decide to write.

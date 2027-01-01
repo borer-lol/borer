@@ -1110,8 +1110,7 @@ fn name_fields(
             *line = rename_word(line, &var, &name);
         }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let out = terminated_lines(&lines);
     lap.end(crate::timing::Step::NameFields);
     Some(out)
 }

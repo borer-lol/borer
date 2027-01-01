@@ -15,6 +15,7 @@
 
 use super::cir::{self, Holds, Violation};
 use super::helper::Helper;
+use super::line::terminated_lines;
 use super::traces::INTRINSICS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -61,8 +62,7 @@ pub(super) fn line(text: &str, in_binary: &BTreeSet<String>, word: u8) -> Option
     if let Some(b) = base {
         let head = lines.get(..b).unwrap_or(&[]);
         let declared = declarations(head);
-        let mut body = body_lines.join("\n");
-        body.push('\n');
+        let body = terminated_lines(body_lines);
         items = found(&cir::check(&cir::build(&body), &declared), in_binary, word);
     }
     if asm > 0 {

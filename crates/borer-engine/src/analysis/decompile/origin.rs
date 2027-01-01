@@ -49,7 +49,7 @@ use super::decompile_with;
 use super::finish::{finished_traced, named_from};
 use super::lexer::{Lex, lex};
 use super::lift::BlockOut;
-use super::line::{label_address, label_name};
+use super::line::{label_address, label_name, terminated_lines};
 use crate::analysis::{Analysis, Overlay, decompiled_kept};
 use crate::cancel::Cancel;
 use crate::program::Program;
@@ -870,8 +870,7 @@ impl Shadowed {
     /// writes them.
     pub(super) fn into_traced(mut self) -> Traced {
         self.rewrote();
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let text = terminated_lines(&self.lines);
         let origins = if self.lines.is_empty() {
             Origins::unknown(1)
         } else {

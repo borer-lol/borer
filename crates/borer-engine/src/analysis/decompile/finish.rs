@@ -797,9 +797,7 @@ fn drop_repeated_assignments(text: &str) -> String {
         }
         i += 1;
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    terminated_lines(&lines)
 }
 
 /// Longest run of plain statements between an `if` chain and the `return`
@@ -1271,9 +1269,7 @@ pub(super) fn float_bit_copies(text: &str) -> String {
     if !changed {
         return text.to_owned();
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    terminated_lines(&lines)
 }
 
 /// Heads a function with the source file it came from.

@@ -832,9 +832,7 @@ pub(super) fn cleanup_traced(
         (text, None) => {
             let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
             let settle = cleanup_settled(&mut lines, live_out, skip, word, seen);
-            let mut text = lines.join("\n");
-            text.push('\n');
-            (Traced::new(text, None), settle)
+            (Traced::new(terminated_lines(&lines), None), settle)
         }
     }
 }
@@ -882,7 +880,7 @@ fn cleanup_settled(
     let left = fuel.saturating_sub(settle.passes);
     if skip.runs(Pass::FoldJumps) && left > 0 && jumps_back(lines.lines()) {
         let folded = cir::fold(
-            &rejoin(lines.lines(), "\n"),
+            &terminated_lines(lines.lines()),
             &[],
             Some(&BTreeSet::new()),
             cir::Tails::Copied,
@@ -992,9 +990,7 @@ pub(super) fn refold_jumps(text: &str) -> String {
     {
         lines.pop();
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    terminated_lines(&lines)
 }
 
 /// How one run of the cleanup passes ended.
