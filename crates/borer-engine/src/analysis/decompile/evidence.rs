@@ -15,6 +15,8 @@
 //! a parameter, and a variable no evidence names keeps its number. Names
 //! are spelling: no line reads anything else for them.
 
+use std::borrow::Cow;
+
 use super::lexer::{Lex, Line};
 use super::vars::source::written;
 use super::vars::{Parts, declaration, is_var_name, parts};
@@ -119,6 +121,18 @@ fn nameable(w: &str) -> bool {
         && !RESERVED.contains(&w)
 }
 
+/// Tells whether a token is between the delimiters of a whole argument.
+///
+/// # Arguments
+///
+/// * `l` - The line.
+/// * `k` - The token.
+fn delimited(l: &Line<'_>, k: usize) -> bool {
+    k.checked_sub(1)
+        .is_some_and(|p| matches!(l.punct(p), "(" | ","))
+        && matches!(l.punct(k + 1), ")" | ",")
+}
+
 /// The call a whole argument at token `k` is passed to, and its position.
 ///
 /// # Arguments
@@ -132,8 +146,7 @@ fn nameable(w: &str) -> bool {
 /// token, or `None` when the token is not a whole argument of a call by a
 /// plain name.
 pub(super) fn argument_of<'t>(l: &Line<'t>, k: usize) -> Option<(&'t str, usize, usize)> {
-    let prev = k.checked_sub(1)?;
-    if !(l.is(prev, "(") || l.is(prev, ",")) || !(l.is(k + 1, ")") || l.is(k + 1, ",")) {
+    if !delimited(l, k) {
         return None;
     }
     let (mut depth, mut commas, mut p) = (0usize, 0usize, k);
@@ -399,6 +412,39 @@ pub(super) fn whole_read(l: &Line<'_>, k: usize) -> bool {
     before && after && !negative && !prev_cmp
 }
 
+/// Applies edits to calls, borrowing unchanged lines until the final join.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function.
+/// * `edit` - Appends the line's edits in byte order, each a start,
+///   exclusive end and replacement.
+///
+/// # Returns
+///
+/// The rewritten text, or `None` without copying any line when no edit applies.
+fn edit_calls<S: AsRef<str>>(
+    text: &str,
+    mut edit: impl FnMut(&str, &mut Vec<(usize, usize, S)>),
+) -> Option<String> {
+    let mut out: Option<Vec<Cow<'_, str>>> = None;
+    let mut edits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        edit(line, &mut edits);
+        if edits.is_empty() {
+            continue;
+        }
+        let lines = out.get_or_insert_with(|| text.lines().map(Cow::Borrowed).collect());
+        let s = lines.get_mut(i)?.to_mut();
+        for (at, end, with) in edits.drain(..).rev() {
+            if s.get(at..end).is_some() {
+                s.replace_range(at..end, with.as_ref());
+            }
+        }
+    }
+    out.map(|lines| rejoin(&lines, text))
+}
+
 /// Names the constants a declared API takes by the group its parameter
 /// gives them, where the text spells a number or a guess.
 ///
@@ -420,18 +466,17 @@ pub(super) fn whole_read(l: &Line<'_>, k: usize) -> bool {
 ///
 /// The text with the constants named, or `None` when none changes.
 fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
-    let mut changed = false;
-    let mut out: Vec<String> = Vec::new();
     let mut in_body = false;
-    for line in text.lines() {
+    edit_calls(text, |line, edits| {
         if !in_body || !line.contains('(') {
             in_body |= line.trim().is_empty();
-            out.push(line.to_owned());
-            continue;
+            return;
         }
         let l = Line::of(line);
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
         for (k, tok) in l.toks.iter().enumerate() {
+            if !matches!(tok.lex, Lex::Number | Lex::Name) || !delimited(&l, k) {
+                continue;
+            }
             let w = l.text.get(tok.at..tok.end).unwrap_or("");
             let (value, guessed) = match tok.lex {
                 Lex::Number => (parse_const(w), false),
@@ -441,9 +486,6 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
             let Some(v) = value else {
                 continue;
             };
-            if k.checked_sub(1).is_some_and(|p| l.is(p, "-")) {
-                continue;
-            }
             let Some((callee, i, _)) = argument_of(&l, k) else {
                 continue;
             };
@@ -472,19 +514,7 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
                 edits.push((tok.at, tok.end, n));
             }
         }
-        let mut s = line.to_owned();
-        for (at, end, with) in edits.into_iter().rev() {
-            if s.get(at..end).is_some() {
-                s.replace_range(at..end, &with);
-                changed = true;
-            }
-        }
-        out.push(s);
-    }
-    if !changed {
-        return None;
-    }
-    Some(rejoin(&out, text))
+    })
 }
 
 /// Spells the test of a call that answers yes or no (a declared `BOOL`,
@@ -504,26 +534,25 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
 ///
 /// The text respelled, or `None` when it holds no such test.
 fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
-    let mut changed = false;
-    let mut out: Vec<String> = Vec::new();
-    for line in text.lines() {
+    edit_calls(text, |line, edits| {
         let t = line.trim_start();
         let cond = ["if (", "} else if (", "while (", "} while ("]
             .iter()
             .any(|p| t.starts_with(p));
-        if !cond {
-            out.push(line.to_owned());
-            continue;
+        if !cond || !t.contains('0') || !(t.contains("==") || t.contains("!=")) {
+            return;
         }
         let l = Line::of(line);
-        let mut edits: Vec<(usize, usize, &str)> = Vec::new();
         for c in 0..l.toks.len() {
             if !l.is(c + 1, "(") {
                 continue;
             }
             let yes_no = any_decl(l.word(c), formats)
                 .is_some_and(|(d, _)| matches!(d.ret, "BOOL" | "BOOLEAN" | "bool"));
-            let Some(close) = l.closing(c + 1).filter(|_| yes_no) else {
+            if !yes_no {
+                continue;
+            }
+            let Some(close) = l.closing(c + 1) else {
                 continue;
             };
             let eq = l.is(close + 1, "==");
@@ -544,24 +573,8 @@ fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
                 }
             }
         }
-        if edits.is_empty() {
-            out.push(line.to_owned());
-            continue;
-        }
-        changed = true;
-        edits.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
-        let mut s = line.to_owned();
-        for (at, end, with) in edits {
-            if s.get(at..end).is_some() {
-                s.replace_range(at..end, with);
-            }
-        }
-        out.push(s);
-    }
-    if !changed {
-        return None;
-    }
-    Some(rejoin(&out, text))
+        edits.sort_unstable_by_key(|e| e.0);
+    })
 }
 
 /// Collects the candidate variables [`names`] may name and the sole
@@ -1257,6 +1270,37 @@ HANDLE hProcessHeap;"
                 "return 0;",
             ],
             "{out}"
+        );
+    }
+
+    /// An argument that is an expression and a test of a count leave the
+    /// original lines and their terminators alone.
+    #[test]
+    fn calls_without_edits_keep_their_bytes() {
+        let text = concat!(
+            "// example\r\n\r\n",
+            "  CloseHandle(-0);\r\n",
+            "  CloseHandle(0 + a1);\r\n",
+            "  if (GetFileSize(a1, a2) == 0) {\r\n",
+            "    return 0;\r\n",
+            "  }\r\n",
+        );
+        assert!(super::name_constants(text, WORD, &ANY_FORMAT).is_none());
+        assert!(super::bool_tests(text, &ANY_FORMAT).is_none());
+        assert_eq!(name_vars(text, WORD, None), text);
+    }
+
+    /// A test reads the argument after naming, even when its length changes.
+    /// Rejoining an edited text normalizes CRLF and keeps the final newline
+    /// only when present.
+    #[test]
+    fn named_arguments_and_two_tests_share_a_line() {
+        let input = "\r\n\tif (CloseHandle(0)==0 && CloseHandle(a2) != 0) {\r\n  return 7;\r\n}";
+        let expected = "\n\tif (!CloseHandle(NULL) && CloseHandle(a2)) {\n  return 7;\n}";
+        assert_eq!(name_vars(input, WORD, None), expected);
+        assert_eq!(
+            name_vars(&format!("{input}\r\n"), WORD, None),
+            format!("{expected}\n")
         );
     }
 
