@@ -20,6 +20,8 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::isa::a32::{Mode, Modes};
 use borer_engine::program::{Arch, BinaryFormat, Feature, Program, Section, Symbol, SymbolKind};
 
+use crate::values::overlaps::lifted_words;
+
 mod conditions;
 mod shifts;
 pub(crate) mod thumb;
@@ -774,4 +776,33 @@ fn an_unmodeled_special_move_keeps_its_value() {
         0x4770, // ASM: bx lr
     ]);
     assert!(compared.contains("mrs r0, apsr"), "{compared}");
+}
+
+/// A word loaded into a core register and moved to a VFP one is the `float` an
+/// operation or a callee takes, not the integer converted.
+#[test]
+fn a_single_loaded_through_a_core_register_stays_a_single() {
+    let sum = lifted_words(
+        Arch::Arm,
+        &[
+            0xe590_3000, // ASM: ldr r3, [r0]
+            0xee00_3a10, // ASM: vmov s0, r3
+            0xee30_0a00, // ASM: vadd.f32 s0, s0, s0
+            0xe12f_ff1e, // ASM: bx lr
+        ],
+    );
+    assert!(sum.contains("*(float*)a1 + *(float*)a1"), "{sum}");
+    let call = lifted_words(
+        Arch::Arm,
+        &[
+            0xe92d_4010, // ASM: push {r4, lr}
+            0xe590_3000, // ASM: ldr r3, [r0]
+            0xee00_3a10, // ASM: vmov s0, r3
+            0xeb00_0000, // ASM: bl 0x401014
+            0xe8bd_8010, // ASM: pop {r4, pc}
+            0xee30_0a00, // ASM: vadd.f32 s0, s0, s0
+            0xe12f_ff1e, // ASM: bx lr
+        ],
+    );
+    assert!(call.contains("(*(float*)a1)"), "{call}");
 }

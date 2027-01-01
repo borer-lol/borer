@@ -244,15 +244,15 @@ impl Lift<'_, '_> {
     fn arg_value(&mut self, r: Reg) -> Expr {
         let v = self.ex.env.get(Key::A32(r));
         let v = self.ex.assumed(v, 64);
+        let ty = match r {
+            Reg::S(_) => Ty::F32,
+            Reg::D(_) => Ty::F64,
+            Reg::R(_) => Ty::U32,
+        };
         if v == Expr::Var(Key::A32(r)) {
-            let ty = match r {
-                Reg::S(_) => Ty::F32,
-                Reg::D(_) => Ty::F64,
-                Reg::R(_) => Ty::U32,
-            };
             self.ex.declare(Key::A32(r), ty);
         }
-        v
+        v.float_load_at(ty)
     }
 
     /// What a callee hands back.
@@ -608,17 +608,17 @@ impl Lift<'_, '_> {
                 || ctx.ret_float
                 || self.ex.env.result_in_rax
                 || ctx.returns_value == Some(true));
+        let ty = if back == Key::A32(Reg::S(0)) {
+            Ty::F32
+        } else if back == Key::A32(Reg::D(0)) {
+            Ty::F64
+        } else {
+            Ty::U32
+        };
         let value = match self.ex.env.vals.get(&back).cloned() {
             _ if !hands_back => None,
-            Some(v) => Some(self.ex.assumed(v, 64)),
+            Some(v) => Some(self.ex.assumed(v, 64).float_load_at(ty)),
             None => {
-                let ty = if back == Key::A32(Reg::S(0)) {
-                    Ty::F32
-                } else if back == Key::A32(Reg::D(0)) {
-                    Ty::F64
-                } else {
-                    Ty::U32
-                };
                 self.ex.declare(back, ty);
                 Some(Expr::Var(back))
             }

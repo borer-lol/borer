@@ -989,6 +989,8 @@ pub(in crate::analysis::decompile) fn shape(
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
         low_only: 0,
+        stack_types: BTreeMap::new(),
+        float_types: [None; 8],
         float_mask: Some(float_mask(&regs)),
     }
 }

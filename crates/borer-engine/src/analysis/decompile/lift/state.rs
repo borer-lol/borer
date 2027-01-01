@@ -570,17 +570,13 @@ impl<'a> Exec<'_, 'a> {
         if self.env.slot_bits.get(&k) == Some(&ty.bits())
             && let Some(v) = self.env.vals.get(&Key::Slot(k))
         {
-            let v = match ty {
-                Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
-                Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
-                Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::F32 | Ty::F64 => v.clone(),
-            };
+            let v = self.stored_as(v, ty);
             return self.assumed(v, ty.bits());
         }
         if let Some(&stored) = self.env.slot_bits.get(&k)
             && stored > ty.bits()
             && stored <= 64
-            && !matches!(ty, Ty::F32 | Ty::F64)
+            && !ty.is_float()
         {
             let whole = Expr::deref(Expr::Sp(k), Ty::from_bits(stored));
             return self.assumed(mask(whole, (1u64 << ty.bits()) - 1), ty.bits());
@@ -1124,7 +1120,6 @@ impl<'a> Exec<'_, 'a> {
         if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() {
             self.float_def.insert(k);
         }
-        let bits = ty.bits();
         let mut overlapping = self.stores_over(k, bytes);
         overlapping.retain(|&(o, obits)| o != k || bytes < self.stored_bytes(o, obits));
         self.settle_overwritten(k, bytes, &overlapping, Some((&mut v, ty)));
@@ -1136,7 +1131,7 @@ impl<'a> Exec<'_, 'a> {
         if !self.mixes_cookie(&v) {
             self.note_escape(&v);
         }
-        self.env.slot_bits.insert(k, bits);
+        self.env.note_store(k, ty);
         let v = self.bounded(v);
         let written = self.ctx.handler_slots.contains(&k) || v.shows_more_than(MAX_EXPR);
         self.set(Key::Slot(k), v);
@@ -1444,7 +1439,7 @@ impl<'a> Exec<'_, 'a> {
                 self.ty_of(key).bits()
             }
         };
-        let val = &match key {
+        let val = match key {
             Key::Slot(_) | Key::Global(..) if bits < 64 && !val.is_float() => {
                 crate::analysis::decompile::expr::low_bits_read(val.clone(), bits)
             }
@@ -1457,11 +1452,11 @@ impl<'a> Exec<'_, 'a> {
             | Key::A32(_)
             | Key::Rv(_) => val.clone(),
         };
+        let val = &self.written_float(key, val);
         self.record(EffectKind::Assign(key, val.clone(), bits));
         let n = self.names();
-        let ty = Ty::from_size(usize::from(bits / 8), val.is_float());
         let name = match key {
-            Key::Slot(o) => n.slot_at(o, ty).0,
+            Key::Slot(o) => n.slot_at(o, self.slot_write_ty(o, val, bits, &n)).0,
             Key::Reg(_)
             | Key::Tmp(_)
             | Key::Param(_)
@@ -2311,7 +2306,10 @@ impl<'a> Exec<'_, 'a> {
         };
         let declared = self.ty_of(key).bits();
         let stored = self.env.slot_bits.get(&o).copied().unwrap_or(declared);
-        if stored == declared || (need == Some(declared) && declared < stored) {
+        if stored == declared {
+            return Some(self.slot_read_back(o, value, stored));
+        }
+        if need == Some(declared) && declared < stored {
             return Some(Expr::Var(key));
         }
         let kept = known_bits(value) & !mask_bits(stored) == 0 || need.is_some_and(|b| b <= stored);

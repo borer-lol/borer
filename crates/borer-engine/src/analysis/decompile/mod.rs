@@ -282,6 +282,9 @@ struct Ctx<'a> {
     /// exit leaves one there and a caller reads it
     /// ([`lift::sse_callee`]). Implies [`Ctx::ret_float`].
     ret_sse: bool,
+    /// The width in bits of the float the function hands back in a vector
+    /// register, `None` where it hands none back there.
+    ret_width: Option<u8>,
     /// Widest float a 32-bit function hands back in `st0` so far, as its
     /// own expression types it: 32 when every one is a single, 64 when any
     /// is wider or untyped, 0 before the first.
@@ -406,6 +409,22 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// Takes the convention and the parameters a function's shape states.
+    ///
+    /// # Arguments
+    ///
+    /// * `shape` - The function's own shape.
+    fn take_shape(&mut self, shape: &Shape) {
+        self.conv = shape.conv;
+        self.params.clone_from(&shape.params);
+        self.variadic = shape.variadic;
+        self.this_param = shape.this_param;
+        self.result_param = shape.result_param;
+        self.stack_params = shape.stack;
+        self.arg_count = shape.count;
+        self.arg_floats = shape.floats();
+    }
+
     /// Decodes the instruction at `va`.
     ///
     /// # Arguments
@@ -761,6 +780,7 @@ fn new_ctx<'a>(
         ret_lane: 64,
         ret_float: false,
         ret_sse: false,
+        ret_width: None,
         x87_ret: 0,
         ret_rdx: false,
         param_class: BTreeMap::new(),
@@ -1391,14 +1411,7 @@ fn decompile_in<L: Lifter>(
     ctx.go_check = L::go_check(&ctx, f.entry, &code, &idx);
     let entry_block = ctx.entry_block;
     let shape = L::shape(&mut ctx, f, &code, &succs, entry_block);
-    ctx.conv = shape.conv;
-    ctx.params.clone_from(&shape.params);
-    ctx.variadic = shape.variadic;
-    ctx.this_param = shape.this_param;
-    ctx.result_param = shape.result_param;
-    ctx.stack_params = shape.stack;
-    ctx.arg_count = shape.count;
-    ctx.arg_floats = shape.floats();
+    ctx.take_shape(&shape);
     let (stated_returns, declared_returns) = header::returns(&mut ctx, f, &shape);
     ctx.rax_written = L::writes_result(&ctx, &code)
         || matches!(
@@ -1436,7 +1449,7 @@ fn decompile_in<L: Lifter>(
         ctx.unused_result = false;
     }
     ctx.rax_written |= ctx.ret_float && (bitness == 64 || ctx.ret_sse);
-    let ret_width = match declared_returns {
+    ctx.ret_width = match declared_returns {
         Some(lift::Returns::Float(w)) => Some(w),
         Some(lift::Returns::Nothing | lift::Returns::Int(_)) => None,
         None => ctx.ret_float.then(|| {
@@ -1445,7 +1458,7 @@ fn decompile_in<L: Lifter>(
         }),
     }
     .filter(|_| bitness == 64 || ctx.ret_sse);
-    ctx.lanes = L::lanes(&code, ret_width, ctx.conv);
+    ctx.lanes = L::lanes(&code, ctx.ret_width, ctx.conv);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
         let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());

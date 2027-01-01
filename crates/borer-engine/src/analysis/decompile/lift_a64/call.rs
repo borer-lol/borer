@@ -161,15 +161,15 @@ impl Lift<'_, '_> {
     /// * `r` - The register.
     fn arg_value(&mut self, r: Reg) -> Expr {
         let v = self.read(r);
+        let ty = if matches!(r, Reg::V(_)) {
+            Ty::F64
+        } else {
+            Ty::U64
+        };
         if v == Expr::Var(Key::A64(r)) {
-            let ty = if matches!(r, Reg::V(_)) {
-                Ty::F64
-            } else {
-                Ty::U64
-            };
             self.ex.declare(Key::A64(r), ty);
         }
-        v
+        if ty == Ty::F64 { v.float_load() } else { v }
     }
 
     /// The registers of one sequence the caller set for a call, from `from`
@@ -236,7 +236,8 @@ impl Lift<'_, '_> {
                 if !self.ex.env.fresh.contains(&k) {
                     break;
                 }
-                stack.push((ArgAt::Stack(n * word, 64), self.ex.env.get(k)));
+                let v = self.ex.stack_word(None, self.ex.env.get(k));
+                stack.push((ArgAt::Stack(n * word, 64), v));
             }
         }
         if let Some(at) = sig.result_at {
@@ -441,7 +442,7 @@ impl Lift<'_, '_> {
         let wide = ctx.ret_lane == 64 && !ctx.ret_float;
         let value = match self.ex.env.vals.get(&back).cloned() {
             _ if !hands_back => None,
-            Some(v) => Some(self.ex.assumed(v, 64)),
+            Some(v) => Some(self.ex.returned_load(self.ex.assumed(v, 64))),
             None => {
                 let ty = if ctx.ret_float { Ty::F64 } else { Ty::U64 };
                 self.ex.declare(back, ty);

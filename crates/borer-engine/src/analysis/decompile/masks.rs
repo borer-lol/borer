@@ -1152,7 +1152,8 @@ pub(super) fn float_names(lines: &[String]) -> BTreeSet<String> {
 /// Converting an integer keeps its low bits, so the value stands as it is.
 /// Converting a float converts the number, where the machine copied its
 /// bits: a name declared a float is read through its address, as the
-/// renderer spells it (`*(uint16_t*)&local_58`).
+/// renderer spells it (`*(uint16_t*)&local_58`), and one already read through
+/// it whole is read there at the width kept.
 ///
 /// # Arguments
 ///
@@ -1165,8 +1166,9 @@ pub(super) fn float_names(lines: &[String]) -> BTreeSet<String> {
 /// The text, or `None` for any other value that starts as a float, whose
 /// mask stays.
 fn low_bits(value: &str, bits: u8, floats: &BTreeSet<String>) -> Option<String> {
-    if floats.contains(value) {
-        return Some(format!("*({}*)&{value}", Ty::from_bits(bits).name()));
+    let name = value.strip_prefix("*(uint64_t*)&").unwrap_or(value);
+    if floats.contains(name) {
+        return Some(format!("*({}*)&{name}", Ty::from_bits(bits).name()));
     }
     let start = value.trim_start_matches('-');
     let end = start
@@ -1641,17 +1643,19 @@ mod lane_tests {
         reason = "assertions are the point of a test"
     )]
     fn a_lane_reads_the_low_bits_of_a_double() {
-        let text = concat!(
-            "// signature: uint64_t f(double a1)\n",
-            "uint64_t var1;\n",
-            "\n",
-            "var1 = a1 & 0xffffffff;\n",
-            "var1 = (var1 + 1) & 0xffffffff;\n",
-            "return (uint32_t)var1;\n",
-        );
-        let out = lane_locals(text, 64, &BTreeSet::new());
-        assert!(out.contains("uint32_t var1;"), "{out}");
-        assert!(out.contains("var1 = *(uint32_t*)&a1;"), "{out}");
+        for read in ["a1", "*(uint64_t*)&a1"] {
+            let text = format!(
+                "// signature: uint64_t f(double a1)\n\
+                 uint64_t var1;\n\
+                 \n\
+                 var1 = {read} & 0xffffffff;\n\
+                 var1 = (var1 + 1) & 0xffffffff;\n\
+                 return (uint32_t)var1;\n",
+            );
+            let out = lane_locals(&text, 64, &BTreeSet::new());
+            assert!(out.contains("uint32_t var1;"), "{out}");
+            assert!(out.contains("var1 = *(uint32_t*)&a1;"), "{out}");
+        }
     }
 
     /// A local every read of which takes its low byte is left to the

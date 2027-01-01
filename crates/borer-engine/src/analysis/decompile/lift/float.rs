@@ -2,6 +2,8 @@
 //! masks.
 
 use super::*;
+use crate::analysis::decompile::params::Shape;
+use crate::analysis::prototypes::Prototype;
 
 /// Evaluates a four-lane mask as the four bits `movmskps` would gather.
 /// Each lane must be known to be exactly zero or all ones. The latter is a
@@ -55,6 +57,91 @@ fn known_ps_mask(e: &Expr, depth: u8) -> Option<u64> {
 
 /// Bytes of an x87 extended-precision value in memory (`tword`).
 const EXTENDED_BYTES: u32 = 10;
+
+/// The value a float `return` hands back from xmm0.
+///
+/// A scalar single that kept the bits above its lane leaves a merged
+/// value, of which the caller reads only the low lane.
+///
+/// # Arguments
+///
+/// * `v` - The register's value at the `ret`.
+pub(super) fn float_result(v: Expr) -> Expr {
+    match merged_parts(&v) {
+        Some((_, low)) => merged_low(low),
+        None => v,
+    }
+}
+
+impl Expr {
+    /// Reads an integer load as the float of its own width, for a vector register
+    /// an argument is passed in: nothing certain says the parameter's width.
+    ///
+    /// Any other value is itself.
+    pub(in crate::analysis::decompile) fn float_load(self) -> Expr {
+        self.float_load_at(Ty::F32).float_load_at(Ty::F64)
+    }
+
+    /// Reads an integer load as the float a reader takes it for: the reader
+    /// takes the bits, where C would convert the number.
+    ///
+    /// Any other value is itself, and so is a load of another width.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type read; an integer one changes nothing.
+    pub(in crate::analysis::decompile) fn float_load_at(self, ty: Ty) -> Expr {
+        match self {
+            Expr::Deref(at, from) if ty.is_float() && from.bits() == ty.bits() => {
+                Expr::Deref(at, ty)
+            }
+            v => v,
+        }
+    }
+}
+
+impl Env {
+    /// Notes the width and the type a slot is stored at.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `ty` - The store's type.
+    pub(super) fn note_store(&mut self, o: i64, ty: Ty) {
+        self.slot_bits.insert(o, ty.bits());
+        if ty.is_float() {
+            self.float_stores.insert(o, Some(ty));
+        } else {
+            self.float_stores.remove(&o);
+        }
+    }
+
+    /// Meets the types last stored to the slots both sides hold: a float stays
+    /// where the other side stored the same one, and is unknown otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other side's [`Env::float_stores`].
+    pub(super) fn meet_float_stores(&mut self, other: &SharedMap<i64, Option<Ty>>) {
+        let own = self.float_stores.clone();
+        for (&o, _) in own.apart(other).chain(other.apart(&own)) {
+            self.float_stores.insert(o, None);
+        }
+        self.float_stores
+            .retain(|o, _| self.slot_bits.contains_key(o));
+    }
+
+    /// The type last stored to a slot, where every path here agrees.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn stored_ty(&self, o: i64) -> Option<Ty> {
+        let bits = *self.slot_bits.get(&o)?;
+        let float = self.float_stores.get(&o).copied();
+        float.unwrap_or(Some(Ty::from_bits(bits)))
+    }
+}
 
 impl Exec<'_, '_> {
     /// Records the scalar float type a vector register holds after `instr`.
@@ -404,6 +491,279 @@ impl Exec<'_, '_> {
             .get(&key)
             .copied()
             .unwrap_or_else(|| self.ty_of(key))
+    }
+
+    /// The type of a width the text gives a value: `float` or `double` where C
+    /// reads it as a number, else the unsigned integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `bits` - The width it is stored at.
+    ///
+    /// # Returns
+    ///
+    /// `None` where the store converts nothing whatever the types (zero), or
+    /// where the type is not certain: a float of another width, a global, a
+    /// register that held a float but is declared an integer.
+    pub(super) fn text_ty(&self, v: &Expr, bits: u8) -> Option<Ty> {
+        let integer = Ty::from_bits(bits);
+        let ty = match v {
+            Expr::Const(0) | Expr::Var(Key::Global(..)) => return None,
+            Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).copied().unwrap_or(integer),
+            Expr::Var(k) if self.declared_float(*k) => self.declared_ty(*k),
+            Expr::Var(k) if self.ctx.reg_ty.get(k).is_some_and(|ty| ty.is_float()) => return None,
+            Expr::Var(_) => integer,
+            _ if v.is_float() => match float_lane(v) {
+                Some(lane) if lane != bits => return None,
+                Some(_) | None => Ty::from_size(usize::from(bits / 8), true),
+            },
+            _ if integer_bits(v) => integer,
+            _ => return None,
+        };
+        (ty.bits() == bits).then_some(ty)
+    }
+
+    /// The type a store to a stack slot is spelled at: the value's
+    /// ([`Exec::text_ty`]), so that C converts nothing, and the slot's own
+    /// where the value's is not certain.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `val` - The stored value.
+    /// * `bits` - The store's width.
+    /// * `n` - Name resolution, which knows the stack parameters.
+    pub(super) fn slot_write_ty(&self, o: i64, val: &Expr, bits: u8, n: &Names<'_>) -> Ty {
+        self.text_ty(val, bits)
+            .or_else(|| {
+                let own = n.slot_types.get(&o).copied();
+                own.filter(|ty| ty.bits() == bits && n.stack_param(o).is_none())
+            })
+            .unwrap_or_else(|| Ty::from_size(usize::from(bits / 8), val.is_float()))
+    }
+
+    /// The value a slot was just stored, as a read of the same width takes it:
+    /// a float read as an integer is its bits, an integer read as a float the
+    /// float they are.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The stored value.
+    /// * `ty` - The type read.
+    pub(super) fn stored_as(&self, v: &Expr, ty: Ty) -> Expr {
+        match ty {
+            Ty::U32 | Ty::U64 if v.is_float() || self.float_param(v) => bitcast(v.clone(), ty),
+            Ty::F32 | Ty::F64 if matches!(v, Expr::Bitcast(..)) => bitcast(v.clone(), ty),
+            Ty::F32 | Ty::F64 => v.clone().float_load_at(ty),
+            Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => v.clone(),
+        }
+    }
+
+    /// The value written to a variable declared a float, an integer load of its
+    /// width read as that float: the write moves the bits, as `local_30 =
+    /// local_18;` does.
+    ///
+    /// Any other value is itself, and so is one written to a stack parameter,
+    /// whose declaration is the signature's.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    /// * `val` - The value.
+    pub(super) fn written_float(&self, key: Key, val: Expr) -> Expr {
+        let ty = self.declared_ty(key);
+        let parameter = || matches!(key, Key::Slot(o) if self.names().stack_param(o).is_some());
+        if !ty.is_float() || parameter() {
+            val
+        } else {
+            val.float_load_at(ty)
+        }
+    }
+
+    /// The type a callee takes a stack word at, which C converts the argument to:
+    /// what the header of a function of the program prints
+    /// ([`Shape::stack_types`]), else what the import's prototype states
+    /// ([`Exec::declared_word`]).
+    ///
+    /// Only the Microsoft x64 convention gives a parameter the same position in
+    /// the prototype and among the words. A structure returned by value moves
+    /// them by one only when it is too large for `rax`, which the prototype does
+    /// not say, so a word then has a type only where both positions agree on it.
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - What the callee takes ([`Exec::printing_shape`]).
+    /// * `prototype` - What declares the callee, if anything does.
+    /// * `word` - The word's index past the first one passed on the stack, and the
+    ///   offset of its slot.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` where nothing tells it.
+    pub(super) fn word_taken(
+        &self,
+        callee: Option<&Shape>,
+        prototype: Option<Prototype>,
+        (word, o): (i64, i64),
+    ) -> Option<Ty> {
+        let printed = callee.and_then(|shape| shape.stack_types.get(&word).copied());
+        printed.or_else(|| {
+            let p = prototype.filter(|_| self.ctx.conv.lone_params)?;
+            let at = self.ctx.conv.reg_args() + usize::try_from(word).ok()?;
+            let ty = self.declared_word(p, at, o)?;
+            let moved = || self.declared_word(p, at.checked_sub(1)?, o);
+            (!p.hidden_return || moved() == Some(ty)).then_some(ty)
+        })
+    }
+
+    /// The shape of the function a call reaches, where its header prints a type
+    /// C converts an argument to ([`Shape::stack_types`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The function's entry, when the call is direct.
+    ///
+    /// # Returns
+    ///
+    /// The shape, or `None` where it tells no type.
+    pub(super) fn printing_shape(&self, target: Option<u64>) -> Option<std::sync::Arc<Shape>> {
+        callee_shape(self.ctx, abi::reached(self.ctx.analysis, target?))
+            .filter(|shape| !shape.stack_types.is_empty())
+    }
+
+    /// The type a prototype states at a position: the integer word, or a float,
+    /// of the width last stored where the prototype does not tell `float` from
+    /// `double`.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The prototype.
+    /// * `at` - The position, `this` counted.
+    /// * `o` - The offset of the slot passed there.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` past the parameters and where the width is not known.
+    fn declared_word(&self, p: Prototype, at: usize, o: i64) -> Option<Ty> {
+        let (count, floats) = p.positions();
+        let bit = 1u8.checked_shl(u32::try_from(at).ok()?)?;
+        if floats & bit == 0 {
+            return (at < count).then(|| self.word_ty());
+        }
+        let single = p.singles.checked_shl(u32::from(p.this)).unwrap_or(0) & bit != 0;
+        let width = if single {
+            32
+        } else {
+            *self.env.slot_bits.get(&o)?
+        };
+        matches!(width, 32 | 64).then(|| Ty::from_size(usize::from(width / 8), true))
+    }
+
+    /// Spells a word a call passes on the stack so that C hands on its bits.
+    ///
+    /// A slot is read at the type the callee takes, or where that is not known at
+    /// the one it was last stored at ([`Env::stored_ty`]), and by its name
+    /// where neither is known.
+    ///
+    /// # Arguments
+    ///
+    /// * `taken` - The type the callee takes ([`Exec::word_taken`]).
+    /// * `e` - The word.
+    pub(in crate::analysis::decompile) fn stack_word(&self, taken: Option<Ty>, e: Expr) -> Expr {
+        let slot = match &e {
+            Expr::Var(Key::Slot(o)) => Some((*o, self.declared_ty(Key::Slot(*o)).bits())),
+            Expr::Deref(from, ty) => match **from {
+                Expr::Sp(o) => Some((o, ty.bits())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((o, bits)) = slot else {
+            return match taken {
+                Some(ty) => self.word_as(e, ty),
+                None => e,
+            };
+        };
+        let own = self.declared_ty(Key::Slot(o));
+        let stored = self.env.stored_ty(o).filter(|ty| ty.bits() == bits);
+        let taken = taken.map(|ty| {
+            if ty.is_float() || ty.bits() <= bits {
+                ty
+            } else {
+                Ty::from_bits(bits)
+            }
+        });
+        match taken.or(stored) {
+            Some(ty) if ty != own && (ty.is_float() || own.is_float()) && ty.bits() <= bits => {
+                Expr::deref(Expr::Sp(o), ty)
+            }
+            _ if own.is_float() && own.bits() == bits => Expr::Var(Key::Slot(o)),
+            _ => e,
+        }
+    }
+
+    /// Reads a stack word that is no slot at the type its callee takes: a float
+    /// as its bits, or an integer as the float they are.
+    ///
+    /// A single passed in a double's place takes the low four bytes of the
+    /// stored value. A value of uncertain type ([`Exec::text_ty`]) is itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The word.
+    /// * `ty` - The type taken.
+    fn word_as(&self, e: Expr, ty: Ty) -> Expr {
+        if ty == Ty::F32
+            && let Expr::Deref(at, Ty::F64 | Ty::U64) = e
+        {
+            return Expr::Deref(at, ty);
+        }
+        let e = e.float_load_at(ty);
+        match self.text_ty(&e, ty.bits()) {
+            Some(from) if ty.is_float() && !from.is_float() => {
+                bitcast(mask(e, mask_bits(ty.bits())), ty)
+            }
+            Some(from) if from.is_float() && !ty.is_float() => bitcast(e, ty),
+            None if ty == Ty::F32 && self.text_ty(&e, 64) == Some(Ty::F64) => {
+                let low = IntCast::Trunc.cast(bitcast(e, Ty::U64), Ty::U32);
+                bitcast(low, ty)
+            }
+            Some(_) | None => e,
+        }
+    }
+
+    /// The value a float `return` hands back, an integer load read as the float
+    /// the function returns ([`Ctx::ret_width`]).
+    ///
+    /// [`Ctx::ret_width`]: crate::analysis::decompile::Ctx::ret_width
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value of the result register.
+    pub(in crate::analysis::decompile) fn returned_load(&self, v: Expr) -> Expr {
+        match self.ctx.ret_width {
+            Some(bits) => v.float_load_at(Ty::from_size(usize::from(bits / 8), true)),
+            None => v,
+        }
+    }
+
+    /// The read of a stack slot that is the value just stored there: the slot's
+    /// name, or its bits where the slot is declared a float and the value is an
+    /// integer, or the other way round.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `value` - The stored value.
+    /// * `bits` - The width of the store and of the slot's declaration.
+    pub(super) fn slot_read_back(&self, o: i64, value: &Expr, bits: u8) -> Expr {
+        let key = Key::Slot(o);
+        let float = self.declared_float(key);
+        match self.text_ty(value, bits) {
+            Some(ty) if ty.is_float() != float => Expr::deref(Expr::Sp(o), ty),
+            Some(_) | None => Expr::Var(key),
+        }
     }
 
     /// Sets the scalar type a vector register holds, replacing one already noted.
@@ -1357,5 +1717,37 @@ impl Exec<'_, '_> {
             OpKind::Memory => self.store(instr, v),
             _ => self.unmodeled(instr),
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Env, Ty};
+
+    /// A slot's stored type survives a join where both sides stored the same one,
+    /// and is unknown where they differ, whichever side the float is on and
+    /// through a second join.
+    #[test]
+    fn a_join_keeps_the_type_both_sides_stored() {
+        let stored = |ty: Ty| {
+            let mut env = Env::entry();
+            env.note_store(-8, ty);
+            env
+        };
+        let met = |a: Ty, b: Ty| stored(a).meet(&stored(b));
+        assert_eq!(met(Ty::U32, Ty::U32).stored_ty(-8), Some(Ty::U32));
+        assert_eq!(met(Ty::F32, Ty::F32).stored_ty(-8), Some(Ty::F32));
+        assert_eq!(met(Ty::F32, Ty::U32).stored_ty(-8), None);
+        assert_eq!(met(Ty::U32, Ty::F32).stored_ty(-8), None);
+        assert_eq!(met(Ty::F32, Ty::F64).stored_ty(-8), None);
+        let mixed = met(Ty::F32, Ty::U32);
+        assert_eq!(mixed.clone().meet(&stored(Ty::U32)).stored_ty(-8), None);
+        assert_eq!(stored(Ty::F32).meet(&mixed).stored_ty(-8), None);
+        assert_eq!(stored(Ty::F32).meet(&Env::entry()).stored_ty(-8), None);
+        assert!(met(Ty::U32, Ty::U32).float_stores.is_empty());
     }
 }

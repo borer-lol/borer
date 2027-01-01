@@ -780,6 +780,9 @@ fn a_library_named_function_reads_its_float_parameters_as_bits() {
 
 /// A function named for a library prototype whose only result is a call's
 /// takes the prototype's types for its header.
+///
+/// The callee loads its one parameter as a `float`, so the first word is passed
+/// as the number. It reads no second word, which is passed as its bits.
 #[test]
 fn a_library_named_function_returning_a_call_takes_its_prototype() {
     let mut code = vec![
@@ -794,13 +797,16 @@ fn a_library_named_function_returning_a_call_takes_its_prototype() {
         0xd9, 0x44, 0x24, 0x04, // ASM: fld dword [esp+4]
         0xc3, // ASM: ret
     ]);
-    let text = decompiled(&named_pe(&code, "copysignf"), 0x401000);
+    let p = named_pe(&code, "copysignf");
+    let callee = decompiled(&p, 0x40_1104);
+    assert!(callee.contains("sub_401104(float a1)"), "{callee}");
+    let text = decompiled(&p, 0x401000);
     assert!(
         text.contains("// signature: float copysignf(float a1, float a2)\n"),
         "{text}"
     );
     assert!(
-        text.contains("return sub_401104(*(uint32_t*)&a1, *(uint32_t*)&a2);"),
+        text.contains("return sub_401104(a1, *(uint32_t*)&a2);"),
         "{text}"
     );
 }

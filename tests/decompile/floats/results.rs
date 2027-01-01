@@ -14,12 +14,14 @@
 use std::collections::BTreeMap;
 
 use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::protos::{Var, VarKey};
 use borer_engine::analysis::render::check_generated;
+use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
 
-use crate::decompiled::{program64, replays_clean};
+use crate::decompiled::{decompiled, program64, program64_with_data, replays_clean, runs_agree};
 
 /// The single a function leaves in `xmm0` on its exits that return
 /// normally is its result, though another exit ends calling the error
@@ -575,6 +577,624 @@ fn a_text_call_passes_a_floating_argument() {
     ];
     code.resize(0x20, 0xcc);
     code.extend_from_slice(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
-    let text = crate::decompiled::runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("sub_140001020("), "{text}");
+}
+
+/// Calls a function that returns a `double`, spills the result, calls it again
+/// and reloads the first result.
+///
+/// # Arguments
+///
+/// * `reload` - The instruction that reads `[rsp+0x20]`.
+///
+/// # Returns
+///
+/// The text, once a run of it agrees with the machine.
+fn spilled_past_a_call(reload: &[u8]) -> String {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+        0x48, 0x8b, 0x0b, // ASM: mov rcx,[rbx]
+        0xe8, 0x50, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0x48, 0x8b, 0x4b, 0x08, // ASM: mov rcx,[rbx+8]
+        0xe8, 0x41, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf2, 0x0f, 0x11, 0x43, 0x08, // ASM: movsd [rbx+8],xmm0
+    ];
+    code.extend_from_slice(reload);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(&[
+        0xf2, 0x48, 0x0f, 0x2a, 0xc1, // ASM: cvtsi2sd xmm0,rcx
+        0xc3, // ASM: ret
+    ]);
+    runs_agree(&program64(&code), 0x1_4000_1000)
+}
+
+/// A spilled `double` read back as an integer is its bits, not the number
+/// converted.
+#[test]
+fn a_spilled_double_is_read_back_as_its_bits() {
+    let text = spilled_past_a_call(&[
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0xff, 0xc0, // ASM: inc rax
+        0x48, 0x89, 0x03, // ASM: mov [rbx],rax
+    ]);
+    assert!(text.contains("*(uint64_t*)&local_"), "{text}");
+}
+
+/// A spilled `double` read back as a `double` is the slot's name.
+#[test]
+fn a_spilled_double_is_read_back_by_its_name() {
+    let text = spilled_past_a_call(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+    ]);
+    assert!(text.contains("local_"), "{text}");
+    assert!(!text.contains("&local_"), "{text}");
+}
+
+/// An integer stored to a slot declared `double` stores its bits, and a
+/// comparison of the stored value reads them back as an integer.
+#[test]
+fn an_integer_stored_to_a_double_slot_stores_its_bits() {
+    let tails: [&[u8]; 2] = [
+        &[0x48, 0x89, 0x54, 0x24, 0x08], // ASM: mov [rsp+8],rdx
+        &[
+            0x48, 0x8d, 0x04, 0x12, // ASM: lea rax,[rdx+rdx]
+            0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+            0x48, 0x83, 0xf8, 0x05, // ASM: cmp rax,5
+            0x72, 0x03, // ASM: jb past the store
+            0x48, 0x89, 0x11, // ASM: mov [rcx],rdx
+        ],
+    ];
+    for tail in tails {
+        let past = u8::try_from(tail.len()).expect("a short tail");
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movsd [rsp+8],xmm0
+            0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+            0x74, past, // ASM: je past the tail
+        ];
+        code.extend_from_slice(tail);
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]);
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        let stores =
+            |l: &str| l.trim_start().starts_with("*(uint64_t*)&local_") && l.contains(" = ");
+        assert!(text.lines().any(stores), "{text}");
+    }
+}
+
+/// A spilled `double` moved to a vector register through a general one is the
+/// `double`, not its bits as a number.
+#[test]
+fn a_spilled_double_reloaded_through_a_general_register_stays_a_double() {
+    let text = spilled_past_a_call(&[
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x03, // ASM: movsd [rbx],xmm0
+    ]);
+    assert!(text.contains("local_10 + local_10"), "{text}");
+}
+
+/// A copy of a `double` slot into another slot or a register declared `double`
+/// is an assignment of its name, also through a general register.
+#[test]
+fn a_double_slot_copied_through_a_general_register_is_assigned_by_name() {
+    let to_a_slot = spilled_past_a_call(&[
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x28, // ASM: movsd [rsp+0x28],xmm0
+        0x48, 0x83, 0x3b, 0x00, // ASM: cmp qword [rbx],0
+        0x74, 0x0a, // ASM: je past the copy
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+    ]);
+    assert!(to_a_slot.contains("local_8 = local_10;"), "{to_a_slot}");
+    let to_a_register = spilled_past_a_call(&[
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0x48, 0x83, 0x3b, 0x00, // ASM: cmp qword [rbx],0
+        0x74, 0x04, // ASM: je past the sum
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x03, // ASM: movsd [rbx],xmm0
+    ]);
+    assert!(to_a_register.contains(" = local_10;"), "{to_a_register}");
+}
+
+/// A `double` loaded into a general register and moved to a vector one is the
+/// `double` where an operation or a callee takes it.
+#[test]
+fn a_double_loaded_through_a_general_register_stays_a_double() {
+    let sum = [
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&sum), 0x1_4000_1000);
+    assert!(text.contains("*(double*)a1 + *(double*)a1"), "{text}");
+    let mut call = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    call.resize(0x20, 0xcc);
+    call.extend_from_slice(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addsd xmm0,xmm0; ret
+    let text = runs_agree(&program64(&call), 0x1_4000_1000);
+    assert!(text.contains("sub_140001020(*(double*)a1)"), "{text}");
+}
+
+/// Builds a function that passes one of two loaded doubles on the stack.
+///
+/// # Arguments
+///
+/// * `at` - Where from the stack pointer: `0x20` is the fifth argument.
+/// * `call` - The code from `0x14000101f` up to the call.
+/// * `callee` - The code at `0x140001040`.
+fn double_on_the_stack(at: u8, call: &[u8], callee: &[u8]) -> Program {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x0c, // ASM: je 0x140001014
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, at, // ASM: movsd [rsp+at],xmm0
+        0xeb, 0x0b, // ASM: jmp 0x14000101f
+        0xf2, 0x0f, 0x10, 0x41, 0x08, // ASM: movsd xmm0,[rcx+8]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, at, // ASM: movsd [rsp+at],xmm0
+    ];
+    code.extend_from_slice(call);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(callee);
+    program64_with_data(&code, &[0; 8])
+}
+
+/// A `double` slot passed on the stack is handed on by its name, and as its
+/// bits to an import whose prototype states a pointer there.
+#[test]
+fn a_double_on_the_stack_is_its_bits_where_a_prototype_states_no_float() {
+    let own = double_on_the_stack(
+        0x20,
+        &[0xe8, 0x1c, 0x00, 0x00, 0x00], // ASM: call 0x140001040
+        &[
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+            0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+            0xc3, // ASM: ret
+        ],
+    );
+    let text = decompiled(&own, 0x1_4000_1000);
+    assert!(text.contains(", local_10)"), "{text}");
+    let mut import = double_on_the_stack(
+        0x20,
+        &[0xff, 0x15, 0xdb, 0x0f, 0x00, 0x00], // ASM: call [0x140002000]
+        &[],
+    );
+    import.symbols = vec![Symbol {
+        name: "KERNEL32.dll!ReadFile".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&import, 0x1_4000_1000);
+    assert!(text.contains(", *(uint64_t*)&local_10)"), "{text}");
+}
+
+/// A loaded word passed on the stack to an import nothing declares stays the
+/// integer it is loaded as.
+#[test]
+fn a_loaded_word_on_the_stack_of_an_unknown_callee_is_an_integer() {
+    let code = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xff, 0x15, 0xe6, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, &[0; 8]);
+    p.symbols = vec![Symbol {
+        name: "engine.dll!start_job".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("*(uint64_t*)a1"), "{text}");
+    assert!(!text.contains("*(double*)"), "{text}");
+}
+
+/// The hidden pointer to a structure an import returns takes the first
+/// position, so the `double` it declares fifth is passed sixth.
+#[test]
+fn a_double_beside_a_hidden_result_pointer_is_passed_as_stored() {
+    let mut p = double_on_the_stack(
+        0x28,
+        &[
+            0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],7
+            0xff, 0x15, 0xd3, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        ],
+        &[],
+    );
+    p.symbols = vec![Symbol {
+        name: "engine.dll!?f@@YA?AUFoo@@HHHHNH@Z".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains(", local_8"), "{text}");
+    assert!(!text.contains("*(uint64_t*)&local_8"), "{text}");
+}
+
+/// A `float` argument spilled across a call and loaded back through a general
+/// register is passed as the `float`.
+#[test]
+fn a_spilled_single_is_passed_through_a_general_register_as_a_single() {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+        0x48, 0x8b, 0x0b, // ASM: mov rcx,[rbx]
+        0xe8, 0x50, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0xf3, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movss [rsp+0x20],xmm0
+        0x48, 0x8b, 0x4b, 0x08, // ASM: mov rcx,[rbx+8]
+        0xe8, 0x41, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x8b, 0x44, 0x24, 0x20, // ASM: mov eax,[rsp+0x20]
+        0x66, 0x0f, 0x6e, 0xc0, // ASM: movd xmm0,eax
+        0xe8, 0x44, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x60, 0xcc);
+    code.extend([0xf3, 0x48, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2ss xmm0,rcx; ret
+    code.resize(0x70, 0xcc);
+    code.extend([0xf3, 0x0f, 0x58, 0xc0, 0xc3]); // ASM: addss xmm0,xmm0; ret
+    let text = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("sub_140001070(local_10)"), "{text}");
+}
+
+/// Builds a function that passes a loaded `double` on the stack to a callee that
+/// takes one, then one of two integers in the same word to another.
+///
+/// # Arguments
+///
+/// * `second` - The second callee's code, at `0x140001060`.
+fn reused_stack_word(second: &[u8]) -> Program {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xe8, 0x39, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x85, 0xdb, // ASM: test ebx,ebx
+        0x74, 0x07, // ASM: je 0x140001022
+        0x48, 0x89, 0x5c, 0x24, 0x20, // ASM: mov [rsp+0x20],rbx
+        0xeb, 0x09, // ASM: jmp 0x14000102b
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],5
+        0xe8, 0x30, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x50, 0xcc);
+    code.extend([
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(second);
+    program64(&code)
+}
+
+/// An integer stored to a `double` slot reaches the callee as its bits.
+///
+/// It is read as an integer where the callee takes one, and as the `double` the
+/// slot is where the callee reads the word in both ways, as a `double` whose
+/// bits it takes.
+#[test]
+fn an_integer_on_the_stack_in_a_double_slot_is_passed_as_its_bits() {
+    let integer = [
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x01, 0xc0, // ASM: add rax,rax
+        0xc3, // ASM: ret
+    ];
+    let both = [
+        0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+        0x74, 0x0b, // ASM: je 0x140001070
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xc3, // ASM: ret
+    ];
+    for (second, taken) in [(&integer[..], "uint64_t a5)"), (&both, "double a5)")] {
+        let double = taken.starts_with("double");
+        let p = reused_stack_word(second);
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert_eq!(text.contains(", *(uint64_t*)&local_10)"), !double, "{text}");
+        let callee = decompiled(&p, 0x1_4000_1060);
+        assert!(callee.contains(taken), "{callee}");
+        assert_eq!(callee.contains("*(uint64_t*)&a5"), double, "{callee}");
+    }
+}
+
+/// A `double` moved to the stack through a general register reaches a callee that
+/// reads one there as the `double`, and one that reads an integer as its bits.
+#[test]
+fn a_stack_word_takes_the_type_the_callee_reads() {
+    let passed = |callee: &[u8]| {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+            0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+            0xe8, 0x1f, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x30, 0xcc);
+        code.extend_from_slice(callee);
+        decompiled(&program64(&code), 0x1_4000_1000)
+    };
+    let double = passed(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    assert!(double.contains("*(double*)a1)"), "{double}");
+    let integer = passed(&[
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x01, 0xc0, // ASM: add rax,rax
+        0xc3, // ASM: ret
+    ]);
+    assert!(integer.contains("*(uint64_t*)a1)"), "{integer}");
+}
+
+/// A constant is passed as the `double` its bits are to a callee that reads its
+/// word both as a `double` and as an integer, since its header says `double`.
+#[test]
+fn a_constant_on_the_stack_is_the_double_its_bits_are_for_a_callee_that_reads_both() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],5
+        0xe8, 0x1e, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+        0x74, 0x0b, // ASM: je 0x140001040
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains(", 0x0.0000000000005p-1022)"), "{text}");
+}
+
+/// A `double` moved to the stack through a general register reaches an import
+/// that declares one there as the `double`.
+///
+/// Nothing says whether the structure it returns is small enough for `rax` or
+/// moves the arguments by one, so the word stays its bits where only one of the
+/// two positions is a `double`.
+#[test]
+fn a_double_moved_to_the_stack_by_its_bits_reaches_an_import_as_one() {
+    let code = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],7
+        0xff, 0x15, 0xe6, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    for (name, passed) in [
+        ("?f@@YA?AUFoo@@HHHHNN@Z", ", *(double*)a1"),
+        ("?f@@YA?AUFoo@@HHHHNH@Z", ", *(uint64_t*)a1"),
+    ] {
+        let mut p = program64_with_data(&code, &[0; 8]);
+        p.symbols = vec![Symbol {
+            name: format!("engine.dll!{name}"),
+            addr: 0x1_4000_2000,
+            kind: SymbolKind::Import,
+        }];
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(passed), "{name}: {text}");
+    }
+}
+
+/// A `float` an import's name declares is passed as one, also from a slot whose
+/// eight bytes were copied as a `double`.
+#[test]
+fn a_float_parameter_of_an_import_takes_the_low_half_of_a_double_slot() {
+    let mut p = double_on_the_stack(
+        0x20,
+        &[0xff, 0x15, 0xdb, 0x0f, 0x00, 0x00], // ASM: call [0x140002000]
+        &[],
+    );
+    p.symbols = vec![Symbol {
+        name: "engine.dll!?g@@YAXHHHHM@Z".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains(", *(float*)&local_10)"), "{text}");
+}
+
+/// Decompiles a function with its callee's fifth parameter typed by an agent.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `callee` - The entry of the function whose parameter is typed.
+/// * `declaration` - The parameter's type and name.
+/// * `entry` - The entry of the function decompiled.
+fn with_a_typed_fifth(p: &Program, callee: u64, declaration: Var, entry: u64) -> String {
+    with_a_typed_fifth_under(Overlay::default(), p, callee, declaration, entry)
+}
+
+/// Decompiles as [`with_a_typed_fifth`] does, under an overlay.
+///
+/// # Arguments
+///
+/// * `overlay` - What the agent stated before.
+/// * `p` - The program.
+/// * `callee` - The entry of the function whose parameter is typed.
+/// * `declaration` - The parameter's type and name.
+/// * `entry` - The entry of the function decompiled.
+fn with_a_typed_fifth_under(
+    mut overlay: Overlay,
+    p: &Program,
+    callee: u64,
+    declaration: Var,
+    entry: u64,
+) -> String {
+    let vars = overlay.vars.entry(callee).or_default();
+    vars.insert(VarKey::Param(4), declaration);
+    decompile(p, &Analysis::compute(p), &overlay, entry).unwrap_or_default()
+}
+
+/// A parameter typed `FLOAT` is a `float`, so an integer read of it takes its
+/// bits.
+#[test]
+fn a_parameter_typed_by_another_name_of_float_is_read_by_its_bits() {
+    let p = program64(&[
+        0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+        0xc3, // ASM: ret
+    ]);
+    let param = Var::parse("FLOAT x").expect("a declaration");
+    let text = with_a_typed_fifth(&p, 0x1_4000_1000, param, 0x1_4000_1000);
+    assert!(text.contains("FLOAT x)"), "{text}");
+    assert!(text.contains("*(uint32_t*)&x"), "{text}");
+}
+
+/// An agent's typedef wins over the SDK's of the same name: a `FLOAT` stated to
+/// be an integer has no bits to take.
+#[test]
+fn an_agents_typedef_wins_over_an_sdk_name() {
+    let p = program64(&[
+        0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+        0xc3, // ASM: ret
+    ]);
+    let mut overlay = Overlay::default();
+    let integer = UserType::Alias(parse_type("u32").expect("a type the language spells"));
+    overlay.types.insert("FLOAT".to_owned(), integer);
+    let param = Var::parse("FLOAT x").expect("a declaration");
+    let text = with_a_typed_fifth_under(overlay, &p, 0x1_4000_1000, param, 0x1_4000_1000);
+    assert!(text.contains("FLOAT x)"), "{text}");
+    assert!(!text.contains("&x"), "{text}");
+}
+
+/// A stack parameter typed an integer is read as a `double` by its bits.
+#[test]
+fn an_integer_parameter_on_the_stack_is_read_as_a_double_by_its_bits() {
+    let p = program64(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let integer = Var::parse("uint64_t x").expect("a declaration");
+    let text = with_a_typed_fifth(&p, 0x1_4000_1000, integer, 0x1_4000_1000);
+    assert!(text.contains("*(double*)&x"), "{text}");
+    let double = Var::parse("double x").expect("a declaration");
+    let text = with_a_typed_fifth(&p, 0x1_4000_1000, double, 0x1_4000_1000);
+    assert!(!text.contains("&x"), "{text}");
+}
+
+/// A function at `0x140001000` that copies a `double` to the stack for its
+/// callee at `0x140001030`, whose body reads the word as an integer.
+fn copies_a_double_to_a_callees_stack() -> Program {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xe8, 0x1d, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xc3, // ASM: ret
+    ]);
+    program64(&code)
+}
+
+/// A stack word is passed at the type the callee's header prints, though its body
+/// reads the word otherwise.
+#[test]
+fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
+    let p = copies_a_double_to_a_callees_stack();
+    for (declaration, passed) in [
+        ("double x", "*(double*)a1)"),
+        ("DOUBLE x", "*(double*)a1)"),
+        ("float x", "*(float*)a1)"),
+        ("uint64_t x", "*(uint64_t*)a1)"),
+    ] {
+        let param = Var::parse(declaration).expect("a declaration");
+        let text = with_a_typed_fifth(&p, 0x1_4000_1030, param, 0x1_4000_1000);
+        assert!(text.contains(passed), "{declaration}: {text}");
+    }
+}
+
+/// A stack word nobody typed is passed as a `double` once an agent makes the word
+/// its callee's header prints a typedef of one, also after the text was kept.
+#[test]
+fn a_stack_word_follows_an_edit_of_the_word_its_callee_prints() {
+    let p = copies_a_double_to_a_callees_stack();
+    let a = Analysis::compute(&p);
+    let plain = Overlay::default();
+    let text = decompile(&p, &a, &plain, 0x1_4000_1000).unwrap_or_default();
+    assert!(text.contains("*(uint64_t*)a1)"), "{text}");
+    let mut edited = plain.clone();
+    let double = UserType::Alias(parse_type("f64").expect("a type the language spells"));
+    edited.types.insert("uint64_t".to_owned(), double);
+    a.derived.moved(&a, &plain, &edited);
+    let text = decompile(&p, &a, &edited, 0x1_4000_1000).unwrap_or_default();
+    assert!(text.contains("*(double*)a1)"), "{text}");
+}
+
+/// A word stored zero-extended and read back as a `double` is no `float` load:
+/// the `double` has the word in its low half.
+///
+/// The text still converts the integer there, where the machine reads the bits as
+/// they are.
+#[test]
+fn a_word_read_back_as_a_double_is_no_single() {
+    let text = decompiled(
+        &program64(&[
+            0x8b, 0x01, // ASM: mov eax,[rcx]
+            0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(!text.contains("*(float*)"), "{text}");
 }
