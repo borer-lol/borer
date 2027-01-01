@@ -307,6 +307,20 @@ fn an_export_table_one_past_what_is_left_is_refused() {
     assert!(summary.contains(&note), "{summary}");
 }
 
+/// A name the file does not hold takes no room beside the function it leaves
+/// unnamed: 276 functions whose 276 names map nowhere are read by ordinal.
+#[test]
+fn an_export_without_its_name_is_counted_once() {
+    let _serial = serial();
+    let mut b = exports_then_delay(276, 0);
+    let directory = b.len() - 0x1000;
+    put32(&mut b, directory + 24, 276);
+    put32(&mut b, directory + 32, 0x0900_0000);
+    let p = load(b);
+    assert_eq!(p.headers.implausible_exports, None);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 276);
+}
+
 /// An entangled TLS list of 32,769 callbacks left for the parser, in a file
 /// whose debug directory maps nowhere, loads within the heap bar.
 ///

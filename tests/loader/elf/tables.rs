@@ -20,6 +20,7 @@ use crate::elfgen::{
     self, A, AX, DYNAMIC, DYNSYM, EM_X86_64, ET_DYN, ET_EXEC, PROGBITS, RELA, RELR, STRTAB, SYMTAB,
     Sec, WA,
 };
+use borer_engine::num::from_usize;
 use borer_engine::program::{Program, SymbolKind};
 
 /// `EM_AARCH64`.
@@ -304,7 +305,7 @@ fn a_dynamic_table_ends_where_it_says() {
 /// of section type `kind`, lie at [`TABLE`].
 ///
 /// Symbol 1 is the import `puts`, symbol 2 the function `helper` at
-/// `0x1020`.
+/// `0x1020`. The segment is longer in memory than the file, as one with `.bss` is.
 fn relocated(
     machine: u16,
     words: &[(usize, u64)],
@@ -331,7 +332,273 @@ fn relocated(
         Sec::new(".dynsym", DYNSYM, A, 0x3200, symbols.concat()),
         Sec::new(".dynamic", DYNAMIC, WA, 0x3300, elfgen::dynamic(&stated)),
     ];
-    load(elfgen::build(ET_DYN, machine, TEXT, &secs))
+    let mut bytes = elfgen::build(ET_DYN, machine, TEXT, &secs);
+    bytes[0x68..0x70].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    load(bytes)
+}
+
+/// A dynamic table whose address the file holds no byte of gives nothing, says
+/// so, and costs no other table.
+///
+/// Neither the header at the start of the file is read for it nor, when its
+/// segment is longer in memory, the section headers behind the segment.
+#[test]
+fn an_unmapped_dynamic_table_is_not_read() {
+    /// `R_X86_64_64`, `R_X86_64_RELATIVE` and `R_X86_64_JUMP_SLOT`.
+    const TYPES: [u32; 3] = [1, 8, 7];
+    /// `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_REL`, `DT_JMPREL`, `DT_GNU_HASH` and
+    /// `DT_HASH`.
+    const PLACES: [u64; 7] = [5, 6, 7, 17, 23, 0x6fff_fef5, 4];
+    /// An address of the segment past its bytes in the file, at whose offset the file
+    /// holds section headers.
+    const PAST: u64 = 0x3480;
+    let table = [
+        elfgen::rela(DATA, 0, TYPES[1], 0x1010),
+        elfgen::rela(DATA + 8, 2, TYPES[0], 0),
+        elfgen::rela(DATA + 0x10, 1, TYPES[2], 0),
+    ]
+    .concat();
+    let read = |unmapped: Option<u64>, nowhere: u64| {
+        let mut rows = vec![(1, 1), (7, TABLE), (8, 72), (9, 24)];
+        if let Some(tag @ (17 | 23)) = unmapped {
+            rows.extend([
+                (tag, nowhere),
+                (if tag == 17 { 18 } else { 2 }, 0x40),
+                (20, 7),
+            ]);
+        } else if let Some(tag) = unmapped {
+            rows.push((tag, nowhere));
+        }
+        let p = relocated(EM_X86_64, &[], &rows, (RELA, table.clone()));
+        let named = p.symbols.iter().map(|s| s.name.clone());
+        let mut named: Vec<String> = named.collect();
+        named.sort();
+        (
+            p.headers.libraries.clone(),
+            named,
+            p.relocated_words(),
+            table_notes(&p),
+        )
+    };
+    let note = |name: &str| {
+        vec![format!(
+            "the dynamic section's {name} lies at no address the file maps: it is not read"
+        )]
+    };
+    let libraries = vec!["puts".to_owned()];
+    let symbols = vec!["helper".to_owned(), "puts".to_owned()];
+    let words = vec![DATA, DATA + 8];
+    let whole = (libraries.clone(), symbols.clone(), words.clone(), vec![]);
+    assert_eq!(read(None, 0), whole);
+    for nowhere in [NOWHERE, PAST] {
+        let [strings, named, rela, rel, plt, gnu, hash] =
+            PLACES.map(|tag| read(Some(tag), nowhere));
+        assert_eq!(
+            strings,
+            (vec![], vec![], words.clone(), note("string table"))
+        );
+        assert_eq!(
+            named,
+            (libraries.clone(), vec![], vec![DATA], note("symbol table"))
+        );
+        assert_eq!(rela.0, libraries);
+        assert_eq!(rela.2, Vec::<u64>::new());
+        assert_eq!(rela.3, note("table of relocations with addends"));
+        let kept = |name| {
+            (
+                libraries.clone(),
+                symbols.clone(),
+                words.clone(),
+                note(name),
+            )
+        };
+        assert_eq!(rel, kept("table of relocations without addends"));
+        assert_eq!(plt, kept("table of PLT relocations"));
+        let counts = |name| {
+            let mut read = kept(name);
+            read.3[0].push_str(", and an export that no relocation names may be missing");
+            read
+        };
+        assert_eq!(gnu, counts("GNU hash table"));
+        assert_eq!(hash, counts("hash table"));
+    }
+}
+
+/// Returns the notes on the tables the dynamic section of `p` names.
+fn table_notes(p: &Program) -> Vec<String> {
+    let notes = p.headers.lenient.iter();
+    let notes = notes.filter(|n| n.starts_with("the dynamic section's"));
+    notes.cloned().collect()
+}
+
+/// Returns the note on a dynamic table that runs past its segment.
+fn past(name: &str, what: &str) -> [String; 1] {
+    [format!(
+        "the dynamic section's {name} runs past the bytes its segment has in the file: {what}"
+    )]
+}
+
+/// A string table that states a size past its segment's bytes is read up to the next
+/// table, whatever a name in it holds, and up to the first bytes that are no text when
+/// no table follows.
+#[test]
+fn a_string_table_past_the_bytes_of_its_segment_is_cut() {
+    /// The symbols `puts` and `helper` of [`relocated`], and the counts of a hash table,
+    /// both before the strings.
+    const BEFORE: [(usize, u64); 4] = [
+        (0x100, (3 << 32) | 1),
+        (0x218, (0x12 << 32) | 1),
+        (0x230, (1 << 48) | (0x12 << 32) | 6),
+        (0x238, 0x1020),
+    ];
+    let names = |rest: &[u8]| [&b"\0puts\0helper\0"[..], rest].concat();
+    let (hash, symbols) = ((4, DATA + 0x100), (6, DATA + 0x200));
+    for (table, rows, library, read) in [
+        (
+            names(b"\xe9t\xe9\0libz\0"),
+            vec![(1, 17), hash],
+            "libz",
+            0x200,
+        ),
+        (names(b"\xff\xfe"), vec![(1, 1), hash, symbols], "puts", 13),
+    ] {
+        let rows = [&[(5, TABLE), (10, 0x8000)][..], &rows].concat();
+        let p = relocated(EM_X86_64, &BEFORE, &rows, (PROGBITS, table));
+        let mut named: Vec<_> = p.symbols.iter().map(|s| s.name.clone()).collect();
+        named.sort();
+        assert_eq!(named, ["helper", "puts"], "{library}");
+        assert_eq!(p.headers.libraries, [library]);
+        let what = format!("the first {read} of its 32768 bytes are read");
+        assert_eq!(table_notes(&p), past("string table", &what));
+    }
+}
+
+/// The size of a string table is cut in a 32-bit and in a big-endian file too, whose
+/// dynamic sections state it in fields of their own.
+#[test]
+fn a_string_table_is_cut_in_each_class_and_byte_order() {
+    /// Where the dynamic section lies, behind the strings and the address after them.
+    const DYNAMIC_AT: usize = 0x180;
+    for (word, big, machine) in [(4, false, 3u64), (8, true, 21), (4, true, 20)] {
+        let mut bytes = vec![0u8; 0x1d8];
+        let mut put = |at: usize, size: usize, v: u64| {
+            let field = &mut bytes[at..at + size];
+            if big {
+                field.copy_from_slice(&v.to_be_bytes()[8 - size..]);
+            } else {
+                field.copy_from_slice(&v.to_le_bytes()[..size]);
+            }
+        };
+        let [header, segment] = if word == 8 { [64, 56] } else { [52, 32] };
+        for (at, v) in [(16, 3), (18, machine)] {
+            put(at, 2, v);
+        }
+        put(20, 4, 1);
+        put(24 + word, word, 64);
+        let sizes = 24 + 3 * word + 4;
+        for (at, v) in [(0, header), (2, segment), (4, 2)] {
+            put(sizes + at, 2, v);
+        }
+        let whole = (1, 0, 0x1d8);
+        let rows = [(5, 0x100), (10, 0x8000), (6, 0x140), (1, 1), (0, 0)];
+        let dynamic = (2, DYNAMIC_AT, 2 * word * rows.len());
+        let mut at = 64;
+        for (kind, start, size) in [whole, dynamic] {
+            let (start, size) = (from_usize(start), from_usize(size));
+            put(at, 4, kind);
+            put(if word == 8 { at + 4 } else { at + 24 }, 4, 5);
+            let fields = if word == 8 { at + 8 } else { at + 4 };
+            for (k, v) in [start, start, start, size, size].into_iter().enumerate() {
+                put(fields + k * word, word, v);
+            }
+            at += index(segment);
+        }
+        for (k, (tag, v)) in rows.into_iter().enumerate() {
+            put(DYNAMIC_AT + 2 * k * word, word, tag);
+            put(DYNAMIC_AT + (2 * k + 1) * word, word, v);
+        }
+        let class = if word == 8 { 2 } else { 1 };
+        let order = if big { 2 } else { 1 };
+        bytes[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, order, 1]);
+        bytes[0x100..0x106].copy_from_slice(b"\0puts\0");
+        let p = load(bytes);
+        assert_eq!(p.headers.libraries, ["puts"], "{word} {big}");
+        let what = "the first 64 of its 32768 bytes are read";
+        assert_eq!(table_notes(&p), past("string table", what));
+    }
+}
+
+/// A relocation table that states a size past its segment's bytes is not read, and says
+/// so: the names and the symbols behind it would read as entries that name symbols the
+/// file does not have.
+#[test]
+fn a_relocation_table_past_the_bytes_of_its_segment_is_not_read() {
+    for (name, rows) in [
+        (
+            "table of relocations with addends",
+            vec![(7, TABLE), (8, 0x8000), (9, 24)],
+        ),
+        (
+            "table of PLT relocations",
+            vec![(23, TABLE), (2, 0x7fff_ffff), (20, 7)],
+        ),
+    ] {
+        let table = elfgen::rela(DATA, 0, 8, 0x1010);
+        let hash = (4, DATA + 0x100);
+        let rows = [&[(1, 1), hash][..], &rows].concat();
+        let counts = [(0x100, (3 << 32) | 1)];
+        let p = relocated(EM_X86_64, &counts, &rows, (RELA, table));
+        let mut named: Vec<_> = p.symbols.iter().map(|s| s.name.clone()).collect();
+        named.sort();
+        assert_eq!(named, ["helper", "puts"], "{name}");
+        assert_eq!(p.headers.libraries, ["puts"], "{name}");
+        assert_eq!(p.relocated_words(), Vec::<u64>::new(), "{name}");
+        assert_eq!(table_notes(&p), past(name, "it is not read"));
+    }
+}
+
+/// A hash table the file does not hold costs no export while the other one, which
+/// counts the symbols too, is there.
+#[test]
+fn a_lost_hash_table_beside_a_sound_one_loses_no_export() {
+    /// One bucket and three symbols.
+    const COUNTS: [u32; 6] = [1, 3, 0, 0, 0, 0];
+    let table = COUNTS.map(u32::to_le_bytes).concat();
+    let rows = [(0x6fff_fef5, NOWHERE), (4, TABLE)];
+    let p = relocated(EM_X86_64, &[], &rows, (PROGBITS, table));
+    assert!(p.symbols.iter().any(|s| s.name == "helper"));
+    let note =
+        "the dynamic section's GNU hash table lies at no address the file maps: it is not read";
+    assert_eq!(table_notes(&p), [note]);
+}
+
+/// A relocation inside the dynamic section leaves its other rows as the file has them,
+/// also those kept from the parser for a table the file does not hold.
+#[test]
+fn a_relocated_dynamic_section_keeps_what_the_parse_was_not_shown() {
+    /// Where the value of the `DT_DEBUG` row maps.
+    const DEBUG: u64 = 0x3388;
+    /// Where the tag of the `DT_GNU_HASH` row maps.
+    const HASH: u64 = 0x3390;
+    /// Where the value of the `DT_RELSZ` row maps.
+    const SIZE: u64 = 0x33b8;
+    let rows = [
+        (1, 1),
+        (7, TABLE),
+        (8, 24),
+        (9, 24),
+        (21, 0),
+        (0x6fff_fef5, NOWHERE),
+        (17, NOWHERE),
+        (18, 0x40),
+    ];
+    let table = elfgen::rela(DEBUG, 0, 8, 0x1010);
+    let p = relocated(EM_X86_64, &[], &rows, (RELA, table));
+    assert_eq!(p.relocated_words(), [DEBUG]);
+    assert_eq!(
+        [DEBUG, HASH, SIZE].map(|va| word(&p, va)),
+        [0x1010, 0x6fff_fef5, 0x40]
+    );
 }
 
 /// Returns the word the image holds at `va`.

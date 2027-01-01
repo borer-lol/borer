@@ -6,15 +6,13 @@
 
 mod loosen;
 
-#[cfg(test)]
-pub(super) use loosen::Patch;
 use loosen::Tangle;
-pub(super) use loosen::{Loosened, give_back, loosen_pe};
+pub(super) use loosen::{Loosened, Patch, give_back, loosen_pe};
 pub(crate) use loosen::{raw_rows, section_count, section_table};
 
-use super::{Symbol, SymbolKind, caught};
+use super::{BinaryFormat, Program, Symbol, SymbolKind, caught};
 use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName, TableAllowance};
-use crate::num::{from_usize, u16_le, u32_le, word_le};
+use crate::num::{from_usize, saturating_usize, u16_le, u32_le, word_le};
 
 /// Most descriptors and entries an import or delay-load table may name
 /// before it is refused.
@@ -205,6 +203,46 @@ pub(super) fn sound_section_table(
 /// The address, or `None` when it does not fit 64 bits.
 pub(crate) fn rva_to_va(image_base: u64, rva: u32) -> Option<u64> {
     image_base.checked_add(u64::from(rva))
+}
+
+/// Returns a PE's base relocation table as far as its section's bytes hold it.
+///
+/// # Arguments
+///
+/// * `program` - The image, a PE.
+///
+/// # Returns
+///
+/// The bytes held and the size the data directory states; `None` when it states no
+/// table.
+pub(super) fn base_relocations(program: &Program) -> Option<(&[u8], u32)> {
+    let (entry, _) = directory_entry(&program.bytes, 5)?;
+    let rva = u32_le(&program.bytes, entry).filter(|rva| *rva != 0)?;
+    let size = u32_le(&program.bytes, entry + 4).filter(|size| *size != 0)?;
+    let held = rva_to_va(program.image_base, rva)
+        .and_then(|va| program.read_va_upto(va, saturating_usize(u64::from(size))));
+    Some((held.unwrap_or_default(), size))
+}
+
+/// Adds to the summary's warnings what the finished load knows was not read: the
+/// names past the budget, and the end of a PE's base relocation table.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `names` - The name budget's note ([`Names::note`](crate::text::Names::note)).
+pub(super) fn note_unread(program: &mut Program, names: Option<String>) {
+    let pe = program.format == BinaryFormat::Pe;
+    let cut = pe.then(|| base_relocations(program)).flatten();
+    let cut = cut.filter(|(held, size)| from_usize(held.len()) < u64::from(*size));
+    let cut = cut.map(|(held, size)| {
+        format!(
+            "the base relocation table states {size} bytes, its section holds {}: the pointers past them are not known",
+            held.len()
+        )
+    });
+    let notes = names.into_iter().chain(cut);
+    program.headers.lenient.extend(notes);
 }
 
 /// Splits a PE base relocation table into its blocks: each block's page
@@ -883,8 +921,8 @@ pub(super) struct ImportMarks {
 /// holds. A named export's address comes from the address table at its
 /// ordinal-table index, and one whose index or address is missing is skipped;
 /// its name is read as its head and taken through the budget, `sub_<rva>`
-/// when it maps nowhere. An address-table entry no name points at, a
-/// `NONAME` export, is `Ordinal_<n>` with `n` its ordinal (the index plus the
+/// when it maps nowhere. An address-table entry no name that reads points at, a
+/// `NONAME` export among them, is `Ordinal_<n>` with `n` its ordinal (the index plus the
 /// ordinal base); an empty one (address zero) is no export. An address inside
 /// the directory's own range is a forwarder's text.
 ///
@@ -897,6 +935,8 @@ pub(super) struct ImportMarks {
 /// * `symbols` - The symbol table, appended to.
 /// * `(left, allowance)` - Symbols the load may still add, and those it
 ///   could add before the other tables took theirs ([`SYMBOL_BYTES`]).
+/// * `notes` - Where a line goes for the names and one for the addresses the
+///   directory states and its tables do not hold.
 ///
 /// # Returns
 ///
@@ -908,6 +948,7 @@ fn read_exports(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
     (left, allowance): (u64, u64),
+    notes: &mut Vec<String>,
 ) -> Option<ExportsUnread> {
     let dir = pe
         .header
@@ -950,16 +991,18 @@ fn read_exports(
         .map(field(28))
         .map_or(0, |m| bytes.len().saturating_sub(m.off) / 4);
     let mut named = vec![false; usize::try_from(functions).unwrap_or(0).min(words)];
-    for o in (0usize..).map_while(&ordinal) {
+    let mut read = 0u32;
+    for o in (0usize..).map_while(|k| name(k).and_then(|_| ordinal(k))) {
         if let Some(seen) = usize::try_from(o).ok().and_then(|i| named.get_mut(i)) {
             *seen = true;
+            read += 1;
         }
     }
     let unnamed = named
         .iter()
         .enumerate()
         .filter(|&(index, seen)| !*seen && address(index).is_some_and(|rva| rva != 0));
-    let wanted = u64::from(count) + from_usize(unnamed.count());
+    let wanted = u64::from(read) + from_usize(unnamed.count());
     if wanted > allowance {
         return Some(ExportsUnread::Symbols { wanted, allowance });
     }
@@ -977,6 +1020,18 @@ fn read_exports(
             .map(|m| c_name(bytes, m.off).unwrap_or_default());
         let text = text.map_or_else(|| format!("sub_{rva:x}"), |t| names.take(&t));
         symbols.push(symbol(rva, text));
+    }
+    if read < count {
+        notes.push(format!(
+            "the export table states {count} names, {} of them with no name, ordinal or address in the file: a function left without a name is listed by its ordinal",
+            count - read
+        ));
+    }
+    if from_usize(named.len()) < u64::from(functions) {
+        notes.push(format!(
+            "the export table states {functions} addresses, the file holds {}: the others are not listed",
+            named.len()
+        ));
     }
     let base = u64::from(field(16));
     for (index, _) in named.iter().enumerate().filter(|(_, seen)| !**seen) {
@@ -1170,7 +1225,15 @@ pub(super) fn pe_symbols(
     let dll = pe.is_lib;
     if dll {
         let room = left(symbols, &tables);
-        tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
+        tables.refused_exports = read_exports(
+            pe,
+            bytes,
+            &layout,
+            names,
+            symbols,
+            (room, alone),
+            &mut tables.notes,
+        );
     }
     if refused.is_none() {
         let room = left(symbols, &tables);
@@ -1179,7 +1242,15 @@ pub(super) fn pe_symbols(
     }
     if !dll {
         let room = left(symbols, &tables);
-        tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
+        tables.refused_exports = read_exports(
+            pe,
+            bytes,
+            &layout,
+            names,
+            symbols,
+            (room, alone),
+            &mut tables.notes,
+        );
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(cut.map(|c| c.note(&tables_alone)));
@@ -2106,7 +2177,7 @@ impl<'s> Layout<'s> {
         };
         Self {
             sections,
-            index: super::Program::index_sections(sections),
+            index: Program::index_sections(sections),
             base,
             unit: align(|w| w.file_alignment).min(PAGE),
             page: align(|w| w.section_alignment),

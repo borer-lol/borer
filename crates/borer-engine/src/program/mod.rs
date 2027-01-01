@@ -16,11 +16,12 @@ use anyhow::anyhow;
 use crate::entropy::shannon;
 use crate::headers::{ElfSystem, Headers, from_pe};
 use crate::isa::Isa;
-use crate::num::{from_usize, saturating_usize, u32_le};
+use crate::num::{from_usize, saturating_usize};
 use crate::text::{Names, head};
 
 mod arch;
 mod arm;
+mod elf;
 pub(crate) mod file;
 mod owners;
 pub(crate) mod pe;
@@ -30,11 +31,11 @@ pub(crate) use arm::{exception_vectors, vector_table};
 pub use file::{
     FileShown, Parent, TooLarge, checked_metadata, open_regular, read_regular, unusable_path,
 };
-use file::{Take, magic_name, parse_object, read_program_bytes};
+use file::{Take, loosen, magic_name, parse_object, read_program_bytes};
 pub(crate) use owners::Owners;
 use pe::{
-    SANE_MAX, base_reloc_blocks, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va,
-    sound_section_table,
+    SANE_MAX, base_reloc_blocks, base_relocations, name_imports, note_unread, pe_symbols,
+    rva_to_va, sound_section_table,
 };
 
 /// Container format of the loaded file.
@@ -1247,7 +1248,7 @@ impl Program {
             })?;
             return Ok(dump);
         }
-        let (loosened, mut lenient) = loosen_pe(&mut bytes);
+        let (loosened, mut lenient) = loosen(&mut bytes);
         let mut own = loosened.original(&bytes);
         let (obj, strict) = parse_object(&bytes, &own, &loosened).map_err(|e| {
             match magic_name(&bytes) {
@@ -1434,7 +1435,7 @@ impl Program {
                 /// Most slots one import is named at: a GOT slot and a PLT
                 /// slot are two, a table of thousands is hostile.
                 const SLOTS_PER_IMPORT: usize = 16;
-                let applied = crate::reloc::read_elf(elf, &bytes, &sections);
+                let applied = crate::reloc::read_elf(elf, &loosened.restored(&bytes), &sections);
                 let mut slots_of: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
                 for r in elf
                     .pltrelocs
@@ -1651,7 +1652,7 @@ impl Program {
         phases.mark("load go");
         program.read_clr(clr_dir, &mut names);
         phases.mark("load clr");
-        program.headers.lenient.extend(names.note());
+        note_unread(&mut program, names.note());
         Ok(program)
     }
 
@@ -1774,16 +1775,7 @@ impl Program {
         if self.format != BinaryFormat::Pe {
             return out;
         }
-        let bytes = &self.bytes;
-        let Some((entry, _)) = directory_entry(bytes, 5) else {
-            return out;
-        };
-        let (Some(rva), Some(size)) = (u32_le(bytes, entry), u32_le(bytes, entry + 4)) else {
-            return out;
-        };
-        let Some(table) = rva_to_va(self.image_base, rva)
-            .and_then(|va| self.read_va(va, saturating_usize(u64::from(size))))
-        else {
+        let Some((table, _)) = base_relocations(self) else {
             return out;
         };
         let wanted = if self.is_64 { DIR64 } else { HIGHLOW };
