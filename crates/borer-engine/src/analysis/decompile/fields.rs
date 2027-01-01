@@ -598,9 +598,7 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
     }
     let (at, old, new) = (header_len(&lines), lines.len(), headers.len());
     lines.splice(at..at, headers);
-    let mut out = lines.join("\n");
-    out.push('\n');
-    (out, LineMap::inserted(old, at, new))
+    (terminated_lines(&lines), LineMap::inserted(old, at, new))
 }
 
 /// Names fields of one base on a line mentioning it.
@@ -933,9 +931,7 @@ pub(super) fn rename_typed(text: &str, typed: &[(String, TypedFields)]) -> Strin
             *line = rename_typed_fields(line, var, fields, " + ");
         }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    terminated_lines(&lines)
 }
 
 /// Rewrites the field accesses of one user-typed pointer in one line by

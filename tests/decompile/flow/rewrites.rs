@@ -2,6 +2,16 @@
 
 use crate::*;
 
+/// Cleanup reserves the final newline even when no statements remain.
+#[test]
+fn cleanup_sizes_the_buffer_for_the_whole_body() {
+    for body in ["", "return 1;", "step();\nreturn 1;"] {
+        let text = cleanup(body);
+        assert_eq!(text, format!("{body}\n"));
+        assert_eq!(text.capacity(), text.len());
+    }
+}
+
 /// When the call in the other arm falls through, the run must follow.
 /// The loop after the run keeps the shared tail from being copied.
 #[test]

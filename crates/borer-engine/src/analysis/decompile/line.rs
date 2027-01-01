@@ -566,6 +566,26 @@ pub(super) fn header_len<S: AsRef<str>>(lines: &[S]) -> usize {
         .unwrap_or(lines.len())
 }
 
+/// Joins lines in a buffer sized for every newline, including the last.
+///
+/// With no lines the result is one empty line, as cleanup expects.
+///
+/// # Arguments
+///
+/// * `lines` - The lines without their terminators.
+pub(super) fn terminated_lines<S: std::borrow::Borrow<str>>(lines: &[S]) -> String {
+    if lines.is_empty() {
+        return "\n".to_owned();
+    }
+    let bytes = lines.iter().map(|l| l.borrow().len() + 1).sum();
+    let mut out = String::with_capacity(bytes);
+    for line in lines {
+        out.push_str(line.borrow());
+        out.push('\n');
+    }
+    out
+}
+
 /// Joins lines back into a text, ending in a newline where `like` does.
 ///
 /// # Arguments
@@ -573,11 +593,11 @@ pub(super) fn header_len<S: AsRef<str>>(lines: &[S]) -> usize {
 /// * `lines` - The lines.
 /// * `like` - The text they were read from.
 pub(super) fn rejoin<S: std::borrow::Borrow<str>>(lines: &[S], like: &str) -> String {
-    let mut joined = lines.join("\n");
     if like.ends_with('\n') {
-        joined.push('\n');
+        terminated_lines(lines)
+    } else {
+        lines.join("\n")
     }
-    joined
 }
 
 /// The label of the block starting at `va`: `L_<va>:`.
@@ -1323,6 +1343,24 @@ mod tests {
         tokens, word_positions, words_among,
     };
     use std::collections::BTreeSet;
+
+    /// Rejoining borrowed lines preserves blank lines and the final newline.
+    ///
+    /// # Panics
+    ///
+    /// When the bytes differ or the final newline grew the buffer.
+    #[test]
+    fn rejoining_lines_reserves_the_last_newline() {
+        let lines = ["", "café", "", "return 1;"];
+        for n in 0..=lines.len() {
+            let prefix = &lines[..n];
+            let plain = prefix.join("\n");
+            assert_eq!(super::rejoin(prefix, ""), plain);
+            let text = super::rejoin(prefix, "\n");
+            assert_eq!(text, plain + "\n");
+            assert_eq!(text.capacity(), text.len());
+        }
+    }
 
     /// The words among some names are the ones a set of every word holds,
     /// over drawn texts and names.

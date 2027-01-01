@@ -1065,7 +1065,7 @@ pub(super) fn stack_arrays(text: &str) -> String {
     {
         *line = arrays.spell(line);
     }
-    lines.join("\n") + "\n"
+    terminated_lines(&lines)
 }
 
 /// A slot's declared type, when it is one an array of slots is made of.
@@ -1400,7 +1400,7 @@ pub(super) fn callable_pointers(text: &str, word: &str) -> String {
     if !changed {
         return text.to_owned();
     }
-    lines.join("\n") + "\n"
+    terminated_lines(&lines)
 }
 
 /// What joins the kept half of a scalar single's merge to its new low
@@ -1516,7 +1516,7 @@ pub(super) fn float_lanes(text: &str) -> String {
         }
     }
     redeclare(&mut lines, &typed);
-    lines.join("\n") + "\n"
+    terminated_lines(&lines)
 }
 
 /// Tells whether `name` appears in `expr` right after an integer cast,
@@ -1665,7 +1665,7 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
     let grouped = |l: &String| l.contains(MASKED_GROUP) && !l.starts_with("//");
     if typed.is_empty() && declared_narrow.is_empty() && !signed && !lines.iter().any(grouped) {
         return if infer::refine_locals(&mut lines) {
-            lines.join("\n") + "\n"
+            terminated_lines(&lines)
         } else {
             text.to_owned()
         };
@@ -1691,7 +1691,7 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
         drop_unsigned_masks(line, &types);
     }
     infer::refine_locals(&mut lines);
-    lines.join("\n") + "\n"
+    terminated_lines(&lines)
 }
 
 /// Declares a `uint32_t` local or global `int32_t` when the text reads it
