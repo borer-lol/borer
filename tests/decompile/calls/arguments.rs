@@ -586,3 +586,41 @@ fn a_callee_clears_a_local_nothing_set() {
     let text = iso_agrees(&crate::decompiled::program64(&code), 0x1_4000_1000);
     assert!(text.contains("sub_140001040("), "{text}");
 }
+
+/// A stack word and a vector register of one position keep their own types.
+///
+/// The callee reads all six integer registers, the first stack word as an
+/// integer and `xmm0` as a `double`, both at position six. The load of the word
+/// says nothing of the register, and the register's type nothing of the word: 5
+/// is passed as 5, not as the `double` its bits are.
+#[test]
+fn a_stack_word_at_the_position_of_a_vector_register_has_no_type() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0xf2, 0x0f, 0x10, 0x07, // ASM: movsd xmm0,[rdi]
+        0x48, 0xc7, 0x04, 0x24, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp],5
+        0xe8, 0x1b, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x48, 0x01, 0xf7, // ASM: add rdi,rsi
+        0x48, 0x01, 0xd7, // ASM: add rdi,rdx
+        0x48, 0x01, 0xcf, // ASM: add rdi,rcx
+        0x4c, 0x01, 0xc7, // ASM: add rdi,r8
+        0x4c, 0x01, 0xcf, // ASM: add rdi,r9
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x04, 0xc7, // ASM: movsd [rdi+rax*8],xmm0
+        0xc3, // ASM: ret
+    ]);
+    let p = sysv(&code);
+    let a = Analysis::compute(&p);
+    let text = |entry| decompile(&p, &a, &Overlay::default(), entry).unwrap_or_default();
+    let callee = text(0x401030);
+    assert!(callee.contains("double a7"), "{callee}");
+    let caller = text(0x401000);
+    assert!(caller.contains(", 5"), "{caller}");
+    assert!(!caller.contains("e-323"), "{caller}");
+}

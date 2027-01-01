@@ -155,7 +155,7 @@ fn small_pow2(n: u64, t: Ty) -> Expr {
 
 impl Lift<'_, '_> {
     /// Reads a scalar float operand: the register's value, with an integer
-    /// constant retyped as the float its bits are, exactly as the x86
+    /// constant or load retyped as the float its bits are, exactly as the x86
     /// lifter's `float_bits` does.
     ///
     /// # Arguments
@@ -178,7 +178,7 @@ impl Lift<'_, '_> {
         let t = ty(bits)?;
         Some(match self.reg_at(reg, bits) {
             Expr::Const(c) => Expr::FConst(c, t),
-            other => other,
+            other => other.float_load_at(t),
         })
     }
 

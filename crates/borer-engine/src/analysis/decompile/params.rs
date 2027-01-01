@@ -472,6 +472,18 @@ fn float_width(instr: &Instruction) -> Option<usize> {
     }
 }
 
+/// Tells whether [`param_types`] may type a parameter a float: one comes in a
+/// vector register, or an instruction reads or writes a float in memory.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, its shape applied.
+/// * `code` - The function's instructions, by block.
+pub(super) fn may_type_a_float(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
+    ctx.params.iter().any(|r| r.is_vector_register())
+        || code.iter().flatten().any(|i| float_width(i).is_some())
+}
+
 /// Forgets the parameters a call leaves in no register: the registers
 /// the convention does not preserve across one hold the callee's values
 /// after it, though no operand of the call names them.
@@ -671,6 +683,12 @@ pub(super) struct Shape {
     /// A bit per integer argument register whose upper half its body never
     /// reads ([`low_reads::low_only`]); none where nothing proves it.
     pub(super) low_only: u8,
+    /// The type its header prints for each word passed on the stack, by the
+    /// word's index, where one is known ([`header::note_call_types`]).
+    pub(super) stack_types: BTreeMap<i64, Ty>,
+    /// The floating types the header gives the first eight argument
+    /// positions, indexed like the compact call mask ([`Shape::floats`]).
+    pub(super) float_types: [Option<Ty>; 8],
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -882,12 +900,8 @@ pub(super) fn shape_of(
     let (mut count, stack, variadic) = match declared_arity(ctx, f, lead) {
         Some((count, floats, variadic, source)) => {
             let count = match source {
-                Declaration::Prototype => {
-                    params.retain(|r| ctx.conv.slot(*r).is_some_and(|s| s < count));
-                    count
-                }
-                Declaration::Stated => {
-                    stated_short = (read > count).then_some(read);
+                Declaration::Prototype | Declaration::Stated => {
+                    stated_short = (source == Declaration::Stated && read > count).then_some(read);
                     params.retain(|r| ctx.conv.slot(*r).is_some_and(|s| s < count));
                     count
                 }
@@ -901,13 +915,7 @@ pub(super) fn shape_of(
             (count, ctx.conv.stack_words(count, floats), variadic)
         }
         None if fixed.is_some() => (used.max(lead), 0, true),
-        None => (
-            used.max(lead)
-                .max(positions_of(ctx.conv, stack))
-                .max(ctx.vars.params.len()),
-            stack,
-            false,
-        ),
+        None => (read.max(lead).max(ctx.vars.params.len()), stack, false),
     };
     let sse = if ctx.bitness == 32 && stated.is_none() && f.signature.is_none() {
         lift::sse_callee(ctx, Some(f.entry))
@@ -936,6 +944,8 @@ pub(super) fn shape_of(
         passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
         low_only: 0,
+        stack_types: BTreeMap::new(),
+        float_types: [None; 8],
         float_mask,
     }
 }
@@ -1506,9 +1516,11 @@ pub(super) fn shape_built(
     );
     let code = decode_blocks(&ctx, f);
     let entry = idx.get(&f.entry).copied().unwrap_or(0);
-    let shape = shape_of(&mut ctx, f, &code, &succs, entry);
-    let low_only = low_reads::low_only(&ctx, f, &code, &succs);
-    Shape { low_only, ..shape }
+    ctx.entry_block = entry;
+    let mut shape = shape_of(&mut ctx, f, &code, &succs, entry);
+    shape.low_only = low_reads::low_only(&ctx, f, &code, &succs);
+    header::note_call_types(&mut ctx, f, &mut shape, &code, &succs);
+    shape
 }
 
 /// Decodes every block of a function, in block order.

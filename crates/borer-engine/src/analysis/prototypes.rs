@@ -64,6 +64,9 @@ pub struct Prototype {
     /// that a 64-bit call passes in a vector register: a `float` or a
     /// `double`.
     pub floats: u8,
+    /// The ones of [`Prototype::floats`] known to be a `float`; the SDK table
+    /// does not tell one from a `double`.
+    pub singles: u8,
 }
 
 impl Prototype {
@@ -112,12 +115,14 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
         .iter()
         .filter(|t| !matches!(t, Type::Void(_) | Type::VarArgs | Type::EmptyParameterPack))
         .collect();
-    let floats = fixed
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| matches!(t, Type::Float(_) | Type::Double(_) | Type::Ldouble(_)))
-        .filter_map(|(i, _)| 1u8.checked_shl(u32::try_from(i).ok()?))
-        .fold(0u8, |m, bit| m | bit);
+    let mask = |of: fn(&Type<'_>) -> bool| {
+        (0..8)
+            .zip(&fixed)
+            .filter(|(_, t)| of(t))
+            .fold(0u8, |m, (i, _)| m | (1 << i))
+    };
+    let singles = mask(|t| matches!(t, Type::Float(_)));
+    let floats = singles | mask(|t| matches!(t, Type::Double(_) | Type::Ldouble(_)));
     Some(Prototype {
         params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
         this,
@@ -135,6 +140,7 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
         hidden_return,
         variadic: params.types.iter().any(|t| matches!(t, Type::VarArgs)),
         floats,
+        singles,
     })
 }
 
@@ -226,6 +232,7 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
         hidden_return: false,
         variadic,
         floats,
+        singles: 0,
     })
 }
 
@@ -355,11 +362,16 @@ mod tests {
                 hidden_return: h,
                 variadic: false,
                 floats: 0,
+                singles: 0,
             })
         };
         assert_eq!(
             msvc_prototype("?m@C@@QEAAXN@Z").map(|p| (p.params, p.this, p.floats)),
             Some((1, true, 1))
+        );
+        assert_eq!(
+            msvc_prototype("?m@C@@QEAAXNM@Z").map(|p| (p.floats, p.singles)),
+            Some((0b11, 0b10))
         );
         assert_eq!(
             msvc_prototype("?f@@YAXHZZ").map(|p| (p.params, p.variadic)),

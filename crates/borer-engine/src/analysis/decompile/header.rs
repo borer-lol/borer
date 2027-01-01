@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::analysis::Signature;
+use crate::analysis::protos::CType;
 use crate::analysis::typelib::{self, Decl};
 use crate::program::{BinaryFormat, SymbolKind};
 
@@ -97,9 +98,7 @@ pub(super) fn params<L: Lifter>(
     succs: &[Vec<usize>],
 ) -> Params {
     let typed = L::param_types(ctx, code, succs, ctx.entry_block);
-    let name = name_of(ctx.analysis, ctx.overlay, f.entry);
-    let declared = declared(ctx, f, shape);
-    let (list, floats) = param_list(ctx, f, shape, &typed, &name, &declared);
+    let (list, floats) = param_list(ctx, f, shape, &typed);
     let floats = if ctx.overlay.passes.runs(Pass::FloatParamBits) {
         floats
     } else {
@@ -121,17 +120,15 @@ pub(super) fn params<L: Lifter>(
 /// * `f` - The function.
 /// * `shape` - What it takes ([`Shape`]).
 /// * `typed` - The types the code shows, by position ([`param_types`]).
-/// * `name` - The function's name as the header prints it.
-/// * `declared` - The declared types ([`declared()`]).
 fn param_list(
     ctx: &Ctx<'_>,
     f: &Function,
     shape: &Shape,
     typed: &BTreeMap<usize, String>,
-    name: &str,
-    declared: &BTreeMap<usize, String>,
 ) -> (Vec<String>, BTreeMap<u8, Ty>) {
     let names = ctx.names();
+    let name = name_of(ctx.analysis, ctx.overlay, f.entry);
+    let declared = declared(ctx, f, shape);
     let var_typed: BTreeSet<usize> = ctx
         .overlay
         .vars
@@ -143,7 +140,7 @@ fn param_list(
             (VarKey::Param(_), None) | (VarKey::Slot(_), _) => None,
         })
         .collect();
-    let class = classes::class_of(crate::analysis::bare_name(name)).unwrap_or("");
+    let class = classes::class_of(crate::analysis::bare_name(&name)).unwrap_or("");
     let result_at = ctx.result_param.map(usize::from);
     let lead = lead(ctx);
     let floats = shape.header_floats();
@@ -188,16 +185,151 @@ fn param_list(
                 (None, None, Some(ty)) => ty,
                 (None, None, None) => plain.to_owned(),
             };
-            let float = match ty.as_str() {
-                "float" => Some(Ty::F32),
-                "double" => Some(Ty::F64),
-                _ => None,
-            };
+            let float = float_named(ctx, &ty);
             let sep = if ty.ends_with(['*', '&']) { "" } else { " " };
             (format!("{ty}{sep}{key}"), u8::try_from(i).ok().zip(float))
         })
         .unzip();
     (params, floated.into_iter().flatten().collect())
+}
+
+/// Records the types an x86 function's header gives its floating parameters
+/// and stack words, so a call converts each argument at the same width.
+///
+/// Only the Microsoft x64 convention places a declared parameter by its
+/// position alone, so any other one's words are known only where nothing
+/// declares the function.
+///
+/// The stack map omits both words of a `double` on a 32-bit stack and a
+/// word whose position System V also gives a vector register.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state, which takes its shape and its library
+///   prototype.
+/// * `f` - The function.
+/// * `shape` - Where to record the types by argument position and stack word.
+/// * `code` - Its instructions, by block.
+/// * `succs` - Successor block indices per block.
+pub(super) fn note_call_types(
+    ctx: &mut Ctx<'_>,
+    f: &Function,
+    shape: &mut Shape,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+) {
+    if shape.stack == 0 && shape.floats() == 0 {
+        return;
+    }
+    ctx.take_shape(shape);
+    ctx.library = library(ctx, f, shape);
+    let floats = declared_floats(ctx, f, shape, code, succs);
+    for (&position, &ty) in &floats {
+        if let Some(slot) = shape.float_types.get_mut(usize::from(position)) {
+            *slot = Some(ty);
+        }
+    }
+    let placed = ctx.conv.lone_params
+        || ctx.stated.is_none()
+            && f.signature.is_none()
+            && ctx.library.is_none()
+            && ctx.program.debug_function(f.entry).is_none();
+    if !placed || shape.stack == 0 {
+        return;
+    }
+    let word = if ctx.conv.word == 4 { Ty::U32 } else { Ty::U64 };
+    let float = |p: usize| floats.get(&u8::try_from(p).ok()?).copied();
+    let wide = |p: usize| float(p).is_some_and(|ty| ty.bits() > word.bits());
+    shape.stack_types = (0..shape.stack)
+        .filter_map(|n| {
+            let p = ctx.conv.args.len() + usize::try_from(n).ok()?;
+            let split = wide(p) || p.checked_sub(1).is_some_and(wide);
+            let shared = float_at(shape.header_floats(), p);
+            (p < shape.count && !split && !shared).then(|| (i64::from(n), float(p).unwrap_or(word)))
+        })
+        .collect();
+}
+
+/// Returns the type of each parameter [`param_list`] declares `float` or `double`.
+///
+/// The body is walked for its parameters' types only where it handles a float,
+/// and the list is made only where a type may come out one: most functions with
+/// a stack parameter hold no float and have nothing that states one. An agent's
+/// own meaning for a word the code's integers are declared with may make any of
+/// them a float.
+///
+/// A build with debug assertions checks the answer against the whole walk, which
+/// notes no read: a read only the walk makes is one a release build misses too.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state, its shape and library prototype applied.
+/// * `f` - The function.
+/// * `shape` - What it takes ([`Shape`]).
+/// * `code` - Its instructions, by block.
+/// * `succs` - Successor block indices per block.
+fn declared_floats(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    shape: &Shape,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+) -> BTreeMap<u8, Ty> {
+    let listed = |typed: &BTreeMap<usize, String>| param_list(ctx, f, shape, typed).1;
+    let walked = || param_types(ctx, code, succs, ctx.entry_block);
+    let shown = shape.header_floats() != 0
+        || may_type_a_float(ctx, code)
+        || [32, 64]
+            .into_iter()
+            .any(|bits| ctx.overlay.types.contains_key(word_type(bits)));
+    let stated = ctx.library.is_some()
+        || f.signature.is_some()
+        || ctx.vars.params.iter().any(|p| p.type_name.is_some());
+    let floats = match (shown, stated) {
+        (true, _) => listed(&walked()),
+        (false, true) => listed(&BTreeMap::new()),
+        (false, false) => BTreeMap::new(),
+    };
+    debug_assert_eq!(
+        floats,
+        crate::analysis::reads::unnoted(|| listed(&walked())),
+        "{:#x}",
+        f.entry
+    );
+    floats
+}
+
+/// Returns the float a parameter's type is, whatever name spells it: `FLOAT`
+/// is a `float`, and so is an agent's typedef of one, which wins over an SDK name.
+///
+/// A pointer is none, and neither is the word an untyped parameter is declared
+/// with ([`word_type`]) where no typedef takes its name: most parameters are one
+/// of the two, and need no parse and no read of every type.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state.
+/// * `ty` - The type as the header spells it.
+///
+/// # Returns
+///
+/// [`Ty::F32`] or [`Ty::F64`], or `None` for a type that is no such float.
+fn float_named(ctx: &Ctx<'_>, ty: &str) -> Option<Ty> {
+    let plain = || ty == word_type(ctx.bitness) && !ctx.overlay.types.contains_key(ty);
+    if ty.ends_with(['*', '&']) || plain() {
+        return None;
+    }
+    let word = u8::try_from(ctx.bitness).unwrap_or(64);
+    let format = ctx.program.format;
+    let stated = || {
+        CType::parse(ty)
+            .ok()?
+            .pass(&ctx.overlay.types, word, format)
+    };
+    match stated().or_else(|| typelib::pass_of(ty, word, format))? {
+        typelib::Pass::Float(bits) => Some(Ty::from_size(usize::from(bits / 8), true)),
+        typelib::Pass::Void | typelib::Pass::Int { .. } | typelib::Pass::Pointer => None,
+    }
 }
 
 /// The library prototype a function follows ([`library`]).

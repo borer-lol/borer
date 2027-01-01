@@ -697,19 +697,20 @@ fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> 
     } else {
         passes.len()
     };
-    let floats = passes
-        .iter()
-        .take(8)
-        .enumerate()
-        .filter(|(_, p)| matches!(p, Some(Pass::Float(_))))
-        .fold(0u8, |m, (i, _)| m | (1 << i));
+    let mask = |of: fn(Option<Pass>) -> bool| {
+        (0..8)
+            .zip(passes)
+            .filter(|(_, p)| of(**p))
+            .fold(0u8, |m, (i, _)| m | (1 << i))
+    };
     Prototype {
         params: u8::try_from(params).unwrap_or(u8::MAX),
         this: false,
         pops,
         hidden_return: false,
         variadic,
-        floats,
+        floats: mask(|p| matches!(p, Some(Pass::Float(_)))),
+        singles: mask(|p| matches!(p, Some(Pass::Float(32)))),
     }
 }
 

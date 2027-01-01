@@ -430,9 +430,9 @@ impl Exec<'_, '_> {
             None if self.bitness() == 32 || self.forwarding || short => return Vec::new(),
             None => set,
         };
+        let callee = self.printing_shape(target.filter(|_| count > 0));
         let mut out = Vec::new();
-        for i in 0..count {
-            let o = slot(i);
+        for (i, o) in (0..count).map(|i| (i, slot(i))) {
             let e = match self.slot_arg(o) {
                 _ if self.env.rooms.contains_key(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
                 Some(e) if self.is_save(&e) => break,
@@ -450,7 +450,7 @@ impl Exec<'_, '_> {
                 }
                 _ => break,
             };
-            out.push(e);
+            out.push(self.stack_word(self.word_taken(callee.as_deref(), prototype, (i, o)), e));
         }
         out
     }
@@ -1422,7 +1422,7 @@ impl Exec<'_, '_> {
             let slots = (0i64..).map_while(|k| sp.checked_add(k.checked_mul(word)?));
             for (at, v) in slots.zip(pushed.into_iter().rev()) {
                 self.env.vals.insert(Key::Slot(at), Expr::Const(v));
-                self.env.slot_bits.insert(at, 32);
+                self.env.note_store(at, Ty::U32);
                 seeded.push(self.rounded(Register::RSP, at));
             }
         }

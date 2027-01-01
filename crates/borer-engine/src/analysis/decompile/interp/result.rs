@@ -12,10 +12,11 @@ impl Running<'_, '_> {
     /// Returns a call's argument values as the words its callee takes, a
     /// floating one as its bits.
     ///
-    /// A float is converted to the parameter type the callee's prototype
+    /// A value is converted to the floating parameter the callee's prototype
     /// states, as C converts an argument to a declared parameter
-    /// (`INFINITY` handed to a `float` parameter is the single's bits). An
-    /// integer is sign-extended from its own width when signed.
+    /// (`INFINITY` handed to a `float` parameter is the single's bits, and an
+    /// integer handed to a `double` one is its number). Any other integer is
+    /// sign-extended from its own width when signed.
     ///
     /// # Arguments
     ///
@@ -32,26 +33,23 @@ impl Running<'_, '_> {
     /// arguments, or one handed to a parameter the prototype does not
     /// declare floating.
     pub(super) fn passed(&self, target: u64, vals: Vec<Val>) -> Eval<(Vec<u64>, u8)> {
-        let floating = vals.iter().any(|v| v.ty.float().is_some());
-        if floating && vals.len() > FLOAT_POSITIONS {
-            return unchecked("a call passing a float among more than eight arguments");
-        }
-        let proto = floating
-            .then(|| prototype(self.s.program, self.s.analysis, &Overlay::default(), target))
-            .flatten();
+        let proto = prototype(self.s.program, self.s.analysis, &Overlay::default(), target);
         let mut out = Vec::with_capacity(vals.len());
         for (i, v) in vals.into_iter().enumerate() {
             let declared = proto.as_ref().and_then(|p| p.params.get(i)).copied();
             out.push(match (v.ty.float(), declared) {
+                (_, Some("float")) => self.convert(v, CTy::of(Base::Float(32)))?,
+                (_, Some("double")) => self.convert(v, CTy::of(Base::Float(64)))?,
                 (None, _) => v,
-                (Some(_), Some("float")) => self.convert(v, CTy::of(Base::Float(32)))?,
-                (Some(_), Some("double")) => self.convert(v, CTy::of(Base::Float(64)))?,
                 (Some(_), _) => {
                     return unchecked(
                         "a call passing a float to a parameter not declared floating",
                     );
                 }
             });
+        }
+        if out.len() > FLOAT_POSITIONS && out.iter().any(|v| v.ty.float().is_some()) {
+            return unchecked("a call passing a float among more than eight arguments");
         }
         let word = self.word();
         let floats = float_mask(out.iter().map(|v| v.ty.float().is_some()));

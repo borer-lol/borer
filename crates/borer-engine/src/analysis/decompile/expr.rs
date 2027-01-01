@@ -110,6 +110,11 @@ impl Ty {
         }
     }
 
+    /// Tells whether the type is `float` or `double`.
+    pub(super) fn is_float(self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64)
+    }
+
     /// Returns the width in bits.
     pub(super) fn bits(self) -> u8 {
         match self {
@@ -933,9 +938,7 @@ impl Expr {
     pub(super) fn is_float(&self) -> bool {
         match self {
             Expr::FConst(..) => true,
-            Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) => {
-                matches!(ty, Ty::F32 | Ty::F64)
-            }
+            Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) => ty.is_float(),
             Expr::Bin(op, ..) => op.is_float(),
             Expr::Un(UnOp::Sqrt | UnOp::Fabs, _) => true,
             Expr::Un(UnOp::Neg, inner) => inner.is_float(),
@@ -3505,7 +3508,7 @@ pub(super) fn ternary(cond: Cond, a: Expr, b: Expr) -> Expr {
 pub(super) fn bitcast(e: Expr, ty: Ty) -> Expr {
     let bits = ty.bits();
     let sign = 1u64 << (bits.clamp(1, 64) - 1);
-    if matches!(ty, Ty::F32 | Ty::F64)
+    if ty.is_float()
         && let Expr::Bin(op @ (Op::Xor | Op::And), l, r) = &e
         && let (Expr::Bitcast(f, t), Expr::Const(c)) | (Expr::Const(c), Expr::Bitcast(f, t)) =
             (l.as_ref(), r.as_ref())
@@ -3520,10 +3523,8 @@ pub(super) fn bitcast(e: Expr, ty: Ty) -> Expr {
     }
     match e {
         Expr::Bitcast(inner, t) if t.bits() == bits => *inner,
-        Expr::FConst(c, t) if t.bits() == bits && !matches!(ty, Ty::F32 | Ty::F64) => {
-            Expr::Const(c)
-        }
-        Expr::Const(c) if matches!(ty, Ty::F32 | Ty::F64) => Expr::FConst(c & mask_bits(bits), ty),
+        Expr::FConst(c, t) if t.bits() == bits && !ty.is_float() => Expr::Const(c),
+        Expr::Const(c) if ty.is_float() => Expr::FConst(c & mask_bits(bits), ty),
         other => Expr::Bitcast(Box::new(other), ty),
     }
 }

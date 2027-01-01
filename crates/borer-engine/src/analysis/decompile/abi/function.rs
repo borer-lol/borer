@@ -492,10 +492,11 @@ fn placed(s: &Shape, f: &Function, isa: Option<Isa>) -> FunctionAbi {
             .ok()
             .and_then(|s| 1u8.checked_shl(s))
             .is_some_and(|bit| floats & bit != 0);
+        let ty = s.float_types.get(i).copied().flatten();
         params.push(Value {
             class: if float { Class::Float } else { Class::Int },
             locs: vec![loc(seq, float)],
-            bits: None,
+            bits: ty.filter(|_| float).map(|t| t.bits()),
         });
         seq += 1;
     }

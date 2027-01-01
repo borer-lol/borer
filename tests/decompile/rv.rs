@@ -1360,3 +1360,31 @@ fn an_unsigned_conversion_of_a_loaded_word_is_unsigned() {
         "{text}"
     );
 }
+
+/// A `double` spilled to the stack and read back as an integer after a call is
+/// its bits.
+#[test]
+fn a_spilled_double_is_read_back_as_its_bits() {
+    let code = [
+        (0xfe01_0113, 4), // ASM: addi sp, sp, -0x20
+        (0x0011_3c23, 4), // ASM: sd ra, 0x18(sp)
+        (0x0081_3823, 4), // ASM: sd s0, 0x10(sp)
+        (0x0005_0413, 4), // ASM: mv s0, a0
+        (0x0004_3503, 4), // ASM: ld a0, 0(s0)
+        (0x0280_00ef, 4), // ASM: jal 0x28
+        (0x00a1_3427, 4), // ASM: fsd fa0, 8(sp)
+        (0x0084_3503, 4), // ASM: ld a0, 8(s0)
+        (0x01c0_00ef, 4), // ASM: jal 0x1c
+        (0x00a4_3427, 4), // ASM: fsd fa0, 8(s0)
+        (0x0081_3503, 4), // ASM: ld a0, 8(sp)
+        (0x0101_3403, 4), // ASM: ld s0, 0x10(sp)
+        (0x0181_3083, 4), // ASM: ld ra, 0x18(sp)
+        (0x0201_0113, 4), // ASM: addi sp, sp, 0x20
+        (0x0000_8067, 4), // ASM: ret
+        (0xd225_7553, 4), // ASM: fcvt.d.l fa0, a0
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let texts = decompiled(&code, Arch::RiscV64);
+    let text = texts.first().expect("the caller");
+    assert!(text.contains("*(uint64_t*)&local_"), "{text}");
+}
