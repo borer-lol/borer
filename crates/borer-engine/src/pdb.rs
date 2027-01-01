@@ -496,7 +496,7 @@ fn append_signatures(
         subs.push(crate::dwarf::Subprogram {
             low_pc,
             name,
-            extent: crate::dwarf::Extent::Whole,
+            extent: sig.extent(),
             parameters: sig
                 .params
                 .iter()
@@ -992,12 +992,24 @@ const TYPE_DEPTH: u32 = 16;
 /// The signature one procedure's type states.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Signature {
-    /// The return type as C source; `None` for `void` or unresolved.
+    /// The return type as C source, `void` included; `None` for one that is not
+    /// read.
     ret: Option<String>,
     /// Each parameter's type as C source, in order; `this` leads the list
     /// for a member function, the way a DWARF method's `self` is a formal
     /// parameter of its own.
     params: Vec<String>,
+}
+
+impl Signature {
+    /// Returns how much of the procedure's type was read.
+    fn extent(&self) -> crate::dwarf::Extent {
+        if self.ret.is_some() {
+            crate::dwarf::Extent::Whole
+        } else {
+            crate::dwarf::Extent::ReturnUnread
+        }
+    }
 }
 
 /// Reads the signatures the type stream states for the gathered procedures.
@@ -1397,10 +1409,10 @@ fn insert_data(
 mod tests {
     use super::streams::bump_info_age;
     use super::{
-        Gathered, Record, candidates, data_va, extent_va, identifies, insert, insert_data,
-        matches_record, pointer, primitive_text,
+        Gathered, Record, Signature, candidates, data_va, extent_va, identifies, insert,
+        insert_data, matches_record, pointer, primitive_text,
     };
-    use crate::dwarf::{frame_slot, local_name_ok};
+    use crate::dwarf::{Extent, frame_slot, local_name_ok};
     use crate::program::{Program, Section, Symbol, SymbolKind};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -2142,6 +2154,23 @@ mod tests {
             while let Ok(Some(s)) = it.next() {
                 let _ = s.parse();
             }
+        }
+    }
+
+    /// A signature whose return type did not read says so, and one that states
+    /// `void` was read whole.
+    ///
+    /// # Panics
+    ///
+    /// When the assertion fails.
+    #[test]
+    fn a_return_type_that_is_not_read_is_not_void() {
+        for (ret, extent) in [(Some("void"), Extent::Whole), (None, Extent::ReturnUnread)] {
+            let sig = Signature {
+                ret: ret.map(str::to_owned),
+                params: vec!["int".to_owned()],
+            };
+            assert_eq!(sig.extent(), extent, "{ret:?}");
         }
     }
 }
