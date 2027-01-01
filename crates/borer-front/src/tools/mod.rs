@@ -195,7 +195,8 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
 pub fn parse<P: serde::de::DeserializeOwned + JsonSchema>(
     args: &Map<String, Value>,
 ) -> Result<P, Failure> {
-    parse_value(&Value::Object(args.clone()))
+    serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| parameter_error::<P>(Some(args), &e))
 }
 
 /// Borrows the catalog's owned argument value while parsing. A JSON value
@@ -209,13 +210,23 @@ pub fn parse<P: serde::de::DeserializeOwned + JsonSchema>(
 ///
 /// A refusal naming the first malformed argument, as in [`parse`].
 fn parse_value<'a, P: serde::Deserialize<'a> + JsonSchema>(args: &'a Value) -> Result<P, Failure> {
-    P::deserialize(args).map_err(|e| {
-        let field = args
-            .as_object()
-            .and_then(|map| misfit(&schema::<P>(), map))
-            .map_or_else(String::new, |f| format!(" field `{f}`:"));
-        Failure::asked(format!("{DESERIALIZE_PREFIX}{field} {e}"))
-    })
+    P::deserialize(args).map_err(|e| parameter_error::<P>(args.as_object(), &e))
+}
+
+/// Formats the same refusal for owned and borrowed tool arguments.
+///
+/// # Arguments
+///
+/// * `args` - The fields the caller supplied.
+/// * `error` - The first error reported by the parameter deserializer.
+fn parameter_error<P: JsonSchema>(
+    args: Option<&Map<String, Value>>,
+    error: &serde_json::Error,
+) -> Failure {
+    let field = args
+        .and_then(|map| misfit(&schema::<P>(), map))
+        .map_or_else(String::new, |f| format!(" field `{f}`:"));
+    Failure::asked(format!("{DESERIALIZE_PREFIX}{field} {error}"))
 }
 
 /// Returns a parameters type's JSON schema as derived.
