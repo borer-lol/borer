@@ -181,7 +181,7 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// Reads a call's arguments into a tool's typed parameters.
+/// Reads a tool's typed parameters directly from the caller's argument map.
 ///
 /// # Arguments
 ///
@@ -192,10 +192,10 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
 /// A refusal starting with [`DESERIALIZE_PREFIX`], as the MCP SDK words
 /// one, naming the first argument the schema does not admit ([`misfit`])
 /// and saying what did not read.
-pub fn parse<P: serde::de::DeserializeOwned + JsonSchema>(
-    args: &Map<String, Value>,
+pub fn parse<'a, P: serde::Deserialize<'a> + JsonSchema>(
+    args: &'a Map<String, Value>,
 ) -> Result<P, Failure> {
-    serde_json::from_value(Value::Object(args.clone())).map_err(|e| {
+    P::deserialize(args).map_err(|e| {
         let field =
             misfit(&schema::<P>(), args).map_or_else(String::new, |f| format!(" field `{f}`:"));
         Failure::asked(format!("{DESERIALIZE_PREFIX}{field} {e}"))
@@ -655,6 +655,28 @@ mod tests {
         assert_eq!(
             refused.message,
             "failed to deserialize parameters: missing field `uri`"
+        );
+    }
+
+    /// Borrows the caller's string and rejects a field repeated through its alias.
+    ///
+    /// # Panics
+    ///
+    /// When parsing copies the string or changes the duplicate field diagnostic.
+    #[test]
+    fn arguments_borrow_text_and_keep_duplicate_errors() {
+        use super::params::FindFunctionByStringParams;
+        use std::collections::BTreeMap;
+
+        let args = serde_json::json!({"filter": "café", "query": "other"});
+        let map = args.as_object().expect("map");
+        let fields: BTreeMap<&str, &str> = parse(map).expect("borrowed strings");
+        let original = map["filter"].as_str().expect("a string");
+        assert!(std::ptr::eq(fields["filter"], original));
+        let err = parse::<FindFunctionByStringParams>(map).expect_err("duplicate filter");
+        assert_eq!(
+            err.message,
+            "failed to deserialize parameters: duplicate field `filter`"
         );
     }
 
