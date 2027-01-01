@@ -122,17 +122,16 @@ mod tests {
     /// one build must not land at the same addresses of the next one,
     /// where other code sits.
     ///
-    /// The threads meet through the server's own locks, never a clock. The
-    /// test holds the overlay's write lock, so the script, once it holds the
-    /// first program (its count of holders rises), waits to snapshot the
-    /// overlay; the second load then takes the program's write lock and
-    /// waits for the overlay too. Letting go of the overlay lets both on:
-    /// the script's run ends whichever goes first, and its edit reads the
-    /// program after the load has put the second one in place.
+    /// Only the script publishes the first analysis. The background worker
+    /// can drop its program reference just as the script takes one, keeping
+    /// the reference count unchanged. Wait for publication while holding the
+    /// overlay, then for the second load to take the program's write lock.
+    /// The script's edit must then see the replacement whichever thread
+    /// takes the overlay first.
     ///
     /// # Panics
     ///
-    /// When the new program's overlay holds the script's name.
+    /// When either thread stalls or the new overlay holds the script's name.
     #[test]
     fn a_script_lands_nothing_on_a_program_loaded_while_it_ran() {
         use crate::params::ScriptParams;
@@ -145,10 +144,16 @@ mod tests {
         let server = crate::BorerServer::default();
         let load = |path: &std::path::Path| load_raw(&server, path, "0x10000");
         load(&one).expect("the first program loads");
-        let first = server
-            .require_loaded()
-            .expect("the first program is loaded");
-        let holders = std::sync::Arc::strong_count(&first);
+        assert!(crate::state::read_lock(&server.analysis).is_none());
+        let wait_for = |stage: &str, ready: &dyn Fn() -> bool| {
+            for _ in 0..10_000 {
+                if ready() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("stalled waiting for {stage}");
+        };
         let held = crate::state::write_lock(&server.overlay);
         std::thread::scope(|s| {
             let ran = s.spawn(|| {
@@ -161,13 +166,13 @@ mod tests {
                     },
                 )
             });
-            while std::sync::Arc::strong_count(&first) <= holders && !ran.is_finished() {
-                std::thread::yield_now();
-            }
+            wait_for("the script to publish the first analysis", &|| {
+                crate::state::read_lock(&server.analysis).is_some() || ran.is_finished()
+            });
             let loads = s.spawn(|| load(&two));
-            while server.program.try_read().is_ok() && !loads.is_finished() {
-                std::thread::yield_now();
-            }
+            wait_for("the second load to take the program lock", &|| {
+                server.program.try_read().is_err() || loads.is_finished()
+            });
             drop(held);
             loads
                 .join()
