@@ -483,6 +483,7 @@ pub(crate) fn named_code(symbols: &[Symbol]) -> BTreeSet<u64> {
 }
 
 /// Adds debug names only where no code symbol in the file owns the address.
+/// Reserve just the missing entries so a full table stays within budget.
 ///
 /// # Arguments
 ///
@@ -497,7 +498,6 @@ fn add_debug_names(symbols: &mut Vec<Symbol>, debug: &[dwarf::Subprogram], names
     let unnamed = debug
         .iter()
         .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc));
-    // Keep the symbol budget even when one new name meets a full table.
     symbols.reserve_exact(unnamed.clone().count());
     symbols.extend(unnamed.map(|sub| Symbol {
         name: names.take(&sub.name),
