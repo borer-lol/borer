@@ -181,7 +181,7 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// Reads a tool's typed parameters directly from the caller's argument map.
+/// Reads a call's arguments into a tool's typed parameters.
 ///
 /// # Arguments
 ///
@@ -192,12 +192,28 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
 /// A refusal starting with [`DESERIALIZE_PREFIX`], as the MCP SDK words
 /// one, naming the first argument the schema does not admit ([`misfit`])
 /// and saying what did not read.
-pub fn parse<'a, P: serde::Deserialize<'a> + JsonSchema>(
-    args: &'a Map<String, Value>,
+pub fn parse<P: serde::de::DeserializeOwned + JsonSchema>(
+    args: &Map<String, Value>,
 ) -> Result<P, Failure> {
+    parse_value(&Value::Object(args.clone()))
+}
+
+/// Borrows the catalog's owned argument value while parsing. A JSON value
+/// also supports optional and newtype wrappers around a parameters object.
+///
+/// # Arguments
+///
+/// * `args` - The argument object for this call.
+///
+/// # Errors
+///
+/// A refusal naming the first malformed argument, as in [`parse`].
+fn parse_value<'a, P: serde::Deserialize<'a> + JsonSchema>(args: &'a Value) -> Result<P, Failure> {
     P::deserialize(args).map_err(|e| {
-        let field =
-            misfit(&schema::<P>(), args).map_or_else(String::new, |f| format!(" field `{f}`:"));
+        let field = args
+            .as_object()
+            .and_then(|map| misfit(&schema::<P>(), map))
+            .map_or_else(String::new, |f| format!(" field `{f}`:"));
         Failure::asked(format!("{DESERIALIZE_PREFIX}{field} {e}"))
     })
 }
@@ -427,7 +443,7 @@ macro_rules! row {
             effects: $effects,
             hints: $hints,
             schema: schema::<params::$params>,
-            run: |h, args| $name(h, &parse::<params::$params>(&args)?),
+            run: |h, args| $name(h, &parse_value::<params::$params>(&Value::Object(args))?),
         }
     };
 }
@@ -670,10 +686,13 @@ mod tests {
 
         let args = serde_json::json!({"filter": "café", "query": "other"});
         let map = args.as_object().expect("map");
-        let fields: BTreeMap<&str, &str> = parse(map).expect("borrowed strings");
+        let fields: BTreeMap<&str, &str> = super::parse_value(&args).expect("borrowed strings");
         let original = map["filter"].as_str().expect("a string");
         assert!(std::ptr::eq(fields["filter"], original));
-        let err = parse::<FindFunctionByStringParams>(map).expect_err("duplicate filter");
+        let wrapped = parse::<Option<BTreeMap<String, String>>>(map).expect("optional map");
+        assert!(wrapped.is_some());
+        let err =
+            super::parse_value::<FindFunctionByStringParams>(&args).expect_err("duplicate filter");
         assert_eq!(
             err.message,
             "failed to deserialize parameters: duplicate field `filter`"
