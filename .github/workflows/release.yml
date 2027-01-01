@@ -437,21 +437,26 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # The notes are the commit titles since the previous tag, grouped by their
-      # type, newest first; --generate-notes lists only pull requests, and borer
-      # lands without them.
+      # Prefer the release summary when present. For other tags, group
+      # commit titles since the previous version, newest first.
       - name: notes
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
           range="${prev:+$prev..}$GITHUB_REF_NAME"
-          git log --format=%s "$range" | awk '
-            { t = $0; sub(/:.*/, "", t); gsub(/[()]/, "", t)
-              s = $0; sub(/^[^:]*: /, "", s)
-              s = toupper(substr(s, 1, 1)) substr(s, 2)
-              k = (t == "add") ? "Added" : (t == "improve" || t == "perf") ? "Improved" : (t == "fix") ? "Fixed" : "Other"
-              g[k] = g[k] "- " s "\n" }
-            END { n = split("Added Improved Fixed Other", o, " ")
-                  for (i = 1; i <= n; i++) if (g[o[i]] != "") printf "## %s\n%s\n", o[i], g[o[i]] }' > notes.md
+          summary="docs/releases/$GITHUB_REF_NAME.md"
+          if [ -s "$summary" ]; then
+            cat "$summary" > notes.md
+            echo >> notes.md
+          else
+            git log --format=%s "$range" | awk '
+              { t = $0; sub(/:.*/, "", t); gsub(/[()]/, "", t)
+                s = $0; sub(/^[^:]*: /, "", s)
+                s = toupper(substr(s, 1, 1)) substr(s, 2)
+                k = (t == "add") ? "Added" : (t == "improve" || t == "perf") ? "Improved" : (t == "fix") ? "Fixed" : "Other"
+                g[k] = g[k] "- " s "\n" }
+              END { n = split("Added Improved Fixed Other", o, " ")
+                    for (i = 1; i <= n; i++) if (g[o[i]] != "") printf "## %s\n%s\n", o[i], g[o[i]] }' > notes.md
+          fi
           if [ -n "$prev" ]; then
             echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME" >> notes.md
           fi
