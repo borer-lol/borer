@@ -464,13 +464,38 @@ pub(crate) fn apply(
     phases.mark("pdb insert");
     let sigs = signatures(&mut db, &gathered.types);
     phases.mark("pdb signatures");
-    for (rva, name) in &gathered.found {
-        let (Some(sig), Some(low_pc)) = (sigs.get(rva), rva_to_va(image_base, *rva)) else {
+    drop((db, map));
+    drop(bytes);
+    let dropped = gathered.dropped;
+    append_signatures(image_base, gathered, sigs, subs);
+    Some(Outcome::Applied {
+        named: named + data,
+        dropped,
+    })
+}
+
+/// Moves each resolved procedure's name and local table into the output.
+///
+/// # Arguments
+///
+/// * `image_base` - The address corresponding to RVA zero.
+/// * `gathered` - The procedure names and locals, keyed by RVA.
+/// * `sigs` - Resolved signatures at those RVAs.
+/// * `subs` - Debug records to append to, in address order.
+fn append_signatures(
+    image_base: u64,
+    mut gathered: Gathered,
+    sigs: BTreeMap<u32, Signature>,
+    subs: &mut Vec<crate::dwarf::Subprogram>,
+) {
+    for (rva, sig) in sigs {
+        let (Some(name), Some(low_pc)) = (gathered.found.remove(&rva), rva_to_va(image_base, rva))
+        else {
             continue;
         };
         subs.push(crate::dwarf::Subprogram {
             low_pc,
-            name: name.clone(),
+            name,
             extent: crate::dwarf::Extent::Whole,
             parameters: sig
                 .params
@@ -481,13 +506,9 @@ pub(crate) fn apply(
                 })
                 .collect(),
             return_type: sig.ret.as_deref().map(crate::text::one_line),
-            locals: gathered.locals.get(rva).cloned().unwrap_or_default(),
+            locals: gathered.locals.remove(&rva).unwrap_or_default(),
         });
     }
-    Some(Outcome::Applied {
-        named: named + data,
-        dropped: gathered.dropped,
-    })
 }
 
 /// The path of the record's own PDB, when one is on disk to apply.
@@ -1293,6 +1314,9 @@ fn primitive_text(kind: pdb::PrimitiveKind) -> Option<String> {
 ///
 /// How many symbols were inserted.
 fn insert(image_base: u64, found: &BTreeMap<u32, String>, symbols: &mut Vec<Symbol>) -> usize {
+    if found.is_empty() {
+        return 0;
+    }
     let taken: BTreeSet<u64> = symbols.iter().map(|s| s.addr).collect();
     let mut named = 0usize;
     for (rva, name) in found {
@@ -1338,6 +1362,9 @@ fn insert_data(
     sections: &[Section],
     symbols: &mut Vec<Symbol>,
 ) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
     let taken: BTreeSet<u64> = symbols.iter().map(|s| s.addr).collect();
     let mut named = 0usize;
     for (rva, name) in data {
@@ -1377,6 +1404,36 @@ mod tests {
     use crate::program::{Program, Section, Symbol, SymbolKind};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+
+    /// Two procedures can use the same local offset without sharing its name.
+    #[test]
+    fn signatures_take_only_their_own_locals() {
+        let mut gathered = Gathered::default();
+        let mut sigs = BTreeMap::new();
+        for rva in [12, 4, 8, 16] {
+            gathered.found.insert(rva, format!("proc{rva}"));
+            if rva != 8 {
+                sigs.insert(rva, super::Signature::default());
+            }
+            if rva != 16 {
+                gathered
+                    .locals
+                    .entry(rva)
+                    .or_default()
+                    .insert(-8, format!("arg{rva}"));
+            }
+        }
+        let name = gathered.found[&4].as_ptr();
+        let local = gathered.locals[&12][&-8].as_ptr();
+        let mut subs = Vec::new();
+        super::append_signatures(0x1000, gathered, sigs, &mut subs);
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0].name.as_ptr(), name);
+        assert_eq!(subs[0].locals[&-8], "arg4");
+        assert_eq!(subs[1].low_pc, 0x100c);
+        assert_eq!(subs[1].locals[&-8].as_ptr(), local);
+        assert!(subs[2].locals.is_empty());
+    }
 
     /// Parses the test binary's bytes as a PE with the options a load uses.
     ///

@@ -480,6 +480,32 @@ pub(crate) fn named_code(symbols: &[Symbol]) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Adds debug names only where no code symbol in the file owns the address.
+///
+/// # Arguments
+///
+/// * `symbols` - The file's symbols, followed by any additions.
+/// * `debug` - Debug records in declaration order.
+/// * `names` - The remaining budget for copied names.
+fn add_debug_names(
+    symbols: &mut Vec<Symbol>,
+    debug: &[crate::dwarf::Subprogram],
+    names: &mut Names,
+) {
+    if debug.is_empty() {
+        return;
+    }
+    let already = named_code(symbols);
+    let unnamed = debug
+        .iter()
+        .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc));
+    symbols.extend(unnamed.map(|sub| Symbol {
+        name: names.take(&sub.name),
+        addr: sub.low_pc,
+        kind: SymbolKind::Local,
+    }));
+}
+
 /// Matches an ELF's static symbols to its dynamic entries before shortening
 /// their names for display.
 ///
@@ -1603,16 +1629,7 @@ impl Program {
             }
             _ => None,
         };
-        let already = named_code(&symbols);
-        let unnamed: Vec<&crate::dwarf::Subprogram> = named
-            .iter()
-            .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc))
-            .collect();
-        symbols.extend(unnamed.into_iter().map(|sub| Symbol {
-            name: names.take(&sub.name),
-            addr: sub.low_pc,
-            kind: SymbolKind::Local,
-        }));
+        add_debug_names(&mut symbols, &named, &mut names);
         function_ranges.sort_unstable();
         function_ranges.dedup();
         phases.mark("load finish");
