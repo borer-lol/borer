@@ -896,6 +896,40 @@ mod tests {
         assert!(!Arc::ptr_eq(&walks(&p, &a), &walks(&p, &fresh)));
     }
 
+    /// Simultaneous filtered pages share a cold walk and keep equal text at distinct offsets.
+    ///
+    /// # Panics
+    ///
+    /// If a match disappears, a page repeats an offset or the walk is built twice.
+    #[test]
+    fn concurrent_pages_share_a_walk_and_keep_repeated_text() {
+        let p = raw(b"repeat\0other!\0repeat\0REPEAT\0repeat\0".to_vec());
+        let a = Analysis::default();
+        let offsets = [0_u64, 14, 21, 28];
+        let start = std::sync::Barrier::new(offsets.len());
+        let read = |offset, expected| {
+            start.wait();
+            let page = string_rows(
+                &p,
+                &a,
+                StringEncoding::Ascii,
+                WALK_MIN,
+                Some("Repeat"),
+                offset,
+                1,
+            );
+            assert_eq!(page.total, offsets.len());
+            assert!(page.rows.iter().map(|row| row.off).eq([expected]));
+        };
+        std::thread::scope(|scope| {
+            for (offset, expected) in offsets.into_iter().enumerate() {
+                scope.spawn(move || read(offset, expected));
+            }
+        });
+        assert_eq!(a.derived.held("string_walks"), 1);
+        assert_eq!(a.derived.builds(), 1);
+    }
+
     /// A page carries each string's facts and spells the text the strings
     /// table printed before it had rows; the count is its header alone, and
     /// a page past the end lists nothing under the whole total.
