@@ -105,6 +105,9 @@ pub(super) fn unit_tables<'a>(
     text: &mut Text,
 ) -> UnitTables<'a> {
     let mut tables = UnitTables::default();
+    if sections.str_offsets.is_empty() && sections.addresses.is_empty() {
+        return tables;
+    }
     let root = c.uleb().and_then(|code| abbrevs.get(&code));
     let root = root.map_or(&[][..], |r| r.attributes);
     if !text.works(root.len()) {

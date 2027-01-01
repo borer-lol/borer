@@ -285,7 +285,10 @@ fn a_unit_without_entries_has_no_root() {
             &info,
             &abbrev,
             &strings,
-            IndexSections::default(),
+            IndexSections {
+                addresses: &[0; 8],
+                ..IndexSections::default()
+            },
             X64_PUSHED,
             &mut text,
         );
