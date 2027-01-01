@@ -58,9 +58,10 @@ PyPI publishing uses trusted publishing, so there is no token to store.
 
 1. Create an account at https://pypi.org and turn on two-factor
    authentication.
-2. Account > Publishing > Add a new pending publisher > GitHub: PyPI
-   project name `borer`, owner `borer-lol`, repository `borer`, workflow
-   name `release.yml`, environment name `pypi`.
+2. Open the existing [borer publishing settings](https://pypi.org/manage/project/borer/settings/publishing/).
+   Add a GitHub publisher with owner `borer-lol`, repository `borer`, workflow
+   name `release.yml` and environment name `pypi`. Check the owner again
+   after a repository transfer.
 3. Add the repository variable (Variables tab, not Secrets) `PYPI_PUBLISH`
    with the value `true`. The `pypi` environment is created by the first
    run; it needs no settings.
