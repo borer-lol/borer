@@ -183,36 +183,28 @@ fn trigram(a: u8, b: u8, c: u8) -> usize {
 ///
 /// # Arguments
 ///
-/// * `text` - A query literal, folded as it is.
+/// * `text` - A query literal or a function's text.
 ///
 /// # Returns
 ///
 /// The trigram ids, unsorted and undeduped; empty for text without a
 /// three-symbol run.
-fn trigram_ids(text: &str) -> Vec<usize> {
-    let mut ids = Vec::new();
+fn trigram_ids(text: &str) -> impl Iterator<Item = usize> {
     let mut run = ([0u8; 2], 0usize);
-    for &b in text.as_bytes() {
+    text.bytes().filter_map(move |b| {
         let Some(s) = symbol(b) else {
             run.1 = 0;
-            continue;
+            return None;
         };
-        match run.1 {
-            0 => {
-                run.0[0] = s;
-                run.1 = 1;
-            }
-            1 => {
-                run.0[1] = s;
-                run.1 = 2;
-            }
-            _ => {
-                ids.push(trigram(run.0[0], run.0[1], s));
-                run.0 = [run.0[1], s];
-            }
+        if run.1 < 2 {
+            run.0[run.1] = s;
+            run.1 += 1;
+            return None;
         }
-    }
-    ids
+        let id = trigram(run.0[0], run.0[1], s);
+        run.0 = [run.0[1], s];
+        Some(id)
+    })
 }
 
 /// Indexes every function's text into postings, one pass per function.
@@ -226,42 +218,16 @@ fn trigram_ids(text: &str) -> Vec<usize> {
 /// The postings over their texts; an id's list holds each function
 /// index once, ascending.
 fn trigram_postings(functions: &[IndexedFunction]) -> Postings {
-    let mut sieve = vec![false; TRIGRAMS];
-    let mut touched: Vec<usize> = Vec::new();
     let mut lists = vec![Vec::<u32>::new(); TRIGRAMS];
     for (i, f) in functions.iter().enumerate() {
         let Some(i) = u32::try_from(i).ok() else {
             continue;
         };
-        touched.clear();
-        let mut run = ([0u8; 2], 0usize);
-        for &b in f.text.as_bytes() {
-            let Some(s) = symbol(b) else {
-                run.1 = 0;
-                continue;
-            };
-            let id = match run.1 {
-                0 => {
-                    run.0[0] = s;
-                    run.1 = 1;
-                    continue;
-                }
-                1 => {
-                    run.0[1] = s;
-                    run.1 = 2;
-                    continue;
-                }
-                _ => trigram(run.0[0], run.0[1], s),
-            };
-            if !sieve[id] {
-                sieve[id] = true;
-                touched.push(id);
+        for id in trigram_ids(&f.text) {
+            let list = &mut lists[id];
+            if list.last() != Some(&i) {
+                list.push(i);
             }
-            run.0 = [run.0[1], s];
-        }
-        for id in touched.drain(..) {
-            lists[id].push(i);
-            sieve[id] = false;
         }
     }
     Postings { lists }
@@ -951,16 +917,13 @@ pub fn grep(index: &CodeIndex, matcher: &Matcher, function_filter: &str) -> Vec<
         return Vec::new();
     }
     let q = function_filter.to_lowercase();
-    let scope = matcher.literal().and_then(|lit| literal_scope(index, lit));
-    index
-        .functions
-        .par_iter()
-        .enumerate()
-        .filter(|(i, f)| {
-            scope.as_ref().is_none_or(|m| m[*i])
-                && (q.is_empty() || f.name.to_lowercase().contains(&q))
-        })
-        .flat_map_iter(|(_, f)| function_hits(f, matcher))
+    let candidates = match matcher.literal().and_then(|lit| literal_scope(index, lit)) {
+        Some(ids) => rayon::iter::Either::Left(ids.filter_map(|i| index.functions.get(i))),
+        None => rayon::iter::Either::Right(index.functions.par_iter()),
+    };
+    candidates
+        .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
+        .flat_map_iter(|f| function_hits(f, matcher))
         .collect()
 }
 
@@ -983,16 +946,19 @@ fn function_hits(f: &IndexedFunction, matcher: &Matcher) -> Vec<GrepHit> {
     let mut hits: Vec<GrepHit> = f
         .text
         .lines()
+        .map(str::trim)
         .enumerate()
-        .filter(|(_, line)| matcher.is_match(line.trim()))
+        .filter(|(_, line)| matcher.is_match(line))
         .map(|(i, line)| GrepHit {
             entry: f.entry,
             name: f.name.clone(),
             line_no: i + 1,
-            line: line.trim().to_owned(),
+            line: line.to_owned(),
         })
         .collect();
-    if let Some(end) = borer_engine::analysis::decompile::declarations_end(&f.text) {
+    if hits.len() > 1
+        && let Some(end) = borer_engine::analysis::decompile::declarations_end(&f.text)
+    {
         let declares = |h: &GrepHit| h.line_no <= end && !h.line.starts_with("//");
         if hits.iter().any(|h| !declares(h)) {
             hits.retain(|h| !declares(h));
@@ -1001,12 +967,10 @@ fn function_hits(f: &IndexedFunction, matcher: &Matcher) -> Vec<GrepHit> {
     hits
 }
 
-/// Which functions a literal can hit, as one membership bit per function.
+/// Yields function indices that could contain a literal, in index order.
 ///
-/// The scope is the intersection of the literal's trigrams' posting
-/// lists, tested list by list against the marks the shortest list set: a
-/// function stays marked only while every list so far holds it. The
-/// shortest list first is what keeps the marking pass narrow.
+/// Only the shortest posting list needs walking. Test its entries against
+/// the others in increasing order of length, stopping at the first miss.
 ///
 /// # Arguments
 ///
@@ -1015,34 +979,27 @@ fn function_hits(f: &IndexedFunction, matcher: &Matcher) -> Vec<GrepHit> {
 ///
 /// # Returns
 ///
-/// The membership bits, or `None` when the literal spells no trigram and
-/// nothing can be ruled out.
-fn literal_scope(index: &CodeIndex, literal: &str) -> Option<Vec<bool>> {
-    let mut needed = trigram_ids(literal);
-    needed.sort_unstable();
-    needed.dedup();
-    if needed.is_empty() {
+/// The intersection, or `None` when there is no index or no trigram.
+fn literal_scope(index: &CodeIndex, literal: &str) -> Option<impl ParallelIterator<Item = usize>> {
+    let lists = &index.postings.lists;
+    if lists.len() != TRIGRAMS {
         return None;
     }
-    needed.sort_by_key(|id| index.postings.lists.get(*id).map_or(usize::MAX, Vec::len));
-    let mut scope = vec![false; index.functions.len()];
-    for &i in index.postings.lists.get(needed[0]).into_iter().flatten() {
-        if let Ok(at) = usize::try_from(i)
-            && let Some(mark) = scope.get_mut(at)
-        {
-            *mark = true;
-        }
-    }
-    for id in &needed[1..] {
-        let list = index.postings.lists.get(*id)?;
-        for (i, mark) in scope.iter_mut().enumerate() {
-            let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            if *mark && list.binary_search(&idx).is_err() {
-                *mark = false;
-            }
-        }
-    }
-    Some(scope)
+    let mut needed: Vec<_> = trigram_ids(literal).collect();
+    needed.sort_unstable();
+    needed.dedup();
+    needed.sort_unstable_by_key(|&id| lists[id].len());
+    let first = &lists[*needed.first()?];
+    Some(
+        first
+            .par_iter()
+            .filter(move |i| {
+                needed[1..]
+                    .iter()
+                    .all(|&id| lists[id].binary_search(i).is_ok())
+            })
+            .filter_map(|&i| usize::try_from(i).ok()),
+    )
 }
 
 /// Renders a grep as a `#`-headed table, paged, with names from the overlay.
@@ -1079,16 +1036,13 @@ pub fn grep_tsv(
     let Window { skip, limit, .. } = window;
     let matcher = Matcher::parse(pattern)?;
     let hits = grep(index, &matcher, function_filter);
-    let functions = {
-        let mut entries: Vec<u64> = hits.iter().map(|h| h.entry).collect();
-        entries.dedup();
-        entries.len()
-    };
+    let functions = hits.chunk_by(|x, y| x.entry == y.entry).count();
     let total = hits.len();
     let shown = total.saturating_sub(skip).min(limit);
     let mut body = String::new();
     let mut any_context = false;
-    let page: Vec<GrepHit> = hits.into_iter().skip(skip).take(limit).collect();
+    let page = hits.get(skip..).unwrap_or_default();
+    let page = &page[..shown];
     for group in page.chunk_by(|x, y| x.entry == y.entry) {
         let Some(entry) = group.first().map(|h| h.entry) else {
             continue;
@@ -1233,11 +1187,29 @@ mod tests {
             assert_eq!(hits, brute, "{lit:?}");
         }
         let scope = literal_scope(&index, "memcpy").expect("the literal spells trigrams");
-        assert_eq!(scope, vec![true, true, false, false]);
+        assert_eq!(scope.collect::<Vec<_>>(), [0, 1]);
         assert!(
             literal_scope(&index, "= 1").is_none(),
             "a literal without a three-symbol run rules nothing out"
         );
+    }
+
+    /// Repeated, overlapping runs leave one posting per function and one
+    /// hit per matching line, even with repeated trigrams in the query.
+    #[test]
+    fn repeated_trigrams_keep_one_candidate_per_function() {
+        let mut index = sample();
+        for f in &mut index.functions {
+            f.text = "aaaaaa + AAA;\naaaaa;".to_owned();
+        }
+        index.postings = trigram_postings(&index.functions);
+        assert_eq!(index.postings.lists[trigram(0, 0, 0)], [0, 1]);
+        let query = Matcher::Literal("aaaaa".to_owned());
+        let expected = brute_hits(&index, &query, "");
+        assert_eq!(expected.len(), 4);
+        assert_eq!(grep_shape(&index, &query, ""), expected);
+        index.postings = Postings::default();
+        assert_eq!(grep_shape(&index, &query, ""), expected);
     }
 
     /// The encoding reads back equal, and a truncated or foreign file is
