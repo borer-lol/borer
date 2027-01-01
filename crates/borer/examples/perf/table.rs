@@ -13,6 +13,7 @@ use borer_engine::analysis::render::{
 use borer_engine::analysis::{Analysis, Analyzed, Overlay, resolve};
 use borer_engine::program::{Arch, Program};
 use borer_engine::search::{find_bytes, find_masked, find_text, form, parse_masked};
+use borer_engine::strings::walk::{StringEncoding, WALK_MIN, string_rows};
 use borer_engine::table::Window;
 
 use crate::measure::{Scenario, Sizes, scenario, shown};
@@ -36,6 +37,7 @@ pub(crate) fn all() -> Vec<Scenario> {
         sweeps(),
         indexes(),
         searches(),
+        string_pages(),
         symbol_lookups(),
         class_queries(),
         graphs(),
@@ -529,10 +531,73 @@ fn searches() -> Vec<Scenario> {
     ]
 }
 
-/// The `search` area's other part: names a symbol table holds mangled.
+/// Builds the string walks and the default page's literal groups before timing.
+///
+/// # Arguments
+///
+/// * `n` - The number of messages in the image.
+fn warm_strings(n: usize) -> Ready {
+    let r = ready(programs::messages(n));
+    drop(string_rows(
+        &r.p,
+        &r.a,
+        StringEncoding::Both,
+        WALK_MIN,
+        None,
+        0,
+        1,
+    ));
+    r
+}
+
+/// Separates the cost of the initial string walk from revisiting a held image.
+fn string_pages() -> Vec<Scenario> {
+    let sizes = || Sizes::Of("messages", &[10_000, 40_000, 160_000]);
+    let first =
+        |r: &mut Ready| string_rows(&r.p, &r.a, StringEncoding::Both, WALK_MIN, None, 0, PAGE);
+    vec![
+        scenario(
+            "search/string-cold",
+            "the first string page, including both walks and literal grouping",
+            sizes(),
+            |n| ready(programs::messages(n)),
+            first,
+            shown,
+        ),
+        scenario(
+            "search/string-page",
+            "one page from the cached string walks",
+            sizes(),
+            warm_strings,
+            first,
+            shown,
+        ),
+        scenario(
+            "search/string-count",
+            "the total from the cached string walks with no rows requested",
+            sizes(),
+            warm_strings,
+            |r| string_rows(&r.p, &r.a, StringEncoding::Both, WALK_MIN, None, 0, 0),
+            shown,
+        ),
+    ]
+}
+
+/// Symbol pages and lookups over mangled names.
 fn symbol_lookups() -> Vec<Scenario> {
     let sizes = || Sizes::Of("symbols", &[10_000, 40_000, 160_000]);
     vec![
+        scenario(
+            "search/symbol-page",
+            "one unfiltered page from the middle of the symbol table",
+            sizes(),
+            |n| ready(programs::mangled(n)),
+            |r| {
+                let offset = r.p.symbols.len() / 2;
+                symbol_rows(&r.p, &Analyzed::Held(&r.a), None, None, offset, PAGE)
+            },
+            shown,
+        ),
         scenario(
             "search/symbols",
             "one page of the symbols whose demangled name holds a text",
