@@ -467,6 +467,40 @@ fn indexes() -> Vec<Scenario> {
             },
             |out| fnv1a(FNV_SEED, out),
         ),
+        scenario(
+            "index/grep-page",
+            "a short page from a match on every long line",
+            sizes(),
+            |n| {
+                let text = format!("value = {};\n", "x".repeat(240)).repeat(4);
+                CodeIndex {
+                    key: index::IndexKey {
+                        program: 0,
+                        engine: 0,
+                    },
+                    functions: (0..n)
+                        .map(|i| index::IndexedFunction {
+                            entry: borer_engine::num::from_usize(i),
+                            name: format!("function_{i}"),
+                            text: text.clone(),
+                        })
+                        .collect(),
+                    postings: index::Postings::default(),
+                }
+            },
+            |i| {
+                index::grep_tsv(
+                    i,
+                    &Analysis::default(),
+                    &Overlay::default(),
+                    "=",
+                    "",
+                    Window::first(PAGE),
+                )
+                .expect("a literal parses")
+            },
+            shown,
+        ),
         of("index/grep-text", "a literal one function holds", |n| {
             let i = built(&ready(programs::family(n)));
             (i, Matcher::parse("f000123").expect("it parses"))
