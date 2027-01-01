@@ -825,6 +825,28 @@ fn letting_go_of_an_item_frees_its_bytes() {
     );
 }
 
+/// A result whose held bytes changed is charged for what it holds then, and
+/// gives all of that back when it is let go.
+///
+/// # Panics
+///
+/// When the charge does not follow the change, another result's change is
+/// charged, or bytes stay.
+#[test]
+fn a_recharged_item_frees_what_it_holds() {
+    let derived = Derived::default();
+    let held = NUMBERS.get_or_build(&derived, 0, 1, || 1, |_| NUMBER_WEIGHT);
+    let built = derived.item_bytes();
+    NUMBERS.recharge(&derived, 0, 1, &std::sync::Arc::new(1), (NUMBER_WEIGHT, 7));
+    assert_eq!(derived.item_bytes(), built);
+    NUMBERS.recharge(&derived, 0, 1, &held, (NUMBER_WEIGHT, 7));
+    assert_eq!(derived.item_bytes(), built - NUMBER_WEIGHT + 7);
+    NUMBERS.recharge(&derived, 0, 1, &held, (7, 250));
+    assert_eq!(derived.item_bytes(), built - NUMBER_WEIGHT + 250);
+    NUMBERS.let_go(&derived, 0, 1, &held);
+    assert_eq!(derived.item_bytes(), 0);
+}
+
 /// Builds an image with a local symbol and two imports at one slot, after
 /// an import with no known slot.
 fn shared_slot() -> Program {

@@ -14,11 +14,24 @@ pub(super) struct Cell<T> {
     /// The result, once built, and what its build read of the overlay
     /// ([`Shared`]).
     pub(super) value: OnceLock<Shared<T>>,
-    /// Bytes an item's result holds, set before the result is.
+    /// Bytes an item's result holds, set before the result is and again when
+    /// a part of it is replaced ([`super::ItemKind::recharge`]).
     pub(super) weight: AtomicUsize,
     /// [`super::Derived`]'s ask count when an item's result was last asked
     /// for.
     pub(super) asked: AtomicU64,
+}
+
+impl<T> Cell<T> {
+    /// Returns whether the cell's built result is `held` itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - A result a caller holds.
+    pub(super) fn holds(&self, held: &Arc<T>) -> bool {
+        let built = self.value.get().and_then(Option::as_ref);
+        built.is_some_and(|(value, _)| Arc::ptr_eq(value, held))
+    }
 }
 
 impl<T> Default for Cell<T> {

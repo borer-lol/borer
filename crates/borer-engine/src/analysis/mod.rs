@@ -1450,17 +1450,50 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
             return;
         };
         let at = (Scope::Item(names), key);
-        let same = |cell: &Arc<Cell<T>>| {
-            let built = cell.value.get().and_then(Option::as_ref);
-            built.is_some_and(|(value, _)| Arc::ptr_eq(value, held))
-        };
-        if cells.get(&at).is_some_and(same)
+        if cells.get(&at).is_some_and(|cell| cell.holds(held))
             && let Some(cell) = cells.remove(&at)
         {
             derived
                 .item_bytes
                 .fetch_sub(cell.weight.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+    }
+
+    /// Charges the result for `key` read under `names` anew, when it is
+    /// still `held`: a part of it that held `from` bytes was replaced by one
+    /// that holds `to`. The item results are shrunk to the budget after.
+    /// A result an edit moved to other names ([`Derived::moved`]) is not
+    /// found under `names` and keeps the charge it had.
+    ///
+    /// # Arguments
+    ///
+    /// * `derived` - The store.
+    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
+    /// * `key` - The item.
+    /// * `held` - The result the caller holds.
+    /// * `from`, `to` - The bytes of the replaced part, as `weigh` counted
+    ///   them, and of the part in its place.
+    pub(crate) fn recharge(
+        &self,
+        derived: &Derived,
+        names: u64,
+        key: K,
+        held: &Arc<T>,
+        (from, to): (usize, usize),
+    ) {
+        let Some(cells) = derived.cells::<K, T>(self.name, Find::Held) else {
+            return;
+        };
+        if let Ok(cells) = cells.lock()
+            && let Some(cell) = cells.get(&(Scope::Item(names), key))
+            && cell.holds(held)
+        {
+            for bytes in [&cell.weight, &derived.item_bytes] {
+                bytes.fetch_add(to, Ordering::Relaxed);
+                bytes.fetch_sub(from, Ordering::Relaxed);
+            }
+        }
+        derived.shrink();
     }
 }
 

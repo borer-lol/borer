@@ -27,7 +27,7 @@ pub(in crate::analysis::decompile) const CALLEE_INSTRUCTIONS_MAX: usize = 1024;
 const TAGS: [&str; 3] = ["struct", "union", "enum"];
 
 /// Bytes a callee's parameter types are charged in the memo.
-pub(in crate::analysis::decompile) const TYPES_WEIGHT: usize = 256;
+const TYPES_WEIGHT: usize = 256;
 
 /// Writes the callee notes under the signature line.
 ///
@@ -271,7 +271,11 @@ fn pointer_params(
                 Begun::new(Traced::new(text.to_owned(), None), callee, shown).pointer_types()
             };
             filed_types(callee)
-                .or_else(|| read_callee(callee, typed))
+                .or_else(|| {
+                    let names = overlay.fingerprint();
+                    let d = decompiled_cached(program, analysis, overlay, names, entry);
+                    d.as_ref().as_ref().map(|d| typed(&d.text, &d.shown))
+                })
                 .unwrap_or_default()
         },
         |_| TYPES_WEIGHT,
