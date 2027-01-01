@@ -47,6 +47,16 @@ const ROUNDS: usize = 256;
 /// Most statements a tail copied to every jump that reaches it may hold.
 const TAIL_MAX: usize = 8;
 
+/// Copies of tails one body may get per jump it holds before the fold.
+///
+/// A copied tail may jump on, at most to six places in [`TAIL_MAX`]
+/// statements, so a chain of tails multiplies its copies per level. Two
+/// levels take at most seven copies for each jump, which always fits.
+const COPIES_PER_JUMP: usize = 16;
+
+/// Copies of tails any body may get, however few jumps it holds.
+const COPIES_MIN: usize = 256;
+
 /// Most statements a run copied into several arms may hold.
 const SINK_MAX: usize = 4;
 
@@ -64,7 +74,10 @@ const RUN_MAX: usize = 400;
 /// then moving a statement both arms of an `if` end with after it, then
 /// writing a loop, then flipping a loop's last test. The rounds stop when
 /// the request is cancelled ([`crate::cancel::Cancel::raised`]), leaving
-/// the jumps folded so far.
+/// the jumps folded so far. A tail whose copies would pass the body's bound
+/// ([`COPIES_PER_JUMP`]) stays where it is, reached by its jumps. Where that
+/// leaves more jumps than there were before a tail that jumps on was first
+/// copied, the fold goes on from there and copies none ([`Onward`]).
 ///
 /// A rule that changes the tree says so, and the round ends there, so a
 /// rule that runs sees the tree the round began with: the two relocating
@@ -89,19 +102,100 @@ pub(in crate::analysis::decompile) fn fold_jumps(
         Tails::Copied => Valued::Ignored,
         Tails::Once => Valued::Watched,
     };
-    let Some(fork) = fold_rounds(body, ends, Tails::Copied, ROUNDS, valued) else {
+    let mut copies = Copies::of(goto_count(&body.stmts));
+    let Some(mut fork) = fold_rounds(body, ends, Tails::Copied, ROUNDS, &mut copies, valued) else {
         return;
     };
     let mut once = Body {
         stmts: fork.stmts,
         prov: std::mem::take(&mut body.prov),
     };
-    fold_rounds(&mut once, ends, Tails::Once, fork.rounds, Valued::Ignored);
-    fold_rounds(&mut once, ends, Tails::Copied, ROUNDS, Valued::Ignored);
-    if goto_count(&once) <= goto_count(body) {
+    let copies = &mut fork.copies;
+    fold_rounds(
+        &mut once,
+        ends,
+        Tails::Once,
+        fork.rounds,
+        copies,
+        Valued::Ignored,
+    );
+    fold_rounds(
+        &mut once,
+        ends,
+        Tails::Copied,
+        ROUNDS,
+        copies,
+        Valued::Ignored,
+    );
+    if goto_count(&once.stmts) <= goto_count(&body.stmts) {
         *body = once;
     } else {
         body.prov = once.prov;
+    }
+}
+
+/// The copies of tails a fold may still make.
+#[derive(Debug, Clone)]
+struct Copies {
+    /// How many are left.
+    left: usize,
+    /// What becomes of the tails that jump on.
+    onward: Onward,
+}
+
+/// What a fold does with a tail that jumps on from two places or more.
+///
+/// Each copy brings those jumps along. A later copy may fill them, and where
+/// none does the body ends with more jumps than it had.
+#[derive(Debug, Clone)]
+enum Onward {
+    /// It is copied, and none was yet.
+    Watched,
+    /// It is copied. The statements as they were before the first copy, and
+    /// the copies left then ([`Copies::left`]).
+    Copied(Vec<Stmt>, usize),
+    /// It stays where it is.
+    Stays,
+}
+
+impl Copies {
+    /// Returns the copies a body may get.
+    ///
+    /// # Arguments
+    ///
+    /// * `jumps` - The jumps it holds, not folded yet.
+    const fn of(jumps: usize) -> Self {
+        Self {
+            left: jumps
+                .saturating_mul(COPIES_PER_JUMP)
+                .saturating_add(COPIES_MIN),
+            onward: Onward::Watched,
+        }
+    }
+
+    /// Puts the statements and the copies left back to before the first copy
+    /// of a tail that jumps on, when they hold more jumps now, and copies no
+    /// more of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The body's statements.
+    ///
+    /// # Returns
+    ///
+    /// Whether they were put back.
+    fn undo(&mut self, list: &mut Vec<Stmt>) -> bool {
+        match std::mem::replace(&mut self.onward, Onward::Stays) {
+            Onward::Copied(before, left) if goto_count(&before) < goto_count(list) => {
+                *list = before;
+                self.left = left;
+                true
+            }
+            kept @ (Onward::Watched | Onward::Copied(..) | Onward::Stays) => {
+                self.onward = kept;
+                false
+            }
+        }
     }
 }
 
@@ -115,6 +209,8 @@ struct Fork {
     stmts: Vec<Stmt>,
     /// The rounds left, the one that copied included.
     rounds: usize,
+    /// The copies of tails left before that one.
+    copies: Copies,
 }
 
 /// What becomes of the tree a tail ending in `return <expr>` is first
@@ -125,8 +221,9 @@ enum Valued {
     Ignored,
     /// It is kept when such a tail is copied.
     Watched,
-    /// The statements as they were before the first copy.
-    Copied(Vec<Stmt>),
+    /// The statements as they were before the first copy, and the copies
+    /// left then.
+    Copied(Vec<Stmt>, Copies),
 }
 
 /// Runs the rules of [`fold_jumps`] until none applies or the rounds are
@@ -138,6 +235,7 @@ enum Valued {
 /// * `ends` - The blocks that end in a call that never returns.
 /// * `tails` - Whether a tail ending in `return <expr>` is copied.
 /// * `rounds` - The most rounds to run.
+/// * `copies` - The copies of tails left, lowered by those made.
 /// * `valued` - Whether the tree before the first such copy is wanted.
 ///
 /// # Returns
@@ -148,6 +246,7 @@ fn fold_rounds(
     ends: &BTreeSet<u64>,
     tails: Tails,
     rounds: usize,
+    copies: &mut Copies,
     mut valued: Valued,
 ) -> Option<Fork> {
     let mut copied_at = None;
@@ -184,11 +283,18 @@ fn fold_rounds(
         let changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
             || each_list(stmts, &mut |list| drop_labels(list, &facts.refs))
             || thread(stmts)
-            || relocate(stmts, &facts, None, &mut valued, &mut surveyed)
+            || relocate(stmts, &facts, None, &mut valued, &mut surveyed, copies)
             || walk(stmts, &mut |list, cx| {
                 sinks(list, cx, &facts, &mut Sink::Whole(&mut copies_wait))
             })
-            || relocate(stmts, &facts, Some(tails), &mut valued, &mut surveyed)
+            || relocate(
+                stmts,
+                &facts,
+                Some(tails),
+                &mut valued,
+                &mut surveyed,
+                copies,
+            )
             || copies_wait
                 && walk(stmts, &mut |list, cx| {
                     sinks(list, cx, &facts, &mut Sink::Copied)
@@ -201,16 +307,21 @@ fn fold_rounds(
             || each_list(stmts, &mut hoists)
             || each_list(stmts, &mut |list| loops(list, &facts))
             || walk(stmts, &mut |list, cx| flips(list, cx));
-        if copied_at.is_none() && matches!(valued, Valued::Copied(_)) {
+        if copied_at.is_none() && matches!(valued, Valued::Copied(..)) {
             copied_at = Some(left);
         }
-        if !changed {
+        if !changed && !copies.undo(&mut body.stmts) {
             break;
         }
     }
+    copies.undo(&mut body.stmts);
     match (valued, copied_at) {
-        (Valued::Copied(stmts), Some(rounds)) => Some(Fork { stmts, rounds }),
-        (Valued::Copied(_) | Valued::Ignored | Valued::Watched, _) => None,
+        (Valued::Copied(stmts, copies), Some(rounds)) => Some(Fork {
+            stmts,
+            rounds,
+            copies,
+        }),
+        (Valued::Copied(..) | Valued::Ignored | Valued::Watched, _) => None,
     }
 }
 
@@ -224,13 +335,13 @@ pub(in crate::analysis::decompile) enum Tails {
     Once,
 }
 
-/// Returns how many `goto` statements a body holds, guarded ones included.
+/// Returns how many `goto` statements a list holds, guarded ones included.
 ///
 /// # Arguments
 ///
-/// * `body` - The body.
-fn goto_count(body: &Body) -> usize {
-    count(&body.stmts, &|s| matches!(s.kind, StmtKind::Goto(_)))
+/// * `list` - The statements.
+fn goto_count(list: &[Stmt]) -> usize {
+    count(list, &|s| matches!(s.kind, StmtKind::Goto(_)))
 }
 
 /// What the rules read besides the statements.
