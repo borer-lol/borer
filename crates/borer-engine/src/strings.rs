@@ -511,6 +511,17 @@ pub fn find_strings(bytes: &[u8], min_len: usize) -> Vec<StringHit> {
 ///
 /// The runs in offset order, as file offsets.
 pub fn find_wide_spans(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
+    wide_spans(p, &Owners::of(p), min_len)
+}
+
+/// Walks wide runs in offset order using the section index shared with code filtering.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `owners` - The file extents of its sections.
+/// * `min_len` - Shortest run in code units.
+fn wide_spans(p: &Program, owners: &Owners, min_len: usize) -> Vec<RawStringSpan> {
     /// Reports one run of units spanning `first..end`.
     ///
     /// A run the trim empties reports nothing, at any minimum: a run of
@@ -589,7 +600,6 @@ pub fn find_wide_spans(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
     let mut spans = Vec::new();
     let mut run: Option<(usize, usize)> = None;
     let bytes = &p.bytes;
-    let owners = Owners::of(p);
     let (words, tail) = bytes.as_chunks::<8>();
     for (k, w) in words.iter().enumerate() {
         let flags = eq_mask(u64::from_le_bytes(*w), 0);
@@ -598,7 +608,7 @@ pub fn find_wide_spans(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
             let z = k * 8 + saturating_usize(u64::from(m.trailing_zeros())) / 8;
             m &= m - 1;
             if let Some(lo) = z.checked_sub(1).filter(|lo| printable(bytes[*lo])) {
-                see(&mut spans, p, &owners, &mut run, lo, min_len);
+                see(&mut spans, p, owners, &mut run, lo, min_len);
             }
         }
     }
@@ -608,11 +618,11 @@ pub fn find_wide_spans(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
                 .checked_sub(1)
                 .filter(|lo| printable(bytes[*lo]))
         {
-            see(&mut spans, p, &owners, &mut run, lo, min_len);
+            see(&mut spans, p, owners, &mut run, lo, min_len);
         }
     }
     if let Some((first, end)) = run {
-        emit(&mut spans, p, &owners, first, end, min_len);
+        emit(&mut spans, p, owners, first, end, min_len);
     }
     spans
 }
@@ -667,7 +677,7 @@ pub fn drop_code_runs(
         return spans;
     }
     retain_text(
-        program,
+        |off| program.offset_to_va(off),
         &code_ranges(program, analysis),
         &mut spans,
         min_len,
@@ -679,18 +689,18 @@ pub fn drop_code_runs(
 ///
 /// # Arguments
 ///
-/// * `program` - The image the spans refer to.
+/// * `address` - Maps a file offset to the address owning its bytes.
 /// * `code` - Sorted disjoint intervals including instruction padding.
 /// * `spans` - Runs to filter in place.
 /// * `min_len` - Shortest run to keep, in characters.
 fn retain_text(
-    program: &Program,
+    address: impl Fn(u64) -> Option<u64>,
     code: &[(u64, u64)],
     spans: &mut Vec<RawStringSpan>,
     min_len: usize,
 ) {
     if !code.is_empty() {
-        spans.retain(|s| !is_code_run(program, code, *s, min_len));
+        spans.retain(|s| !is_code_run(address(s.off), code, *s, min_len));
     }
 }
 
@@ -728,7 +738,7 @@ fn code_ranges(program: &Program, analysis: &Analysis) -> Vec<(u64, u64)> {
 ///
 /// # Arguments
 ///
-/// * `program` - The image, for the run's address.
+/// * `address` - The run's address if its first byte is mapped.
 /// * `code` - The code ranges, sorted and disjoint.
 /// * `span` - The run.
 /// * `min_len` - Shortest stretch that is a string of its own.
@@ -738,12 +748,12 @@ fn code_ranges(program: &Program, analysis: &Analysis) -> Vec<(u64, u64)> {
 /// `true` when the run overlaps the code and what is left is shorter than
 /// `min_len`; `false` for a run at no address.
 fn is_code_run(
-    program: &Program,
+    address: Option<u64>,
     code: &[(u64, u64)],
     span: RawStringSpan,
     min_len: usize,
 ) -> bool {
-    let Some(va) = program.offset_to_va(span.off) else {
+    let Some(va) = address else {
         return false;
     };
     let unit = crate::num::from_usize(span.encoding.unit());

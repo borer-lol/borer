@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use super::{Encoding, RawStringSpan, StringHit, find_ascii_spans, find_wide_spans};
+use super::{Encoding, RawStringSpan, StringHit, find_ascii_spans};
 use crate::analysis::Analysis;
 use crate::num::from_usize;
 use crate::program::Program;
@@ -181,10 +181,11 @@ impl StringWalks {
     /// * `encoding` - Which runs to find.
     /// * `min` - Shortest run kept.
     fn read(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) -> Self {
+        let owners = std::cell::LazyCell::new(|| crate::program::Owners::of(p));
         let (mut utf16, user) = if encoding == StringEncoding::Ascii {
             (Vec::new(), Vec::new())
         } else {
-            crate::clr::split_user_strings(p, find_wide_spans(p, min), min)
+            crate::clr::split_user_strings(p, super::wide_spans(p, &owners, min), min)
         };
         let mut ascii = if encoding == StringEncoding::Utf16 {
             Vec::new()
@@ -193,8 +194,9 @@ impl StringWalks {
         };
         if !ascii.is_empty() || !utf16.is_empty() {
             let code = super::code_ranges(p, a);
-            super::retain_text(p, &code, &mut ascii, min);
-            super::retain_text(p, &code, &mut utf16, min);
+            let address = |off| owners.at(p, off).map(|(_, va)| va);
+            super::retain_text(address, &code, &mut ascii, min);
+            super::retain_text(address, &code, &mut utf16, min);
         }
         Self {
             ascii,
@@ -571,7 +573,11 @@ pub fn string_rows(
             total = walk.count(encoding);
             if offset < total && limit != 0 {
                 page.reserve_exact(limit.min(total - offset));
-                page.extend(rows.skip(offset).take(limit));
+                let mut seen = 0;
+                page.extend(rows.inspect(|_| seen += 1).skip(offset).take(limit));
+                if crate::cancel::Cancel::raised() {
+                    total = seen;
+                }
             }
         }
     } else {
@@ -614,6 +620,7 @@ pub fn string_rows(
 mod tests {
     use super::*;
     use crate::program::Arch;
+    use crate::strings::find_wide_spans;
 
     /// Returns the ASCII then the UTF-16 spans of at least four characters of `p`, as rows.
     ///
@@ -672,6 +679,32 @@ mod tests {
         assert_eq!(w.ascii, filter(find_ascii_spans(&p.bytes, WALK_MIN)));
         assert_eq!(w.utf16, filter(find_wide_spans(&p, WALK_MIN)));
         assert!(w.ascii.iter().all(|s| s.off != 0));
+    }
+
+    /// An overlapping file offset belongs to the first declared section.
+    ///
+    /// # Panics
+    ///
+    /// If filtering treats the first string as code or drops unmapped text.
+    #[test]
+    fn code_filter_preserves_section_priority_and_unmapped_runs() {
+        use crate::program::Section;
+        let sections = vec![
+            Section::mapped("first", 0x3000, 0, 5, false, false),
+            Section::mapped("second", 0x1000, 0, 11, false, true),
+        ];
+        let p = Program::raw(
+            b"first\0other\0after".to_vec(),
+            Arch::X86_64,
+            0,
+            None,
+            sections,
+        );
+        let owners = crate::program::Owners::of(&p);
+        let mut spans = find_ascii_spans(&p.bytes, WALK_MIN);
+        let address = |off| owners.at(&p, off).map(|(_, va)| va);
+        super::super::retain_text(address, &[(0x1000, 0x100b)], &mut spans, WALK_MIN);
+        assert_eq!(spans.iter().map(|s| s.off).collect::<Vec<_>>(), [0, 12]);
     }
 
     /// The memoized rows answer what walking the bytes at the caller's own
