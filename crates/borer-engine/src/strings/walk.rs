@@ -329,30 +329,26 @@ pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
     })
 }
 
-/// Returns where the program's walked strings lie in the file, read off
-/// the memoized walks ([`walks`]): every run of [`WALK_MIN`] or more
-/// characters outside code, and a .NET assembly's user strings.
+/// Streams the default page's file ranges in start order, including
+/// overlaps, so a density profile needs no intermediate range table.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded program.
-/// * `a` - Its analysis, whose memo keeps the walks.
+/// * `walk` - Its memoized strings.
 ///
 /// # Returns
 ///
 /// `(start, end)` file offsets per string, end exclusive, in start order;
 /// two may overlap.
-pub(crate) fn string_extents(p: &Program, a: &Analysis) -> Vec<(u64, u64)> {
-    let w = walks(p, a);
-    let mut extents = Vec::with_capacity(w.count(StringEncoding::Both));
-    extents.extend(w.rows(StringEncoding::Both, WALK_MIN).map(|row| {
+pub(crate) fn string_extents(p: &Program, walk: &StringWalks) -> impl Iterator<Item = (u64, u64)> {
+    walk.rows(StringEncoding::Both, WALK_MIN).map(|row| {
         let bytes = match &row {
             StringRow::Span(s) => s.raw_bytes(&p.bytes).len(),
             StringRow::Hit(h) => h.len.saturating_mul(h.encoding.unit()),
         };
         (row.off(), row.off().saturating_add(from_usize(bytes)))
-    }));
-    extents
+    })
 }
 
 /// Visits every string the memoized walks hold, both encodings, as spans
@@ -827,6 +823,7 @@ mod tests {
         );
         let longer = string_rows(&p, &a, StringEncoding::Both, 6, None, 0, 0);
         assert_eq!(longer.total, 3);
+        assert!(string_extents(&p, &held).eq([(0, 6), (12, 22), (24, 30), (24, 36), (24, 34)]));
     }
 
     /// A raised cancel in force stops the scan: the page and the total

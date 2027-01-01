@@ -10,6 +10,7 @@ use borer_engine::analysis::libnames::find_library_names;
 use borer_engine::analysis::render::{
     GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph, symbol_rows,
 };
+use borer_engine::analysis::stats::string_density;
 use borer_engine::analysis::{Analysis, Analyzed, Overlay, resolve};
 use borer_engine::program::{Arch, Program};
 use borer_engine::search::{find_bytes, find_masked, find_text, form, parse_masked};
@@ -570,6 +571,14 @@ fn string_pages() -> Vec<Scenario> {
             sizes(),
             warm_strings,
             first,
+            shown,
+        ),
+        scenario(
+            "search/string-density",
+            "bytes covered by cached strings in each 4 KiB window",
+            sizes(),
+            warm_strings,
+            |r| string_density(&r.p, &r.a, 4096),
             shown,
         ),
         scenario(

@@ -462,7 +462,8 @@ pub fn string_density(p: &Program, a: &Analysis, window: u64) -> Arc<Profile> {
     let make = || {
         let mut points = grid(p, window);
         let mut counted = 0u64;
-        for (start, end) in crate::strings::walk::string_extents(p, a) {
+        let walk = crate::strings::walk::walks(p, a);
+        for (start, end) in crate::strings::walk::string_extents(p, &walk) {
             let (mut at, end) = (start.max(counted), end.min(len));
             counted = counted.max(end);
             while at < end {
