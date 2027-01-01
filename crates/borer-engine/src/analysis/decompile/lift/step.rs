@@ -1157,7 +1157,7 @@ impl Exec<'_, '_> {
                     && instr.op1_kind() == OpKind::Register =>
             {
                 let old = self.val(instr, 0);
-                let old = self.tmp_if(old, &|_| true);
+                let old = self.tmp_if(old, self.word_ty(), &|_| true);
                 let new = self.val(instr, 1);
                 self.store(instr, new);
                 self.reg_write(instr.op1_register(), old);

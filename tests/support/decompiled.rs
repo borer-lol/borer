@@ -131,3 +131,23 @@ pub(crate) fn runs_agree(p: &Program, entry: u64) -> String {
     );
     text
 }
+
+/// Counts the variables a text declares with a type.
+///
+/// # Arguments
+///
+/// * `text` - The pseudo-C.
+/// * `ty` - The type as the text spells it.
+pub(crate) fn declared(text: &str, ty: &str) -> usize {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(ty)?.strip_prefix(' '))
+        .filter(|names| names.ends_with(';'))
+        .map(|names| {
+            if names.contains('=') {
+                1
+            } else {
+                names.split(',').count()
+            }
+        })
+        .sum()
+}

@@ -1,7 +1,9 @@
 //! x87 and vector instructions: the floating-point stack, float writes and
 //! masks.
 
+use super::crossing::Compared;
 use super::*;
+use crate::analysis::decompile::lift_a64::mem::libm_width;
 use crate::analysis::decompile::params::Shape;
 use crate::analysis::prototypes::Prototype;
 
@@ -182,9 +184,10 @@ impl Exec<'_, '_> {
     }
 
     /// The value a plain move of `v` leaves in operand 0: `v`, but only
-    /// its low qword for a `movq` between vector registers of an integer
+    /// its low qword for a `movq` from a vector register of an integer
     /// value that may be wider ([`keeps_vector`], or a packed result), as
-    /// the move clears the bits above it.
+    /// the move clears the bits above it or, to a general register, takes none
+    /// of them. A parameter is a word already.
     ///
     /// # Arguments
     ///
@@ -195,9 +198,10 @@ impl Exec<'_, '_> {
             instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_vector_register()
         };
         if matches!(instr.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq)
-            && vector(0)
+            && instr.op0_kind() == OpKind::Register
             && vector(1)
             && keeps_vector(&v)
+            && (vector(0) || !matches!(v, Expr::Var(Key::Param(_))))
             && !self.holds_float(instr.op1_register(), &v)
         {
             IntCast::Trunc.cast(v, Ty::U64)
@@ -480,17 +484,133 @@ impl Exec<'_, '_> {
     }
 
     /// The type the text declares a variable with: the first declaration,
-    /// else the one it would be declared with now.
+    /// else the one it would be declared with now. A global is declared with
+    /// the type of its first access, where that is as wide as the read.
     ///
     /// # Arguments
     ///
     /// * `key` - The variable.
     fn declared_ty(&self, key: Key) -> Ty {
-        self.ctx
-            .declared
-            .get(&key)
-            .copied()
-            .unwrap_or_else(|| self.ty_of(key))
+        let declared = match key {
+            Key::Global(a, bits) => {
+                let first = self.ctx.global_types.get(&a);
+                first.filter(|ty| ty.bits() == bits)
+            }
+            Key::Reg(_)
+            | Key::Slot(_)
+            | Key::Tmp(_)
+            | Key::Param(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_) => self.ctx.declared.get(&key),
+        };
+        declared.copied().unwrap_or_else(|| self.ty_of(key))
+    }
+
+    /// Returns the width of the float a value is in C, a variable at the type
+    /// the text declares it.
+    ///
+    /// A float operation is as wide as either operand says, since the
+    /// instruction it comes from reads both at one width.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    ///
+    /// # Returns
+    ///
+    /// 32 or 64, or `None` for an integer and for a float no operand of which
+    /// has a declared width.
+    pub(super) fn float_width(&self, v: &Expr) -> Option<u8> {
+        match v {
+            Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).map(|ty| ty.bits()),
+            Expr::Var(key) => self
+                .declared_float(*key)
+                .then(|| self.declared_ty(*key).bits()),
+            Expr::Bin(op, l, r) if op.is_float() => self.float_width(l).max(self.float_width(r)),
+            Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, x) => self.float_width(x),
+            Expr::Ternary(_, a, b) => self.float_width(a).max(self.float_width(b)),
+            Expr::Helper(h, args) => h.float_width(args, |x| self.float_width(x)),
+            Expr::Call(name, _) => libm_width(name).or_else(|| float_lane(v)),
+            _ => float_lane(v),
+        }
+    }
+
+    /// Returns the type of a temporary that holds a value whole.
+    ///
+    /// C converts what it assigns, so a float kept in an integer loses its
+    /// fraction and a vector kept in a word its upper half. A float is held at
+    /// its own width, a value wider than a word at the type of the variable it
+    /// belongs to, anything else in a word. An x87 register is a `double`
+    /// whatever its value was loaded from.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `home` - The variable it is the value of.
+    pub(super) fn held_ty(&self, v: &Expr, home: Key) -> Ty {
+        if home.is_x87() {
+            return Ty::F64;
+        }
+        match (self.float_width(v), self.declared_ty(home)) {
+            (Some(bits), _) => Ty::from_size(usize::from(bits / 8), true),
+            (None, ty) if v.is_float() || ty.bits() > self.word_ty().bits() => ty,
+            (None, _) => self.word_ty(),
+        }
+    }
+
+    /// Returns an operand of the flags as the condition reads it: one C reads as an
+    /// integer, under a float compare, is the float its bits are.
+    ///
+    /// Copied as it is into a `double`, C would round the integer, and two numbers
+    /// one step apart would be equal. A narrow global first grows to the
+    /// compared width so the cast reads no bytes past the global.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The operand.
+    /// * `by` - How the condition reads it.
+    pub(super) fn compared_as(&self, e: Expr, by: Compared) -> Expr {
+        match by {
+            Compared::Float(bits) if !self.reads_float(&e) => {
+                let e = if matches!(e, Expr::Var(Key::Global(_, from)) if from < bits) {
+                    IntCast::Zext.cast(e, Ty::from_bits(bits))
+                } else {
+                    e
+                };
+                bitcast(e, by.ty(self.word_ty()))
+            }
+            Compared::Float(_) | Compared::Integer(_) | Compared::Word => e,
+        }
+    }
+
+    /// Tells whether C reads a value as a float: a variable by its declaration, a
+    /// choice where either arm is one, and anything else by what computes it.
+    ///
+    /// A stack slot not declared yet may become a float, so it counts as one.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn reads_float(&self, v: &Expr) -> bool {
+        match v {
+            Expr::Var(slot @ Key::Slot(_)) => {
+                let declared = self.ctx.declared.get(slot);
+                declared.is_none_or(|ty| matches!(ty, Ty::F32 | Ty::F64))
+            }
+            Expr::Var(_) => self.float_width(v).is_some() || self.float_param(v),
+            Expr::Un(UnOp::Neg, x) => self.reads_float(x),
+            Expr::Ternary(_, a, b) => self.reads_float(a) || self.reads_float(b),
+            Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Cond(_) | Expr::Sext(..) => false,
+            Expr::Bin(..)
+            | Expr::Un(..)
+            | Expr::Deref(..)
+            | Expr::Cast(..)
+            | Expr::Bitcast(..)
+            | Expr::Call(..)
+            | Expr::Helper(..)
+            | Expr::FConst(..) => v.is_float() || self.float_width(v).is_some(),
+        }
     }
 
     /// The type of a width the text gives a value: `float` or `double` where C
@@ -1176,9 +1296,9 @@ impl Exec<'_, '_> {
     /// Reads an x87 instruction's operand: a stack register or a memory
     /// operand, an integer one sign-extended and cast to `double`.
     ///
-    /// A float operand forwarded as integer bits (a store of the
-    /// constant, then `fld` of the slot) is the float with those bits, as
-    /// an SSE operation reads it, and a slot read so holds a float
+    /// A float operand forwarded as integer bits (a store of a
+    /// constant or of a loaded dword, then `fld` of the slot) is the float with
+    /// those bits, and a slot read so holds a float
     /// ([`crate::analysis::decompile::frame::Frame::note_float_use`]).
     ///
     /// `fild` and the `fi` arithmetic read a signed integer. An unsigned
@@ -1211,9 +1331,11 @@ impl Exec<'_, '_> {
         {
             return Expr::deref(Expr::Const(addr), Ty::F32);
         }
-        match (v, Self::mem_ty(instr)) {
-            (Expr::Const(bits), ty @ (Ty::F32 | Ty::F64)) => Expr::FConst(bits, ty),
-            (v, _) => v,
+        let ty = Self::mem_ty(instr);
+        match float_bits(v, ty) {
+            Expr::Deref(at, own) if own.bits() == ty.bits() => Expr::deref(*at, ty),
+            v if integer_bits(&v) => bitcast(v, ty),
+            v => v,
         }
     }
 

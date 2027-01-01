@@ -1,6 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
+use super::crossing::{Compared, map_operands};
 use super::region::{Region, STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::expr_render::register_mask;
@@ -1537,7 +1538,7 @@ impl<'a> Exec<'_, 'a> {
         if self.flags_needed == 0 {
             return value.clone();
         }
-        let held = self.tmp_if(value.clone(), &|e| {
+        let held = self.tmp_if(value.clone(), self.word_ty(), &|e| {
             e.mem_dependent() || (replaces_register(bits) && e.mentions(key))
         });
         if let Some(v) = self.env.vals.get(&key).map(|v| v.subst(value, &held)) {
@@ -1783,7 +1784,7 @@ impl<'a> Exec<'_, 'a> {
             return;
         }
         if matches!(op, Mnemonic::Add | Mnemonic::Sub) && !self.zero_or_sign_only() {
-            v = self.tmp_if(v, &Expr::mem_dependent);
+            v = self.tmp_if(v, self.word_ty(), &Expr::mem_dependent);
         }
         let id = if self.emit {
             self.ctx.tmp_count += 1;
@@ -1818,8 +1819,8 @@ impl<'a> Exec<'_, 'a> {
     /// Parks `key`'s value in a temporary so it can be assigned later without
     /// re-reading variables that change first.
     ///
-    /// An x87 register's value is parked in a `double`, which holds it
-    /// whole; anything else in a word.
+    /// The temporary has the type that holds the value whole
+    /// ([`Exec::held_ty`]).
     ///
     /// # Arguments
     ///
@@ -1830,8 +1831,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let parked = match val {
             Expr::Const(_) => val,
-            _ if key.is_x87() => self.tmp_of(&val, Ty::F64),
-            _ => self.tmp_of(&val, self.word_ty()),
+            _ => self.tmp_of(&val, self.held_ty(&val, key)),
         };
         self.env.vals.insert(key, parked);
     }
@@ -2237,39 +2237,19 @@ impl<'a> Exec<'_, 'a> {
                 .regs_needed
                 .as_ref()
                 .is_none_or(|m| m.get(&ah).is_some_and(|lane| lane >= 16));
-            if let (true, Flags::Float(l, r, bits)) = (read_later, saved) {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                self.status_ah = Some((held, Flags::Float(l, r, bits)));
+            if read_later && matches!(saved, Flags::Float(..)) {
+                let saved = map_operands(saved, &mut |e, by| self.compared_tmp(e, by, pred));
+                self.status_ah = Some((held, saved));
             }
         }
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
-        self.flags = match flags {
-            _ if self.flags_needed == 0 => Flags::Unknown,
-            Flags::Cmp(l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::Cmp(l, r, b)
-            }
-            Flags::Float(l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::Float(l, r, b)
-            }
-            Flags::FCmp(p, l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::FCmp(p, l, r, b)
-            }
-            Flags::Test(l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::Test(l, r, b)
-            }
-            Flags::Result(e, b) => Flags::Result(self.tmp_if(e, pred), b),
-            Flags::Shift(e, b, c) => Flags::Shift(self.tmp_if(e, pred), b, self.tmp_if(c, pred)),
-            Flags::Add(l, r, b) => Flags::Add(self.tmp_if(l, pred), self.tmp_if(r, pred), b),
-            Flags::Carry(e) => Flags::Carry(self.tmp_if(e, pred)),
-            Flags::Truth(e, cc) => Flags::Truth(self.tmp_if(e, pred), cc),
-            Flags::Unknown => Flags::Unknown,
+        self.flags = if self.flags_needed == 0 {
+            Flags::Unknown
+        } else {
+            map_operands(flags, &mut |e, by| self.compared_tmp(e, by, pred))
         };
         if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(self.tmp_if(idx, pred));
+            self.switch_idx = Some(self.tmp_if(idx, self.word_ty(), pred));
         }
     }
 
@@ -2350,64 +2330,27 @@ impl<'a> Exec<'_, 'a> {
         };
         let value = &value;
         let marker = Expr::Var(Key::Tmp(0));
-        let rewrite = |ex: &mut Self, e: Expr, bits: Option<u8>| -> Expr {
+        let rewrite = |ex: &mut Self, e: Expr, by: Compared| -> Expr {
             if matches!(e, Expr::Const(_)) {
                 return e;
             }
             let back = (value.size() > 1)
-                .then(|| ex.read_back(key, value, bits.filter(|_| e == *value)))
+                .then(|| ex.read_back(key, value, by.bits().filter(|_| e == *value)))
                 .flatten();
             let marked = match &back {
                 Some(_) => e.subst(value, &marker),
                 None => e.clone(),
             };
             match &back {
-                _ if marked.mentions(key) => ex.tmp_if(e, &|_| true),
+                _ if marked.mentions(key) => ex.compared_tmp(e, by, &|_| true),
                 Some(b) => marked.subst(&marker, b),
                 None => marked,
             }
         };
-        let pair = |ex: &mut Self, l: Expr, r: Expr, bits: Option<u8>| -> (Expr, Expr) {
-            let same = l == r;
-            let l = rewrite(ex, l, bits);
-            let r = if same {
-                l.clone()
-            } else {
-                rewrite(ex, r, bits)
-            };
-            (l, r)
-        };
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
-        self.flags = match flags {
-            Flags::Cmp(l, r, b) => {
-                let (l, r) = pair(self, l, r, Some(b));
-                Flags::Cmp(l, r, b)
-            }
-            Flags::Float(l, r, b) => {
-                let (l, r) = pair(self, l, r, None);
-                Flags::Float(l, r, b)
-            }
-            Flags::FCmp(p, l, r, b) => {
-                let (l, r) = pair(self, l, r, None);
-                Flags::FCmp(p, l, r, b)
-            }
-            Flags::Test(l, r, b) => {
-                let (l, r) = pair(self, l, r, Some(b));
-                Flags::Test(l, r, b)
-            }
-            Flags::Result(e, b) => Flags::Result(rewrite(self, e, Some(b)), b),
-            Flags::Shift(e, b, c) => {
-                Flags::Shift(rewrite(self, e, None), b, rewrite(self, c, None))
-            }
-            Flags::Add(l, r, b) => {
-                Flags::Add(rewrite(self, l, Some(b)), rewrite(self, r, Some(b)), b)
-            }
-            Flags::Carry(e) => Flags::Carry(rewrite(self, e, None)),
-            Flags::Truth(e, cc) => Flags::Truth(rewrite(self, e, None), cc),
-            Flags::Unknown => Flags::Unknown,
-        };
+        self.flags = map_operands(flags, &mut |e, by| rewrite(self, e, by));
         if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(rewrite(self, idx, None));
+            self.switch_idx = Some(rewrite(self, idx, Compared::Word));
         }
         let Some(val) = self.env.vals.remove(&key) else {
             return;
@@ -2415,35 +2358,20 @@ impl<'a> Exec<'_, 'a> {
         self.write_out(key, &val);
     }
 
-    /// Copies both operands of a compare into temporaries where `pred`
-    /// selects them, one copy serving both sides when they are the same.
-    ///
-    /// `test r, r` compares a value with itself; copied once, the condition
-    /// reads `t == 0` rather than `(t1 & t2) == 0`.
+    /// Copies an operand of the flags, as the condition reads it
+    /// ([`Exec::compared_as`]), into a fresh temporary when `pred` selects it.
     ///
     /// # Arguments
     ///
-    /// * `l` - The left operand.
-    /// * `r` - The right operand.
-    /// * `pred` - Decides whether a copy is needed.
-    ///
-    /// # Returns
-    ///
-    /// The operands, copied where needed.
-    pub(super) fn tmp_pair(
-        &mut self,
-        l: Expr,
-        r: Expr,
-        pred: &dyn Fn(&Expr) -> bool,
-    ) -> (Expr, Expr) {
-        let same = l == r;
-        let l = self.tmp_if(l, pred);
-        let r = if same {
-            l.clone()
-        } else {
-            self.tmp_if(r, pred)
-        };
-        (l, r)
+    /// * `e` - The operand.
+    /// * `by` - How the condition reads it.
+    /// * `pred` - Decides whether the copy is needed.
+    fn compared_tmp(&mut self, e: Expr, by: Compared, pred: &dyn Fn(&Expr) -> bool) -> Expr {
+        if !pred(&e) {
+            return e;
+        }
+        let e = self.compared_as(e, by);
+        self.tmp_if(e, by.ty(self.word_ty()), &|_| true)
     }
 
     /// Copies `e` into a fresh temporary when `pred` selects it.
@@ -2451,16 +2379,19 @@ impl<'a> Exec<'_, 'a> {
     /// # Arguments
     ///
     /// * `e` - The expression; constants are never copied.
+    /// * `ty` - The type the copy is read at: C converts what it assigns, so a
+    ///   float kept in an integer loses its fraction, and a vector whose low half
+    ///   is compared keeps a half nothing asks for.
     /// * `pred` - Decides whether the copy is needed.
     ///
     /// # Returns
     ///
     /// The temporary's variable, or `e` unchanged.
-    pub(super) fn tmp_if(&mut self, e: Expr, pred: &dyn Fn(&Expr) -> bool) -> Expr {
+    pub(super) fn tmp_if(&mut self, e: Expr, ty: Ty, pred: &dyn Fn(&Expr) -> bool) -> Expr {
         if matches!(e, Expr::Const(_)) || !pred(&e) {
             return e;
         }
-        self.tmp_of(&e, self.word_ty())
+        self.tmp_of(&e, ty)
     }
 
     /// Declares a fresh temporary of type `ty`, numbered for the pass.
