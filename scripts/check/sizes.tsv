@@ -1,7 +1,7 @@
 # over budget (fn 100, file 1500 code lines): may shrink, never grow
 crates/borer-engine/examples/fnscore.rs::main#1	306
 crates/borer-engine/src/analysis/a32.rs::assemble#1	148
-crates/borer-engine/src/analysis/a64/discover.rs::walk#1	181
+crates/borer-engine/src/analysis/a64/discover.rs::walk#1	180
 crates/borer-engine/src/analysis/a64/refs.rs::data#1	132
 crates/borer-engine/src/analysis/a64/refs.rs::writes#1	130
 crates/borer-engine/src/analysis/a64/switch.rs::copied_from#1	114
@@ -74,11 +74,11 @@ crates/borer-engine/src/analysis/decompile/vector.rs::sse#1	162
 crates/borer-engine/src/analysis/decompile/verify.rs::stores#1	118
 crates/borer-engine/src/analysis/decompile/verify_lanes.rs::packed#1	102
 crates/borer-engine/src/analysis/encode/mod.rs::writes_of#1	136
-crates/borer-engine/src/analysis/functions/mod.rs::build_blocks#1	106
-crates/borer-engine/src/analysis/functions/mod.rs::discover#1	241
+crates/borer-engine/src/analysis/functions/mod.rs::build_blocks#1	105
+crates/borer-engine/src/analysis/functions/mod.rs::discover#1	234
 crates/borer-engine/src/analysis/functions/tables.rs::read_jump_table#1	121
-crates/borer-engine/src/analysis/functions/walk.rs::commit#1	124
-crates/borer-engine/src/analysis/functions/walk.rs::walk_function#1	460
+crates/borer-engine/src/analysis/functions/walk.rs::commit#1	111
+crates/borer-engine/src/analysis/functions/walk.rs::walk_function#1	458
 crates/borer-engine/src/analysis/libnames.rs::find_with#1	177
 crates/borer-engine/src/analysis/ports.rs::routes#1	123
 crates/borer-engine/src/analysis/qt.rs::infer#1	122
@@ -92,7 +92,7 @@ crates/borer-engine/src/analysis/render/oracle.rs::solve_tsv#1	133
 crates/borer-engine/src/analysis/render/runs/diff.rs::run_diff_tsv#1	102
 crates/borer-engine/src/analysis/render/runs/mod.rs::judge#1	133
 crates/borer-engine/src/analysis/render/runs/mod.rs::render_runs#1	117
-crates/borer-engine/src/analysis/render/summary.rs::summary_of#1	217
+crates/borer-engine/src/analysis/render/summary.rs::summary_of#1	182
 crates/borer-engine/src/analysis/render/unpack.rs::devirtualize_tsv#1	169
 crates/borer-engine/src/analysis/render/unpack.rs::unpack_tsv#1	132
 crates/borer-engine/src/analysis/returns.rs::classify#1	106
@@ -127,7 +127,7 @@ crates/borer-engine/src/pdb.rs::gather#1	145
 crates/borer-engine/src/program/mod.rs::from_bytes_with#1	397
 crates/borer-engine/src/program/mod.rs::summary#1	137
 crates/borer-engine/src/script.rs::register#1	240
-crates/borer-engine/src/unwind.rs::cxx4#1	109
+crates/borer-engine/src/unwind.rs::cxx4#1	103
 crates/borer/src/cli/mod.rs::cli#1	145
 crates/borer/src/cli/mod.rs::query#1	671
 crates/borer/src/index.rs	1506

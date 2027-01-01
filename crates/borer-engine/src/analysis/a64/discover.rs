@@ -30,45 +30,53 @@
 //! return as they stood when the wave began, so the walks of a wave run
 //! across the cores and their results are the same whatever the order;
 //! they are committed in address order. A walk is held to [`WALK_MAX`]
-//! instructions, a guess to [`GUESS_WALK_MAX`], and all of them together
-//! to the fuel [`fuel_for`] gives the program.
+//! instructions and jump table entries, a guess to [`GUESS_WALK_MAX`]
+//! instructions too, and all of them together to the fuel [`fuel_for`] gives
+//! the program and to what they may keep ([`Room`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::refs::{self, Tracker};
-use super::switch::{self, Shape, Table};
+use super::switch::{self, Table};
 use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
+use crate::analysis::functions::room::{Room, block_records, merged};
 use crate::analysis::functions::{
-    GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, build_callers_and_names, fuel_for,
-    mix, push_site,
+    GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, WALK_MAX, build_callers_and_names,
+    fuel_for, mix, push_site,
 };
 use crate::analysis::guards::merged;
 use crate::analysis::{
-    Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
-    is_executable_va, read_word, seeds, striped,
+    Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, ThrowSite, bare_name,
+    dedup_sorted, is_executable_va, read_word, seeds, striped_with,
 };
 use crate::fxmap::FxHashSet;
 use crate::isa::a64::{self, Flow, Insn, Mode, Op, Opnd};
 use crate::num::{from_usize, lo32};
 use crate::program::{Program, SymbolKind};
+use crate::unwind::Read;
 
 /// Bytes from one instruction to the next: [`a64::INSN_LEN`].
 const STEP: u64 = 4;
 /// Most instructions read back from a call for the status it passes
 /// ([`Known::exits_with_status`]).
 const STATUS_RUN_MAX: usize = 32;
-/// Most instructions one walk from a fact decodes: a quarter of a million,
-/// past any function a compiler emits, so a walk through a sled of
-/// hostile words ends.
-const WALK_MAX: u64 = 1 << 18;
 /// Most rounds of jump-table resolution one walk makes: each resolves the
 /// `br`s the code walked so far reaches, and walks their cases, which may
 /// reach a nested switch's `br`.
 const TABLE_ROUNDS_MAX: usize = 32;
 /// Walks committed per batch of a wave; only one batch's results are held
 /// at a time.
-const WAVE_BATCH: usize = 4096;
+const WAVE_BATCH: usize = 1 << 10;
+/// Fewest walks of a batch the cores share: with fewer, starting the threads
+/// costs more than the walks.
+const SHARED_WALKS_MIN: usize = 256;
+/// Most instructions a batch's walks decode at first, so that a batch holds a
+/// million at most. A longer walk is dropped and made again
+/// ([`WHOLE_WALKS`]); few functions are.
+const FIRST_WALK_MAX: u64 = 1 << 10;
+/// Walks longer than [`FIRST_WALK_MAX`] made at a time.
+const WHOLE_WALKS: usize = 4;
 /// Fewest instructions a guessed function holds: a single word between
 /// gaps is a stray, not a function.
 const GUESS_INSTRS_MIN: usize = 2;
@@ -168,9 +176,9 @@ struct Known<'a> {
     /// The code the functions kept so far cover, as sorted, disjoint
     /// extents ([`Discovery::covered`]); empty for a wave of facts.
     covered: &'a [(u64, u64)],
-    /// Each function's Itanium landing pads, by entry: labels of its own
-    /// that only the unwinder reaches ([`crate::lsda`]).
-    pads: &'a BTreeMap<u64, Vec<u64>>,
+    /// Each function's Itanium call sites, by entry: their landing pads are
+    /// labels of its own that only the unwinder reaches ([`crate::lsda`]).
+    throw_sites: &'a BTreeMap<u64, Vec<ThrowSite>>,
 }
 
 impl Known<'_> {
@@ -446,7 +454,8 @@ struct Walked {
     found_noreturn: Vec<u64>,
     /// The jump tables its `br`s dispatch through, resolved.
     tables: Vec<Table>,
-    /// Instructions decoded, charged to the fuel.
+    /// Instructions decoded and jump table entries read, charged to the
+    /// fuel.
     spent: u64,
     /// A fall-through landed on a word that is not code.
     junk: bool,
@@ -526,20 +535,21 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
 ///
 /// * `known` - What the wave reads.
 /// * `entry` - Where to start.
-/// * `cap` - Most instructions to decode.
+/// * `cap` - Most instructions to decode and jump table entries to read.
 /// * `guess` - Whether the entry is a guess, whose walk stops at code a
-///   kept function covers ([`Walked::enters_covered`]).
+///   kept function covers ([`Walked::enters_covered`]) and after
+///   [`GUESS_WALK_MAX`] instructions.
 fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut seen: FxHashSet<u64> = FxHashSet::default();
     let mut insns: Vec<Insn> = Vec::new();
     let mut pending: Vec<(u64, Via)> = vec![(entry, Via::Fall)];
     pending.extend(
         known
-            .pads
+            .throw_sites
             .get(&entry)
             .into_iter()
             .flatten()
-            .map(|&pad| (pad, Via::Branch)),
+            .filter_map(|site| Some((site.landing_pad?, Via::Branch))),
     );
     let mut torn_down: FxHashSet<u64> = FxHashSet::default();
     let mut callees: BTreeSet<u64> = BTreeSet::new();
@@ -551,16 +561,14 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut ends: Vec<(u64, Vec<u64>)> = Vec::new();
     let (mut junk, mut terminated, mut fell_into_start, mut bad_entry, mut overlong) =
         (false, false, false, false, false);
-    let mut enters_covered = false;
-    let mut dispatches: Vec<Shape> = Vec::new();
-    let mut tables: Vec<Table> = Vec::new();
-    let mut rounds = 0;
+    let (mut enters_covered, mut rounds, mut left) = (false, 0, cap);
+    let (mut dispatches, mut tables) = (Vec::new(), Vec::new());
     loop {
         while let Some((va, via)) = pending.pop().or_else(|| reopen(&mut ends, &followed)) {
             if seen.contains(&va) {
                 continue;
             }
-            if from_usize(insns.len()) >= cap {
+            if left == 0 || guess && from_usize(insns.len()) >= GUESS_WALK_MAX {
                 overlong = true;
                 break;
             }
@@ -577,6 +585,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             };
             seen.insert(va);
             insns.push(insn);
+            left -= 1;
             let next = va.wrapping_add(STEP);
             if prologue::tears_down(insn.word) {
                 torn_down.insert(next);
@@ -667,7 +676,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         let tracker = Tracker::new(&insns, &graph);
         let before = tables.len();
         dispatches.retain(|d| {
-            let Some(table) = switch::resolve(known.program, known.text, &tracker, d) else {
+            let Some(table) = switch::resolve(known.program, known.text, &tracker, d, &mut left)
+            else {
                 return true;
             };
             for &t in &table.targets {
@@ -691,7 +701,6 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         tables.sort_unstable_by_key(|t| t.site);
     }
     callees.extend(unless_reached.into_iter().filter(|t| !seen.contains(t)));
-    let spent = from_usize(insns.len());
     let (func, sites) = assemble(entry, insns, callees, &tables);
     Walked {
         func,
@@ -701,13 +710,13 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         after_calls: after_calls.into_iter().collect(),
         found_noreturn: found_noreturn.into_iter().collect(),
         tables,
-        spent,
+        spent: cap - left,
         junk,
         terminated,
         fell_into_start,
         enters_covered,
         bad_entry,
-        overlong,
+        overlong: overlong || left == 0,
     }
 }
 
@@ -1010,12 +1019,13 @@ fn rejected(w: &Walked, guess: bool, pointed: bool) -> bool {
 struct Discovery<'a> {
     /// The loaded image.
     program: &'a Program,
-    /// Each function's Itanium landing pads, by entry.
-    pads: &'a BTreeMap<u64, Vec<u64>>,
+    /// The Itanium call-site tables, and the functions whose own was not read.
+    tables: &'a Read<BTreeMap<u64, Vec<ThrowSite>>>,
     /// Instructions left to decode across every walk.
     fuel: u64,
-    /// The fuel ran out, or a walk reached its cap, before discovery
-    /// finished.
+    /// What the walks may still keep.
+    room: Room,
+    /// The fuel or the room ran out before discovery finished.
     incomplete: bool,
     /// Function starts: the seeds and every callee found so far. A `b`
     /// into one is a tail call.
@@ -1131,33 +1141,28 @@ impl Discovery<'_> {
             } else {
                 Vec::new()
             };
-            let program = self.program;
             for batch in wave.chunks(WAVE_BATCH) {
-                let known = Known {
-                    program,
-                    text,
-                    import_slots: self.import_slots,
-                    noreturn_slots: self.noreturn_slots,
-                    status_exits: self.status_exits,
-                    starts: &self.starts,
-                    noreturn: &self.noreturn,
-                    declared: &program.function_ranges,
-                    fragments: &program.headers.chained_chunks,
-                    covered: &covered,
-                    pads: self.pads,
-                };
-                let guessed = &self.guessed;
-                let cap = |e: u64| {
-                    if guessed.contains(&e) {
-                        GUESS_WALK_MAX
+                let first = self.walks(text, &covered, batch, FIRST_WALK_MAX);
+                let long = batch.iter().zip(&first).filter(|(_, w)| w.overlong);
+                let long: Vec<u64> = long.map(|(&e, _)| e).collect();
+                let mut groups = long.chunks(WHOLE_WALKS);
+                let mut whole = Vec::new().into_iter();
+                for (&e, w) in batch.iter().zip(first) {
+                    let w = if w.overlong {
+                        if whole.len() == 0 {
+                            let group = groups.next().unwrap_or_default();
+                            whole = self.walks(text, &covered, group, WALK_MAX).into_iter();
+                        }
+                        whole.next().unwrap_or(w)
                     } else {
-                        WALK_MAX
-                    }
-                };
-                let walks = striped(batch, |&e| walk(&known, e, cap(e), guessed.contains(&e)));
-                for (&e, w) in batch.iter().zip(walks) {
+                        w
+                    };
                     self.fuel = self.fuel.saturating_sub(w.spent);
                     self.commit(e, w);
+                    if self.fuel == 0 {
+                        self.room.end(e);
+                        break;
+                    }
                 }
                 if self.fuel == 0 || crate::cancel::Cancel::raised() {
                     self.starts.extend(self.queue.iter().copied());
@@ -1169,11 +1174,52 @@ impl Discovery<'_> {
         }
     }
 
+    /// Walks some entries of a wave across the cores, each as far as it may.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The code.
+    /// * `covered` - What the kept functions cover, where a guess is walked.
+    /// * `entries` - The entries.
+    /// * `most` - Most instructions and jump table entries a walk takes.
+    ///
+    /// # Returns
+    ///
+    /// One walk per entry, in order.
+    fn walks(
+        &self,
+        text: &Text<'_>,
+        covered: &[(u64, u64)],
+        entries: &[u64],
+        most: u64,
+    ) -> Vec<Walked> {
+        let known = Known {
+            program: self.program,
+            text,
+            import_slots: self.import_slots,
+            noreturn_slots: self.noreturn_slots,
+            status_exits: self.status_exits,
+            starts: &self.starts,
+            noreturn: &self.noreturn,
+            declared: &self.program.function_ranges,
+            fragments: &self.program.headers.chained_chunks,
+            covered,
+            throw_sites: &self.tables.found,
+        };
+        let fewest = if most > FIRST_WALK_MAX {
+            2
+        } else {
+            SHARED_WALKS_MIN
+        };
+        let one = |(): &(), &e: &u64| walk(&known, e, most, self.guessed.contains(&e));
+        striped_with(entries, fewest, || (), one)
+    }
+
     /// Records one walk: rejected, or kept with its callees queued for
     /// the next wave. A guess is rejected too when it lies inside a guess
     /// kept before it in the round ([`Discovery::guessed_blocks`]); the
     /// guesses commit in address order, so a function's own start comes
-    /// first.
+    /// first. One there is no room for ends discovery as spent fuel does.
     ///
     /// # Arguments
     ///
@@ -1191,11 +1237,16 @@ impl Discovery<'_> {
             self.rejected.insert(entry);
             return;
         }
+        let cases: usize = w.tables.iter().map(|t| t.targets.len()).sum();
+        let records = block_records(&w.func) + w.sites.len() + cases;
+        if !self.room.keep(entry, records, w.overlong) {
+            self.fuel = 0;
+            return;
+        }
         if guess {
             self.guessed_blocks
                 .extend(w.func.blocks.iter().map(|b| (b.start, b.end)));
         }
-        self.incomplete |= w.overlong;
         self.done.insert(entry);
         self.claimed.extend(w.found_noreturn);
         self.queue.extend(w.func.callees.iter().copied());
@@ -1215,11 +1266,13 @@ impl Discovery<'_> {
     /// Makes the claimed callees known never to return, each unless its
     /// own code shows a way back: a return, an indirect jump (a dispatcher,
     /// or a jump table not resolved) or a tail call, which returns as its
-    /// callee does. A call followed by another function's start proves the
-    /// call site never returns, not always the callee.
+    /// callee does. One whose landing pads were not read may return through
+    /// them, and one not read whole ([`Room::read_short`]) through the rest. A
+    /// call followed by another function's start proves the call site
+    /// never returns, not always the callee.
     fn promote_noreturn(&mut self) {
         for t in std::mem::take(&mut self.claimed) {
-            let returns = self.walked.get(&t).is_some_and(|k| {
+            let shown = self.walked.get(&t).is_some_and(|k| {
                 k.func.blocks.iter().any(|b| match b.term {
                     BlockTerm::Ret | BlockTerm::Indirect => true,
                     BlockTerm::Jmp => b
@@ -1231,7 +1284,7 @@ impl Discovery<'_> {
                     }
                 })
             });
-            if !returns {
+            if !shown && !self.tables.unread.contains(&t) && !self.room.read_short(t) {
                 self.noreturn.insert(t);
             }
         }
@@ -1407,15 +1460,12 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         .map(|s| s.addr)
         .collect();
     let status_exits = crate::analysis::functions::helpers::status_exits(program);
-    let throw_sites = crate::lsda::throw_sites(program);
-    let pads: BTreeMap<u64, Vec<u64>> = throw_sites
-        .iter()
-        .map(|(&f, sites)| (f, sites.iter().filter_map(|s| s.landing_pad).collect()))
-        .collect();
+    let tables = crate::lsda::throw_sites(program);
     let mut d = Discovery {
         program,
-        pads: &pads,
+        tables: &tables,
         fuel: fuel_for(program),
+        room: Room::of(program),
         incomplete: false,
         starts: seeds.iter().copied().collect(),
         noreturn,
@@ -1457,11 +1507,8 @@ pub(crate) fn discover(program: &Program) -> Analysis {
             break;
         }
     }
-    let mut analysis = Analysis {
-        incomplete: d.incomplete,
-        throw_sites,
-        ..Analysis::default()
-    };
+    let incomplete = d.incomplete || !tables.unread.is_empty();
+    let mut analysis = d.room.analysis(incomplete);
     for (&entry, k) in &d.walked {
         for &(target, va, kind) in &k.sites {
             push_site(&mut analysis.xrefs, target, va, kind, Some(entry));
@@ -1476,6 +1523,8 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         .map(|k| k.func)
         .filter(|f| f.instr_count > 0)
         .collect();
+    analysis.throw_sites = tables.found;
+    analysis.unread_tables = tables.unread;
     build_callers_and_names(program, &mut analysis.functions);
     stubs::name(program, &text, &mut analysis.functions);
     refs::index(program, &text, &analysis.functions, &mut analysis.xrefs);

@@ -31,16 +31,19 @@ use std::thread::{Scope, ScopedJoinHandle};
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, read_u32,
 };
+use crate::analysis::reads::Handle;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
 use crate::num::from_usize;
 use crate::program::{BinaryFormat, Program};
+use crate::unwind::Read;
 
 mod frame;
 mod guess;
 pub(super) mod helpers;
+pub(super) mod room;
 pub(super) mod seeds;
 mod sets;
 mod sites;
@@ -54,6 +57,7 @@ use helpers::{
     epilog_helper_name, exits_on_status_name, frame_helper_name, gap_jump, is_noreturn_name,
     note_call, panic_helper_name, prints_assert_banner, refcount_helper_name,
 };
+use room::{Room, ahead, code_bytes};
 use seeds::{got_base, mapped_range, pointer_seeds, record_table_refs, reloc_seeds};
 use sets::{AddrSet, Covered, RelocSites, RelocWords};
 use sites::{ArgExt, call_arg_consts, class_registration, straight_line_before, widened_args};
@@ -99,9 +103,15 @@ const FINALLY_REACH: u64 = 0x80;
 /// so the next guess into the same data walks it all again. In 32-bit
 /// `KernelBase`, which keeps its strings in `.text`, seventy guesses at
 /// string literals decoded 275 thousand instructions each and spent the
-/// whole budget, and 1,795 real functions were never reached. No function
-/// a compiler emits comes near this many.
+/// whole budget, and 1,795 real functions were never reached. A real
+/// function this long is lost when only a guess finds it.
 pub(super) const GUESS_WALK_MAX: u64 = 1 << 16;
+/// Most instructions one walk decodes and jump table entries it reads, a
+/// quarter of a million, so a walk through a sled of hostile bytes ends.
+///
+/// A longer function is kept as far as its walk came and told as cut short
+/// ([`Analysis::cut_walks`]).
+pub(in crate::analysis) const WALK_MAX: u64 = 1 << 18;
 /// Cap on recorded reference sites per target.
 ///
 /// A hub such as the security cookie check is called from nearly every
@@ -120,7 +130,8 @@ const WAVE_MIN: usize = 64;
 /// committed occupy. The gap round of a borer.exe whose headers named no
 /// function walked 113,501 padding seeds in one wave, 86 million decoded
 /// instructions held at once, nine gigabytes; a walk through code with no
-/// declared starts runs to its cap, so a batch is a few walks per core.
+/// declared starts runs to its cap, so a batch is a few walks per core, and
+/// the lanes hold no more of it than [`ahead`] says.
 const WAVE_BATCH: usize = 64;
 
 /// Cap on the guessed seeds of one round: pointers, padding and gaps.
@@ -219,9 +230,11 @@ struct Recorded {
     /// held until the walk has all the function's branches
     /// ([`helpers::exits_with_status`]).
     status_ends: Vec<(u64, u64, Vec<u64>)>,
-    /// Every address decoded, in address order: the nearest code below a
-    /// jump is a range of it ([`tables::resolve_jump_table`]).
-    decoded: BTreeSet<u64>,
+    /// Every address decoded, in the walk's order.
+    decoded: Vec<u64>,
+    /// What those wrote, read for the first jump that asks
+    /// ([`tables::resolve_jump_table`]).
+    writes: tables::Writes,
 }
 
 /// The records whose instruction falls through to one address.
@@ -245,7 +258,7 @@ impl Recorded {
     /// * `addr` - The instruction's address.
     /// * `rec` - Its record.
     fn push(&mut self, addr: u64, rec: &InstrRec) {
-        self.decoded.insert(addr);
+        self.decoded.push(addr);
         let call = rec.target.filter(|_| rec.flow == FlowControl::Call);
         self.by_next
             .entry(rec.next)
@@ -437,17 +450,39 @@ struct Registration {
 ///
 /// # Returns
 ///
-/// [`FUEL_PER_CODE_BYTE`] per executable file byte, clamped to
-/// [`FUEL_MIN`]..=[`FUEL_MAX`].
+/// [`FUEL_PER_CODE_BYTE`] per byte of code in the file ([`code_bytes`]),
+/// clamped to [`FUEL_MIN`]..=[`FUEL_MAX`].
 pub(super) fn fuel_for(program: &Program) -> u64 {
-    let code: u64 = program
-        .sections
-        .iter()
-        .filter(|s| s.executable)
-        .map(|s| s.file_size)
-        .sum();
-    code.saturating_mul(FUEL_PER_CODE_BYTE)
+    code_bytes(program)
+        .saturating_mul(FUEL_PER_CODE_BYTE)
         .clamp(FUEL_MIN, FUEL_MAX)
+}
+
+/// Returns the code of each function that only the runtime enters, which
+/// its exception table names: where a handler goes on, and the landing pads.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `throw_sites` - The call sites of the Itanium tables.
+///
+/// # Returns
+///
+/// The addresses by the function's entry.
+fn resumed_at(
+    program: &Program,
+    throw_sites: &BTreeMap<u64, Vec<super::ThrowSite>>,
+) -> FxHashMap<u64, Vec<u64>> {
+    let mut roots: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+    for (parent, at) in crate::unwind::continuations(program) {
+        roots.entry(parent).or_default().push(at);
+    }
+    for (parent, sites) in throw_sites {
+        for at in sites.iter().filter_map(|s| s.landing_pad) {
+            roots.entry(*parent).or_default().push(at);
+        }
+    }
+    roots
 }
 
 /// Runs the four discovery phases and assembles the [`Analysis`].
@@ -547,18 +582,15 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         program,
         RelocWords::new(program.relocated_words()),
     ));
-    let mut extra_roots: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
-    for (parent, at) in crate::unwind::continuations(program) {
-        extra_roots.entry(parent).or_default().push(at);
-    }
-    let throw_sites = crate::lsda::throw_sites(program);
-    for (parent, sites) in &throw_sites {
-        for at in sites.iter().filter_map(|s| s.landing_pad) {
-            extra_roots.entry(*parent).or_default().push(at);
-        }
-    }
+    let Read {
+        found: throw_sites,
+        unread,
+    } = crate::lsda::throw_sites(program);
+    let extra_roots = resumed_at(program, &throw_sites);
     let mut st = WalkState {
         worker: Worker::new(program, bitness, fuel_for(program)),
+        room: Room::of(program),
+        ahead: ahead(program),
         lanes: lanes.min(WAVE_BATCH),
         starts,
         declared: seeds.clone(),
@@ -575,7 +607,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         frame_helpers: BTreeSet::new(),
         followed: BTreeMap::new(),
         followed_calls: BTreeMap::new(),
-        split: SplitWatch::of(program),
+        split: SplitWatch::of(program, unread),
         returning: FxHashSet::default(),
         covered: None,
         followed_anywhere: BTreeSet::new(),
@@ -627,12 +659,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         .function_ranges
         .iter()
         .fold(0u64, |n, r| n.saturating_add(r.1.saturating_sub(r.0)));
-    let code = program
-        .sections
-        .iter()
-        .filter(|s| s.executable)
-        .fold(0u64, |n, s| n.saturating_add(s.file_size));
-    let guess_gaps = declared.saturating_mul(4) < code;
+    let guess_gaps = declared.saturating_mul(4) < code_bytes(program);
     for round in 0..GAP_ROUNDS_MAX {
         let (pad_seeds, gap_seeds) = st.gap_seeds(guess_gaps);
         if pad_seeds.is_empty() && gap_seeds.is_empty() {
@@ -701,7 +728,8 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     analysis.throw_sites = throw_sites;
     analysis.classes.ids = st.class_ids;
     (analysis.param_values, analysis.wide_args) = agreed_values(program, &analysis.xrefs, st.calls);
-    analysis.incomplete = incomplete;
+    analysis.incomplete = incomplete || !st.room.cut.is_empty() || !st.split.unread.is_empty();
+    (analysis.unread_tables, analysis.cut_walks) = (st.split.unread, st.room.cut);
     phases.mark("discover collect");
 
     analysis.functions.sort_by_key(|f| f.entry);
@@ -798,11 +826,20 @@ pub(super) fn shared_classes(
     classes
 }
 
-/// One section's decoder and the address range it can decode.
+/// Most decoders one walker keeps open ([`Cursors`]).
+///
+/// Linked code sits in a handful of sections (`.init`, `.plt`, `.text`,
+/// `.fini`), so a walk through it seldom closes one, and a hostile file maps
+/// a million.
+const OPEN_CURSORS_MAX: usize = 8;
+
+/// A stretch of addresses and the decoder of the section that answers there.
 struct Cursor<'a> {
     /// First address of the section.
+    base: u64,
+    /// First address of the stretch.
     va: u64,
-    /// One past the last file-backed address of the section.
+    /// One past the last address of the stretch.
     end: u64,
     /// The decoder over the section's file bytes, positioned at its last
     /// decode.
@@ -816,6 +853,11 @@ struct Cursor<'a> {
 /// case, which is most instructions) costs no setup; any other address is
 /// a position change. Results equal [`decode_at`]'s: the decoders see the
 /// same file-backed bytes, cut at the same section end.
+///
+/// Where sections overlap, the one [`Program::section_at`] gives answers.
+/// Each decoder is held to a stretch that section answers for alone
+/// ([`Program::stretch_of`]), so what an address reads does not depend on
+/// what a walker read before it.
 struct Cursors<'a> {
     /// The loaded image.
     program: &'a Program,
@@ -824,8 +866,11 @@ struct Cursors<'a> {
     /// The addresses between the first and the last mapped section; an
     /// operand outside it cannot reference the image.
     mapped: std::ops::Range<u64>,
-    /// One decoder per section touched so far.
+    /// The decoders of the stretches used lately, at most
+    /// [`OPEN_CURSORS_MAX`].
     open: Vec<Cursor<'a>>,
+    /// The index in `open` of the decoder used last.
+    last: usize,
 }
 
 impl<'a> Cursors<'a> {
@@ -841,6 +886,7 @@ impl<'a> Cursors<'a> {
             bitness,
             mapped: mapped_range(program),
             open: Vec::new(),
+            last: 0,
         }
     }
 
@@ -856,14 +902,17 @@ impl<'a> Cursors<'a> {
     /// `va` is not in file-backed memory of an executable section or of
     /// the section that holds the image entry.
     fn decode(&mut self, va: u64) -> Option<Instruction> {
-        let idx = match self.open.iter().position(|c| va >= c.va && va < c.end) {
-            Some(i) => i,
-            None => self.open_section(va)?,
-        };
-        let c = self.open.get_mut(idx)?;
+        let holds = |c: &Cursor<'_>| va >= c.va && va < c.end;
+        if !self.open.get(self.last).is_some_and(holds) {
+            self.last = match self.open.iter().position(holds) {
+                Some(i) => i,
+                None => self.open_stretch(va)?,
+            };
+        }
+        let c = self.open.get_mut(self.last)?;
         if c.decoder.ip() != va {
             c.decoder
-                .set_position(usize::try_from(va - c.va).ok()?)
+                .set_position(usize::try_from(va - c.base).ok()?)
                 .ok()?;
             c.decoder.set_ip(va);
         }
@@ -873,7 +922,7 @@ impl<'a> Cursors<'a> {
     }
 
     /// The offsets of the displacement and the immediates inside `instr`,
-    /// the instruction a decoder of this set decoded last.
+    /// the instruction decoded last.
     ///
     /// # Arguments
     ///
@@ -881,15 +930,17 @@ impl<'a> Cursors<'a> {
     ///
     /// # Returns
     ///
-    /// The offsets, or `None` when no decoder stands right after it.
+    /// The offsets, or `None` when the decoder used last does not stand
+    /// right after it.
     fn constant_offsets(&self, instr: &Instruction) -> Option<crate::isa::x86::ConstantOffsets> {
-        let c = self.open.iter().find(|c| {
+        let c = self.open.get(self.last).filter(|c| {
             c.decoder.ip() == instr.next_ip() && instr.ip() >= c.va && instr.ip() < c.end
         })?;
         Some(c.decoder.get_constant_offsets(instr))
     }
 
-    /// Opens the decoder of the section holding `va`.
+    /// Opens the decoder of the stretch holding `va`, in place of the one
+    /// after the last used when [`OPEN_CURSORS_MAX`] are open.
     ///
     /// # Arguments
     ///
@@ -897,32 +948,43 @@ impl<'a> Cursors<'a> {
     ///
     /// # Returns
     ///
-    /// The index of the decoder covering `va`, or `None` when `va` is not
-    /// in file-backed memory of an executable section or of the section
-    /// that holds the image entry (a section already open but whose file
-    /// bytes end before `va` included).
-    fn open_section(&mut self, va: u64) -> Option<usize> {
+    /// The index of the decoder, or `None` when `va` is not in file-backed
+    /// memory of an executable section or of the section that holds the
+    /// image entry.
+    fn open_stretch(&mut self, va: u64) -> Option<usize> {
         let program = self.program;
-        let s = program.section_at(va)?;
+        let (s, stretch) = program.stretch_of(va)?;
         let entry_here = program
             .entry
             .and_then(|e| program.section_at(e))
             .is_some_and(|entry| entry.va == s.va);
-        if (!s.executable && !entry_here) || self.open.iter().any(|c| c.va == s.va.0) {
+        if !s.executable && !entry_here {
             return None;
         }
         let limit = from_usize(program.bytes.len()).min(s.file_off.0.saturating_add(s.file_size));
         let bytes = program
             .bytes
-            .get(usize::try_from(s.file_off.0).ok()?..usize::try_from(limit).ok()?)
-            .filter(|b| !b.is_empty())?;
-        let end = s.va.0 + from_usize(bytes.len());
-        self.open.push(Cursor {
-            va: s.va.0,
+            .get(usize::try_from(s.file_off.0).ok()?..usize::try_from(limit).ok()?)?;
+        let end =
+            s.va.0
+                .saturating_add(from_usize(bytes.len()))
+                .min(stretch.end);
+        if va >= end {
+            return None;
+        }
+        let cursor = Cursor {
+            base: s.va.0,
+            va: stretch.start,
             end,
             decoder: Decoder::with_ip(self.bitness, bytes, s.va.0, DecoderOptions::NONE),
-        });
-        (va < end).then_some(self.open.len() - 1)
+        };
+        if self.open.len() < OPEN_CURSORS_MAX {
+            self.open.push(cursor);
+            return Some(self.open.len() - 1);
+        }
+        let next = (self.last + 1) % OPEN_CURSORS_MAX;
+        *self.open.get_mut(next)? = cursor;
+        Some(next)
     }
 }
 
@@ -985,8 +1047,11 @@ struct Lanes<'scope> {
 struct Lane {
     /// The entries of its stripe of a batch and the budget to walk them on.
     stripe: Sender<(Vec<u64>, u64)>,
-    /// Its walks of that stripe, in order, each with the budget it spent.
-    walked: Receiver<Vec<(Walked, u64)>>,
+    /// Its walks of that stripe, in order, each with the budget it spent;
+    /// `None` from the one that spent the last of it on. A guess that ran
+    /// too long holds nothing ([`Walked::overlong`]) and leaves the budget
+    /// as it was.
+    walked: Receiver<Vec<Option<(Walked, u64)>>>,
 }
 
 impl<'scope> Lanes<'scope> {
@@ -997,12 +1062,14 @@ impl<'scope> Lanes<'scope> {
     ///
     /// * `scope` - The wave's thread scope.
     /// * `threads` - How many lanes.
+    /// * `here` - The pass's cancel flag, for the lanes to stop at.
     /// * `program` - The loaded image.
     /// * `bitness` - Decoder bitness.
     /// * `known` - What the wave's walks read.
     fn start<'env>(
         scope: &'scope Scope<'scope, 'env>,
         threads: usize,
+        here: &Handle,
         program: &'env Program,
         bitness: u32,
         known: &'env Known<'env>,
@@ -1017,21 +1084,27 @@ impl<'scope> Lanes<'scope> {
         for _ in 0..threads {
             let (stripe, stripes) = channel::<(Vec<u64>, u64)>();
             let (done, walked) = channel();
-            lanes.handles.push(scope.spawn(move || {
+            let here = here.clone();
+            let work = move || {
                 let mut worker = Worker::new(program, bitness, 0);
                 for (entries, budget) in stripes {
                     worker.fuel = budget;
                     let walk = |&entry: &u64| {
                         let left = worker.fuel;
-                        let walked = walk_capped(&mut worker, entry, known);
-                        (walked, left - worker.fuel)
+                        let walked = (left > 0).then(|| walk_capped(&mut worker, entry, known))?;
+                        let spent = left - worker.fuel;
+                        if walked.overlong && known.guessed.contains(&entry) {
+                            worker.fuel = left;
+                        }
+                        (worker.fuel > 0).then_some((walked, spent))
                     };
-                    let out: Vec<(Walked, u64)> = entries.iter().map(walk).collect();
+                    let out: Vec<Option<(Walked, u64)>> = entries.iter().map(walk).collect();
                     if done.send(out).is_err() {
                         break;
                     }
                 }
-            }));
+            };
+            lanes.handles.push(scope.spawn(move || here.enter(work)));
             lanes.lanes.push(Lane { stripe, walked });
         }
         lanes
@@ -1045,8 +1118,8 @@ impl<'scope> Lanes<'scope> {
     ///
     /// * `batch` - The entries.
     /// * `threads` - How many lanes walk it; at most the lanes there are.
-    /// * `budget` - What each lane may spend on its stripe: what the pass
-    ///   has left now, of which [`WalkState::land`] charges each walk.
+    /// * `budget` - What each lane may spend on its stripe: at most what the
+    ///   pass has left now, of which [`WalkState::land`] charges each walk.
     ///
     /// # Returns
     ///
@@ -1075,7 +1148,7 @@ impl<'scope> Lanes<'scope> {
     /// # Returns
     ///
     /// Per entry, its walk and the budget the walk spent on its lane, or
-    /// `None` where a lane failed.
+    /// `None` where a lane failed or its budget did not cover the walk.
     fn recv(&self, len: usize, threads: usize, sent: &[bool]) -> Vec<Option<(Walked, u64)>> {
         let mut slots: Vec<Option<(Walked, u64)>> = (0..len).map(|_| None).collect();
         for ((t, lane), &sent) in self.lanes.iter().enumerate().zip(sent) {
@@ -1083,7 +1156,7 @@ impl<'scope> Lanes<'scope> {
                 continue;
             };
             for (slot, w) in slots.iter_mut().skip(t).step_by(threads).zip(walked) {
-                *slot = Some(w);
+                *slot = w;
             }
         }
         slots
@@ -1665,16 +1738,45 @@ pub(crate) fn string_at(program: &Program, va: u64) -> bool {
     wide >= 4 && bytes.get(2 * wide..2 * wide + 2) == Some(&[0, 0][..])
 }
 
+/// Finds the instructions a block starts at because another section answers
+/// for them than for the one before.
+///
+/// A block's bytes are read from the section that holds its start. Past the
+/// address another section takes over that section holds other bytes, or
+/// none.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `recs` - The decoded instructions in address order.
+///
+/// # Returns
+///
+/// Their addresses in order, that of the first instruction among them.
+fn section_leaders(program: &Program, recs: &[(u64, InstrRec)]) -> Vec<u64> {
+    let mut held = 0..0;
+    let mut leaders = Vec::new();
+    for &(addr, _) in recs {
+        if !held.contains(&addr)
+            && let Some((_, stretch)) = program.stretch_of(addr)
+        {
+            held = stretch;
+            leaders.push(addr);
+        }
+    }
+    leaders
+}
+
 /// Cuts the decoded instructions into basic blocks.
 ///
-/// Leaders are the entry, every branch target, every jump-table case target,
-/// the instruction after every conditional branch or call, and every
-/// instruction nothing falls into: code the runtime enters, an `__except`
-/// body or a catch continuation, follows a `ret` with no jump naming it. A
-/// block whose last instruction simply continues into the next leader is a
-/// [`BlockTerm::Fall`] block with that leader as its successor. The `nop`
-/// after a call that does not return ends the call's block, which has no
-/// successor: what follows the `nop` may be another path's code.
+/// Leaders are the entry, the section leaders, every branch target, every
+/// jump-table case target, the instruction after every conditional branch or
+/// call, and every instruction nothing falls into: code the runtime enters, an
+/// `__except` body or a catch continuation, follows a `ret` with no jump
+/// naming it. A block whose last instruction simply continues into the next
+/// leader is a [`BlockTerm::Fall`] block with that leader as its successor.
+/// The `nop` after a call that does not return ends the call's block, which
+/// has no successor: what follows the `nop` may be another path's code.
 ///
 /// A direct call whose callee adds to the return address leads at that
 /// landing. The bytes between the call and the landing are not its edge.
@@ -1688,8 +1790,9 @@ pub(crate) fn string_at(program: &Program, va: u64) -> bool {
 /// # Arguments
 ///
 /// * `entry` - The function's entry address.
+/// * `leaders` - What [`section_leaders`] found.
 /// * `recs` - The decoded instructions in address order.
-/// * `tables` - Resolved jump tables.
+/// * `tables` - Resolved jump tables, by site.
 /// * `tail_nops` - The `nop`s that end the function after such a call, sorted.
 /// * `ended` - The calls the walk found never return, sorted: each ends
 ///   its block with no successor, though the instruction after it may
@@ -1700,15 +1803,14 @@ pub(crate) fn string_at(program: &Program, va: u64) -> bool {
 /// The blocks in address order.
 fn build_blocks(
     entry: u64,
+    mut leaders: Vec<u64>,
     recs: &[(u64, InstrRec)],
     tables: &[ResolvedTable],
     tail_nops: &[u64],
     ended: &[u64],
 ) -> Vec<BasicBlock> {
-    let mut leaders: Vec<u64> = vec![entry];
-    for t in tables {
-        leaders.extend(t.targets.iter().copied());
-    }
+    leaders.push(entry);
+    leaders.extend(tables.iter().flat_map(|t| t.targets.iter().copied()));
     for (_, rec) in recs {
         match rec.flow {
             FlowControl::Next => {}
@@ -1760,6 +1862,7 @@ fn build_blocks(
         block.end = rec.next;
         match rec.flow {
             FlowControl::Next if tail => {
+                block.term = BlockTerm::Call;
                 block.successors.retain(|s| *s != addr);
             }
             FlowControl::Next => {}
@@ -1775,7 +1878,7 @@ fn build_blocks(
                 match rec.target {
                     Some(t) => block.successors.push(t),
                     None => {
-                        if let Some(t) = tables.iter().find(|t| t.site == addr) {
+                        if let Some(t) = table_at(tables, addr) {
                             block.term = BlockTerm::Indirect;
                             block.successors.extend(t.targets.iter().copied());
                         }
@@ -1784,7 +1887,7 @@ fn build_blocks(
             }
             FlowControl::IndirectBranch => {
                 block.term = BlockTerm::Indirect;
-                if let Some(t) = tables.iter().find(|t| t.site == addr) {
+                if let Some(t) = table_at(tables, addr) {
                     block.successors.extend(t.targets.iter().copied());
                 }
             }
@@ -1810,6 +1913,17 @@ fn build_blocks(
     }
     blocks.shrink_to_fit();
     blocks
+}
+
+/// Finds the jump table a jump dispatches through.
+///
+/// # Arguments
+///
+/// * `tables` - The function's tables, by site.
+/// * `site` - The jump.
+fn table_at(tables: &[ResolvedTable], site: u64) -> Option<&ResolvedTable> {
+    let at = tables.binary_search_by_key(&site, |t| t.site).ok()?;
+    tables.get(at)
 }
 
 /// Fills in callers and names for the discovered functions.
@@ -1982,12 +2096,43 @@ mod tests {
             recs.push((tail - 1, call));
             recs.push((tail, fall_rec(tail + 1, 0, 0)));
         }
-        let blocks = build_blocks(0, &recs, &[], &tails, &[]);
+        let blocks = build_blocks(0, Vec::new(), &recs, &[], &tails, &[]);
         assert_eq!(blocks.len(), tails.len());
         for (block, tail) in blocks.iter().zip(tails) {
             assert_eq!((block.start, block.end), (tail - 1, tail + 1));
             assert!(block.successors.is_empty());
         }
+    }
+
+    /// Padding another section holds is a block of its own after its call,
+    /// with no edge to the code behind it that another path reaches.
+    ///
+    /// # Panics
+    ///
+    /// If the call or its padding leads anywhere.
+    #[test]
+    fn a_tail_nop_in_another_section_leads_nowhere() {
+        use super::walk::fall_rec;
+        use super::{BlockTerm, FlowControl, build_blocks};
+        let mut recs: Vec<_> = (0..4).map(|k| (k, fall_rec(k + 1, 0, 0))).collect();
+        recs[0].1.flow = FlowControl::Call;
+        recs[2].1.flow = FlowControl::Return;
+        recs[3].1.flow = FlowControl::UnconditionalBranch;
+        recs[3].1.target = Some(2);
+        let blocks = build_blocks(3, vec![0, 1], &recs, &[], &[1], &[0]);
+        let read: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.start, b.end, b.term, b.successors.to_vec()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (0, 1, BlockTerm::Call, vec![]),
+                (1, 2, BlockTerm::Call, vec![]),
+                (2, 3, BlockTerm::Ret, vec![]),
+                (3, 4, BlockTerm::Jmp, vec![2]),
+            ]
+        );
     }
 
     /// A one-function x64 image: `code` at `0x1000` in a `.text` page and

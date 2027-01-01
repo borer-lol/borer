@@ -33,7 +33,7 @@ const FLAGS_HEAP_SPARE: usize = 4 << 20;
 ///
 /// * `code` - The bytes of `.text`.
 /// * `entry` - The entry's offset into `code`.
-fn thumb_image(code: &[u8], entry: usize) -> Vec<u8> {
+pub(super) fn thumb_image(code: &[u8], entry: usize) -> Vec<u8> {
     let names = b"\0.text\0.shstrtab\0";
     let names_at = TEXT_AT + code.len();
     let headers_at = (names_at + names.len()).next_multiple_of(4);

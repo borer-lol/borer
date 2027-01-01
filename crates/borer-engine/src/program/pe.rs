@@ -2198,7 +2198,7 @@ impl<'s> Layout<'s> {
     /// * `va` - A virtual address.
     fn holds(&self, va: u64) -> bool {
         super::stretch_at(self.sections, &self.index, va)
-            .is_some_and(|(s, end)| va < end || self.tail_end(s, end).is_some_and(|t| va < t))
+            .is_some_and(|(s, at)| va < at.end || self.tail_end(s, at.end).is_some_and(|t| va < t))
     }
 
     /// Returns where the zero-filled rest of a section's last page ends: the section's address

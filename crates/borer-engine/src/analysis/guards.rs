@@ -17,9 +17,11 @@
 //! the runtime resumes at, or both.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{Analysis, Function, ThrowSite};
 use crate::program::Program;
+use crate::unwind::Guards;
 
 /// Which construct a guard is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,11 +104,8 @@ impl Guard {
 ///
 /// The guards, empty for a function the metadata guards nothing in.
 pub(crate) fn of(program: &Program, analysis: &Analysis, f: &Function) -> Vec<Guard> {
-    let mut out = if program.is_64 && !program.headers.exception_handlers.is_empty() {
-        let table = analysis
-            .derived
-            .get_or_build("eh_guards", (), || crate::unwind::guards(program));
-        table.get(&f.entry).cloned().unwrap_or_default()
+    let mut out = if let Some(table) = x64(program, analysis) {
+        table.found.get(&f.entry).cloned().unwrap_or_default()
     } else if let Some(sites) = analysis.throw_sites.get(&f.entry) {
         itanium(sites)
     } else if !program.is_64 {
@@ -131,6 +130,32 @@ pub(crate) fn of(program: &Program, analysis: &Analysis, f: &Function) -> Vec<Gu
         (start, std::cmp::Reverse(end))
     });
     out
+}
+
+/// Returns the guards the x64 tables declare, read once per program, or
+/// `None` where it has no such table.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results.
+fn x64(program: &Program, analysis: &Analysis) -> Option<Arc<Guards>> {
+    let read = || crate::unwind::guards(program);
+    (program.is_64 && !program.headers.exception_handlers.is_empty())
+        .then(|| analysis.derived.get_or_build("eh_guards", (), read))
+}
+
+/// Tells whether a function's exception table was left unread for want of
+/// room, by discovery or for its guards, so [`of`] may miss some.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results.
+/// * `entry` - The function's entry.
+pub(crate) fn cut(program: &Program, analysis: &Analysis, entry: u64) -> bool {
+    analysis.unread_tables.contains(&entry)
+        || x64(program, analysis).is_some_and(|table| table.unread.contains(&entry))
 }
 
 /// Reads the `try` regions an Itanium function's call sites declare.

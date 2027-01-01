@@ -23,11 +23,13 @@
 //! export - and told by the shape of its data when it does not: a runtime
 //! linked in statically has no name, and the same records.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::isa::x86::{FlowControl, OpKind, Register};
 
 use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
 use crate::analysis::{FuncletRole, read_u32};
-use crate::fxmap::{FxHashMap, FxHashSet};
+use crate::fxmap::FxHashMap;
 use crate::headers::ExceptionHandler;
 use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
@@ -47,6 +49,12 @@ const MAGIC: std::ops::RangeInclusive<u32> = 0x1993_0520..=0x1993_0522;
 
 /// The bits of the unwind info's first byte below its flags, its version.
 const VERSION_BITS: u32 = 3;
+/// The unwind info flags of a handler: for an exception, or a termination.
+const HANDLER: u8 = 3;
+/// The flag of unwind info that continues another entry's.
+const CHAINED: u8 = 4;
+/// Bytes of one `RUNTIME_FUNCTION` entry.
+const ENTRY_LEN: u64 = 12;
 /// The unwind code of a pushed register.
 const PUSH_NONVOL: u8 = 0;
 /// The unwind code of an allocation too long for [`ALLOC_SMALL`].
@@ -90,6 +98,106 @@ enum Kind {
     Other,
 }
 
+/// What one reading of the exception tables found.
+#[derive(Debug, Default)]
+pub(crate) struct Read<T> {
+    /// What was read.
+    pub(crate) found: T,
+    /// Entries of the functions whose table was not read whole: there was no
+    /// room left for it, or it is over a cap ([`Records`]). Any may hold a
+    /// handler that resumes its function.
+    pub(crate) unread: BTreeSet<u64>,
+}
+
+/// The guards each function's x64 table declares, by the function's entry.
+pub(crate) type Guards = Read<BTreeMap<u64, Vec<Guard>>>;
+
+/// What one reading of a program's exception tables may still hold.
+///
+/// Any number of functions may name one table, and each keeps its own rows
+/// of it, for the addresses in them count from the function. Without
+/// sharing no table comes near the bound, so a reading stops there: the
+/// functions after it have nothing, and are told apart ([`Read::unread`]).
+pub(crate) struct Records {
+    /// Records left.
+    left: usize,
+    /// Whether one was refused, or a table was over its own cap, since
+    /// [`Self::refused`] was last asked.
+    refused: bool,
+}
+
+impl Records {
+    /// Bytes of the file for each record, the size of the smallest call site.
+    const FILE_BYTES: usize = 4;
+    /// Fewest records a reading may hold, some six megabytes.
+    const MIN: usize = 1 << 16;
+    /// Bytes of a type's name that count for one record more.
+    const NAME_BYTES: usize = 64;
+
+    /// Sizes a reading for a program.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    pub(crate) fn of(program: &Program) -> Self {
+        Self {
+            left: (program.bytes.len() / Self::FILE_BYTES).max(Self::MIN),
+            refused: false,
+        }
+    }
+
+    /// Takes room for `count` records.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The records.
+    ///
+    /// # Returns
+    ///
+    /// `None` when there is not enough, which ends the reading.
+    pub(crate) fn take(&mut self, count: usize) -> Option<()> {
+        let left = self.left.checked_sub(count);
+        self.left = left.unwrap_or(0);
+        self.refused |= left.is_none();
+        left.map(|_| ())
+    }
+
+    /// Holds a count the file states to its cap, and notes a table over it.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The count.
+    /// * `most` - The cap.
+    pub(crate) fn capped<T: Ord>(&mut self, count: T, most: T) -> T {
+        self.refused |= count > most;
+        count.min(most)
+    }
+
+    /// Tells whether a table was cut since this was last asked.
+    pub(crate) fn refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
+
+    /// Forgets a table over its cap, for bytes only guessed to be one; what
+    /// there was no room for stays noted.
+    fn guessed(&mut self) {
+        self.refused &= self.left == 0;
+    }
+
+    /// Takes room for a clause and the name of the type it catches.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    ///
+    /// # Returns
+    ///
+    /// `None` when there is not enough ([`Self::take`]).
+    pub(crate) fn clause(&mut self, name: &str) -> Option<()> {
+        self.take(1 + name.len() / Self::NAME_BYTES)
+    }
+}
+
 /// Lists every funclet the x64 exception tables name.
 ///
 /// # Arguments
@@ -119,7 +227,7 @@ pub fn funclets(program: &Program) -> Vec<Funclet> {
 ///
 /// One entry per funclet and parent, in the order of their addresses.
 pub(crate) fn parented(program: &Program) -> Vec<Funclet> {
-    let mut out = named(program);
+    let mut out = named(program).found;
     out.retain(|f| !resumes_parent(program, f));
     out.sort_unstable_by_key(|f| (f.entry, f.parent));
     out.dedup_by_key(|f| (f.entry, f.parent));
@@ -133,12 +241,53 @@ pub(crate) fn parented(program: &Program) -> Vec<Funclet> {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
-pub(crate) fn catching(program: &Program) -> FxHashSet<u64> {
-    named(program)
+///
+/// # Returns
+///
+/// The entries, with those of the functions whose handler the loader kept no
+/// record of among the unread, and those that continue an entry the table does
+/// not hold among the found ([`unkept`]).
+pub(crate) fn catching(program: &Program) -> Read<BTreeSet<u64>> {
+    let named = named(program);
+    let mut out = unkept(program);
+    out.unread.extend(named.unread);
+    let resuming = named
+        .found
         .into_iter()
-        .filter(|f| matches!(f.role, FuncletRole::Catch(..) | FuncletRole::Except(_)))
-        .map(|f| f.parent)
-        .collect()
+        .filter(|f| matches!(f.role, FuncletRole::Catch(..) | FuncletRole::Except(_)));
+    out.found.extend(resuming.map(|f| f.parent));
+    out
+}
+
+/// Visits the handlers the x64 exception tables register, in table order.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image; a 32-bit one has none.
+/// * `visit` - Takes what the reading may still hold, a handler and what its
+///   data is.
+///
+/// # Returns
+///
+/// The functions whose table was cut ([`Records::refused`]).
+fn each_handler(
+    program: &Program,
+    mut visit: impl FnMut(&mut Records, &ExceptionHandler, Kind),
+) -> BTreeSet<u64> {
+    let mut unread = BTreeSet::new();
+    if !program.is_64 {
+        return unread;
+    }
+    let names = HandlerNames::of(program);
+    let records = &mut Records::of(program);
+    for h in &program.headers.exception_handlers {
+        let read = kind(program, &names, records, h);
+        visit(records, h, read);
+        if records.refused() {
+            unread.insert(h.function);
+        }
+    }
+    unread
 }
 
 /// Reads every handler the x64 exception tables name, `__except` bodies
@@ -151,29 +300,25 @@ pub(crate) fn catching(program: &Program) -> FxHashSet<u64> {
 /// # Returns
 ///
 /// The handlers in table order, one several functions name once for each.
-fn named(program: &Program) -> Vec<Funclet> {
-    if !program.is_64 {
-        return Vec::new();
-    }
-    let names = HandlerNames::of(program);
-    let mut out = Vec::new();
-    for h in &program.headers.exception_handlers {
-        match kind(program, &names, h) {
-            Kind::Cxx3(info) => cxx3(program, h.function, info, &mut out),
-            Kind::Cxx4(info) => {
-                if let Some(found) = cxx4(program, h.function, info) {
-                    out.extend(found.funclets);
-                }
-            }
-            Kind::Seh => {
-                if let Some(found) = seh(program, h.function, h.data) {
-                    out.extend(found);
-                }
-            }
-            Kind::Other => {}
+fn named(program: &Program) -> Read<Vec<Funclet>> {
+    let mut found = Vec::new();
+    let unread = each_handler(program, |records, h, kind| match kind {
+        Kind::Cxx3(info) => {
+            cxx3(program, records, h.function, info, &mut found);
         }
-    }
-    out
+        Kind::Cxx4(info) => {
+            if let Some(read) = cxx4(program, records, h.function, info) {
+                found.extend(read.funclets);
+            }
+        }
+        Kind::Seh => {
+            if let Some(read) = seh(program, records, h.function, h.data) {
+                found.extend(read);
+            }
+        }
+        Kind::Other => {}
+    });
+    Read { found, unread }
 }
 
 /// Tells whether the x64 exception table registers a handler for the code
@@ -216,16 +361,10 @@ pub(crate) fn registers_handler(program: &Program, va: u64) -> Option<bool> {
 /// bit marks an indirect entry; `Some(None)` without a table or an entry
 /// covering `va`, `None` when an entry cannot be read.
 fn runtime_function(program: &Program, va: u64) -> Option<Option<(u64, u64)>> {
-    /// Bytes of one `RUNTIME_FUNCTION` entry.
-    const ENTRY_LEN: u64 = 12;
     let Some((table, len)) = program.headers.exception_table.filter(|_| program.is_64) else {
         return Some(None);
     };
-    let field = |k: u64, at: u64| {
-        let entry = table.checked_add(k.checked_mul(ENTRY_LEN)?)?;
-        let rva = read_u32(program, entry.checked_add(at)?)?;
-        program.image_base.checked_add(u64::from(rva))
-    };
+    let field = |k, at| entry_field(program, table, k, at);
     let (mut from, mut to) = (0, len / ENTRY_LEN);
     while from < to {
         let middle = from.midpoint(to);
@@ -242,6 +381,92 @@ fn runtime_function(program: &Program, va: u64) -> Option<Option<(u64, u64)>> {
         return Some(None);
     }
     Some(Some((field(entry, 0)?, field(entry, 8)?)))
+}
+
+/// Reads an address of an entry of the x64 exception table.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `table` - The table's address.
+/// * `k` - The entry.
+/// * `at` - The field's offset: 0 for where the code begins, 4 for where it
+///   ends, 8 for its unwind info.
+fn entry_field(program: &Program, table: u64, k: u64, at: u64) -> Option<u64> {
+    let entry = table.checked_add(k.checked_mul(ENTRY_LEN)?)?;
+    let rva = read_u32(program, entry.checked_add(at)?)?;
+    program.image_base.checked_add(u64::from(rva))
+}
+
+/// Lists the functions the x64 exception table registers a handler for that
+/// the loader kept no record of ([`crate::headers::Headers::exception_table`]).
+///
+/// At most the entries the file has room for are read, whatever the table
+/// states. One that cannot be read is left out, and so is a chained or
+/// indirect one whose head is listed itself. Unwind info that cannot be read
+/// counts as naming a handler.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+///
+/// # Returns
+///
+/// The functions as the unread, and as the found those that continue an entry
+/// the table does not hold, whose handler nothing else names.
+fn unkept(program: &Program) -> Read<BTreeSet<u64>> {
+    let (mut found, mut unread) = (BTreeSet::new(), BTreeSet::new());
+    let Some((table, len)) = program.headers.exception_table.filter(|_| program.is_64) else {
+        return Read { found, unread };
+    };
+    let handlers = &program.headers.exception_handlers;
+    let mut kept: Vec<u64> = handlers.iter().map(|h| h.function).collect();
+    kept.sort_unstable();
+    let entries = len.min(from_usize(program.bytes.len())) / ENTRY_LEN;
+    for k in 0..entries {
+        let field = |at| entry_field(program, table, k, at);
+        let (Some(begin), Some(end), Some(unwind)) = (field(0), field(4), field(8)) else {
+            continue;
+        };
+        if begin >= end || kept.binary_search(&begin).is_ok() {
+            continue;
+        }
+        if let Some(head) = continued(program, unwind) {
+            let start = entry_field(program, head, 0, 0);
+            let covering = start.and_then(|va| runtime_function(program, va)?);
+            if start.is_none() || covering.map(|(begin, _)| begin) != start {
+                found.insert(begin);
+            }
+        } else {
+            let first = program.read_va(unwind, 1).and_then(|b| b.first());
+            if first.is_none_or(|h| (h >> VERSION_BITS) & (HANDLER | CHAINED) != 0) {
+                unread.insert(begin);
+            }
+        }
+    }
+    Read { found, unread }
+}
+
+/// Returns where the entry that a chained or indirect one continues lies.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `unwind` - The entry's unwind info, whose low bit marks an indirect
+///   entry.
+///
+/// # Returns
+///
+/// Its address, or `None` where the entry has unwind info of its own or none
+/// that can be read.
+fn continued(program: &Program, unwind: u64) -> Option<u64> {
+    if unwind & 1 != 0 {
+        return Some(unwind & !1);
+    }
+    let &[first, _, count, _] = program.read_va(unwind, 4)?.first_chunk::<4>()?;
+    let codes = 2 * u64::from(count).next_multiple_of(2);
+    let after = unwind.checked_add(4 + codes)?;
+    ((first >> VERSION_BITS) & CHAINED != 0).then_some(after)
 }
 
 /// How far below its entry stack pointer an x64 function's frame lies.
@@ -271,8 +496,6 @@ pub(crate) struct Frame {
 /// it: none covers it, the entry is chained or indirect, or a code is not
 /// one a compiler's prologue has.
 pub(crate) fn frame(program: &Program, entry: u64) -> Option<Frame> {
-    /// The flag of unwind info that continues another entry's.
-    const CHAINED: u8 = 4;
     let (begin, unwind) = runtime_function(program, entry)??;
     let &[first, _, count, _] = program.read_va(unwind, 4)?.first_chunk::<4>()?;
     let version = first & ((1 << VERSION_BITS) - 1);
@@ -328,31 +551,25 @@ pub(crate) fn frame(program: &Program, entry: u64) -> Option<Frame> {
 /// `(parent entry, continuation)` pairs, sorted, each once.
 #[must_use]
 pub fn continuations(program: &Program) -> Vec<(u64, u64)> {
-    if !program.is_64 {
-        return Vec::new();
-    }
-    let names = HandlerNames::of(program);
     let mut out = Vec::new();
-    for h in &program.headers.exception_handlers {
-        match kind(program, &names, h) {
-            Kind::Cxx4(info) => {
-                if let Some(found) = cxx4(program, h.function, info) {
-                    out.extend(found.continuations.into_iter().map(|c| (h.function, c)));
-                }
+    each_handler(program, |records, h, kind| match kind {
+        Kind::Cxx4(info) => {
+            if let Some(found) = cxx4(program, records, h.function, info) {
+                out.extend(found.continuations.into_iter().map(|c| (h.function, c)));
             }
-            Kind::Seh => {
-                if let Some(found) = seh(program, h.function, h.data) {
-                    out.extend(
-                        found
-                            .iter()
-                            .filter(|f| resumes_parent(program, f))
-                            .map(|f| (f.parent, f.entry)),
-                    );
-                }
-            }
-            Kind::Cxx3(_) | Kind::Other => {}
         }
-    }
+        Kind::Seh => {
+            if let Some(found) = seh(program, records, h.function, h.data) {
+                out.extend(
+                    found
+                        .iter()
+                        .filter(|f| resumes_parent(program, f))
+                        .map(|f| (f.parent, f.entry)),
+                );
+            }
+        }
+        Kind::Cxx3(_) | Kind::Other => {}
+    });
     out.sort_unstable();
     out.dedup();
     out
@@ -374,24 +591,20 @@ pub fn continuations(program: &Program) -> Vec<(u64, u64)> {
 ///
 /// The guards of each function whose table holds any, by entry.
 #[must_use]
-pub(crate) fn guards(program: &Program) -> std::collections::BTreeMap<u64, Vec<Guard>> {
-    let mut out = std::collections::BTreeMap::new();
-    if !program.is_64 {
-        return out;
-    }
-    let names = HandlerNames::of(program);
-    for h in &program.headers.exception_handlers {
-        let found = match kind(program, &names, h) {
-            Kind::Cxx3(info) => cxx3_guards(program, h.function, info),
-            Kind::Cxx4(info) => cxx4_guards(program, h.function, info),
-            Kind::Seh => seh_guards(program, h.function, h.data),
+pub(crate) fn guards(program: &Program) -> Guards {
+    let mut out = BTreeMap::new();
+    let unread = each_handler(program, |records, h, kind| {
+        let found = match kind {
+            Kind::Cxx3(info) => cxx3_guards(program, records, h.function, info),
+            Kind::Cxx4(info) => cxx4_guards(program, records, h.function, info),
+            Kind::Seh => seh_guards(program, records, h.function, h.data),
             Kind::Other => None,
         };
         if let Some(found) = found.filter(|g| !g.is_empty()) {
             out.entry(h.function).or_insert(found);
         }
-    }
-    out
+    });
+    Read { found: out, unread }
 }
 
 /// Returns where the function the exception table declares at `parent`
@@ -441,33 +654,41 @@ fn state_spans(program: &Program, parent: u64, mut map: Vec<(u64, i64)>) -> Vec<
 
 /// Builds a guard from the states a try block spans.
 ///
+/// A block without an instruction in its states or without a clause makes
+/// none.
+///
 /// # Arguments
 ///
+/// * `records` - What the reading may still hold.
 /// * `spans` - The ranges of each state ([`state_spans`]).
-/// * `low` - The try block's lowest state.
-/// * `high` - Its highest.
+/// * `states` - The try block's states.
 /// * `clauses` - Its catch clauses.
+/// * `out` - Where the guard goes.
 ///
 /// # Returns
 ///
-/// The guard, or `None` when no instruction is in its states or it has no
-/// clause.
+/// `None` when the reading may hold no more.
 fn try_block(
+    records: &mut Records,
     spans: &[(u64, u64, i64)],
-    low: i64,
-    high: i64,
+    states: &std::ops::RangeInclusive<i64>,
     clauses: Vec<Clause>,
-) -> Option<Guard> {
+    out: &mut Vec<Guard>,
+) -> Option<()> {
     let ranges: Vec<(u64, u64)> = spans
         .iter()
-        .filter(|s| (low..=high).contains(&s.2))
+        .filter(|s| states.contains(&s.2))
         .map(|s| (s.0, s.1))
         .collect();
-    (!ranges.is_empty() && !clauses.is_empty()).then(|| Guard {
-        dialect: Dialect::Cxx,
-        ranges: crate::analysis::guards::merged(ranges),
-        clauses,
-    })
+    records.take(ranges.len())?;
+    if !ranges.is_empty() && !clauses.is_empty() {
+        out.push(Guard {
+            dialect: Dialect::Cxx,
+            ranges: crate::analysis::guards::merged(ranges),
+            clauses,
+        });
+    }
+    Some(())
 }
 
 /// Spells the declaration a catch handler names.
@@ -512,13 +733,19 @@ pub(crate) fn catch_decl(program: &Program, adjectives: u32, descriptor: Option<
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still hold.
 /// * `parent` - The function the record belongs to.
 /// * `info` - The `FuncInfo` address.
 ///
 /// # Returns
 ///
 /// The guards, or `None` when the maps do not hold together.
-fn cxx3_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> {
+fn cxx3_guards(
+    program: &Program,
+    records: &mut Records,
+    parent: u64,
+    info: u64,
+) -> Option<Vec<Guard>> {
     let base = program.image_base;
     let rva = |at: u64| {
         read_u32(program, at)
@@ -527,13 +754,16 @@ fn cxx3_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
     };
     let blocks = read_u32(program, info.wrapping_add(12))?;
     let n_ip = read_u32(program, info.wrapping_add(20))?;
-    if blocks == 0 || blocks > TRY_BLOCKS_MAX || n_ip > IP_MAP_MAX {
+    let capped =
+        records.capped(blocks, TRY_BLOCKS_MAX) < blocks || records.capped(n_ip, IP_MAP_MAX) < n_ip;
+    if blocks == 0 || capped {
         return None;
     }
     let tmap = rva(info.wrapping_add(16))?;
     let ipmap = rva(info.wrapping_add(24))?;
     let mut map = Vec::new();
     for k in 0..u64::from(n_ip) {
+        records.take(1)?;
         let at = ipmap.wrapping_add(k * 8);
         let ip = base.wrapping_add(u64::from(read_u32(program, at)?));
         let state = read_u32(program, at.wrapping_add(4))?.cast_signed();
@@ -542,27 +772,31 @@ fn cxx3_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
     let spans = state_spans(program, parent, map);
     let mut out = Vec::new();
     for block in 0..u64::from(blocks) {
+        records.take(1)?;
         let entry = tmap.wrapping_add(block * 20);
         let low = read_u32(program, entry)?.cast_signed();
         let high = read_u32(program, entry.wrapping_add(4))?.cast_signed();
-        let catches = read_u32(program, entry.wrapping_add(12))?.min(CATCHES_MAX);
+        let catches = read_u32(program, entry.wrapping_add(12))?;
         let handlers = rva(entry.wrapping_add(16))?;
         let mut clauses = Vec::new();
-        for clause in 0..u64::from(catches) {
+        for clause in 0..u64::from(records.capped(catches, CATCHES_MAX)) {
             let h = handlers.wrapping_add(clause * 20);
             let adjectives = read_u32(program, h)?;
             let funclet = rva(h.wrapping_add(12))?;
             if !crate::analysis::is_executable_va(program, funclet) {
                 return None;
             }
+            let caught = catch_decl(program, adjectives, rva(h.wrapping_add(4)));
+            records.clause(&caught)?;
             clauses.push(Clause {
-                kind: ClauseKind::Catch(catch_decl(program, adjectives, rva(h.wrapping_add(4)))),
+                kind: ClauseKind::Catch(caught),
                 funclet: Some(funclet),
                 resume: None,
                 selector: None,
             });
         }
-        out.extend(try_block(&spans, i64::from(low), i64::from(high), clauses));
+        let states = i64::from(low)..=i64::from(high);
+        try_block(records, &spans, &states, clauses, &mut out)?;
     }
     Some(out)
 }
@@ -578,13 +812,19 @@ fn cxx3_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still hold.
 /// * `parent` - The function the record belongs to.
 /// * `info` - The `FuncInfo4` address.
 ///
 /// # Returns
 ///
 /// The guards, or `None` when the record does not hold together.
-fn cxx4_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> {
+fn cxx4_guards(
+    program: &Program,
+    records: &mut Records,
+    parent: u64,
+    info: u64,
+) -> Option<Vec<Guard>> {
     /// `isSeparated`: the IP-to-state map is split by code segment.
     const SEPARATED: u8 = 0x02;
     let base = program.image_base;
@@ -601,13 +841,11 @@ fn cxx4_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
     }
     let try_map = base.wrapping_add(u64::from(read_u32(program, at)?));
     let ipmap = base.wrapping_add(u64::from(read_u32(program, at.wrapping_add(4))?));
-    let (n_ip, mut q) = compact(program, ipmap)?;
-    if n_ip > IP_MAP_MAX {
-        return None;
-    }
+    let (n_ip, mut q) = counted(program, records, ipmap, IP_MAP_MAX)?;
     let mut map = Vec::new();
     let mut ip = parent;
     for _ in 0..n_ip {
+        records.take(1)?;
         let (delta, next) = compact(program, q)?;
         let (state, next) = compact(program, next)?;
         q = next;
@@ -615,21 +853,16 @@ fn cxx4_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
         map.push((ip, i64::from(state) - 1));
     }
     let spans = state_spans(program, parent, map);
-    let (count, mut q) = compact(program, try_map)?;
-    if count > TRY_BLOCKS_MAX {
-        return None;
-    }
+    let (count, mut q) = counted(program, records, try_map, TRY_BLOCKS_MAX)?;
     let mut out = Vec::new();
     for _ in 0..count {
+        records.take(1)?;
         let (low, next) = compact(program, q)?;
         let (high, next) = compact(program, next)?;
         q = compact(program, next)?.1;
         let handlers = base.wrapping_add(u64::from(read_u32(program, q)?));
         q = q.wrapping_add(4);
-        let (catches, mut h) = compact(program, handlers)?;
-        if catches > CATCHES_MAX {
-            return None;
-        }
+        let (catches, mut h) = counted(program, records, handlers, CATCHES_MAX)?;
         let mut clauses = Vec::new();
         for _ in 0..catches {
             let flags = *program.read_va(h, 1)?.first()?;
@@ -668,14 +901,17 @@ fn cxx4_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
             if !crate::analysis::is_executable_va(program, funclet) {
                 return None;
             }
+            let caught = catch_decl(program, adjectives, descriptor);
+            records.clause(&caught)?;
             clauses.push(Clause {
-                kind: ClauseKind::Catch(catch_decl(program, adjectives, descriptor)),
+                kind: ClauseKind::Catch(caught),
                 funclet: Some(funclet),
                 resume,
                 selector: None,
             });
         }
-        out.extend(try_block(&spans, i64::from(low), i64::from(high), clauses));
+        let states = i64::from(low)..=i64::from(high);
+        try_block(records, &spans, &states, clauses, &mut out)?;
     }
     Some(out)
 }
@@ -689,6 +925,7 @@ fn cxx4_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still hold.
 /// * `parent` - The function the table belongs to.
 /// * `data` - The table's address.
 ///
@@ -696,8 +933,13 @@ fn cxx4_guards(program: &Program, parent: u64, info: u64) -> Option<Vec<Guard>> 
 ///
 /// The guards in table order, or `None` when the table does not hold
 /// together ([`seh`]).
-fn seh_guards(program: &Program, parent: u64, data: u64) -> Option<Vec<Guard>> {
-    seh(program, parent, data)?;
+fn seh_guards(
+    program: &Program,
+    records: &mut Records,
+    parent: u64,
+    data: u64,
+) -> Option<Vec<Guard>> {
+    seh(program, records, parent, data)?;
     let count = read_u32(program, data)?;
     let base = program.image_base;
     let end = parent_end(program, parent);
@@ -851,8 +1093,14 @@ impl HandlerNames {
 ///
 /// * `program` - The loaded image.
 /// * `names` - The handler-name lookups for this walk.
+/// * `records` - What the reading may still hold.
 /// * `h` - The handler record.
-fn kind(program: &Program, names: &HandlerNames, h: &ExceptionHandler) -> Kind {
+fn kind(
+    program: &Program,
+    names: &HandlerNames,
+    records: &mut Records,
+    h: &ExceptionHandler,
+) -> Kind {
     let name = names.name(program, h.handler).unwrap_or_default();
     let info = read_u32(program, h.data).map(|rva| program.image_base.wrapping_add(u64::from(rva)));
     let cxx3 =
@@ -871,16 +1119,21 @@ fn kind(program: &Program, names: &HandlerNames, h: &ExceptionHandler) -> Kind {
     if !name.is_empty() {
         return Kind::Other;
     }
-    match cxx3 {
+    let told = match cxx3 {
         Some(i) => Kind::Cxx3(i),
-        None if seh(program, h.function, h.data).is_some() => Kind::Seh,
+        None if seh(program, records, h.function, h.data).is_some() => Kind::Seh,
         None => match info {
-            Some(i) if cxx4(program, h.function, i).is_some_and(|f| !f.funclets.is_empty()) => {
+            Some(i)
+                if cxx4(program, records, h.function, i)
+                    .is_some_and(|f| !f.funclets.is_empty()) =>
+            {
                 Kind::Cxx4(i)
             }
             _ => Kind::Other,
         },
-    }
+    };
+    records.guessed();
+    told
 }
 
 /// Reads a compact integer, the encoding `FuncInfo4` uses for its counts,
@@ -918,6 +1171,23 @@ fn compact(program: &Program, at: u64) -> Option<(u32, u64)> {
     Some((v >> shift, at.wrapping_add(from_usize(len))))
 }
 
+/// Reads the compact count a map of a `FuncInfo4` opens with.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `records` - Notes a map over the cap.
+/// * `at` - Where the map begins.
+/// * `most` - The most entries it may have.
+///
+/// # Returns
+///
+/// The count and the first entry's address, or `None` for more entries than
+/// that and as [`compact`].
+fn counted(program: &Program, records: &mut Records, at: u64, most: u32) -> Option<(u32, u64)> {
+    compact(program, at).filter(|&(count, _)| records.capped(count, most) == count)
+}
+
 /// Reads the funclets a `FuncInfo4` names.
 ///
 /// The header byte says which maps are present; the unwind map is a count
@@ -929,6 +1199,7 @@ fn compact(program: &Program, at: u64) -> Option<(u32, u64)> {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still hold.
 /// * `parent` - The function the record belongs to.
 /// * `info` - The `FuncInfo4` address.
 ///
@@ -937,7 +1208,7 @@ fn compact(program: &Program, at: u64) -> Option<(u32, u64)> {
 /// The funclets and continuations, or `None` when the record does not hold
 /// together: a funclet outside the code, a count beyond reason, bytes off
 /// the image.
-fn cxx4(program: &Program, parent: u64, info: u64) -> Option<Cxx4> {
+fn cxx4(program: &Program, records: &mut Records, parent: u64, info: u64) -> Option<Cxx4> {
     let base = program.image_base;
     let code =
         |rva: u32| crate::analysis::is_executable_va(program, base.wrapping_add(u64::from(rva)));
@@ -962,11 +1233,9 @@ fn cxx4(program: &Program, parent: u64, info: u64) -> Option<Cxx4> {
     let mut out = Vec::new();
     let mut continuations = Vec::new();
     if let Some(map) = unwind_map {
-        let (count, mut q) = compact(program, map)?;
-        if count > STATES_MAX {
-            return None;
-        }
+        let (count, mut q) = counted(program, records, map, STATES_MAX)?;
         for state in 0..count {
+            records.take(1)?;
             let (word, next) = compact(program, q)?;
             q = next;
             if word & 3 != 0 {
@@ -988,21 +1257,17 @@ fn cxx4(program: &Program, parent: u64, info: u64) -> Option<Cxx4> {
         }
     }
     if let Some(map) = try_map {
-        let (count, mut q) = compact(program, map)?;
-        if count > TRY_BLOCKS_MAX {
-            return None;
-        }
+        let (count, mut q) = counted(program, records, map, TRY_BLOCKS_MAX)?;
         for block in 0..count {
+            records.take(1)?;
             for _ in 0..3 {
                 q = compact(program, q)?.1;
             }
             let handlers = base.wrapping_add(u64::from(read_u32(program, q)?));
             q = q.wrapping_add(4);
-            let (catches, mut h) = compact(program, handlers)?;
-            if catches > CATCHES_MAX {
-                return None;
-            }
+            let (catches, mut h) = counted(program, records, handlers, CATCHES_MAX)?;
             for clause in 0..catches {
+                records.take(1)?;
                 let flags = *program.read_va(h, 1)?.first()?;
                 h = h.wrapping_add(1);
                 if flags & 0x01 != 0 {
@@ -1056,10 +1321,21 @@ fn cxx4(program: &Program, parent: u64, info: u64) -> Option<Cxx4> {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still hold.
 /// * `parent` - The function the record belongs to.
 /// * `info` - The `FuncInfo` address.
 /// * `out` - Where the funclets go.
-fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
+///
+/// # Returns
+///
+/// `None` when the reading may hold no more; `out` has those before.
+fn cxx3(
+    program: &Program,
+    records: &mut Records,
+    parent: u64,
+    info: u64,
+    out: &mut Vec<Funclet>,
+) -> Option<()> {
     let base = program.image_base;
     let rva = |at: u64| {
         read_u32(program, at)
@@ -1071,7 +1347,8 @@ fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
         read_u32(program, info.wrapping_add(4)),
         rva(info.wrapping_add(8)),
     ) {
-        for state in 0..states.min(STATES_MAX) {
+        for state in 0..records.capped(states, STATES_MAX) {
+            records.take(1)?;
             let at = map.wrapping_add(u64::from(state) * 8 + 4);
             if let Some(action) = rva(at)
                 && code(action)
@@ -1088,7 +1365,8 @@ fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
         read_u32(program, info.wrapping_add(12)),
         rva(info.wrapping_add(16)),
     ) {
-        for block in 0..blocks.min(TRY_BLOCKS_MAX) {
+        for block in 0..records.capped(blocks, TRY_BLOCKS_MAX) {
+            records.take(1)?;
             let entry = tmap.wrapping_add(u64::from(block) * 20);
             let (Some(catches), Some(handlers)) = (
                 read_u32(program, entry.wrapping_add(12)),
@@ -1096,7 +1374,8 @@ fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
             ) else {
                 continue;
             };
-            for clause in 0..catches.min(CATCHES_MAX) {
+            for clause in 0..records.capped(catches, CATCHES_MAX) {
+                records.take(1)?;
                 let at = handlers.wrapping_add(u64::from(clause) * 20 + 12);
                 if let Some(handler) = rva(at)
                     && code(handler)
@@ -1110,6 +1389,7 @@ fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
             }
         }
     }
+    Some(())
 }
 
 /// Reads a scope table's funclets.
@@ -1123,6 +1403,7 @@ fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still hold.
 /// * `parent` - The function the table belongs to.
 /// * `data` - The table's address.
 ///
@@ -1131,9 +1412,9 @@ fn cxx3(program: &Program, parent: u64, info: u64, out: &mut Vec<Funclet>) {
 /// The funclets, or `None` when the bytes do not hold together as a scope
 /// table: a count of zero or beyond reason, a range outside the code, a
 /// handler that is neither a funclet nor the constant.
-fn seh(program: &Program, parent: u64, data: u64) -> Option<Vec<Funclet>> {
+fn seh(program: &Program, records: &mut Records, parent: u64, data: u64) -> Option<Vec<Funclet>> {
     let count = read_u32(program, data)?;
-    if count == 0 || count > SCOPES_MAX {
+    if count == 0 || records.capped(count, SCOPES_MAX) < count {
         return None;
     }
     let base = program.image_base;
@@ -1141,6 +1422,7 @@ fn seh(program: &Program, parent: u64, data: u64) -> Option<Vec<Funclet>> {
         |rva: u32| crate::analysis::is_executable_va(program, base.wrapping_add(u64::from(rva)));
     let mut out = Vec::new();
     for i in 0..count {
+        records.take(1)?;
         let rec = data.wrapping_add(4 + u64::from(i) * 16);
         let begin = read_u32(program, rec)?;
         let end = read_u32(program, rec.wrapping_add(4))?;
@@ -1298,7 +1580,7 @@ mod tests {
             data.extend_from_slice(&v.to_le_bytes());
         }
         let p = image(&data, Some("__C_specific_handler"));
-        let found = guards(&p);
+        let found = guards(&p).found;
         let rows = &found[&(BASE + 0x1000)];
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -1309,6 +1591,50 @@ mod tests {
             ]
         );
         assert_eq!(rows[1].ranges, [(BASE + 0x1010, BASE + 0x1020)]);
+    }
+
+    /// Functions that share a table of guards have them up to what a reading
+    /// may hold, and the ones after that none.
+    ///
+    /// The table's hundred try blocks each span every state, so each guard
+    /// has the hundred ranges of its function.
+    ///
+    /// # Panics
+    ///
+    /// When more functions or fewer have guards.
+    #[test]
+    fn shared_try_blocks_stop_at_what_a_reading_may_hold() {
+        let mut data = Vec::new();
+        for word in [0x2004u32, 0x1993_0522, 0, 0, 100, 0x2020, 200, 0x27f0] {
+            data.extend(word.to_le_bytes());
+        }
+        for word in [0u32, 0, 0, 1, 0x2e30].repeat(100) {
+            data.extend(word.to_le_bytes());
+        }
+        for k in 0..200u32 {
+            data.extend((0x1100 + k).to_le_bytes());
+            data.extend((k % 2).to_le_bytes());
+        }
+        for word in [0x40u32, 0, 0, 0x1100, 0] {
+            data.extend(word.to_le_bytes());
+        }
+        let mut p = image(&data, Some("__CxxFrameHandler3"));
+        let first = p.headers.exception_handlers[0].clone();
+        p.headers.exception_handlers = (0..20)
+            .map(|k| ExceptionHandler {
+                function: first.function + k,
+                ..first.clone()
+            })
+            .collect();
+        let found = guards(&p).found;
+        let ranges = |g: &Guard| g.ranges.len();
+        let shapes: Vec<(usize, usize)> = found
+            .values()
+            .map(|rows| (rows.len(), rows.iter().map(ranges).sum()))
+            .collect();
+        assert_eq!(shapes, [(100, 10_000); 6]);
+        let after: Vec<u64> = (6..20).map(|k| first.function + k).collect();
+        assert!(guards(&p).unread.into_iter().eq(after));
     }
 
     /// A scope table names the `__finally`, the filter and the `__except` body.
@@ -1535,7 +1861,7 @@ mod tests {
         d[0xd0..0xdc].copy_from_slice(b".?AVError@@\0");
         let mut p = image(&d, Some("__CxxFrameHandler3"));
         p.function_ranges = vec![(BASE + 0x1000, BASE + 0x1100)];
-        let found = guards(&p);
+        let found = guards(&p).found;
         assert_eq!(
             found.get(&(BASE + 0x1000)),
             Some(&vec![Guard {
@@ -1578,7 +1904,7 @@ mod tests {
         d[0xa0..0xa5].copy_from_slice(&[2 << 1, 4 << 1, 1 << 1, 0xc << 1, 0]);
         let mut p = image(&d, Some("__CxxFrameHandler4"));
         p.function_ranges = vec![(BASE + 0x1000, BASE + 0x1100)];
-        let found = guards(&p);
+        let found = guards(&p).found;
         assert_eq!(
             found.get(&(BASE + 0x1000)),
             Some(&vec![Guard {
@@ -1606,7 +1932,7 @@ mod tests {
     fn a_scope_table_record_is_a_guard() {
         let mut p = image(&scope_table(), Some("__C_specific_handler"));
         p.function_ranges = vec![(BASE + 0x1000, BASE + 0x1400)];
-        let found = guards(&p);
+        let found = guards(&p).found;
         let seh = |ranges, kind, funclet, resume| Guard {
             dialect: Dialect::Seh,
             ranges,

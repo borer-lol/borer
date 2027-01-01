@@ -29,16 +29,16 @@ mod switch;
 pub(crate) use returns::infer as infer_returns;
 
 use super::functions::helpers::is_noreturn_name;
-use super::functions::{build_callers_and_names, fuel_for, mix, push_site};
+use super::functions::room::Room;
+use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
     read_word, seeds,
 };
 use crate::isa::rv::{self, Alu, FOp, Flow, Insn, Op, RA, Reg, T0, Xlen, ZERO};
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
-/// Most instructions one walk decodes.
-const WALK_MAX: usize = 1 << 18;
 /// Where every fingerprint starts: the FNV-1a offset basis.
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -228,10 +228,20 @@ struct Walked {
     tables: BTreeMap<u64, switch::Table>,
     /// Its branches and jumps targeting each address.
     sources: BTreeMap<u64, Vec<u64>>,
-    /// The instructions decoded by every pass of the walk ([`walk`]).
+    /// The entries read of the jump tables it reached, one refused included.
+    cases: usize,
+    /// The instructions and cases taken by every pass of the walk ([`walk`]).
     spent: usize,
     /// Whether the walk stopped at [`WALK_MAX`] with paths left.
     capped: bool,
+}
+
+impl Walked {
+    /// Counts the instructions the walk holds and the jump table entries it
+    /// read, which its cap is counted in.
+    fn cost(&self) -> usize {
+        self.seen.len().saturating_add(self.cases)
+    }
 }
 
 /// What every walk shares.
@@ -282,20 +292,22 @@ fn walk(cx: &Ctx<'_>, entry: u64) -> Walked {
     let mut first = true;
     loop {
         let mut w = walk_refusing(cx, entry, &refused);
-        spent += w.seen.len();
-        w.spent = spent;
+        spent += w.cost();
         let stale: Vec<u64> = w
             .tables
             .iter()
             .filter(|(site, t)| {
                 w.seen
                     .get(site)
-                    .and_then(|jr| switch::resolve(cx.program, &w.seen, &w.sources, jr, cx.xlen))
+                    .and_then(|jr| {
+                        switch::resolve(cx.program, &w.seen, &w.sources, jr, cx.xlen, &mut spent)
+                    })
                     .as_ref()
                     != Some(*t)
             })
             .map(|(site, _)| *site)
             .collect();
+        w.spent = spent;
         if stale.is_empty() {
             return w;
         }
@@ -326,6 +338,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         resolved: BTreeMap::new(),
         tables: BTreeMap::new(),
         sources: BTreeMap::new(),
+        cases: 0,
         spent: 0,
         capped: false,
     };
@@ -335,7 +348,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         if w.seen.contains_key(&va) {
             continue;
         }
-        if w.seen.len() >= WALK_MAX {
+        if from_usize(w.cost()) >= WALK_MAX {
             w.capped = true;
             break;
         }
@@ -373,17 +386,19 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
                 }
             }
             (Flow::Jump, None) if !refused.contains(&va) => {
-                if let Some(t) = switch::resolve(cx.program, &w.seen, &w.sources, &i, cx.xlen)
-                    .filter(|t| {
-                        !t.targets
-                            .iter()
-                            .any(|c| *c != entry && cx.starts.contains(c))
-                    })
-                {
-                    for &case in &t.targets {
-                        w.followed.insert(case);
-                        pending.push((case, None));
-                    }
+                let table =
+                    switch::resolve(cx.program, &w.seen, &w.sources, &i, cx.xlen, &mut w.cases);
+                if from_usize(w.cost()) >= WALK_MAX {
+                    w.capped = true;
+                    break;
+                }
+                if let Some(t) = table.filter(|t| {
+                    !t.targets
+                        .iter()
+                        .any(|c| *c != entry && cx.starts.contains(c))
+                }) {
+                    w.followed.extend(&t.targets);
+                    pending.extend(t.targets.iter().map(|&case| (case, None)));
                     w.tables.insert(va, t);
                 }
             }
@@ -678,7 +693,10 @@ struct Walks {
     walked: BTreeMap<u64, Walked>,
     /// Instructions left to decode.
     fuel: u64,
-    /// Whether the fuel ran out, or the cancel flag in force was raised.
+    /// What the walks may still keep.
+    room: Room,
+    /// Whether the fuel or the room ran out, or the cancel flag in force was
+    /// raised.
     incomplete: bool,
 }
 
@@ -700,8 +718,13 @@ impl Walks {
                 break;
             }
             let w = walk(cx, e);
-            self.incomplete |= w.capped;
-            self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
+            self.fuel = self.fuel.saturating_sub(from_usize(w.spent));
+            let cases: usize = w.tables.values().map(|t| t.targets.len()).sum();
+            if !self.room.keep(e, w.seen.len() + cases, w.capped) {
+                self.fuel = 0;
+                self.incomplete = true;
+                break;
+            }
             for &c in &w.callees {
                 if cx.starts.insert(c) || !self.walked.contains_key(&c) {
                     queue.push(c);
@@ -841,6 +864,7 @@ pub(crate) fn discover(program: &Program, xlen: Xlen) -> Analysis {
     let mut walks = Walks {
         walked: BTreeMap::new(),
         fuel: fuel_for(program),
+        room: Room::of(program),
         incomplete: false,
     };
     walk_named(&mut cx, &mut walks, seeds);
@@ -864,10 +888,7 @@ pub(crate) fn discover(program: &Program, xlen: Xlen) -> Analysis {
     for (e, w) in stale {
         walks.walked.entry(e).or_insert(w);
     }
-    let mut analysis = Analysis {
-        incomplete: walks.incomplete,
-        ..Analysis::default()
-    };
+    let mut analysis = walks.room.analysis(walks.incomplete);
     let kept: Vec<(u64, &Walked)> = walks
         .walked
         .iter()

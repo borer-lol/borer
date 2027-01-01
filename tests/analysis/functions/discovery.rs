@@ -1495,29 +1495,28 @@ fn a_guess_rejected_on_its_second_walk_stays_dropped() {
 /// runs out before the second.
 ///
 /// `main` jumps to a `ret` that `other` calls, so `main` is due a second
-/// walk; 160 functions each jumping into one long run of `nop`s spend the
-/// fuel in the wave that walks all three.
+/// walk; 160 functions after both, each jumping into one long run of
+/// `nop`s, spend the fuel in the wave that walks all three.
 #[test]
 fn an_arm64_walk_due_again_stays_when_the_fuel_runs_out() {
-    const MAIN: u64 = TEXT + 0x320;
     let mut words = vec![0_u32; 0x100];
-    for (k, w) in (0..160).zip(&mut words) {
-        *w = 0x1400_0101 - k; // ASM: b 0x401404
+    words[0] = 0x1400_0001; // ASM: main: b 0x401004
+    words[1] = 0xd65f_03c0; // ASM: ret
+    words[8] = 0x97ff_fff9; // ASM: other: bl 0x401004
+    words[9] = 0xd65f_03c0; // ASM: ret
+    for (k, w) in (0..160).zip(&mut words[0x40..]) {
+        *w = 0x1400_00c1 - k; // ASM: b 0x401404
     }
-    words[0xc0] = 0x9400_0009; // ASM: other: bl 0x401324
-    words[0xc1] = 0xd65f_03c0; // ASM: ret
-    words[0xc8] = 0x1400_0001; // ASM: main: b 0x401324
-    words[0xc9] = 0xd65f_03c0; // ASM: ret
     words.resize(0x4100, 0xd503_201f); // ASM: nop
     words.push(0xd65f_03c0); // ASM: ret
     let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let starts: Vec<u64> = (0..160)
-        .map(|k| TEXT + 4 * k)
-        .chain([TEXT + 0x300, MAIN])
+        .map(|k| TEXT + 0x100 + 4 * k)
+        .chain([TEXT, TEXT + 0x20])
         .collect();
-    let a = symbolized(Arch::Arm64, code, MAIN, &starts);
+    let a = symbolized(Arch::Arm64, code, TEXT, &starts);
     assert!(a.incomplete, "the fuel ran out");
-    assert!(a.function(MAIN).is_some(), "main keeps its first walk");
+    assert!(a.function(TEXT).is_some(), "main keeps its first walk");
 }
 
 /// An ARM32 function due a second walk keeps its first one when the fuel

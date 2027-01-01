@@ -5,6 +5,52 @@ use super::super::helpers::{goes_through_fs, sets_nonzero_status};
 use super::*;
 
 impl WalkState<'_> {
+    /// Whether the code a call reaches can be seen to return.
+    ///
+    /// It returns when the function walked from it, or from the end of the
+    /// thunk chain it opens with, has a `ret`, or when the chain ends in an
+    /// indirect jump that is not through a no-return import's slot: a
+    /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
+    /// handed does. A function whose own `catch` or `__except` may resume it
+    /// ([`SplitWatch::may_catch`]) returns too, however its walked paths end,
+    /// and so may one that was not read whole ([`Room::read_short`]).
+    /// Each link may open with an `endbr`, as a procedure linkage table built
+    /// for indirect-branch tracking does (`endbr64; bnd jmp [slot]`). What cannot be seen, a callee not walked or one
+    /// whose every way out is another call, is left to the evidence.
+    ///
+    /// # Arguments
+    ///
+    /// * `t` - The callee.
+    pub(super) fn can_return(&self, t: u64) -> bool {
+        /// Most jumps followed through a thunk chain.
+        const CHAIN_MAX: usize = 4;
+        let program = self.worker.cursors.program;
+        let bitness = self.worker.cursors.bitness;
+        let mut va = t;
+        for _ in 0..CHAIN_MAX {
+            if self.returning.contains(&va) || self.split.may_catch(va) || self.room.read_short(va)
+            {
+                return true;
+            }
+            let Some(i) = past_endbr(program, bitness, va) else {
+                return false;
+            };
+            match i.flow_control() {
+                FlowControl::UnconditionalBranch if i.op0_kind() != OpKind::Memory => {
+                    va = i.near_branch_target();
+                    if self.noreturn.contains(va) {
+                        return false;
+                    }
+                }
+                FlowControl::IndirectBranch => {
+                    return slot_jump(&i).is_none_or(|slot| !self.noreturn_slots.contains(&slot));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Tells whether a walked function's own code never returns: no block
     /// returns or leaves the function by a jump, and either some path ends,
     /// each that does at a trap or at a call to a function known never to
@@ -22,19 +68,20 @@ impl WalkState<'_> {
     /// speculation runs. So may a jump table read short, an instruction that
     /// did not decode, and code the runtime resumes the function at after a
     /// fault ([`Self::may_resume`]). None of these is taken as proof. A walk
-    /// the fuel cut has an edge to a block it lacks, so it is none either, nor
-    /// is a function no block was read of.
+    /// that was cut short is none either ([`Room::read_short`]), nor is a
+    /// function no block was read of.
     ///
     /// A function that catches is never proven so: the throw or fault its
     /// path ends in may be the one it catches, and it then goes on at code
     /// the walk may not have. `__CxxFrameHandler3` names that code only
-    /// through its catch funclets, found later.
+    /// through its catch funclets, found later. One whose table was not read
+    /// may be such a function.
     ///
     /// # Arguments
     ///
     /// * `f` - The walked function.
     pub(super) fn ends_every_path(&self, f: &Function) -> bool {
-        if self.split.catching.contains(&f.entry) {
+        if self.split.may_catch(f.entry) || self.room.read_short(f.entry) {
             return false;
         }
         let inside: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();

@@ -844,7 +844,7 @@ fn recorded(
     functions: &BTreeSet<String>,
     budget: &mut usize,
 ) -> (Record, usize) {
-    let skip = usize::from(added.starts_with("//"));
+    let skip = added.lines().take_while(|l| l.starts_with("//")).count();
     let definition = added.split_inclusive('\n').skip(skip).collect::<String>();
     let origins = rendered
         .origins
@@ -1042,6 +1042,11 @@ fn export_with(
                 Written::Cut
             }
             (None, text) => {
+                if text.is_some() {
+                    for note in crate::analysis::render::text_notes(program, analysis, entry) {
+                        let _ = writeln!(out, "{note}");
+                    }
+                }
                 hoisted.add(&name, entry, text, &mut out);
                 text.map_or(Written::Failed, |_| Written::Body)
             }
