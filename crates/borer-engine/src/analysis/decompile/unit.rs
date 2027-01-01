@@ -983,22 +983,8 @@ fn defined_body(
     entry: u64,
     name: &str,
 ) -> Option<Declared> {
-    let polished = |text: &str, shown: &Shown| {
-        let text = Traced::new(text.to_owned(), None);
-        polish_at(
-            text,
-            overlay.passes,
-            program,
-            analysis,
-            overlay,
-            entry,
-            shown,
-        )
-    };
-    let text = tables::inline_tables(
-        &read_callee((program, analysis, overlay, entry), polished)?,
-        program,
-    );
+    let text = polished_callee((program, analysis, overlay, entry))?;
+    let text = tables::inline_tables(&text, program);
     let notes_global = |l: &str| l.contains("// @ ") || l.contains("// TLS slot");
     if text.lines().any(|l| l.starts_with("// layout "))
         || text
