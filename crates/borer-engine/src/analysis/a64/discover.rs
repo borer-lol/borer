@@ -40,7 +40,7 @@ use super::refs::{self, Tracker};
 use super::switch::{self, Table};
 use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
-use crate::analysis::functions::room::{Room, block_records, merged};
+use crate::analysis::functions::room::{Room, block_records};
 use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, WALK_MAX, build_callers_and_names,
     fuel_for, mix, push_site,

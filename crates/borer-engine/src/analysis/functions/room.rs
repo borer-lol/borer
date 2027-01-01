@@ -192,25 +192,8 @@ pub(super) fn code_bytes(program: &Program) -> u64 {
         let end = s.file_off.0.saturating_add(s.file_size);
         (s.file_off.0.min(len), end.min(len))
     });
-    merged(spans.collect())
+    crate::analysis::guards::merged(spans.collect())
         .iter()
         .map(|(start, end)| end - start)
         .sum()
-}
-
-/// Merges extents into sorted, disjoint ones.
-///
-/// # Arguments
-///
-/// * `extents` - `(start, end)` pairs in any order, `end` exclusive.
-pub(in crate::analysis) fn merged(mut extents: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    extents.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
-    for (lo, hi) in extents {
-        match out.last_mut() {
-            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-            Some(_) | None => out.push((lo, hi)),
-        }
-    }
-    out
 }
