@@ -81,6 +81,25 @@ impl Field {
     }
 }
 
+/// Counts the rows [`rows`] would print without spelling any declarations.
+///
+/// # Arguments
+///
+/// * `overlay` - The user's stated fields, prototypes and variables.
+///
+/// # Returns
+///
+/// One row per class, prototype and individual variable.
+#[must_use]
+pub fn row_count(overlay: &Overlay) -> usize {
+    let variables: usize = overlay
+        .vars
+        .values()
+        .map(std::collections::BTreeMap::len)
+        .sum();
+    overlay.fields.len() + overlay.prototypes.len() + variables
+}
+
 /// Lists what an overlay states beyond its types and their applications,
 /// as rows of the `types` listing ([`utypes::list_tsv`]).
 ///
@@ -1377,6 +1396,42 @@ fn apart(widths: &mut utypes::Widths<'_>, fields: &BTreeMap<u64, Field>) -> Resu
 mod tests {
     use super::Field;
     use crate::analysis::Overlay;
+
+    /// Counts a whole class once and every variable separately.
+    ///
+    /// # Panics
+    ///
+    /// If the unfiltered count differs from the listing.
+    #[test]
+    fn stated_count_agrees_with_the_rendered_rows() {
+        use crate::analysis::protos::{Proto, Var, VarKey};
+        let mut o = Overlay::default();
+        o.prototypes.insert(
+            1,
+            Proto {
+                ret: None,
+                conv: None,
+                params: Vec::new(),
+                variadic: false,
+            },
+        );
+        for i in [0u8, 1] {
+            let name = format!("item{i}");
+            o.fields.entry("Pair".into()).or_default().insert(
+                u64::from(i),
+                Field {
+                    name: name.clone(),
+                    ty: None,
+                },
+            );
+            o.vars
+                .entry(1)
+                .or_default()
+                .insert(VarKey::Param(i), Var { name, ty: None });
+        }
+        assert_eq!(super::row_count(&o), 4);
+        assert_eq!(super::row_count(&o), super::rows(&o).len());
+    }
 
     /// The overlay the binary's own name tables are read under keeps the
     /// stated fields, so what is read under it is keyed by them too.
