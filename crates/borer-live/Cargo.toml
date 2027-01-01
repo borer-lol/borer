@@ -18,7 +18,7 @@ name = "cpu"
 path = "../../tests/live/cpu.rs"
 
 [dependencies]
-borer-engine = { version = "0.3.6", path = "../borer-engine" }
+borer-engine = { version = "0.3.7", path = "../borer-engine" }
 # the allocator borer links (through mimalloc): its `mi_collect` hands free
 # memory back ([`release_free_memory`])
 libmimalloc-sys = "0.1.49"
