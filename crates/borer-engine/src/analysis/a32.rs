@@ -38,11 +38,13 @@ mod returns;
 mod tests;
 
 use super::functions::helpers::{exits_on_status_name, is_noreturn_name};
-use super::functions::{build_callers_and_names, fuel_for, mix, push_site};
+use super::functions::room::Room;
+use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, seeds};
 use crate::isa::a32::{
     self, Cond, DpKind, Flow, Index, Insn, ItState, Mode, Offset, Op, Operand, PC,
 };
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
 /// Rounds of gap guessing: a guess the walks found after it show to be
@@ -51,8 +53,6 @@ const GAP_ROUNDS: usize = 2;
 /// Rounds of tail-call promotion ([`outline::outlines`]): a promoted block walked as
 /// a function of its own can tail-call on into another.
 const OUTLINE_ROUNDS: usize = 4;
-/// Most instructions one walk decodes.
-const WALK_MAX: usize = 1 << 18;
 /// Most times a walk is made again with the paths that ran into its own
 /// literals ended there ([`walk`]).
 const POOL_ROUNDS: usize = 2;
@@ -401,13 +401,20 @@ fn unshifted_index(older: &[&Insn], j: &Insn, cmp: usize, rn: a32::Reg) -> Optio
 /// * `program` - The image.
 /// * `seen` - The walk's instructions by address.
 /// * `j` - The indirect jump.
+/// * `cases` - Takes the entries to be read, those of a table refused too.
 ///
 /// # Returns
 ///
 /// The table, or `None` when the jump is no dispatch the walk can bound.
-fn table(program: &Program, seen: &BTreeMap<u64, Insn>, j: &Insn) -> Option<Table> {
+fn table(
+    program: &Program,
+    seen: &BTreeMap<u64, Insn>,
+    j: &Insn,
+    cases: &mut usize,
+) -> Option<Table> {
     let older = before(seen, j.va);
     let count = bound(&older, j)?.min(TABLE_MAX);
+    *cases = cases.saturating_add(usize::try_from(count).ok()?);
     let word = |at: u64, n: usize| -> Option<u64> {
         let b = program.read_va(at, n)?;
         Some(
@@ -567,6 +574,9 @@ struct Walked {
     followed: BTreeSet<u64>,
     /// The jump tables it resolved, by the address of their dispatch.
     tables: BTreeMap<u64, Table>,
+    /// The entries read of every jump table it reached, one refused or left
+    /// out for the cap included.
+    cases: usize,
     /// Whether a path ran into bytes that decode to no instruction.
     bad: bool,
     /// Whether a path leaves the function: a return, a jump through a
@@ -576,13 +586,51 @@ struct Walked {
     into: BTreeSet<u64>,
     /// The known starts its jumps reach: tail calls.
     tails: BTreeSet<u64>,
-    /// The instructions decoded for it, over every time it was made
-    /// ([`walk`]): what it costs the fuel.
+    /// The instructions and jump table cases taken for it, over every time it
+    /// was made ([`walk`]): what it costs the fuel.
     spent: usize,
     /// The functions it calls that its bytes show never return: a call
     /// of theirs that the finished walk holds runs into the walk's own
     /// literals ([`into_pool`]).
     ends: BTreeSet<u64>,
+}
+
+impl Walked {
+    /// Counts the instructions the walk holds and the jump table entries it
+    /// read, which [`WALK_MAX`] bounds.
+    fn cost(&self) -> usize {
+        self.seen.len().saturating_add(self.cases)
+    }
+
+    /// Tells whether the walk is at [`WALK_MAX`].
+    fn capped(&self) -> bool {
+        from_usize(self.cost()) >= WALK_MAX
+    }
+
+    /// Tells whether the walk is at a cap, its own or [`WALK_MAX`].
+    ///
+    /// # Arguments
+    ///
+    /// * `limit` - The most instructions it may hold.
+    fn full(&self, limit: usize) -> bool {
+        self.seen.len() >= limit || self.capped()
+    }
+
+    /// Follows the cases of a jump table, unless reading it took the walk to
+    /// a cap: the table is then left out, and the walk ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table.
+    /// * `limit` - The most instructions the walk may hold.
+    /// * `pending` - Takes the cases.
+    fn follow_table(&mut self, table: Table, limit: usize, pending: &mut Vec<(u64, ItState)>) {
+        if !self.full(limit) {
+            self.followed.extend(&table.targets);
+            pending.extend(table.targets.iter().map(|&t| (t, ItState::default())));
+            self.tables.insert(table.site, table);
+        }
+    }
 }
 
 /// Walks one function from its entry.
@@ -618,7 +666,7 @@ fn walk(
 ) -> Walked {
     let mut stops = BTreeSet::new();
     let mut w = walk_until(program, entry, starts, noreturn, guess, &stops);
-    let mut spent = w.seen.len();
+    let mut spent = w.cost();
     for _ in 0..POOL_ROUNDS {
         let into = into_pool(&w);
         if into.is_empty() {
@@ -626,7 +674,7 @@ fn walk(
         }
         stops.extend(into);
         w = walk_until(program, entry, starts, noreturn, guess, &stops);
-        spent = spent.saturating_add(w.seen.len());
+        spent = spent.saturating_add(w.cost());
     }
     let reached: BTreeSet<u64> = w
         .seen
@@ -637,7 +685,7 @@ fn walk(
     if !stops.is_subset(&reached) {
         stops.retain(|s| reached.contains(s));
         w = walk_until(program, entry, starts, noreturn, guess, &stops);
-        spent = spent.saturating_add(w.seen.len());
+        spent = spent.saturating_add(w.cost());
     }
     w.spent = spent;
     let ends: BTreeSet<u64> = w
@@ -728,12 +776,16 @@ fn walk_until(
     stops: &BTreeSet<u64>,
 ) -> Walked {
     let mut w = Walked::default();
-    let limit = if guess.is_some() { GUESS_MAX } else { WALK_MAX };
+    let limit = if guess.is_some() {
+        GUESS_MAX
+    } else {
+        usize::MAX
+    };
     let mut pending: Vec<(u64, ItState)> = vec![(entry, ItState::default())];
     let leaves = |t: u64| t != entry && starts.contains(&t);
     while let Some((va, mut it)) = pending.pop() {
         if w.seen.contains_key(&va)
-            || w.seen.len() >= limit
+            || w.full(limit)
             || (guess.is_some() && (w.bad || !w.into.is_empty()))
         {
             continue;
@@ -774,14 +826,8 @@ fn walk_until(
             Flow::Jump => {
                 match i.target() {
                     Some(t) => follow(t, &mut w, &mut pending),
-                    None => match table(program, &w.seen, &i) {
-                        Some(tab) => {
-                            for &t in &tab.targets {
-                                w.followed.insert(t);
-                                pending.push((t, ItState::default()));
-                            }
-                            w.tables.insert(tab.site, tab);
-                        }
+                    None => match table(program, &w.seen, &i, &mut w.cases) {
+                        Some(tab) => w.follow_table(tab, limit, &mut pending),
                         None => w.exits = true,
                     },
                 }
@@ -808,7 +854,7 @@ fn walk_until(
             Flow::Invalid => {}
         }
     }
-    w.bad |= guess.is_some() && w.seen.len() >= limit;
+    w.bad |= guess.is_some() && w.full(limit);
     w
 }
 
@@ -843,7 +889,7 @@ fn walk_gap(
     let mut pool: BTreeSet<u64> = BTreeSet::new();
     let mut pending: Vec<(u64, ItState)> = vec![(entry, ItState::default())];
     while let Some((va, mut it)) = pending.pop() {
-        if w.seen.contains_key(&va) || w.seen.len() >= GUESS_MAX || w.bad {
+        if w.seen.contains_key(&va) || w.full(GUESS_MAX) || w.bad {
             continue;
         }
         if pool.contains(&va) || guess::covers(covered, va).is_some() {
@@ -881,14 +927,8 @@ fn walk_gap(
             Flow::Jump => {
                 match i.target() {
                     Some(t) => follow(t, &mut w, &mut pending),
-                    None => match table(program, &w.seen, &i) {
-                        Some(tab) => {
-                            for &t in &tab.targets {
-                                w.followed.insert(t);
-                                pending.push((t, ItState::default()));
-                            }
-                            w.tables.insert(tab.site, tab);
-                        }
+                    None => match table(program, &w.seen, &i, &mut w.cases) {
+                        Some(tab) => w.follow_table(tab, GUESS_MAX, &mut pending),
                         None => w.exits = true,
                     },
                 }
@@ -923,7 +963,7 @@ fn walk_gap(
         w.seen.pop_last();
         w.exits = true;
     }
-    w.bad |= w.seen.len() >= GUESS_MAX;
+    w.bad |= w.full(GUESS_MAX);
     w
 }
 
@@ -1521,7 +1561,10 @@ struct Walks<'a> {
     data: BTreeMap<u64, (u64, bool)>,
     /// Instructions left to decode.
     fuel: u64,
-    /// Whether the fuel ran out, or the cancel flag in force was raised.
+    /// What the walks may still keep.
+    room: Room,
+    /// Whether the fuel or the room ran out, or the cancel flag in force was
+    /// raised.
     incomplete: bool,
     /// The imports by slot address.
     imports: &'a BTreeMap<u64, &'a str>,
@@ -1574,7 +1617,8 @@ impl Walks<'_> {
     }
 
     /// Records a walk: spends its fuel, marks its bytes covered and queues
-    /// the functions it calls.
+    /// the functions it calls. One there is no room for ends the walks as
+    /// spent fuel does.
     ///
     /// # Arguments
     ///
@@ -1582,7 +1626,13 @@ impl Walks<'_> {
     /// * `w` - The walk.
     /// * `queue` - Takes the callees not yet walked.
     fn keep(&mut self, e: u64, w: Walked, queue: &mut Vec<u64>) {
-        self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
+        self.fuel = self.fuel.saturating_sub(from_usize(w.spent));
+        let cases: usize = w.tables.values().map(|t| t.targets.len()).sum();
+        if !self.room.keep(e, w.seen.len() + cases, w.capped()) {
+            self.fuel = 0;
+            self.incomplete = true;
+            return;
+        }
         for &c in &w.callees {
             if self.starts.insert(c) || !self.walked.contains_key(&c) {
                 queue.push(c);
@@ -1747,7 +1797,7 @@ impl Walks<'_> {
 /// * `noreturn` - The functions known never to return.
 fn never_returns(w: &Walked, noreturn: &BTreeSet<u64>) -> bool {
     !w.bad
-        && w.seen.len() < WALK_MAX
+        && !w.capped()
         && w.tails.iter().all(|t| noreturn.contains(t))
         && w.seen.values().all(|i| match i.flow() {
             Flow::Return | Flow::Invalid => false,
@@ -1795,6 +1845,7 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         covered: BTreeMap::new(),
         data: BTreeMap::new(),
         fuel: fuel_for(program),
+        room: Room::of(program),
         incomplete: false,
         imports: &imports,
     };
@@ -1824,31 +1875,22 @@ pub(crate) fn discover(program: &Program) -> Analysis {
             break;
         }
     }
-    let Walks {
-        walked, incomplete, ..
-    } = walks;
-    let mut analysis = Analysis {
-        incomplete,
-        ..Analysis::default()
-    };
-    let kept: Vec<(u64, &Walked)> = walked
+    let mut analysis = walks.room.analysis(walks.incomplete);
+    let kept: Vec<(u64, &Walked)> = walks
+        .walked
         .iter()
         .filter(|(_, w)| !w.seen.is_empty())
         .map(|(&e, w)| (e, w))
         .collect();
     let built = super::striped(&kept, |&(entry, w)| {
-        let (f, sites) = assemble(entry, w);
-        let mut data = Vec::new();
-        data_refs(program, w, &mut |t, va| data.push((t, va)));
-        (f, sites, data)
+        let (f, mut sites) = assemble(entry, w);
+        data_refs(program, w, &mut |t, va| sites.push((t, va, RefKind::Data)));
+        (f, sites)
     });
     let mut functions = Vec::with_capacity(kept.len());
-    for ((entry, w), (f, sites, data)) in kept.iter().zip(built) {
+    for ((entry, w), (f, sites)) in kept.iter().zip(built) {
         for (t, va, kind) in sites {
             push_site(&mut analysis.xrefs, t, va, kind, Some(*entry));
-        }
-        for (t, va) in data {
-            push_site(&mut analysis.xrefs, t, va, RefKind::Data, Some(*entry));
         }
         for t in w.tables.values() {
             analysis.jump_tables.insert(t.site, t.targets.clone());

@@ -17,6 +17,7 @@
 
 use super::discover::{Text, falls_through};
 use super::refs::{Tracker, Val, any_reg, gpr, mem, writes, x_reg};
+use crate::analysis::functions::room::charge;
 use crate::analysis::functions::tables::{TABLE_ENTRIES_MAX, accept_table};
 use crate::isa::a64::{self, Cond, Insn, Mnemonic, Op, Opnd, Shift, Width};
 use crate::num::{from_usize, lo8, lo16, lo32, sext32};
@@ -467,18 +468,21 @@ fn copied_from(insn: &Insn) -> Option<usize> {
 ///   outside it, a zero word or one that does not decode) is dropped.
 /// * `tracker` - The constants the walked function's registers hold.
 /// * `s` - The dispatch.
+/// * `left` - What the walk may still cost. The entries the bound allows are
+///   taken from it before any is read, so a table refused costs them too.
 ///
 /// # Returns
 ///
 /// The table, or `None` when the table's address or the base is not a
 /// known address, the bound allows more than [`TABLE_ENTRIES_MAX`]
-/// entries, the image does not hold them, or too many of them land
-/// outside the code ([`accept_table`]).
+/// entries, the image does not hold them, too many of them land outside the
+/// code ([`accept_table`]), or `left` is spent.
 pub(super) fn resolve(
     program: &Program,
     text: &Text<'_>,
     tracker: &Tracker<'_>,
     s: &Shape,
+    left: &mut u64,
 ) -> Option<Table> {
     let addr = |va: u64, reg: usize| match tracker.before(va)?.get(reg).copied().flatten()? {
         Val::Addr(a) => Some(a),
@@ -494,6 +498,9 @@ pub(super) fn resolve(
         Some((va, reg, ..)) => Some(addr(va, reg)?),
         None => None,
     };
+    if !charge(left, usize::try_from(s.entries).ok()?) {
+        return None;
+    }
     let targets: Vec<u64> = bytes
         .chunks_exact(usize::try_from(s.size).ok()?)
         .map(|c| {

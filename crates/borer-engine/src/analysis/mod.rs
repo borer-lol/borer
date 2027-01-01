@@ -1525,6 +1525,15 @@ pub struct Analysis {
     /// `.eh_frame` FDEs carrying an `L`-augmented LSDA pointer, as on MSVC
     /// binaries and plain C.
     pub throw_sites: BTreeMap<u64, Vec<ThrowSite>>,
+    /// Entries of the functions whose exception table was not read whole: more
+    /// functions share tables than the file has room for, or the table is over
+    /// a cap. Each may catch what it throws and go on, and
+    /// [`Analysis::incomplete`] is set.
+    pub unread_tables: BTreeSet<u64>,
+    /// Entries of the functions whose walk ended at the most instructions and
+    /// jump table cases one may take, so the rest of each is missing, and
+    /// [`Analysis::incomplete`] is set.
+    pub cut_walks: BTreeSet<u64>,
     /// Function to parameter index to the constants its callers put in that
     /// argument register: the values a parameter is actually called with.
     /// A parameter is kept only when every call and tail jump to the
@@ -1549,8 +1558,8 @@ pub struct Analysis {
     pub library_names: libnames::LibraryNames,
     /// What each pack script ran to and named ([`crate::script`]).
     pub pack_scripts: Vec<crate::script::PackScript>,
-    /// The instruction fuel ran out before the walk finished, or the cancel
-    /// flag in force stopped it ([`Analysis::try_compute_with`] then hands
+    /// The instruction fuel or the room for what the walks keep ran out before
+    /// they finished, or the cancel flag in force stopped them ([`Analysis::try_compute_with`] then hands
     /// out no analysis).
     pub incomplete: bool,
     /// Entries of the functions discovery found never return: by name, by

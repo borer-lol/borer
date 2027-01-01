@@ -672,7 +672,7 @@ pub(crate) fn section_in<'s>(
 /// first-declared one without file bytes, else `None`.
 fn declared_in<'s>(sections: &'s [Section], index: &[SectionRow], va: u64) -> Option<&'s Section> {
     stretch_at(sections, index, va)
-        .filter(|&(_, end)| va < end)
+        .filter(|(_, stretch)| stretch.contains(&va))
         .map(|(s, _)| s)
 }
 
@@ -687,16 +687,15 @@ fn declared_in<'s>(sections: &'s [Section], index: &[SectionRow], va: u64) -> Op
 ///
 /// # Returns
 ///
-/// The section the stretch belongs to and one past the stretch's last
-/// address, which `va` may lie past; `None` when every stretch starts above
-/// `va`.
+/// The section the stretch belongs to and the stretch, whose end `va` may lie
+/// past; `None` when every stretch starts above `va`.
 pub(crate) fn stretch_at<'s>(
     sections: &'s [Section],
     index: &[SectionRow],
     va: u64,
-) -> Option<(&'s Section, u64)> {
+) -> Option<(&'s Section, std::ops::Range<u64>)> {
     let row = index.get(index.partition_point(|r| r.va <= va).checked_sub(1)?)?;
-    Some((sections.get(row.index)?, row.end))
+    Some((sections.get(row.index)?, row.va..row.end))
 }
 
 /// The union of some spans, sorted and merged, so whether an address falls
@@ -1896,6 +1895,21 @@ impl Program {
             return Some(first);
         }
         section_in(&self.sections, &self.section_index, va)
+    }
+
+    /// Finds the addresses around `va` that [`Program::section_at`] gives the
+    /// same section for, by one binary search of [`Program::section_index`].
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - A virtual address.
+    ///
+    /// # Returns
+    ///
+    /// That section and those addresses, or `None` where it gives none.
+    pub(crate) fn stretch_of(&self, va: u64) -> Option<(&Section, std::ops::Range<u64>)> {
+        stretch_at(&self.sections, &self.section_index, va)
+            .filter(|(s, stretch)| s.file_size > 0 && stretch.contains(&va))
     }
 
     /// Tells whether `va` holds loader metadata: it lies in a section

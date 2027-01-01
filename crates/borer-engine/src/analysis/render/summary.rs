@@ -300,6 +300,61 @@ fn signature_rows(p: &Program, a: &Analysis, f: &Function) -> String {
     rows
 }
 
+/// Says what a function's throw sites catch, or that its exception table was
+/// not read whole.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `entry` - The function's entry.
+///
+/// # Returns
+///
+/// The `throws:` row, empty for a function the tables say nothing of.
+fn throws_row(p: &Program, a: &Analysis, entry: u64) -> String {
+    if crate::analysis::guards::cut(p, a, entry) {
+        return "throws:   unknown, the exception table was not read whole\n".to_owned();
+    }
+    let Some(sites) = a.throw_sites.get(&entry) else {
+        return String::new();
+    };
+    let mut kinds: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cleanup = false;
+    for s in sites {
+        for c in &s.catches {
+            if seen.insert(c.clone()) {
+                kinds.push(c.clone());
+            }
+        }
+        cleanup |= s.cleanup;
+    }
+    let one = sites.len() == 1;
+    let what = match (kinds.is_empty(), cleanup) {
+        (true, false) => "catch nothing".to_owned(),
+        (true, true) => "clean up".to_owned(),
+        (false, false) => {
+            format!(
+                "catch{} {}",
+                if one { "es" } else { "" },
+                capped(&kinds, ", ")
+            )
+        }
+        (false, true) => format!(
+            "catch{} {} and clean{} up",
+            if one { "es" } else { "" },
+            capped(&kinds, ", "),
+            if one { "s" } else { "" }
+        ),
+    };
+    format!(
+        "throws:   {} throw site{} {what}\n",
+        sites.len(),
+        plural(sites.len())
+    )
+}
+
 /// Builds the triage block [`function_summary`] memoizes.
 ///
 /// # Arguments
@@ -424,42 +479,7 @@ fn summary_of(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> Option<Stri
         Some(false) => "returns:  nothing a caller uses\n",
         _ => "",
     };
-    let throws = a.throw_sites.get(&entry).map_or(String::new(), |sites| {
-        let mut kinds: Vec<String> = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut cleanup = false;
-        for s in sites {
-            for c in &s.catches {
-                if seen.insert(c.clone()) {
-                    kinds.push(c.clone());
-                }
-            }
-            cleanup |= s.cleanup;
-        }
-        let one = sites.len() == 1;
-        let what = match (kinds.is_empty(), cleanup) {
-            (true, false) => "catch nothing".to_owned(),
-            (true, true) => "clean up".to_owned(),
-            (false, false) => {
-                format!(
-                    "catch{} {}",
-                    if one { "es" } else { "" },
-                    capped(&kinds, ", ")
-                )
-            }
-            (false, true) => format!(
-                "catch{} {} and clean{} up",
-                if one { "es" } else { "" },
-                capped(&kinds, ", "),
-                if one { "s" } else { "" }
-            ),
-        };
-        format!(
-            "throws:   {} throw site{} {what}\n",
-            sites.len(),
-            plural(sites.len())
-        )
-    });
+    let throws = throws_row(p, a, entry);
     let span = f.end.saturating_sub(f.start);
     let scattered = if control_flow_dispersed(f.size(), span, f.blocks.len()) {
         format!(

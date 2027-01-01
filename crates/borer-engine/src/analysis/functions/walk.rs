@@ -15,22 +15,25 @@ use super::guess::{
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
 };
+use super::room::{Room, block_records, charge};
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
-use super::tables::{ResolvedTable, resolve_jump_table};
+use super::tables::{ResolvedTable, TableRead, resolve_jump_table};
 use super::{
     ArgConst, ArgExt, Cursors, FINALLY_CALL_REACH, FINALLY_REACH, GAP_INSTRS_MIN, GUESS_WALK_MAX,
     HANDLER_REACH, InstrRec, Lanes, PARAM_VALUES_MAX, Recorded, Registration, SEEDS_MAX,
-    SPLIT_ROUNDS_MAX, Seed, Shared, WAVE_BATCH, WAVE_MIN, XREF_SITES_PER_TARGET, add_site,
-    build_blocks, call_arg_consts, class_registration, decode_at, fingerprint, handler_lands_near,
-    mix, near_target, padding_end, seh_scope_roots, tears_frame_down, trace_seeds, unwind_nop,
-    widened_args,
+    SPLIT_ROUNDS_MAX, Seed, Shared, WALK_MAX, WAVE_BATCH, WAVE_MIN, XREF_SITES_PER_TARGET,
+    add_site, build_blocks, call_arg_consts, class_registration, decode_at, fingerprint,
+    handler_lands_near, mix, near_target, padding_end, section_leaders, seh_scope_roots,
+    tears_frame_down, trace_seeds, unwind_nop, widened_args,
 };
+use crate::analysis::reads::Handle;
 use crate::analysis::{BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, is_imm};
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, FlowControl, Instruction, Mnemonic, OpKind, Register, immediate_dword,
 };
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 use smallvec::SmallVec;
 
@@ -81,8 +84,9 @@ pub(super) struct Walked {
     /// a function that began earlier - the unreached rest of the one
     /// before, entered through a padding seed.
     pub(super) unbalanced: bool,
-    /// A guessed walk ran past [`GUESS_WALK_MAX`] instructions: longer than
-    /// any function, so the guess decoded its way out of one.
+    /// The walk reached its own cap ([`walk_capped`]), past the length of any
+    /// function: a guess decoded its way out of one, and any other is cut
+    /// there.
     pub(super) overlong: bool,
     /// The first instruction is one a function opens with: a callee-saved
     /// push, an argument homed to the stack, the frame taken, a hotpatch
@@ -129,6 +133,36 @@ pub(super) struct Walked {
     /// The entry is `jmp [slot]` through a slot in a data section: a thunk
     /// through a pointer, one instruction long and a function.
     pub(super) slot_thunk: bool,
+}
+
+impl Walked {
+    /// Counts what keeping the walk holds ([`Room::keep`]).
+    fn records(&self) -> usize {
+        let cases: usize = self.tables.iter().map(|t| t.targets.len()).sum();
+        block_records(&self.func) + self.calls.sites.len() + self.data_refs.len() + cases
+    }
+
+    /// Returns the walk without what it found, for one that is rejected
+    /// whatever that is.
+    fn emptied(self) -> Self {
+        Walked {
+            func: Function {
+                blocks: Vec::new(),
+                callees: Vec::new(),
+                ..self.func
+            },
+            recs: Vec::new(),
+            data_refs: Vec::new(),
+            tables: Vec::new(),
+            indexed: BTreeSet::new(),
+            calls: Called::default(),
+            followed: BTreeSet::new(),
+            followed_calls: BTreeSet::new(),
+            found_noreturn: BTreeSet::new(),
+            found_noreturn_weak: BTreeSet::new(),
+            ..self
+        }
+    }
 }
 
 /// What one walk read off the direct calls and tail jumps it decoded.
@@ -198,6 +232,11 @@ pub(super) struct WalkState<'a> {
     /// The pass's own walker, whose budget is the budget across all
     /// functions.
     pub(super) worker: Worker<'a>,
+    /// What the functions kept may still hold.
+    pub(super) room: Room,
+    /// Most instructions the lanes walk of one batch before it is committed
+    /// ([`super::room::ahead`]).
+    pub(super) ahead: u64,
     /// Most threads a wave's batches are walked on. What the pass finds
     /// does not depend on it ([`WalkState::land`]).
     pub(super) lanes: usize,
@@ -338,7 +377,9 @@ pub(super) struct SplitWatch {
     noreturn: Vec<u64>,
     /// The functions whose own `catch` or `__except` may take what they
     /// throw and resume them ([`crate::unwind::catching`]).
-    catching: FxHashSet<u64>,
+    catching: BTreeSet<u64>,
+    /// The functions whose exception table was not read, which may do so too.
+    pub(super) unread: BTreeSet<u64>,
 }
 
 impl SplitWatch {
@@ -347,11 +388,26 @@ impl SplitWatch {
     /// # Arguments
     ///
     /// * `program` - The image, for the functions that catch.
-    pub(super) fn of(program: &Program) -> Self {
+    /// * `unread` - The functions whose Itanium table was not read
+    ///   ([`crate::lsda::throw_sites`]).
+    pub(super) fn of(program: &Program, mut unread: BTreeSet<u64>) -> Self {
+        let mut catching = crate::unwind::catching(program);
+        unread.append(&mut catching.unread);
         Self {
-            catching: crate::unwind::catching(program),
+            catching: catching.found,
+            unread,
             ..Self::default()
         }
+    }
+
+    /// Tells whether a function may catch what it throws and go on: its
+    /// exception table says so, or was not read.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    fn may_catch(&self, entry: u64) -> bool {
+        self.catching.contains(&entry) || self.unread.contains(&entry)
     }
 }
 
@@ -708,50 +764,6 @@ impl WalkState<'_> {
             .collect()
     }
 
-    /// Whether the code a call reaches can be seen to return.
-    ///
-    /// It returns when the function walked from it, or from the end of the
-    /// thunk chain it opens with, has a `ret`, or when the chain ends in an
-    /// indirect jump that is not through a no-return import's slot: a
-    /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
-    /// handed does. A function whose own `catch` or `__except` may resume it
-    /// returns too, however its walked paths end. Each link may open with an `endbr`, as a procedure
-    /// linkage table built for indirect-branch tracking does (`endbr64;
-    /// bnd jmp [slot]`). What cannot be seen, a callee not walked or one
-    /// whose every way out is another call, is left to the evidence.
-    ///
-    /// # Arguments
-    ///
-    /// * `t` - The callee.
-    pub(super) fn can_return(&self, t: u64) -> bool {
-        /// Most jumps followed through a thunk chain.
-        const CHAIN_MAX: usize = 4;
-        let program = self.worker.cursors.program;
-        let bitness = self.worker.cursors.bitness;
-        let mut va = t;
-        for _ in 0..CHAIN_MAX {
-            if self.returning.contains(&va) || self.split.catching.contains(&va) {
-                return true;
-            }
-            let Some(i) = past_endbr(program, bitness, va) else {
-                return false;
-            };
-            match i.flow_control() {
-                FlowControl::UnconditionalBranch if i.op0_kind() != OpKind::Memory => {
-                    va = i.near_branch_target();
-                    if self.noreturn.contains(va) {
-                        return false;
-                    }
-                }
-                FlowControl::IndirectBranch => {
-                    return slot_jump(&i).is_none_or(|slot| !self.noreturn_slots.contains(&slot));
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
     /// Whether something besides the shape of a jump to it says a function
     /// starts at `va`: the file declares it, or a call reaches it.
     ///
@@ -1031,7 +1043,8 @@ impl WalkState<'_> {
     /// Walks every queued entry once, queueing the callees it finds.
     ///
     /// A raised cancel flag ([`crate::cancel::Cancel`]) spends the fuel
-    /// left at the next wave or batch, so the walks after it never start.
+    /// left at the next wave or batch, so the walks after it never start,
+    /// and ends a walk under way ([`spend`]).
     ///
     /// # Returns
     ///
@@ -1066,12 +1079,14 @@ impl WalkState<'_> {
             let program = self.worker.cursors.program;
             let bitness = self.worker.cursors.bitness;
             let threads = if wave.len() < WAVE_MIN { 1 } else { self.lanes };
-            std::thread::scope(|scope| {
-                let lanes = Lanes::start(scope, threads, program, bitness, &known);
-                self.walk_wave(&wave, &known, &lanes);
-                lanes.stop();
+            Handle::scope(|here| {
+                std::thread::scope(|scope| {
+                    let lanes = Lanes::start(scope, threads, here, program, bitness, &known);
+                    self.walk_wave(&wave, &known, &lanes);
+                    lanes.stop();
+                });
             });
-            incomplete |= self.worker.fuel == 0;
+            incomplete |= self.worker.fuel == 0 || crate::cancel::Cancel::raised();
         }
         incomplete
     }
@@ -1100,10 +1115,13 @@ impl WalkState<'_> {
                 self.worker.fuel = 0;
             }
             let threads = lanes.lanes.len().min(batch.len());
-            let sent = (batch.len() >= WAVE_MIN && threads > 1).then(|| Ahead {
-                batch,
-                threads,
-                sent: lanes.send(batch, threads, self.worker.fuel),
+            let sent = (batch.len() >= WAVE_MIN && threads > 1).then(|| {
+                let budget = self.worker.fuel.min(self.ahead / from_usize(threads));
+                Ahead {
+                    batch,
+                    threads,
+                    sent: lanes.send(batch, threads, budget),
+                }
             });
             if let Some(prev) = ahead.take() {
                 self.land(&prev, known, lanes);
@@ -1113,7 +1131,7 @@ impl WalkState<'_> {
                 continue;
             }
             for &entry in batch {
-                let w = walk_capped(&mut self.worker, entry, known);
+                let w = self.walk_here(entry, known);
                 self.commit(entry, w);
             }
         }
@@ -1126,16 +1144,14 @@ impl WalkState<'_> {
     /// each charged to the pass's one budget as a single walker would have
     /// spent it.
     ///
-    /// A lane walks its share of a batch from the budget left when the
-    /// batch was handed out, which is never less than what is left when a
-    /// walk's turn comes here: the batches before it, and the walks before
-    /// it in its own batch, are charged first. A walk sees its budget only
-    /// when it runs out, so one that spent less than what is left is the
-    /// walk this walker would have made, and is kept and charged. Any other
-    /// (it reached what is left, or its lane did not return it) is walked
-    /// again here from what is left: the walk the budget cuts short, and
-    /// after it the walks that never start, are a single walker's own. So
-    /// what the pass finds does not depend on how many lanes walked.
+    /// A walk sees its budget only when it runs out, and a lane returns no
+    /// walk that spent the last of the lane's own, so one that spent less
+    /// than what is left here is the walk this walker would have made, and
+    /// is kept and charged. Any other (it reached what is left, or its lane
+    /// did not return it) is walked again here from what is left: the walk
+    /// the budget cuts short, and after it the walks that never start, are a
+    /// single walker's own. So what the pass finds does not depend on how
+    /// many lanes walked.
     ///
     /// # Arguments
     ///
@@ -1150,10 +1166,25 @@ impl WalkState<'_> {
                     self.worker.fuel -= spent;
                     walked
                 }
-                Some(_) | None => walk_capped(&mut self.worker, entry, known),
+                Some(_) | None => self.walk_here(entry, known),
             };
             self.commit(entry, walked);
         }
+    }
+
+    /// Walks one function from the pass's own budget ([`walk_capped`]), and
+    /// notes the walk that spends the last of it ([`Room::end`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `known` - What the wave's walks read.
+    fn walk_here(&mut self, entry: u64, known: &Known<'_>) -> Walked {
+        let walked = walk_capped(&mut self.worker, entry, known);
+        if self.worker.fuel == 0 {
+            self.room.end(entry);
+        }
+        walked
     }
 
     /// Records one walked function: its references, tables, callees as new
@@ -1170,7 +1201,8 @@ impl WalkState<'_> {
     /// call, and the function it enters listed no reference from it.
     ///
     /// A walk the spent fuel never let start decoded nothing and records
-    /// nothing: its entry is not done, so a first walk held for it stays.
+    /// nothing: its entry is not done, so a first walk held for it stays. So
+    /// it is with one there is no room for, which spends the fuel left.
     ///
     /// # Arguments
     ///
@@ -1185,6 +1217,10 @@ impl WalkState<'_> {
                 eprintln!("seed {entry:#x} rejected: {why}");
             }
             self.rejected.insert(entry);
+            return;
+        }
+        if !self.room.keep(entry, walked.records(), walked.overlong) {
+            self.worker.fuel = 0;
             return;
         }
         if self.guessed.contains(&entry) {
@@ -1230,23 +1266,7 @@ impl WalkState<'_> {
             slot_thunk: _,
         } = walked;
         self.handlers.extend(far_handlers);
-        let evict: Vec<u64> = near_handlers
-            .iter()
-            .copied()
-            .filter(|r| *r != entry && self.accepted_guesses.contains(r) && self.done.contains(*r))
-            .collect();
-        if !evict.is_empty() {
-            if trace_seeds() {
-                for r in &evict {
-                    eprintln!("seed {r:#x} evicted: a handler of {entry:#x}");
-                }
-            }
-            self.forget(&evict);
-            for r in &evict {
-                self.rejected.insert(*r);
-                self.starts.remove(*r);
-            }
-        }
+        self.evict_handlers(entry, &near_handlers);
         self.handlers.extend(near_handlers);
         self.done.insert(entry);
         self.track(entry, &func, &followed, &followed_calls);
@@ -1290,9 +1310,8 @@ impl WalkState<'_> {
         for r in data_refs {
             self.record_site(r.target, r.va, r.kind, from);
         }
-        for t in tables {
-            self.jump_tables.insert(t.site, t.targets);
-        }
+        let cases = tables.into_iter().map(|t| (t.site, t.targets));
+        self.jump_tables.extend(cases);
         self.indexed_tables.extend(indexed);
         let registrations = std::mem::take(&mut calls.registrations);
         self.class_ids
@@ -1301,6 +1320,33 @@ impl WalkState<'_> {
 
         self.queue.extend(func.callees.iter().copied());
         self.functions.push(func);
+    }
+
+    /// Takes back each guess kept at one of a function's own handlers, made
+    /// before the function was found.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `near_handlers` - Its handlers.
+    fn evict_handlers(&mut self, entry: u64, near_handlers: &BTreeSet<u64>) {
+        let evict: Vec<u64> = near_handlers
+            .iter()
+            .copied()
+            .filter(|r| *r != entry && self.accepted_guesses.contains(r) && self.done.contains(*r))
+            .collect();
+        if !evict.is_empty() {
+            if trace_seeds() {
+                for r in &evict {
+                    eprintln!("seed {r:#x} evicted: a handler of {entry:#x}");
+                }
+            }
+            self.forget(&evict);
+            for r in &evict {
+                self.rejected.insert(*r);
+                self.starts.remove(*r);
+            }
+        }
     }
 
     /// Appends one reference site to [`Self::xrefs`] ([`add_site`]).
@@ -1389,9 +1435,13 @@ pub(super) struct Known<'a> {
     pub(super) guessed: &'a FxHashSet<u64>,
 }
 
-/// [`walk_function`] with a guessed entry held to [`GUESS_WALK_MAX`]
-/// instructions: a walk that reaches it is marked [`Walked::overlong`], and
-/// only what it decoded is charged to the worker's budget.
+/// [`walk_function`] held to caps: [`WALK_MAX`] instructions and jump table
+/// entries, and of a guessed entry [`GUESS_WALK_MAX`] instructions.
+///
+/// A walk that reaches one is marked [`Walked::overlong`], and only what it
+/// took is charged to the worker's budget. A guess that does is always
+/// rejected ([`WalkState::commit`]), so what it found is dropped here. One a
+/// raised cancel flag ends spends the whole budget instead.
 ///
 /// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
 /// entries.
@@ -1400,24 +1450,47 @@ pub(super) struct Known<'a> {
 ///
 /// * `worker` - The walker's decoders, scratch set and budget.
 /// * `entry` - The entry to walk.
-/// * `known` - What every walk reads; an entry among its guesses is held
-///   to the cap.
+/// * `known` - What every walk reads, the guesses among it.
 pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>) -> Walked {
     let extra = known.extra_roots.get(&entry).map_or(&[][..], Vec::as_slice);
-    let walked = if known.guessed.contains(&entry) {
-        let budget = worker.fuel;
-        let allowed = budget.min(GUESS_WALK_MAX);
-        worker.fuel = allowed;
-        let mut w = walk_function(worker, entry, known, extra);
-        let left = worker.fuel;
-        worker.fuel = budget - (allowed - left);
-        w.overlong = left == 0 && allowed == GUESS_WALK_MAX;
-        w
-    } else {
-        walk_function(worker, entry, known, extra)
-    };
+    let guessed = known.guessed.contains(&entry);
+    let most = if guessed { GUESS_WALK_MAX } else { WALK_MAX };
+    let budget = worker.fuel;
+    let allowed = budget.min(WALK_MAX);
+    worker.fuel = allowed;
+    let mut walked = walk_function(worker, entry, known, extra, most);
+    let left = worker.fuel;
+    let stopped = left == 0 && crate::cancel::Cancel::raised();
+    let spent = if stopped { budget } else { allowed - left };
+    worker.fuel = budget - spent;
+    let full = from_usize(walked.recs.len()) >= most;
+    walked.overlong = full || left == 0 && allowed == WALK_MAX && !stopped;
+    if guessed && walked.overlong {
+        walked = walked.emptied();
+    }
     worker.visited.shrink_to(VISITED_KEPT);
     walked
+}
+
+/// Instructions between two looks at the cancel flag inside a walk.
+pub(super) const CANCEL_STEPS: u64 = 1 << 12;
+
+/// Takes one instruction from a walk's budget, and the whole budget once the
+/// cancel flag is raised, which it reads every [`CANCEL_STEPS`]
+/// instructions.
+///
+/// # Arguments
+///
+/// * `fuel` - The budget.
+///
+/// # Returns
+///
+/// Whether there was one to take.
+fn spend(fuel: &mut u64) -> bool {
+    if fuel.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised() {
+        *fuel = 0;
+    }
+    charge(fuel, 1)
 }
 
 /// How a pending address was reached.
@@ -1684,7 +1757,8 @@ fn past_bad(cursors: &mut Cursors<'_>, instr: &Instruction, pending: &mut Vec<(u
 ///
 /// * `worker` - The walk's decoders (they hold the image and its bitness),
 ///   its decoded-address set (empty on entry and on return) and its
-///   instruction budget, decremented per decoded instruction.
+///   instruction budget, decremented per decoded instruction and per case of
+///   a jump table.
 /// * `entry` - Address to start at.
 /// * `known` - What every walk reads: the starts (a jump into one other
 ///   than `entry` is a tail call, and one right after a call ends the path
@@ -1692,11 +1766,13 @@ fn past_bad(cursors: &mut Cursors<'_>, instr: &Instruction, pending: &mut Vec<(u
 ///   slots that never return, and the relocation sites.
 /// * `extra_roots` - Code this function owns that its instructions do not
 ///   reach.
+/// * `most` - Most instructions the walk keeps.
 pub(super) fn walk_function(
     worker: &mut Worker<'_>,
     entry: u64,
     known: &Known<'_>,
     extra_roots: &[u64],
+    most: u64,
 ) -> Walked {
     let Known {
         starts,
@@ -1756,10 +1832,9 @@ pub(super) fn walk_function(
     loop {
         while let Some((addr, via)) = pending.pop().or_else(|| recorded.reopen(&mut ended)) {
             recorded.arrive(addr, via);
-            if visited.contains(&addr) || *fuel == 0 {
+            if visited.contains(&addr) || from_usize(recs.len()) >= most || !spend(fuel) {
                 continue;
             }
-            *fuel -= 1;
             let linear = via == Via::Fall;
             let Some(instr) = cursors.decode(addr) else {
                 junk |= linear && !in_handlers;
@@ -1932,16 +2007,14 @@ pub(super) fn walk_function(
                     }
                     None => {
                         let within = entry..known.starts.next_after(addr).unwrap_or(u64::MAX);
-                        if let Some(table) =
-                            resolve_jump_table(program, bitness, addr, &recorded, &within)
+                        if let Some(TableRead { targets, picker }) =
+                            resolve_jump_table(program, bitness, addr, &mut recorded, &within, fuel)
                         {
-                            pending.extend(table.targets.iter().map(|&t| (t, Via::Branch)));
-                            if table.picker.is_some() {
-                                indexed.insert(addr);
-                            }
+                            pending.extend(targets.iter().map(|&t| (t, Via::Branch)));
+                            indexed.extend(picker.map(|_| addr));
                             tables.push(ResolvedTable {
                                 site: addr,
-                                targets: table.targets,
+                                targets,
                             });
                         } else {
                             terminated = true;
@@ -2079,9 +2152,10 @@ pub(super) fn walk_function(
     }
     recs.sort_unstable_by_key(|(addr, _)| *addr);
     dedup_sorted(&mut ended);
-    let blocks = build_blocks(entry, &recs, &tables, &tail_nops, &ended);
+    let leaders = section_leaders(program, &recs);
     let start = recs.first().map_or(entry, |(addr, _)| *addr);
     let end = recs.iter().map(|(_, r)| r.next).max().unwrap_or(entry);
+    tables.sort_unstable_by_key(|t| t.site);
     let body_hash = recs.iter().fold(0xcbf2_9ce4_8422_2325, |h, (addr, r)| {
         let h = mix(h, r.print);
         match r.target {
@@ -2106,7 +2180,7 @@ pub(super) fn walk_function(
         start,
         end,
         instr_count: recs.len(),
-        blocks,
+        blocks: build_blocks(entry, leaders, &recs, &tables, &tail_nops, &ended),
         callees: callees.into_iter().collect(),
         callers: Vec::new(),
         name: None,

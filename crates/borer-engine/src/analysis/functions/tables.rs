@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use super::room::charge;
 use super::{Recorded, decode_at};
 use crate::analysis::switch_index::{
     Cell, TableBound, check_bound, flag_reader, index_bound, table_index,
@@ -186,18 +187,21 @@ fn previous_instructions_reuse_the_suffix() {
 /// * `recorded` - What the walk's records so far say.
 /// * `within` - The addresses a target of a loosely sized table may have
 ///   as this function's: from its entry to the next known start.
+/// * `left` - What the walk may still cost. The entries the bound allows are
+///   taken from it before any is read, so a table refused costs them too.
 ///
 /// # Returns
 ///
 /// The case targets in table order, with the byte index table that picked
 /// them when one did, or `None` when no bound, no base, or an implausible
-/// table was found.
+/// table was found, or `left` is spent.
 pub(super) fn resolve_jump_table(
     program: &Program,
     bitness: u32,
     jmp_va: u64,
-    recorded: &Recorded,
+    recorded: &mut Recorded,
     within: &Range<u64>,
+    left: &mut u64,
 ) -> Option<TableRead> {
     /// Longest backward chain examined for the range check and table base.
     const CHAIN_MAX: usize = 40;
@@ -217,7 +221,7 @@ pub(super) fn resolve_jump_table(
     if window.len() < 3 {
         window = prev_instructions(program, bitness, jmp_va, 6)?;
     }
-    if let Some(lea) = hoisted_base(program, bitness, jmp_va, &window, &recorded.decoded) {
+    if let Some(lea) = hoisted_base(program, bitness, jmp_va, &window, recorded) {
         window.insert(0, lea);
     }
 
@@ -238,8 +242,12 @@ pub(super) fn resolve_jump_table(
         loose,
     }) = bound
     else {
-        return unbounded_table(program, bitness, jmp_va, &window, within);
+        return unbounded_table(program, bitness, jmp_va, &window, within)
+            .filter(|table| charge(left, table.targets.len()));
     };
+    if !charge(left, usize::try_from(entries).ok()?) {
+        return None;
+    }
     let mut table = read_jump_table(program, bitness, jmp_va, &window, check_at, entries)?;
     if !loose {
         return Some(table);
@@ -573,6 +581,111 @@ fn rip_targets_after(
     named
 }
 
+/// Where a walk's instructions write each general register.
+///
+/// Decoding back from a jump for the write costs thousands of instructions a
+/// jump, and code can hold a jump every seven bytes. Here each instruction
+/// is decoded once a walk, and only in a walk that has such a jump.
+#[derive(Default)]
+pub(super) struct Writes {
+    /// How many of the walk's instructions are read.
+    read: usize,
+    /// Each register written, by its full name, with the address of the write.
+    at: BTreeSet<(Register, u64)>,
+    /// A bit for each address read, 64 addresses to a word.
+    decoded: BTreeMap<u64, u64>,
+}
+
+impl Writes {
+    /// Most walked instructions between a write and the jump it serves, the
+    /// write counted.
+    const REACH: u32 = 4096;
+
+    /// Reads the instructions decoded since the last call.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    /// * `bitness` - Decoder bitness.
+    /// * `walked` - Every address the walk decoded, in its order.
+    fn catch_up(&mut self, program: &Program, bitness: u32, walked: &[u64]) {
+        for &va in walked.iter().skip(self.read) {
+            *self.decoded.entry(va / 64).or_default() |= 1 << (va % 64);
+            let written = decode_at(program, bitness, va).filter(|i| {
+                i.op_count() > 0
+                    && i.op0_kind() == OpKind::Register
+                    && i.op0_register().is_gpr()
+                    && !matches!(
+                        i.mnemonic(),
+                        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push | Mnemonic::Bt
+                    )
+            });
+            self.at
+                .extend(written.map(|i| (i.op0_register().full_register(), va)));
+        }
+        self.read = walked.len();
+    }
+
+    /// Finds the nearest write of a register below a jump.
+    ///
+    /// # Arguments
+    ///
+    /// * `register` - The register, or a part of it.
+    /// * `jmp_va` - Address of the jump.
+    ///
+    /// # Returns
+    ///
+    /// Its address, or `None` where there is none within [`Self::REACH`].
+    fn nearest(&self, register: Register, jmp_va: u64) -> Option<u64> {
+        let full = register.full_register();
+        let &(_, va) = self.at.range((full, 0)..(full, jmp_va)).next_back()?;
+        self.decoded
+            .range(va / 64..=jmp_va / 64)
+            .rev()
+            .try_fold(0, |count, (&word, &bits)| {
+                let mut between = bits;
+                if word == va / 64 {
+                    between &= u64::MAX << (va % 64);
+                }
+                if word == jmp_va / 64 {
+                    between &= (1 << (jmp_va % 64)) - 1;
+                }
+                let count = count + between.count_ones();
+                (count <= Self::REACH).then_some(count)
+            })
+            .map(|_| va)
+    }
+}
+
+/// A write is found as far back as [`Writes::REACH`] instructions and no
+/// farther, the last write below the jump hides those before it, and a walk's
+/// later instructions are read when they come.
+///
+/// # Panics
+///
+/// When a write is found or missed wrongly.
+#[test]
+fn a_write_is_found_within_its_reach() {
+    use crate::program::{Arch, Section};
+    let mut code = vec![0x4c, 0x8d, 0x35, 0, 0, 0, 0]; // ASM: lea r14, [rip]
+    code.resize(7 + 5000, 0x90); // ASM: nop
+    code.extend([0x41, 0x89, 0xc6]); // ASM: mov r14d, eax
+    let text = Section::mapped(".text", 0x1000, 0, from_usize(code.len()), false, true);
+    let p = Program::raw(code, Arch::X86_64, 0, None, vec![text]);
+    let mut walked = vec![0x1000];
+    walked.extend(0x1007..0x1007 + 5000);
+    let mut writes = Writes::default();
+    writes.catch_up(&p, 64, &walked);
+    let nearest = |writes: &Writes, jmp| writes.nearest(Register::R14, jmp);
+    assert_eq!(nearest(&writes, 0x1007 + 4095), Some(0x1000));
+    assert_eq!(nearest(&writes, 0x1007 + 4096), None);
+    assert_eq!(writes.nearest(Register::RBX, 0x1100), None);
+    walked.push(0x1007 + 5000);
+    writes.catch_up(&p, 64, &walked);
+    assert_eq!(nearest(&writes, 0x100a + 5000), Some(0x1007 + 5000));
+    assert_eq!(nearest(&writes, 0x1100), Some(0x1000));
+}
+
 /// The `lea reg, [rip + X]` that filled a table load's base register
 /// before the backward chain's reach.
 ///
@@ -590,9 +703,7 @@ fn rip_targets_after(
 /// * `bitness` - Decoder bitness.
 /// * `jmp_va` - Address of the indirect jump.
 /// * `window` - The instructions before the jump, in order.
-/// * `walked` - The addresses the walk decoded so far, in order: the
-///   nearest below the jump are read first, and only until every base's
-///   writer turns up.
+/// * `recorded` - What the walk decoded so far.
 ///
 /// # Returns
 ///
@@ -603,10 +714,8 @@ fn hoisted_base(
     bitness: u32,
     jmp_va: u64,
     window: &[Instruction],
-    walked: &BTreeSet<u64>,
+    recorded: &mut Recorded,
 ) -> Option<Instruction> {
-    /// Most walked instructions decoded looking for the write.
-    const DECODES_MAX: usize = 4096;
     let filled = lea_bases(window);
     let mut bases: Vec<Register> = Vec::new();
     for i in window.iter().rev() {
@@ -624,33 +733,10 @@ fn hoisted_base(
     if bases.is_empty() {
         return None;
     }
-    let writes = |i: &Instruction, base: Register| {
-        i.op_count() > 0
-            && i.op0_kind() == OpKind::Register
-            && i.op0_register().full_register() == base.full_register()
-            && !matches!(
-                i.mnemonic(),
-                Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push | Mnemonic::Bt
-            )
-    };
-    let mut nearest: Vec<Option<Instruction>> = vec![None; bases.len()];
-    for i in walked
-        .range(..jmp_va)
-        .rev()
-        .take(DECODES_MAX)
-        .filter_map(|&va| decode_at(program, bitness, va))
-    {
-        for (slot, &base) in nearest.iter_mut().zip(&bases) {
-            if slot.is_none() && writes(&i, base) {
-                *slot = Some(i);
-            }
-        }
-        if nearest.iter().all(Option::is_some) {
-            break;
-        }
-    }
-    bases.into_iter().zip(nearest).find_map(|(base, write)| {
-        let write = write?;
+    let writes = &mut recorded.writes;
+    writes.catch_up(program, bitness, &recorded.decoded);
+    bases.into_iter().find_map(|base| {
+        let write = decode_at(program, bitness, writes.nearest(base, jmp_va)?)?;
         (write.mnemonic() == Mnemonic::Lea
             && write.memory_base() == Register::RIP
             && write.op0_register() == base)
