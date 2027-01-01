@@ -59,6 +59,7 @@ dependencies = [
  "cpp_demangle",
  "goblin",
  "iced-x86",
+ "memchr",
  "msvc-demangler",
  "pdb",
  "rhai",

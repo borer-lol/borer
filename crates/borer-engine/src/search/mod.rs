@@ -268,10 +268,8 @@ pub fn find_bytes(
 /// pattern, each file byte once.
 ///
 /// The search form's scan ([`form::page`]) with no deadline. The scan is
-/// anchored: the pattern's rarest fully fixed byte names an anchor, and
-/// eight bytes are tested at a time with [`eq_mask`], so a word with no
-/// anchor byte in it is rejected in a handful of instructions instead of
-/// one window compare per offset. Each candidate is then verified by
+/// anchored: [`memchr::memchr_iter`] finds positions of the pattern's
+/// rarest sampled fixed byte. Each candidate is then verified by
 /// whole-word compares against the pattern compiled into `(expected,
 /// mask)` chunks ([`compile_pattern`]): one xor, and and a test cover
 /// eight pattern bytes, nibbles and wildcards included. A pattern with no
@@ -335,6 +333,10 @@ impl<'p> Finder<'p> {
     /// Hands `visit` the offset in the span of each match starting in
     /// its run, ascending.
     ///
+    /// The anchor scan starts at the anchor's position in the first
+    /// window and ends at its position in the last window the run owns.
+    /// Its offsets are therefore match starts, including overlapping ones.
+    ///
     /// # Arguments
     ///
     /// * `span` - The run and the bytes after it a match may cover.
@@ -351,26 +353,11 @@ impl<'p> Finder<'p> {
             }
             return;
         };
-        let mut test = |z: usize| {
-            if let Some(i) = z.checked_sub(anchor_at)
-                && i <= last
-                && crate::num::from_usize(i) < span.own
-                && compiled_match(&span.data[i..], self.lanes, &self.chunks)
-            {
+        let starts = (last + 1).min(crate::num::saturating_usize(span.own));
+        let anchors = &span.data[anchor_at..][..starts];
+        for i in memchr::memchr_iter(anchor, anchors) {
+            if compiled_match(&span.data[i..], self.lanes, &self.chunks) {
                 visit(crate::num::from_usize(i));
-            }
-        };
-        let (words, _tail) = span.data.as_chunks::<8>();
-        for (k, w) in words.iter().enumerate() {
-            let mut m = eq_mask(u64::from_le_bytes(*w), anchor);
-            while m != 0 {
-                test(k * 8 + crate::num::saturating_usize(u64::from(m.trailing_zeros() / 8)));
-                m &= m - 1;
-            }
-        }
-        for (z, &b) in span.data.iter().enumerate().skip(words.len() * 8) {
-            if b == anchor {
-                test(z);
             }
         }
     }
@@ -393,9 +380,8 @@ const ANCHOR_CANDIDATES: usize = 8;
 /// sees is the rarest of all; should the file hold a section that begins
 /// with it, the verify each candidate pays stays correct, only less
 /// selective. At most [`ANCHOR_CANDIDATES`] distinct bytes are counted,
-/// each a word-wise pass over [`ANCHOR_SAMPLE`] bytes, so the choice
-/// costs microseconds against the whole-file scan it narrows. A nibble
-/// is never an anchor: the word test compares whole bytes.
+/// each over at most [`ANCHOR_SAMPLE`] bytes. A nibble is never an
+/// anchor because the scan compares whole bytes.
 ///
 /// # Arguments
 ///
@@ -407,32 +393,19 @@ const ANCHOR_CANDIDATES: usize = 8;
 /// The anchor's offset in the pattern and its byte, or `None` when no
 /// byte is fully fixed.
 fn anchor_of(lanes: &[Lane], file: &[u8]) -> Option<(usize, u8)> {
-    let mut candidates: Vec<u8> = Vec::new();
+    let mut candidates = smallvec::SmallVec::<[u8; ANCHOR_CANDIDATES]>::new();
     for l in lanes.iter().filter(|l| l.mask == 0xff) {
-        if !candidates.contains(&l.value) && candidates.len() < ANCHOR_CANDIDATES {
+        if !candidates.contains(&l.value) {
             candidates.push(l.value);
+            if candidates.len() == ANCHOR_CANDIDATES {
+                break;
+            }
         }
     }
     let sample = &file[..file.len().min(ANCHOR_SAMPLE)];
-    let (words, _tail) = sample.as_chunks::<8>();
     let best = candidates
-        .iter()
-        .map(|&b| {
-            let hits = words
-                .iter()
-                .map(|w| eq_mask(u64::from_le_bytes(*w), b).count_ones())
-                .sum::<u32>()
-                + u32::try_from(
-                    sample[words.len() * 8..]
-                        .iter()
-                        .filter(|&&x| x == b)
-                        .count(),
-                )
-                .unwrap_or(u32::MAX);
-            (hits, b)
-        })
-        .min_by_key(|&(hits, b)| (hits, b))
-        .map(|(_, b)| b)?;
+        .into_iter()
+        .min_by_key(|&b| (memchr::memchr_iter(b, sample).count(), b))?;
     let at = lanes
         .iter()
         .position(|l| l.mask == 0xff && l.value == best)?;
@@ -932,6 +905,18 @@ fn demangle(name: &str, keep: Demangled) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Lane, compile_pattern, holds};
+
+    /// Counts only actual occurrences when choosing the rarer byte.
+    ///
+    /// # Panics
+    ///
+    /// When the three adjacent `0x11` bytes inflate the count of `0x10`.
+    #[test]
+    fn adjacent_values_do_not_skew_the_anchor_sample() {
+        let lanes = [Lane::from(Some(0x10)), Lane::from(Some(0x20))];
+        let sample = [0x10, 0x11, 0x11, 0x11, 0x20, 0x20, 0, 0];
+        assert_eq!(super::anchor_of(&lanes, &sample), Some((0, 0x10)));
+    }
 
     /// A chunk of wildcards alone compares nothing and is dropped, so a
     /// pattern of them costs nothing per window; a chunk with one fixed

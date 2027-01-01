@@ -18,6 +18,7 @@ anyhow = "1.0.104"
 cpp_demangle = "0.5.1"
 goblin = "0.10.7"
 iced-x86 = { version = "1.21.0", features = ["code_asm"] }
+memchr = "2.8.3"
 msvc-demangler = "0.11.0"
 pdb = "0.8"
 rustc-demangle = "0.1.27"
