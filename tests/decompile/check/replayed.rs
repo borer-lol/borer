@@ -15,6 +15,32 @@ use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, Symbol
 
 use crate::decompiled::{program64, replays_clean, runs_agree};
 
+/// A writable double loaded into a vector register keeps its width.
+/// Flipping the sign of -8.0 gives +8.0. Integer negation on x86 instead
+/// sees a zero low word and takes the other branch.
+#[test]
+fn a_negated_global_double_agrees_with_the_emulator() {
+    let code = [
+        0xf2, 0x0f, 0x10, 0x05, 0x00, 0x20, 0x40, 0x00, // ASM: movsd xmm0,[0x402000]
+        0x66, 0x0f, 0x57, 0x05, 0x10, 0x20, 0x40, 0x00, // ASM: xorpd xmm0,[0x402010]
+        0x66, 0x0f, 0x2e, 0x05, 0x08, 0x20, 0x40, 0x00, // ASM: ucomisd xmm0,[0x402008]
+        0x77, 0x03, // ASM: ja 0x40101d
+        0x31, 0xc0, 0xc3, // ASM: xor eax,eax / ret
+        0xb8, 1, 0, 0, 0, 0xc3, // ASM: mov eax,1 / ret
+    ];
+    let data = [-8.0, 1.0, -0.0, 0.0].map(f64::to_le_bytes);
+    let mut p = crate::raw::image(Arch::X86, &code, data.as_flattened());
+    p.sections[1].writable = true;
+    let r = replay_function(&p, &Analysis::compute(&p), 0x401000, 1);
+    assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
+    assert_eq!(
+        r.compared.get(&Claim::Branch),
+        Some(&3),
+        "{}",
+        replay_tsv(&r)
+    );
+}
+
 /// Decompiles the function at the start of `code` and replays it against
 /// the machine.
 ///
