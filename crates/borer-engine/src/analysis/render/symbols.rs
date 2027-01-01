@@ -208,29 +208,36 @@ fn listed_in(block: &[Symbol; BLOCK], kind: Option<SymbolKind>, filter: Option<&
 /// * `kind` - One kind of symbol, or every kind.
 /// * `filter` - The lowercased text a name must hold.
 /// * `(offset, limit)` - Matches to skip first, and most symbols returned.
+/// * `render` - Builds a visible row, reusing any name demangled by the filter.
 ///
 /// # Returns
 ///
-/// How many symbols matched, and the page's, each with its demangled name
-/// when the match read it.
-fn page_of<'p>(
-    symbols: &'p [Symbol],
+/// How many symbols matched and the rows inside the requested page.
+fn page_of(
+    symbols: &[Symbol],
     kind: Option<SymbolKind>,
     filter: Option<&str>,
     (offset, limit): (usize, usize),
-) -> (usize, Vec<(&'p Symbol, Option<String>)>) {
+    mut render: impl FnMut(&Symbol, Option<String>) -> SymbolRow,
+) -> (usize, Vec<SymbolRow>) {
     if kind.is_none() && filter.is_none_or(str::is_empty) {
         if crate::cancel::Cancel::raised() {
             return (0, Vec::new());
         }
         let rows = symbols.get(offset..).unwrap_or_default();
-        let page = rows.iter().take(limit).map(|s| (s, None)).collect();
+        let mut page = Vec::with_capacity(rows.len().min(limit));
+        for s in rows.iter().take(limit) {
+            if crate::cancel::Cancel::raised() {
+                return (offset + page.len(), page);
+            }
+            page.push(render(s, None));
+        }
         return (symbols.len(), page);
     }
     let (mut total, mut page) = (0, Vec::new());
-    let mut list = |s: &'p Symbol, name: Option<String>| {
+    let mut list = |s: &Symbol, name: Option<String>| {
         if total >= offset && page.len() < limit {
-            page.push((s, name));
+            page.push(render(s, name));
         }
         total += 1;
     };
@@ -343,12 +350,14 @@ pub fn symbol_rows(
     limit: usize,
 ) -> SymbolRows {
     let q = filter.map(str::to_lowercase);
-    let (total, matched) = page_of(&p.symbols, kind, q.as_deref(), (offset, limit));
     let held = a.held();
     let mut indirect = None;
-    let rows = matched
-        .into_iter()
-        .map(|(s, name)| {
+    let (total, rows) = page_of(
+        &p.symbols,
+        kind,
+        q.as_deref(),
+        (offset, limit),
+        |s, name| {
             let bare = bare_name(&s.name);
             let module = symbol_module(&s.name);
             let slot = match held {
@@ -379,8 +388,8 @@ pub fn symbol_rows(
                 slot,
                 forward,
             }
-        })
-        .collect();
+        },
+    );
     SymbolRows {
         kind,
         offset,
@@ -682,6 +691,32 @@ mod tests {
         })
         .collect();
         p
+    }
+
+    /// Cancellation while rendering a direct page stops at the next visible row.
+    ///
+    /// # Panics
+    ///
+    /// If the direct slice ignores a cancellation or counts the whole table.
+    #[test]
+    fn a_direct_symbol_page_polls_while_rendering() {
+        let p = tabled();
+        let cancel = crate::cancel::Cancel::new();
+        let (total, rows) = cancel.within(|| {
+            page_of(&p.symbols, None, None, (1, 3), |s, name| {
+                cancel.raise();
+                SymbolRow {
+                    kind: s.kind,
+                    addr: symbol_addr(s),
+                    name: name.unwrap_or_else(|| s.name.clone()),
+                    module: None,
+                    slot: SlotUse::NoSlot,
+                    forward: None,
+                }
+            })
+        });
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 1);
     }
 
     /// Direct references, exports and counts do not need a thunk lookup.
