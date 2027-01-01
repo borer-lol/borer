@@ -9,6 +9,47 @@ mod lower;
 
 pub(super) use lower::lower_layouts;
 
+/// Lists the objects whose class can supply field names, in naming order.
+///
+/// # Arguments
+///
+/// * `program` - The image providing the calling convention.
+/// * `analysis` - Inferred types and classes.
+/// * `overlay` - The names and declarations in force.
+/// * `f` - The function being named.
+/// * `text` - Its plain decompilation, including the signature.
+///
+/// # Returns
+///
+/// Each variable and its class, up to [`NAMED_OBJECTS_MAX`] objects.
+pub(super) fn named_objects(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    f: &Function,
+    text: &str,
+) -> Vec<(String, String)> {
+    let own = crate::analysis::stated::object_class(analysis, overlay, f);
+    let has_this = own
+        .as_ref()
+        .is_some_and(|c| text.contains(&format!("{c} *this")));
+    let mut objects: Vec<(String, String)> = Vec::new();
+    if let (true, Some(c)) = (has_this, own) {
+        objects.push(("this".to_owned(), c));
+    }
+    objects.extend(header::declared_objects(
+        program, analysis, overlay, f, has_this,
+    ));
+    for (i, c) in &f.param_hints {
+        let var = format!("a{}", u32::from(*i) + 1);
+        if !objects.iter().any(|(v, _)| *v == var) {
+            objects.push((var, c.clone()));
+        }
+    }
+    objects.truncate(NAMED_OBJECTS_MAX);
+    objects
+}
+
 /// Names the fields a function's own assertions name.
 ///
 /// A guarded assertion carries both halves of a field name inside one

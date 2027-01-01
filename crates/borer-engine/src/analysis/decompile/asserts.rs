@@ -307,16 +307,14 @@ const REGISTERS: &[&str] = &[
 ///
 /// The renames, in the order the asserts appear.
 pub(super) fn assert_names(lines: &[String]) -> Vec<Rename> {
-    let used: BTreeSet<String> = lines
-        .iter()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .flat_map(|l| {
-            let code = without_literals(l);
-            words(&code)
-                .map(|(w, _, _)| w.to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let used = std::cell::LazyCell::new(|| {
+        let mut names = BTreeSet::new();
+        for line in lines.iter().filter(|l| !l.trim_start().starts_with("//")) {
+            let code = without_literals(line);
+            names.extend(words(&code).map(|(w, _, _)| w.to_owned()));
+        }
+        names
+    });
     let mut pairs: Vec<Rename> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let Some(condition) = asserted_condition(line) else {
@@ -464,6 +462,9 @@ pub(super) struct Rename {
 ///
 /// * `line` - A decompiled line.
 pub(crate) fn asserted_condition(line: &str) -> Option<String> {
+    if !line.contains('"') {
+        return None;
+    }
     for start in call_starts(line) {
         let open = line.get(start..)?.find('(')? + start;
         let Some(close) = matching_paren(line, open) else {
@@ -787,6 +788,25 @@ mod naming_tests {
         assert_eq!(guarded_variable(&two, 1), None);
         let computed = lines(&["rax = sub_1(a2);", "if (rax == 0) {", "  fail();"]);
         assert_eq!(guarded_variable(&computed, 2), None);
+    }
+
+    /// Checks collisions after the guard, including the distinction between code and literals.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a later use of the candidate in code is missed or a string blocks it.
+    #[test]
+    fn assertion_names_still_check_the_whole_body() {
+        let mut lines = [
+            "if (a1 == 0) {",
+            "  fail(\"reader.isvalid()\", \"x.cc\", 10);",
+            "}",
+            "log(\"reader\");",
+        ]
+        .map(str::to_owned);
+        assert_eq!(assert_names(&lines).len(), 1);
+        lines[3] = "log(reader);".to_owned();
+        assert!(assert_names(&lines).is_empty());
     }
 
     /// Two asserts name two parameters; a name the code already uses and a

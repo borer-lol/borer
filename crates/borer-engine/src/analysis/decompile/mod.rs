@@ -1057,6 +1057,10 @@ fn decompile_named_afresh(
 /// name: the work of [`decompile_named`] after the plain text and before
 /// [`finished`].
 ///
+/// Without objects, singleton accesses, class results or a quoted assertion, naming
+/// only normalizes line endings. A newline-terminated body already in that form needs
+/// no per-line copies. Keep reading the callee types so edits can invalidate the text.
+///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
@@ -1078,24 +1082,20 @@ fn name_fields(
 ) -> Option<String> {
     let mut lap = crate::timing::Lap::new();
     let f = analysis.function(entry)?;
-    let own = crate::analysis::stated::object_class(analysis, overlay, f);
-    let has_this = own
-        .as_ref()
-        .is_some_and(|c| text.contains(&format!("{c} *this")));
-    let mut objects: Vec<(String, String)> = Vec::new();
-    if let (true, Some(c)) = (has_this, own) {
-        objects.push(("this".to_owned(), c));
+    let objects = named_objects(program, analysis, overlay, f, text);
+    let singleton = format!("::{}", analysis.packs.name_for("singleton"));
+    let returns = std::cell::LazyCell::new(|| result_classes(program, analysis, overlay, f));
+    if objects.is_empty()
+        && text.ends_with('\n')
+        && !text.contains('\r')
+        && !text.contains('"')
+        && !text.contains(&singleton)
+        && returns.is_empty()
+    {
+        let out = text.to_owned();
+        lap.end(crate::timing::Step::NameFields);
+        return Some(out);
     }
-    objects.extend(header::declared_objects(
-        program, analysis, overlay, f, has_this,
-    ));
-    for (i, c) in &f.param_hints {
-        let var = format!("a{}", u32::from(*i) + 1);
-        if !objects.iter().any(|(v, _)| *v == var) {
-            objects.push((var, c.clone()));
-        }
-    }
-    objects.truncate(NAMED_OBJECTS_MAX);
     let mut cache: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for (var, class) in &objects {
@@ -1104,7 +1104,6 @@ fn name_fields(
             .or_insert_with(|| classes::field_names(program, analysis, overlay, class));
         name_object(&mut lines, var, names);
     }
-    let singleton = format!("::{}", analysis.packs.name_for("singleton"));
     let singletons = singleton_classes(&lines, &singleton);
     for class in singletons.iter().take(SINGLETONS_MAX) {
         let names = cache
@@ -1113,7 +1112,6 @@ fn name_fields(
         let var = format!("{class}{singleton}");
         name_object(&mut lines, &var, names);
     }
-    let returns = result_classes(program, analysis, overlay, f);
     if !returns.is_empty() || !singletons.is_empty() {
         let bindings = result_bindings(&lines, |rhs| {
             callee_of(rhs)
