@@ -376,8 +376,9 @@ impl FunctionRows {
 /// Returns one page of the function table as rows: the functions a filter
 /// selects ([`select_functions`]), in an order.
 ///
-/// Address pages collect visible rows as they pass. Size pages trim the
-/// candidates to the requested prefix whenever twice that many accumulate.
+/// Address pages collect visible rows as they pass. Once a size page has
+/// enough candidates, its last key can only improve. Reject worse keys
+/// immediately and refresh the cutoff whenever the buffer doubles.
 /// The original table index breaks ties between duplicate entries.
 ///
 /// # Arguments
@@ -405,6 +406,7 @@ pub fn function_rows(
     let mut total = 0;
     let mut rows = Vec::new();
     let mut ranked = Vec::new();
+    let mut cutoff = None;
     let end = offset.saturating_add(limit);
     let (noun, left_out) = visit_selected(a, o, filter, |index, f| {
         total += 1;
@@ -417,9 +419,15 @@ pub fn function_rows(
             }
             return;
         }
-        ranked.push((std::cmp::Reverse(f.size()), f.entry, index));
-        if ranked.len() / 2 >= end {
-            ranked.select_nth_unstable(end);
+        let key = (std::cmp::Reverse(f.size()), f.entry, index);
+        if cutoff.is_some_and(|last| key >= last) {
+            return;
+        }
+        ranked.push(key);
+        if ranked.len() == end {
+            cutoff = ranked.iter().copied().max();
+        } else if ranked.len() / 2 >= end {
+            cutoff = Some(*ranked.select_nth_unstable(end - 1).1);
             ranked.truncate(end);
         }
     });
@@ -1867,6 +1875,72 @@ caller: 0x1030 call
 "
         );
         assert_eq!(funclets.counted(), "# 1 exception funclets\n");
+    }
+
+    /// Ties spanning several selection windows must keep their original order.
+    ///
+    /// # Panics
+    ///
+    /// If trimming a large tie repeats, drops or shuffles a row.
+    #[test]
+    fn tied_function_pages_keep_each_ordinal_once() {
+        let a = Analysis {
+            functions: (0..65)
+                .map(|ordinal| {
+                    let mut f = bare(0x1000, None);
+                    f.instr_count = ordinal;
+                    f
+                })
+                .collect(),
+            ..Analysis::default()
+        };
+        let o = Overlay::default();
+        for limit in [1, 5, 16, 33] {
+            let mut seen = Vec::new();
+            for offset in (0..65).step_by(limit) {
+                let page = function_rows(&a, &o, None, FunctionOrder::Size, offset, limit);
+                assert_eq!(page.total, 65);
+                assert_eq!(page.rows.len(), limit.min(65 - offset));
+                seen.extend(page.rows.iter().map(|row| row.instrs));
+            }
+            assert!(seen.into_iter().eq(0..65));
+        }
+    }
+
+    /// Late candidates can replace the whole prefix repeatedly, including ties at its edge.
+    ///
+    /// # Panics
+    ///
+    /// If a cutoff drops a better candidate or admits an extra row.
+    #[test]
+    fn late_larger_functions_replace_earlier_pages() {
+        let mut a = Analysis::default();
+        let o = Overlay::default();
+        let mut expected = Vec::new();
+        for i in 0..257_u64 {
+            let start = 0x1000 + i * 0x100;
+            let size = i / 4 + (i % 7) * 2 + 1;
+            let mut f = bare(start, None);
+            f.end = start + size;
+            f.blocks.push(BasicBlock {
+                start,
+                end: f.end,
+                term: BlockTerm::Ret,
+                successors: smallvec::SmallVec::new(),
+            });
+            a.functions.push(f);
+            expected.push((std::cmp::Reverse(size), start));
+        }
+        expected.sort_unstable();
+        for (offset, limit) in [(0, 1), (0, 7), (15, 11), (125, 3), (254, 7)] {
+            let page = function_rows(&a, &o, None, FunctionOrder::Size, offset, limit);
+            assert_eq!(page.total, expected.len());
+            let keys = page
+                .rows
+                .iter()
+                .map(|r| (std::cmp::Reverse(r.size), r.entry));
+            assert!(keys.eq(expected.iter().copied().skip(offset).take(limit)));
+        }
     }
 
     /// A page must agree with selecting and sorting the entire table,
