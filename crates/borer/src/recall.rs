@@ -260,7 +260,7 @@ impl Recall {
         request: &str,
         since: Option<Tag>,
         again: &str,
-        text: String,
+        mut text: String,
     ) -> String {
         if text.len() < RECALL_MIN {
             return text;
@@ -294,6 +294,7 @@ impl Recall {
                 text.len()
             );
             if !over_budget(note.len()) {
+                text.shrink_to_fit();
                 let freed = std::mem::replace(
                     held,
                     Held {
@@ -567,6 +568,28 @@ mod tests {
         let whole = r.answer("k", Some(held), AGAIN, again.clone());
         assert!(whole.starts_with("line 0\n"), "{whole}");
         assert_eq!(tag_line(&whole), Tag::of(&again));
+    }
+
+    /// A delta keeps only the bytes of its new text, even after a repeat.
+    ///
+    /// # Panics
+    ///
+    /// When the delta or the repeat changes the answer or keeps the spare capacity.
+    #[test]
+    fn a_delta_releases_spare_capacity_before_a_repeat() {
+        let mut r = Recall::default();
+        let body = "common\n".repeat(100);
+        let edited = format!("{body}new\n");
+        let old = tag_line(&r.answer("k", None, AGAIN, body));
+        let mut large = String::with_capacity(super::DELTA_TEXT_MAX);
+        large.push_str(&edited);
+        let delta = r.answer("k", Some(old), AGAIN, large);
+        assert!(delta.starts_with("# changed since"));
+        let whole = format!("{edited}# since={}\n", Tag::of(&edited));
+        let len = edited.len();
+        assert_eq!(r.texts["k"].text.capacity(), len);
+        assert_eq!(r.answer("k", None, AGAIN, edited), whole);
+        assert_eq!(r.texts["k"].text.capacity(), len);
     }
 
     /// A delta the byte budget would cut, or one whose new text is longer
