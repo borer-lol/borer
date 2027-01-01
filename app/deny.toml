@@ -47,11 +47,6 @@ ignore = [
   { id = "RUSTSEC-2026-0371", reason = "zbus_names via Zed's Linux platform crates: unmaintained, no vulnerability, no release; moves when Zed moves zbus" },
   { id = "RUSTSEC-2026-0370", reason = "zvariant via Zed's Linux platform crates: unmaintained, no vulnerability, no release; moves when Zed moves zbus" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via Zed's Linux platform crates: unmaintained, no vulnerability, no release; moves when Zed moves zbus" },
-  # zbus 5.19.0, through Zed's Linux desktop crates (accesskit_unix, atspi, ashpd, oo7): the
-  # fix is 6.9, a major they do not accept, and no 5.x release has it. A local program that may
-  # message the app can cut its D-Bus connection, which ends accessibility, portals and the
-  # secret store until a restart. The copy under notify-rust is at 6.9.
-  { id = "RUSTSEC-2026-0724", reason = "zbus 5 via Zed's Linux platform crates: fixed in 6.9, a major they reject; local denial of service on Linux only; moves when Zed's crates take zbus 6" },
   # chrono, through Zed's client, editor, project and workspace crates: unmaintained,
   # no vulnerability, no release to move to.
   { id = "RUSTSEC-2026-0543", reason = "chrono via Zed's crates: unmaintained, no vulnerability, no release; moves when Zed drops chrono" },
