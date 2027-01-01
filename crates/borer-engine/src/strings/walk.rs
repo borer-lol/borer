@@ -164,9 +164,8 @@ pub(crate) struct StringWalks {
     /// UTF-16LE runs of at least [`WALK_MIN`] code units outside a `#US`
     /// heap.
     utf16: Vec<RawStringSpan>,
-    /// A .NET assembly's user strings in place of the runs walked in its
-    /// `#US`; empty for every other program.
-    user: Vec<StringHit>,
+    /// A .NET assembly's `#US` strings as [`StringRow::Hit`], borrowed by pages.
+    user: Vec<StringRow>,
     /// Multiline and long literal boundaries, grouped on the first visible page.
     literals: [OnceLock<Vec<RawStringSpan>>; 3],
 }
@@ -205,7 +204,7 @@ impl StringWalks {
         Self {
             ascii,
             utf16,
-            user,
+            user: user.into_iter().map(StringRow::Hit).collect(),
             literals: std::array::from_fn(|_| OnceLock::new()),
         }
     }
@@ -218,7 +217,7 @@ impl StringWalks {
 
     /// Returns a .NET assembly's user strings, read whole from its `#US`
     /// heap; empty for every other program.
-    pub(crate) fn user(&self) -> &[StringHit] {
+    pub(crate) fn user(&self) -> &[StringRow] {
         &self.user
     }
 
@@ -279,23 +278,31 @@ impl StringWalks {
     ///
     /// Combined pages follow file order, with user strings last on ties.
     /// Wide-only pages keep their original order, runs then user strings.
-    fn rows(&self, encoding: StringEncoding, min: usize) -> impl Iterator<Item = StringRow> {
+    fn rows(
+        &self,
+        encoding: StringEncoding,
+        min: usize,
+    ) -> impl Iterator<Item = Cow<'_, StringRow>> {
         let mut runs = self.runs(encoding, min).peekable();
-        let mut user = self.user.iter().filter(move |h| h.len >= min).peekable();
+        let mut user = self
+            .user
+            .iter()
+            .filter(move |h| h.char_len() >= min)
+            .peekable();
         std::iter::from_fn(move || {
             if encoding == StringEncoding::Both
                 && let (Some(s), Some(h)) = (runs.peek(), user.peek())
-                && h.off < s.off
+                && h.off() < s.off
             {
-                return user.next().cloned().map(StringRow::Hit);
+                return user.next().map(Cow::Borrowed);
             }
-            runs.next().map(StringRow::Span).or_else(|| {
-                if encoding == StringEncoding::Ascii {
-                    None
-                } else {
-                    user.next().cloned().map(StringRow::Hit)
-                }
-            })
+            if let Some(span) = runs.next() {
+                return Some(Cow::Owned(StringRow::Span(span)));
+            }
+            if encoding == StringEncoding::Ascii {
+                return None;
+            }
+            user.next().map(Cow::Borrowed)
         })
     }
 }
@@ -359,7 +366,7 @@ pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
 /// two may overlap.
 pub(crate) fn string_extents(p: &Program, walk: &StringWalks) -> impl Iterator<Item = (u64, u64)> {
     walk.rows(StringEncoding::Both, WALK_MIN).map(|row| {
-        let bytes = match &row {
+        let bytes = match row.as_ref() {
             StringRow::Span(s) => s.raw_bytes(&p.bytes).len(),
             StringRow::Hit(h) => h.len.saturating_mul(h.encoding.unit()),
         };
@@ -380,9 +387,9 @@ pub(crate) fn for_each_walked(p: &Program, a: &Analysis, mut visit: impl FnMut(R
     w.ascii.iter().chain(&w.utf16).copied().for_each(&mut visit);
     for h in &w.user {
         visit(RawStringSpan {
-            off: h.off,
-            len: u32::try_from(h.len).unwrap_or(u32::MAX),
-            encoding: h.encoding,
+            off: h.off(),
+            len: u32::try_from(h.char_len()).unwrap_or(u32::MAX),
+            encoding: h.encoding(),
         });
     }
 }
@@ -812,9 +819,11 @@ mod tests {
         let held = a.derived.get_or_build("string_walks", (), || StringWalks {
             ascii: vec![span(0, Encoding::Ascii), span(24, Encoding::Ascii)],
             utf16: vec![span(24, Encoding::Utf16)],
-            user: vec![hit(12), hit(24)],
+            user: vec![StringRow::Hit(hit(12)), StringRow::Hit(hit(24))],
             literals: std::array::from_fn(|_| OnceLock::new()),
         });
+        let borrowed = held.rows(StringEncoding::Both, WALK_MIN).nth(1);
+        assert!(matches!(borrowed, Some(Cow::Borrowed(row)) if std::ptr::eq(row, &held.user[0])));
         for (enc, expected) in [
             (StringEncoding::Ascii, 2),
             (StringEncoding::Utf16, 3),

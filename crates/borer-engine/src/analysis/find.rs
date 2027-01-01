@@ -749,7 +749,7 @@ fn strings(p: &Program, a: &Analysis, m: &Matcher<'_>, found: &mut Found) {
     for h in walked.user() {
         let text = h.full_text(&p.bytes);
         if let Some(rank) = m.rank(&text) {
-            best.offer(rank, p.offset_to_va(h.off), text, (h.off, h.encoding));
+            best.offer(rank, p.offset_to_va(h.off()), text, (h.off(), h.encoding()));
         }
     }
     best.keep(found, |(off, encoding)| Source::String {
