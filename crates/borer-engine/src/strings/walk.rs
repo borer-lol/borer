@@ -16,9 +16,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use super::{
-    Encoding, RawStringSpan, StringHit, drop_code_runs, find_ascii_spans, find_wide_spans,
-};
+use super::{Encoding, RawStringSpan, StringHit, find_ascii_spans, find_wide_spans};
 use crate::analysis::Analysis;
 use crate::num::from_usize;
 use crate::program::Program;
@@ -174,6 +172,38 @@ pub(crate) struct StringWalks {
 }
 
 impl StringWalks {
+    /// Walks the requested encodings, sorting the program's blocks at most once.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The loaded image.
+    /// * `a` - Its analysis, whose ranges include instruction padding.
+    /// * `encoding` - Which runs to find.
+    /// * `min` - Shortest run kept.
+    fn read(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) -> Self {
+        let (mut utf16, user) = if encoding == StringEncoding::Ascii {
+            (Vec::new(), Vec::new())
+        } else {
+            crate::clr::split_user_strings(p, find_wide_spans(p, min), min)
+        };
+        let mut ascii = if encoding == StringEncoding::Utf16 {
+            Vec::new()
+        } else {
+            find_ascii_spans(&p.bytes, min)
+        };
+        if !ascii.is_empty() || !utf16.is_empty() {
+            let code = super::code_ranges(p, a);
+            super::retain_text(p, &code, &mut ascii, min);
+            super::retain_text(p, &code, &mut utf16, min);
+        }
+        Self {
+            ascii,
+            utf16,
+            user,
+            literals: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
     /// Returns every walked run, ASCII then UTF-16LE, each in offset order,
     /// with no row built.
     pub(crate) fn spans(&self) -> impl Iterator<Item = RawStringSpan> + '_ {
@@ -232,17 +262,10 @@ impl StringWalks {
 ///
 /// * `p` - The loaded program.
 /// * `a` - Its analysis, whose decoded code the walks leave out
-///   ([`drop_code_runs`]) and whose memo keeps them.
+///   ([`super::drop_code_runs`]) and whose memo keeps them.
 pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
     a.derived.get_or_build("string_walks", (), || {
-        let (utf16, user) =
-            crate::clr::split_user_strings(p, find_wide_spans(p, WALK_MIN), WALK_MIN);
-        StringWalks {
-            ascii: drop_code_runs(p, a, find_ascii_spans(&p.bytes, WALK_MIN), WALK_MIN),
-            utf16: drop_code_runs(p, a, utf16, WALK_MIN),
-            user,
-            literals: std::array::from_fn(|_| OnceLock::new()),
-        }
+        StringWalks::read(p, a, StringEncoding::Both, WALK_MIN)
     })
 }
 
@@ -290,47 +313,6 @@ pub(crate) fn for_each_walked(p: &Program, a: &Analysis, mut visit: impl FnMut(R
             len: u32::try_from(h.len).unwrap_or(u32::MAX),
             encoding: h.encoding,
         });
-    }
-}
-
-/// Walks a program's strings of one encoding, without the memo.
-///
-/// A .NET assembly's user strings are read whole from its `#US` heap in
-/// place of the UTF-16LE runs the walk finds there
-/// ([`crate::clr::split_user_strings`]).
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `a` - Its analysis, whose decoded code the walks leave out
-///   ([`drop_code_runs`]).
-/// * `encoding` - Which walks: ASCII, UTF-16LE, or both merged by offset.
-/// * `min` - Shortest run kept.
-///
-/// # Returns
-///
-/// The rows in offset order.
-fn walk_rows(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) -> Vec<StringRow> {
-    let ascii = || {
-        drop_code_runs(p, a, find_ascii_spans(&p.bytes, min), min)
-            .into_iter()
-            .map(StringRow::Span)
-    };
-    let wide = || {
-        let (spans, user) = crate::clr::split_user_strings(p, find_wide_spans(p, min), min);
-        drop_code_runs(p, a, spans, min)
-            .into_iter()
-            .map(StringRow::Span)
-            .chain(user.into_iter().map(StringRow::Hit))
-    };
-    match encoding {
-        StringEncoding::Ascii => ascii().collect(),
-        StringEncoding::Utf16 => wide().collect(),
-        StringEncoding::Both => {
-            let mut all: Vec<StringRow> = ascii().chain(wide()).collect();
-            all.sort_by_key(StringRow::off);
-            all
-        }
     }
 }
 
@@ -538,10 +520,12 @@ pub fn string_rows(
     offset: usize,
     limit: usize,
 ) -> StringRows {
-    let held = (min >= WALK_MIN).then(|| walks(p, a));
-    let rows = held
-        .as_ref()
-        .map_or_else(|| walk_rows(p, a, encoding, min), |w| w.rows(encoding, min));
+    let walk = if min >= WALK_MIN {
+        walks(p, a)
+    } else {
+        Arc::new(StringWalks::read(p, a, encoding, min))
+    };
+    let rows = walk.rows(encoding, min);
     let lowered = filter.map(Needle::new);
     let needle = lowered.as_ref();
     let mut page = Vec::new();
@@ -566,9 +550,7 @@ pub fn string_rows(
     let local;
     let literals: &[RawStringSpan] = if page.is_empty() {
         &[]
-    } else if let Some(walk) = &held
-        && min == WALK_MIN
-    {
+    } else if min == WALK_MIN {
         walk.literals[encoding as usize].get_or_init(grouped)
     } else {
         local = grouped();
@@ -637,6 +619,23 @@ mod tests {
         bytes.extend_from_slice(&[b'x', 0, b'y', 0, b'z', 0, b'w', 0]);
         bytes.push(0);
         bytes
+    }
+
+    /// Both encodings share the padding pass, which stops at the next block.
+    ///
+    /// # Panics
+    ///
+    /// If either walk disagrees with filtering that encoding on its own.
+    #[test]
+    fn both_walks_share_the_decoded_ranges() {
+        let p = Program::raw_x64(b"AVAUATVW\xc3\x90\x90\xccHELLO\0\0W\0I\0D\0E\0R\0");
+        let a = Analysis::compute(&p);
+        assert!(!a.functions.is_empty());
+        let w = walks(&p, &a);
+        let filter = |runs| super::super::drop_code_runs(&p, &a, runs, WALK_MIN);
+        assert_eq!(w.ascii, filter(find_ascii_spans(&p.bytes, WALK_MIN)));
+        assert_eq!(w.utf16, filter(find_wide_spans(&p, WALK_MIN)));
+        assert!(w.ascii.iter().all(|s| s.off != 0));
     }
 
     /// The memoized rows answer what walking the bytes at the caller's own

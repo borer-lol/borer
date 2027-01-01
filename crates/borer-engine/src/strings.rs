@@ -660,17 +660,38 @@ pub(crate) fn hits_in(p: &Program, min_len: usize) -> Vec<StringHit> {
 pub fn drop_code_runs(
     program: &Program,
     analysis: &Analysis,
-    spans: Vec<RawStringSpan>,
+    mut spans: Vec<RawStringSpan>,
     min_len: usize,
 ) -> Vec<RawStringSpan> {
-    let code = code_ranges(program, analysis);
-    if code.is_empty() {
+    if spans.is_empty() {
         return spans;
     }
+    retain_text(
+        program,
+        &code_ranges(program, analysis),
+        &mut spans,
+        min_len,
+    );
     spans
-        .into_iter()
-        .filter(|s| !is_code_run(program, &code, *s, min_len))
-        .collect()
+}
+
+/// Filters one encoding against the same code ranges as the other encoding.
+///
+/// # Arguments
+///
+/// * `program` - The image the spans refer to.
+/// * `code` - Sorted disjoint intervals including instruction padding.
+/// * `spans` - Runs to filter in place.
+/// * `min_len` - Shortest run to keep, in characters.
+fn retain_text(
+    program: &Program,
+    code: &[(u64, u64)],
+    spans: &mut Vec<RawStringSpan>,
+    min_len: usize,
+) {
+    if !code.is_empty() {
+        spans.retain(|s| !is_code_run(program, code, *s, min_len));
+    }
 }
 
 /// The program's decoded code as sorted, disjoint `[start, end)` address
@@ -686,26 +707,17 @@ pub fn drop_code_runs(
 ///
 /// The ranges in address order, empty when no function was found.
 fn code_ranges(program: &Program, analysis: &Analysis) -> Vec<(u64, u64)> {
-    let mut blocks: Vec<(u64, u64)> = analysis
+    let blocks = analysis
         .functions
         .iter()
         .flat_map(|f| f.blocks.iter().map(|b| (b.start, b.end)))
         .collect();
-    blocks.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(blocks.len());
-    for (start, end) in blocks {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
+    let mut merged = crate::analysis::guards::merged(blocks);
     if let Some(bits) = program.arch.bitness() {
-        let next: Vec<u64> = merged.iter().skip(1).map(|r| r.0).collect();
-        for (r, hi) in merged
-            .iter_mut()
-            .zip(next.into_iter().chain(std::iter::once(u64::MAX)))
-        {
-            r.1 = crate::analysis::functions::padding_end(program, bits, r.1, hi);
+        let mut hi = u64::MAX;
+        for (start, end) in merged.iter_mut().rev() {
+            *end = crate::analysis::functions::padding_end(program, bits, *end, hi);
+            hi = *start;
         }
     }
     merged

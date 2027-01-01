@@ -43,6 +43,7 @@ use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, build_callers_and_names, fuel_for,
     mix, push_site,
 };
+use crate::analysis::guards::merged;
 use crate::analysis::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
     is_executable_va, read_word, seeds, striped,
@@ -722,23 +723,6 @@ fn inside(extents: &[(u64, u64)], va: u64) -> bool {
         .checked_sub(1)
         .and_then(|k| extents.get(k))
         .is_some_and(|&(_, end)| va < end)
-}
-
-/// Merges extents into sorted, disjoint ones.
-///
-/// # Arguments
-///
-/// * `extents` - `(start, end)` pairs in any order, `end` exclusive.
-fn merged(mut extents: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    extents.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
-    for (lo, hi) in extents {
-        match out.last_mut() {
-            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-            Some(_) | None => out.push((lo, hi)),
-        }
-    }
-    out
 }
 
 /// Builds the function record and its references from the words a walk
