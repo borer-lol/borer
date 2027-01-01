@@ -8,11 +8,14 @@ use borer_engine::analysis::decompile::{Detail, answer, decompile_shown_all};
 use borer_engine::analysis::find::{Query, everywhere};
 use borer_engine::analysis::libnames::find_library_names;
 use borer_engine::analysis::render::{
-    GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph, symbol_rows,
+    FunctionOrder, GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph,
+    function_rows, symbol_rows,
 };
+use borer_engine::analysis::stats::string_density;
 use borer_engine::analysis::{Analysis, Analyzed, Overlay, resolve};
 use borer_engine::program::{Arch, Program};
 use borer_engine::search::{find_bytes, find_masked, find_text, form, parse_masked};
+use borer_engine::strings::walk::{StringEncoding, WALK_MIN, string_rows};
 use borer_engine::table::Window;
 
 use crate::measure::{Scenario, Sizes, scenario, shown};
@@ -36,6 +39,8 @@ pub(crate) fn all() -> Vec<Scenario> {
         sweeps(),
         indexes(),
         searches(),
+        function_pages(),
+        string_pages(),
         symbol_lookups(),
         class_queries(),
         graphs(),
@@ -481,6 +486,22 @@ fn indexes() -> Vec<Scenario> {
 fn searches() -> Vec<Scenario> {
     vec![
         scenario(
+            "search/annotation-page",
+            "one page of findings with questions counted separately",
+            Sizes::Of("comments", &[10_000, 40_000, 160_000]),
+            programs::comments,
+            |o| {
+                borer_engine::analysis::render::annotations_tsv(
+                    o,
+                    &borer_engine::text::Filter::new(None),
+                    0,
+                    PAGE,
+                    false,
+                )
+            },
+            shown,
+        ),
+        scenario(
             "search/bytes",
             "a byte pattern with a wildcard",
             Sizes::Of("KiB", &[1_024, 4_096, 16_384]),
@@ -529,10 +550,105 @@ fn searches() -> Vec<Scenario> {
     ]
 }
 
-/// The `search` area's other part: names a symbol table holds mangled.
+/// Measures how a page or a count scales with the number of functions.
+fn function_pages() -> Vec<Scenario> {
+    let sizes = || Sizes::Of("functions", &[1_000, 4_000, 16_000]);
+    let setup = |n| ready(programs::family(n));
+    vec![
+        scenario(
+            "search/function-count",
+            "the function count with largest-first ordering requested",
+            sizes(),
+            setup,
+            |r| function_rows(&r.a, &r.o, None, FunctionOrder::Size, 0, 0),
+            shown,
+        ),
+        scenario(
+            "search/function-largest",
+            "one page of the largest functions",
+            sizes(),
+            setup,
+            |r| function_rows(&r.a, &r.o, None, FunctionOrder::Size, 0, PAGE),
+            shown,
+        ),
+    ]
+}
+
+/// Builds the string walks and the default page's literal groups before timing.
+///
+/// # Arguments
+///
+/// * `n` - The number of messages in the image.
+fn warm_strings(n: usize) -> Ready {
+    let r = ready(programs::messages(n));
+    drop(string_rows(
+        &r.p,
+        &r.a,
+        StringEncoding::Both,
+        WALK_MIN,
+        None,
+        0,
+        1,
+    ));
+    r
+}
+
+/// Separates the cost of the initial string walk from revisiting a held image.
+fn string_pages() -> Vec<Scenario> {
+    let sizes = || Sizes::Of("messages", &[10_000, 40_000, 160_000]);
+    let first =
+        |r: &mut Ready| string_rows(&r.p, &r.a, StringEncoding::Both, WALK_MIN, None, 0, PAGE);
+    vec![
+        scenario(
+            "search/string-cold",
+            "the first string page, including both walks and literal grouping",
+            sizes(),
+            |n| ready(programs::messages(n)),
+            first,
+            shown,
+        ),
+        scenario(
+            "search/string-page",
+            "one page from the cached string walks",
+            sizes(),
+            warm_strings,
+            first,
+            shown,
+        ),
+        scenario(
+            "search/string-density",
+            "bytes covered by cached strings in each 4 KiB window",
+            sizes(),
+            warm_strings,
+            |r| string_density(&r.p, &r.a, 4096),
+            shown,
+        ),
+        scenario(
+            "search/string-count",
+            "the total from the cached string walks with no rows requested",
+            sizes(),
+            warm_strings,
+            |r| string_rows(&r.p, &r.a, StringEncoding::Both, WALK_MIN, None, 0, 0),
+            shown,
+        ),
+    ]
+}
+
+/// Symbol pages and lookups over mangled names.
 fn symbol_lookups() -> Vec<Scenario> {
     let sizes = || Sizes::Of("symbols", &[10_000, 40_000, 160_000]);
     vec![
+        scenario(
+            "search/symbol-page",
+            "one unfiltered page from the middle of the symbol table",
+            sizes(),
+            |n| ready(programs::mangled(n)),
+            |r| {
+                let offset = r.p.symbols.len() / 2;
+                symbol_rows(&r.p, &Analyzed::Held(&r.a), None, None, offset, PAGE)
+            },
+            shown,
+        ),
         scenario(
             "search/symbols",
             "one page of the symbols whose demangled name holds a text",

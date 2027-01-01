@@ -2,8 +2,6 @@
 //! questions an overlay holds, as `annotations` and `borer://annotations`
 //! list them.
 
-use std::fmt::Write as _;
-
 use crate::analysis::{Overlay, edit};
 use crate::text::Filter;
 
@@ -44,44 +42,44 @@ pub fn annotations_tsv(
     } else {
         limit.min(LEDGER_ROWS_MAX)
     };
-    let (open, settled): (Vec<_>, Vec<_>) = o
-        .comments
-        .iter()
-        .partition(|(_, c)| edit::open_question(c).is_some());
-    let fields = o.fields.iter().flat_map(|(class, fields)| {
-        fields.iter().map(move |(off, field)| {
-            let at = format!("{class}+{off:#x}");
-            format!("{at:<12} field: {}", field.spell())
-        })
-    });
-    let stated: usize = o.fields.values().map(std::collections::BTreeMap::len).sum();
-    let rows = o
-        .names
-        .iter()
-        .map(|(va, name)| format!("{:<12} name: {name}", format!("{va:#x}")))
-        .chain(fields)
-        .chain(
-            settled
-                .iter()
-                .map(|(va, c)| format!("{:<12} found: {c}", format!("{va:#x}"))),
-        )
-        .chain(open.iter().map(|(va, c)| {
-            let claim = c.trim_start().trim_start_matches('?').trim_start();
-            format!("{:<12} open:  {claim}", format!("{va:#x}"))
-        }))
-        .filter(|row| filter.accepts(row));
-    let (mut total, mut shown) = (0usize, Vec::new());
-    for row in rows {
-        if total >= offset && shown.len() < limit {
-            shown.push(row);
-        }
-        total += 1;
+    let mut page = crate::table::RowPage::new(filter, offset, limit);
+    for (va, name) in &o.names {
+        page.push(|| format!("{va:<#12x} name: {name}"));
     }
+    let mut stated = 0;
+    for (class, fields) in &o.fields {
+        stated += fields.len();
+        for (off, field) in fields {
+            page.push(|| {
+                let at = format!("{class}+{off:#x}");
+                format!("{at:<12} field: {}", field.spell())
+            });
+        }
+    }
+    let mut open = 0;
+    for (va, c) in &o.comments {
+        if edit::open_question(c).is_some() {
+            open += 1;
+        } else {
+            page.push(|| format!("{va:<#12x} found: {c}"));
+        }
+    }
+    if open != 0 {
+        for (va, c) in &o.comments {
+            if let Some(question) = edit::open_question(c) {
+                page.push(|| {
+                    let claim = question.trim_start_matches('?').trim_start();
+                    format!("{va:<#12x} open:  {claim}")
+                });
+            }
+        }
+    }
+    let total = page.total;
     let counts = format!(
         "{} names, {} findings, {} open question(s){}",
         o.names.len(),
-        settled.len(),
-        open.len(),
+        o.comments.len() - open,
+        open,
         match stated {
             0 => String::new(),
             n => format!(", {n} stated field(s)"),
@@ -92,17 +90,35 @@ pub fn annotations_tsv(
     }
     let mut out = format!(
         "# showing {} of {total} annotations ({counts})\n# addr annotation\n",
-        shown.len()
+        page.shown
     );
-    for row in shown {
-        let _ = writeln!(out, "{row}");
-    }
+    out.push_str(&page.body);
     if !o.comments.is_empty() {
         out.push_str(
             "# a comment opening with ? is an open question; drop the ? once it is proved\n",
         );
     }
     out
+}
+
+/// Keeps findings ahead of open questions across page boundaries.
+///
+/// # Panics
+///
+/// If the address padding, counts, or comment order change.
+#[test]
+fn annotation_pages_preserve_question_order_and_spacing() {
+    let mut o = Overlay::default();
+    o.names.insert(1, "example".to_owned());
+    o.comments.insert(2, "  ?? pending".to_owned());
+    o.comments.insert(3, "verified".to_owned());
+    let page = annotations_tsv(&o, &Filter::new(None), 1, 2, false);
+    assert!(
+        page.starts_with("# showing 2 of 3 annotations (1 names, 1 findings, 1 open question(s))")
+    );
+    assert!(page.contains("0x3          found: verified\n0x2          open:  pending\n"));
+    let filtered = annotations_tsv(&o, &Filter::new(Some("PENDING")), 0, 1, true);
+    assert!(filtered.starts_with("# 1 annotations (1 names, 1 findings, 1 open question(s))"));
 }
 
 /// Checks that direct callers get the same row cap and a count for zero.

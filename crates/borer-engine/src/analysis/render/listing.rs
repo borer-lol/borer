@@ -83,6 +83,33 @@ impl std::fmt::Display for LeftOut {
 ///   for every function that is neither a thunk nor a funclet.
 #[must_use]
 pub fn select_functions<'a>(a: &'a Analysis, o: &Overlay, filter: Option<&str>) -> Selection<'a> {
+    let mut functions = Vec::new();
+    let (noun, left_out) = visit_selected(a, o, filter, |_, f| functions.push(f));
+    Selection {
+        functions,
+        noun,
+        left_out,
+    }
+}
+
+/// Visits selected functions in table order without collecting the entire selection.
+///
+/// # Arguments
+///
+/// * `a` - The analysis.
+/// * `o` - User names, which override the symbol names.
+/// * `filter` - The filter as read by [`select_functions`].
+/// * `visit` - Receives the original table index and each matching function.
+///
+/// # Returns
+///
+/// The listing's noun and counts of omitted thunks and funclets.
+fn visit_selected<'a>(
+    a: &'a Analysis,
+    o: &Overlay,
+    filter: Option<&str>,
+    mut visit: impl FnMut(usize, &'a Function),
+) -> (&'static str, LeftOut) {
     let q = filter.map(str::to_lowercase);
     let only_thunks = q.as_deref() == Some("thunk");
     let only_funclets = q.as_deref() == Some("funclet");
@@ -90,10 +117,10 @@ pub fn select_functions<'a>(a: &'a Analysis, o: &Overlay, filter: Option<&str>) 
         .as_deref()
         .map_or("", |q| q.strip_prefix("0x").unwrap_or(q));
     let mut left_out = LeftOut::default();
-    let functions: Vec<&Function> = a
-        .functions
+    a.functions
         .iter()
-        .filter(|f| {
+        .enumerate()
+        .filter(|(_, f)| {
             if only_thunks {
                 return f.thunk.is_some();
             }
@@ -113,7 +140,7 @@ pub fn select_functions<'a>(a: &'a Analysis, o: &Overlay, filter: Option<&str>) 
                 None => true,
             }
         })
-        .collect();
+        .for_each(|(index, f)| visit(index, f));
     let noun = if only_thunks {
         "import thunks"
     } else if only_funclets {
@@ -121,11 +148,7 @@ pub fn select_functions<'a>(a: &'a Analysis, o: &Overlay, filter: Option<&str>) 
     } else {
         "functions"
     };
-    Selection {
-        functions,
-        noun,
-        left_out,
-    }
+    (noun, left_out)
 }
 
 /// One row of the function table: the facts its line spells.
@@ -163,9 +186,21 @@ impl FunctionRow {
     /// The function's table row, with `size` summed over its blocks.
     #[must_use]
     pub fn of(a: &Analysis, o: &Overlay, f: &Function) -> Self {
+        Self::with_size(a, o, f, f.size())
+    }
+
+    /// Builds a visible row with the size already computed for ranking.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The analysis owning the function.
+    /// * `o` - The user's names.
+    /// * `f` - The selected function.
+    /// * `size` - The sum of its block lengths.
+    fn with_size(a: &Analysis, o: &Overlay, f: &Function, size: u64) -> Self {
         Self {
             entry: f.entry,
-            size: f.size(),
+            size,
             blocks: f.blocks.len(),
             instrs: f.instr_count,
             callers: f.callers.len(),
@@ -341,6 +376,11 @@ impl FunctionRows {
 /// Returns one page of the function table as rows: the functions a filter
 /// selects ([`select_functions`]), in an order.
 ///
+/// Address pages collect visible rows as they pass. Once a size page has
+/// enough candidates, its last key can only improve. Reject worse keys
+/// immediately and refresh the cutoff whenever the buffer doubles.
+/// The original table index breaks ties between duplicate entries.
+///
 /// # Arguments
 ///
 /// * `a` - The analysis.
@@ -363,25 +403,50 @@ pub fn function_rows(
     offset: usize,
     limit: usize,
 ) -> FunctionRows {
-    let Selection {
-        functions: mut matched,
-        noun,
-        left_out,
-    } = select_functions(a, o, filter);
-    match order {
-        FunctionOrder::Size => {
-            matched.sort_by_cached_key(|f| (std::cmp::Reverse(f.size()), f.entry));
+    let mut total = 0;
+    let mut rows = Vec::new();
+    let mut ranked = Vec::new();
+    let mut cutoff = None;
+    let end = offset.saturating_add(limit);
+    let (noun, left_out) = visit_selected(a, o, filter, |index, f| {
+        total += 1;
+        if limit == 0 || offset >= a.functions.len() {
+            return;
         }
-        FunctionOrder::Address => {}
+        if order == FunctionOrder::Address {
+            if total > offset && total <= end {
+                rows.push(FunctionRow::of(a, o, f));
+            }
+            return;
+        }
+        let key = (std::cmp::Reverse(f.size()), f.entry, index);
+        if cutoff.is_some_and(|last| key >= last) {
+            return;
+        }
+        ranked.push(key);
+        if ranked.len() == end {
+            cutoff = ranked.iter().copied().max();
+        } else if ranked.len() / 2 >= end {
+            cutoff = Some(*ranked.select_nth_unstable(end - 1).1);
+            ranked.truncate(end);
+        }
+    });
+    if offset < ranked.len() {
+        if end < ranked.len() {
+            ranked.select_nth_unstable(end);
+            ranked.truncate(end);
+        }
+        if offset != 0 {
+            ranked.select_nth_unstable(offset);
+        }
+        let visible = &mut ranked[offset..];
+        visible.sort_unstable();
+        rows.extend(visible.iter().map(|&(std::cmp::Reverse(size), _, i)| {
+            FunctionRow::with_size(a, o, &a.functions[i], size)
+        }));
     }
-    let rows = matched
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|f| FunctionRow::of(a, o, f))
-        .collect();
     FunctionRows {
-        total: matched.len(),
+        total,
         noun,
         order,
         left_out,
@@ -1810,6 +1875,112 @@ caller: 0x1030 call
 "
         );
         assert_eq!(funclets.counted(), "# 1 exception funclets\n");
+    }
+
+    /// Ties spanning several selection windows must keep their original order.
+    ///
+    /// # Panics
+    ///
+    /// If trimming a large tie repeats, drops or shuffles a row.
+    #[test]
+    fn tied_function_pages_keep_each_ordinal_once() {
+        let a = Analysis {
+            functions: (0..65)
+                .map(|ordinal| {
+                    let mut f = bare(0x1000, None);
+                    f.instr_count = ordinal;
+                    f
+                })
+                .collect(),
+            ..Analysis::default()
+        };
+        let o = Overlay::default();
+        for limit in [1, 5, 16, 33] {
+            let mut seen = Vec::new();
+            for offset in (0..65).step_by(limit) {
+                let page = function_rows(&a, &o, None, FunctionOrder::Size, offset, limit);
+                assert_eq!(page.total, 65);
+                assert_eq!(page.rows.len(), limit.min(65 - offset));
+                seen.extend(page.rows.iter().map(|row| row.instrs));
+            }
+            assert!(seen.into_iter().eq(0..65));
+        }
+    }
+
+    /// Late candidates can replace the whole prefix repeatedly, including ties at its edge.
+    ///
+    /// # Panics
+    ///
+    /// If a cutoff drops a better candidate or admits an extra row.
+    #[test]
+    fn late_larger_functions_replace_earlier_pages() {
+        let mut a = Analysis::default();
+        let o = Overlay::default();
+        let mut expected = Vec::new();
+        for i in 0..257_u64 {
+            let start = 0x1000 + i * 0x100;
+            let size = i / 4 + (i % 7) * 2 + 1;
+            let mut f = bare(start, None);
+            f.end = start + size;
+            f.blocks.push(BasicBlock {
+                start,
+                end: f.end,
+                term: BlockTerm::Ret,
+                successors: smallvec::SmallVec::new(),
+            });
+            a.functions.push(f);
+            expected.push((std::cmp::Reverse(size), start));
+        }
+        expected.sort_unstable();
+        for (offset, limit) in [(0, 1), (0, 7), (15, 11), (125, 3), (254, 7)] {
+            let page = function_rows(&a, &o, None, FunctionOrder::Size, offset, limit);
+            assert_eq!(page.total, expected.len());
+            let keys = page
+                .rows
+                .iter()
+                .map(|r| (std::cmp::Reverse(r.size), r.entry));
+            assert!(keys.eq(expected.iter().copied().skip(offset).take(limit)));
+        }
+    }
+
+    /// A page must agree with selecting and sorting the entire table,
+    /// including ties, omitted entries, and requests past the last match.
+    ///
+    /// # Panics
+    ///
+    /// When a visible row or any header count differs.
+    #[test]
+    fn bounded_function_pages_match_the_full_selection() {
+        let (a, o) = listed();
+        for filter in [
+            None,
+            Some("s"),
+            Some("thunk"),
+            Some("funclet"),
+            Some("absent"),
+        ] {
+            for order in [FunctionOrder::Address, FunctionOrder::Size] {
+                let mut selected = select_functions(&a, &o, filter);
+                if order == FunctionOrder::Size {
+                    selected
+                        .functions
+                        .sort_by_key(|f| (std::cmp::Reverse(f.size()), f.entry));
+                }
+                for (offset, limit) in [(0, 0), (0, 1), (1, 1), (2, usize::MAX), (usize::MAX, 1)] {
+                    let page = function_rows(&a, &o, filter, order, offset, limit);
+                    assert_eq!(page.total, selected.functions.len());
+                    assert_eq!(page.noun, selected.noun);
+                    assert_eq!(page.left_out, selected.left_out);
+                    let expected = selected
+                        .functions
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|f| FunctionRow::of(&a, &o, f));
+                    assert!(page.rows.into_iter().eq(expected));
+                }
+            }
+        }
     }
 
     /// The count is the table's header without its page.

@@ -130,15 +130,7 @@ impl Ranges {
     /// * `ranges` - Half-open ranges in any order; empty ones are dropped.
     fn of(mut ranges: Vec<(u64, u64)>) -> Self {
         ranges.retain(|r| r.0 < r.1);
-        ranges.sort_unstable();
-        let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (lo, hi) in ranges {
-            match out.last_mut() {
-                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-                _ => out.push((lo, hi)),
-            }
-        }
-        Ranges(out)
+        Ranges(crate::analysis::guards::merged(ranges))
     }
 
     /// Tells whether an address lies in the ranges.

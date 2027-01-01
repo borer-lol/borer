@@ -11,7 +11,7 @@ use borer_engine::answer::{self, Need, Page};
 use borer_engine::program::Program;
 use borer_engine::script::Query;
 
-use super::{Cause, Failure, Held, View, run, tabled};
+use super::{Cause, Failure, Held, View, run};
 
 /// The resources only the MCP server answers, each with why.
 pub const SERVER_RESOURCES: &[(&str, &str)] = &[
@@ -60,7 +60,7 @@ pub fn read_engine(h: &dyn Held, core: &str, page: Page<'_>) -> Option<Result<St
         Err(why) => return Some(Err(Failure::asked(why))),
     };
     if name == "annotations" && h.view(Need::File).is_none() {
-        let text = answer::annotations(&tabled(&h.user_overlay()));
+        let text = answer::annotations(&h.user_overlay());
         return Some(Ok(paged(&text, page)));
     }
     Some(run(h, need, |s| {

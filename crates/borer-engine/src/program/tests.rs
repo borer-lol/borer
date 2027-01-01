@@ -1,6 +1,46 @@
 #![expect(clippy::disallowed_methods, reason = "the tests read their own files")]
 use super::{Arch, Program, caught, unusable_path};
 
+/// Only names present before reading the debug table block a code alias.
+///
+/// # Panics
+///
+/// If a data name hides a function, a duplicate is lost or a skipped name
+/// spends the budget.
+#[test]
+fn debug_names_keep_the_original_code_owners() {
+    use super::{Names, Symbol, SymbolKind, add_debug_names};
+    use crate::dwarf::{Extent, Subprogram};
+    let mut symbols = vec![
+        Symbol {
+            name: "file".into(),
+            addr: 1,
+            kind: SymbolKind::Export,
+        },
+        Symbol {
+            name: "data".into(),
+            addr: 2,
+            kind: SymbolKind::Data,
+        },
+    ];
+    let mut budget = Names::for_file(0);
+    let before = budget.left();
+    add_debug_names(&mut symbols, &[], &mut budget);
+    let debug =
+        [(0, "zero"), (1, "hidden"), (2, "one"), (2, "two")].map(|(low_pc, name)| Subprogram {
+            low_pc,
+            name: name.into(),
+            extent: Extent::Whole,
+            parameters: Vec::new(),
+            return_type: None,
+            locals: std::collections::BTreeMap::new(),
+        });
+    add_debug_names(&mut symbols, &debug, &mut budget);
+    assert_eq!(before - budget.left(), 6);
+    let listed: Vec<_> = symbols.iter().map(|s| (s.addr, s.name.as_str())).collect();
+    assert_eq!(listed, [(1, "file"), (2, "data"), (2, "one"), (2, "two")]);
+}
+
 /// A shared string spends the allowance for whole keys. Both a previously
 /// recorded full spelling and a later head still match their static twins.
 ///

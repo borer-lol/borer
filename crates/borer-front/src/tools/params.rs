@@ -840,6 +840,12 @@ pub struct Page {
 }
 
 impl Page {
+    /// Returns how many rows to render once the full count is known.
+    #[must_use]
+    pub(crate) fn rows(self) -> usize {
+        if self.count_only { 0 } else { self.limit.n }
+    }
+
     /// Reads the paging parameters as given.
     ///
     /// # Arguments

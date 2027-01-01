@@ -208,26 +208,41 @@ fn listed_in(block: &[Symbol; BLOCK], kind: Option<SymbolKind>, filter: Option<&
 /// * `kind` - One kind of symbol, or every kind.
 /// * `filter` - The lowercased text a name must hold.
 /// * `(offset, limit)` - Matches to skip first, and most symbols returned.
+/// * `render` - Builds a visible row, reusing any name demangled by the filter.
 ///
 /// # Returns
 ///
-/// How many symbols matched, and the page's, each with its demangled name
-/// when the match read it.
-fn page_of<'p>(
-    symbols: &'p [Symbol],
+/// How many symbols matched and the rows inside the requested page.
+fn page_of(
+    symbols: &[Symbol],
     kind: Option<SymbolKind>,
     filter: Option<&str>,
     (offset, limit): (usize, usize),
-) -> (usize, Vec<(&'p Symbol, Option<String>)>) {
+    mut render: impl FnMut(&Symbol, Option<String>) -> SymbolRow,
+) -> (usize, Vec<SymbolRow>) {
+    if kind.is_none() && filter.is_none_or(str::is_empty) {
+        if crate::cancel::Cancel::raised() {
+            return (0, Vec::new());
+        }
+        let rows = symbols.get(offset..).unwrap_or_default();
+        let mut page = Vec::with_capacity(rows.len().min(limit));
+        for s in rows.iter().take(limit) {
+            if crate::cancel::Cancel::raised() {
+                return (offset + page.len(), page);
+            }
+            page.push(render(s, None));
+        }
+        return (symbols.len(), page);
+    }
     let (mut total, mut page) = (0, Vec::new());
-    let mut list = |s: &'p Symbol, name: Option<String>| {
+    let mut list = |s: &Symbol, name: Option<String>| {
         if total >= offset && page.len() < limit {
-            page.push((s, name));
+            page.push(render(s, name));
         }
         total += 1;
     };
     let (mut rest, mut demangled) = (symbols, 0);
-    while let Some((s, after)) = rest.split_first() {
+    'scan: while let Some((s, after)) = rest.split_first() {
         if crate::cancel::Cancel::raised() {
             break;
         }
@@ -263,6 +278,9 @@ fn page_of<'p>(
             for (block, listed) in window.iter().zip(answers) {
                 for (at, s) in block.iter().enumerate() {
                     if (listed >> at) & 1 == 1 {
+                        if crate::cancel::Cancel::raised() {
+                            break 'scan;
+                        }
                         list(s, None);
                     }
                 }
@@ -271,6 +289,32 @@ fn page_of<'p>(
         }
     }
     (total, page)
+}
+
+/// Indexes slots referenced through a thunk only when direct references
+/// cannot answer the question for a visible import.
+///
+/// # Arguments
+///
+/// * `a` - The analysis owning both the thunks and their references.
+///
+/// # Returns
+///
+/// Referenced slots in address order, shared by subsequent pages.
+fn called_slots(a: &Analysis) -> Arc<Vec<u64>> {
+    a.derived.get_or_build("called_slots", (), || {
+        let mut slots: Vec<_> = a
+            .functions
+            .iter()
+            .take_while(|_| !crate::cancel::Cancel::raised())
+            .filter_map(|f| {
+                let slot = f.thunk?;
+                (!a.xrefs_to(f.entry).is_empty()).then_some(slot)
+            })
+            .collect();
+        crate::analysis::dedup_sorted(&mut slots);
+        slots
+    })
 }
 
 /// Returns one page of the symbol table as rows.
@@ -309,26 +353,25 @@ pub fn symbol_rows(
     limit: usize,
 ) -> SymbolRows {
     let q = filter.map(str::to_lowercase);
-    let (total, matched) = page_of(&p.symbols, kind, q.as_deref(), (offset, limit));
     let held = a.held();
-    let called_slots: BTreeSet<u64> = held.map_or_else(BTreeSet::new, |a| {
-        a.functions
-            .iter()
-            .filter(|f| a.xrefs.get(&f.entry).is_some_and(|v| !v.is_empty()))
-            .filter_map(|f| f.thunk)
-            .collect()
-    });
-    let rows = matched
-        .into_iter()
-        .map(|(s, name)| {
+    let mut indirect = None;
+    let (total, rows) = page_of(
+        &p.symbols,
+        kind,
+        q.as_deref(),
+        (offset, limit),
+        |s, name| {
             let bare = bare_name(&s.name);
             let module = symbol_module(&s.name);
             let slot = match held {
                 _ if s.kind != SymbolKind::Import || s.addr == 0 => SlotUse::NoSlot,
                 None => SlotUse::Unchecked,
                 Some(a)
-                    if a.xrefs.get(&s.addr).is_some_and(|v| !v.is_empty())
-                        || called_slots.contains(&s.addr) =>
+                    if !a.xrefs_to(s.addr).is_empty()
+                        || indirect
+                            .get_or_insert_with(|| called_slots(a))
+                            .binary_search(&s.addr)
+                            .is_ok() =>
                 {
                     SlotUse::Referenced
                 }
@@ -348,8 +391,8 @@ pub fn symbol_rows(
                 slot,
                 forward,
             }
-        })
-        .collect();
+        },
+    );
     SymbolRows {
         kind,
         offset,
@@ -651,6 +694,138 @@ mod tests {
         })
         .collect();
         p
+    }
+
+    /// Cancellation while rendering a direct page stops at the next visible row.
+    ///
+    /// # Panics
+    ///
+    /// If the direct slice ignores a cancellation or counts the whole table.
+    #[test]
+    fn a_direct_symbol_page_polls_while_rendering() {
+        let p = tabled();
+        let cancel = crate::cancel::Cancel::new();
+        let (total, rows) = cancel.within(|| {
+            page_of(&p.symbols, None, None, (1, 3), |s, name| {
+                cancel.raise();
+                SymbolRow {
+                    kind: s.kind,
+                    addr: symbol_addr(s),
+                    name: name.unwrap_or_else(|| s.name.clone()),
+                    module: None,
+                    slot: SlotUse::NoSlot,
+                    forward: None,
+                }
+            })
+        });
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 1);
+    }
+
+    /// Once the filter switches to blocks, a cancel still stops at the next match.
+    ///
+    /// # Panics
+    ///
+    /// If any more matches are counted or rendered after cancellation.
+    #[test]
+    fn a_filtered_symbol_page_stops_inside_a_matched_block() {
+        let p = tabled();
+        let symbols = vec![p.symbols[4].clone(); DEMANGLED_MIN + BLOCK];
+        let sample = symbol_rows(&p, &Analyzed::NotYet(NOT_YET), None, None, 4, 1);
+        let cancel = crate::cancel::Cancel::new();
+        let (total, rows) = cancel.within(|| {
+            page_of(
+                &symbols,
+                None,
+                Some("foo::bar"),
+                (DEMANGLED_MIN, 3),
+                |_, _| {
+                    cancel.raise();
+                    sample.rows[0].clone()
+                },
+            )
+        });
+        assert_eq!((total, rows.len()), (DEMANGLED_MIN + 1, 1));
+    }
+
+    /// Duplicate names have distinct slots, while repeated references share one index entry.
+    ///
+    /// # Panics
+    ///
+    /// If pages repeat or skip an import, or the index is duplicated or rebuilt.
+    #[test]
+    fn repeated_imports_share_one_index_across_pages() {
+        let mut p = tabled();
+        p.symbols[2].name = "KERNEL32.dll!Sleep".to_owned();
+        let mut a = Analysis::default();
+        for (entry, slot) in [(0x1100, 0x2008), (0x1110, 0x2000), (0x1120, 0x2008)] {
+            let mut thunk = bare(entry, None);
+            thunk.thunk = Some(slot);
+            a.functions.push(thunk);
+            a.xrefs.insert(
+                entry,
+                vec![RefSite {
+                    va: entry + 0x100,
+                    kind: RefKind::Call,
+                    from_entry: None,
+                }],
+            );
+        }
+        let page = |offset, limit| {
+            symbol_rows(&p, &Analyzed::Held(&a), None, Some("sleep"), offset, limit)
+        };
+        assert_eq!(page(0, 0).total, 2);
+        assert_eq!(a.derived.held("called_slots"), 0);
+        let first = page(0, 1);
+        assert_eq!(a.derived.held("called_slots"), 1);
+        let cached = called_slots(&a);
+        assert_eq!(cached.as_slice(), &[0x2000, 0x2008]);
+        let builds = a.derived.builds();
+        let second = page(1, 1);
+        assert_eq!((first.total, second.total), (2, 2));
+        let slots = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|row| (row.addr, row.slot));
+        assert!(slots.eq([
+            (Some(0x2008), SlotUse::Referenced),
+            (Some(0x2010), SlotUse::Unreferenced),
+        ]));
+        assert!(page(2, 1).rows.is_empty());
+        assert_eq!(page(0, 1), first);
+        assert!(Arc::ptr_eq(&cached, &called_slots(&a)));
+        assert_eq!(a.derived.builds(), builds);
+    }
+
+    /// Direct references, exports and counts do not need a thunk lookup.
+    ///
+    /// # Panics
+    ///
+    /// If unrelated pages build the index or a later import rebuilds it.
+    #[test]
+    fn only_indirect_import_pages_need_the_thunk_index() {
+        let p = tabled();
+        let mut a = Analysis::default();
+        a.xrefs.insert(
+            0x2000,
+            vec![RefSite {
+                va: 0x1050,
+                kind: RefKind::Data,
+                from_entry: None,
+            }],
+        );
+        let page = |offset, limit| symbol_rows(&p, &Analyzed::Held(&a), None, None, offset, limit);
+        assert_eq!(page(0, 0).counted(), "# 5 symbols\n");
+        assert_eq!(page(0, 1).rows[0].slot, SlotUse::Referenced);
+        assert_eq!(page(4, 1).rows[0].slot, SlotUse::NoSlot);
+        assert!(page(usize::MAX, 1).rows.is_empty());
+        assert_eq!(a.derived.held("called_slots"), 0);
+        assert_eq!(page(1, 1).rows[0].slot, SlotUse::Unreferenced);
+        assert_eq!(a.derived.held("called_slots"), 1);
+        let builds = a.derived.builds();
+        assert_eq!(page(2, 1).rows[0].slot, SlotUse::Unreferenced);
+        assert_eq!(a.derived.builds(), builds);
     }
 
     /// Only the page is kept, but the count includes every match.
