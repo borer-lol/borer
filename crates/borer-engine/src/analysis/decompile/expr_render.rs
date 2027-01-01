@@ -1261,8 +1261,8 @@ impl Expr {
 
 /// Renders the bits of a value read as another type of the same width.
 ///
-/// A name reads through a pointer to it (`*(uint32_t*)&a1`), a load is
-/// the load at the other type, and any other value goes through a union
+/// A name reads through a pointer to it (`*(uint32_t*)&a1`), a load as
+/// wide as the type is the load at that type, and any other value goes through a union
 /// literal, the one C99 spelling of a bit cast that needs no object.
 ///
 /// # Arguments
@@ -1282,7 +1282,9 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
         Ty::F64 => Ty::U64,
         Ty::U8 | Ty::U16 | Ty::U128 => return e.render_prec(n, false, false),
     };
-    if let Expr::Deref(a, _) = e {
+    if let Expr::Deref(a, loaded) = e
+        && loaded.bits() == ty.bits()
+    {
         return Expr::Deref(a.clone(), ty).render_prec(n, false, false);
     }
     let (s, p) = e.render_prec(n, false, false);

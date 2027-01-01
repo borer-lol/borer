@@ -1624,7 +1624,7 @@ fn float_lane(v: &Expr) -> Option<u8> {
         Expr::Bin(op, l, r) if op.is_float() => Some(float_lane(l)?.max(float_lane(r)?)),
         Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_lane(inner),
         Expr::Ternary(_, a, b) => either_width(float_lane(a), float_lane(b)),
-        Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_lane),
+        Expr::Helper(h, args) => h.float_width(args, float_lane),
         Expr::Call(name, _) if name == "__lane_f32" => Some(32),
         Expr::Call(name, _) if name == "__lane_f64" => Some(64),
         Expr::Const(_)
@@ -1635,8 +1635,7 @@ fn float_lane(v: &Expr) -> Option<u8> {
         | Expr::Un(..)
         | Expr::Cond(_)
         | Expr::Sext(..)
-        | Expr::Call(..)
-        | Expr::Helper(..) => None,
+        | Expr::Call(..) => None,
     }
 }
 

@@ -949,7 +949,7 @@ impl Expr {
                 matches!(f.as_str(), "__lane_f32" | "__lane_f64")
                     || super::lift_a64::mem::libm_width(f).is_some()
             }
-            Expr::Helper(h, _) => *h == Helper::Fabs,
+            Expr::Helper(h, _) => h.returns_float(),
             Expr::Ternary(_, a, b) => a.is_float() || b.is_float(),
             Expr::Const(_)
             | Expr::Var(_)

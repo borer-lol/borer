@@ -17,7 +17,6 @@ use super::super::expr::{
     Cc, Cond, Expr, Flags, FloatCast, Key, Op, Ty, UnOp, either_width, fold, mask, mask_bits,
     sign_extend, ternary, unary,
 };
-use super::super::helper::Helper;
 use super::super::lift::EffectKind;
 use super::super::lift::bits::whole;
 use super::float::packed_name;
@@ -322,7 +321,7 @@ fn named_width(v: &Expr, ty_of: &dyn Fn(Key) -> Option<u8>) -> Option<u8> {
             either_width(named_width(l, ty_of), named_width(r, ty_of))
         }
         Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => named_width(inner, ty_of),
-        Expr::Helper(Helper::Fabs, args) => args.first().and_then(|a| named_width(a, ty_of)),
+        Expr::Helper(h, args) => h.float_width(args, |a| named_width(a, ty_of)),
         Expr::Const(_)
         | Expr::FConst(_, _)
         | Expr::Str(_)
@@ -334,8 +333,7 @@ fn named_width(v: &Expr, ty_of: &dyn Fn(Key) -> Option<u8>) -> Option<u8> {
         | Expr::Sext(_, _)
         | Expr::Cast(..)
         | Expr::Call(_, _)
-        | Expr::Bitcast(_, _)
-        | Expr::Helper(_, _) => None,
+        | Expr::Bitcast(_, _) => None,
     }
 }
 
@@ -368,7 +366,7 @@ pub(in crate::analysis::decompile) fn float_width(v: &Expr) -> Option<u8> {
         Expr::Bin(op, l, r) if op.is_float() => Some(float_width(l)?.max(float_width(r)?)),
         Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_width(inner),
         Expr::Ternary(_, a, b) => either_width(float_width(a), float_width(b)),
-        Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_width),
+        Expr::Helper(h, args) => h.float_width(args, float_width),
         Expr::Call(name, _) if libm_width(name).is_some() => libm_width(name),
         Expr::Const(_)
         | Expr::Var(_)
@@ -378,8 +376,7 @@ pub(in crate::analysis::decompile) fn float_width(v: &Expr) -> Option<u8> {
         | Expr::Un(..)
         | Expr::Cond(_)
         | Expr::Sext(..)
-        | Expr::Call(..)
-        | Expr::Helper(..) => None,
+        | Expr::Call(..) => None,
     }
 }
 
