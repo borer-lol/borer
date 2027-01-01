@@ -39,6 +39,12 @@ fn debug_names_keep_the_original_code_owners() {
     assert_eq!(before - budget.left(), 6);
     let listed: Vec<_> = symbols.iter().map(|s| (s.addr, s.name.as_str())).collect();
     assert_eq!(listed, [(1, "file"), (2, "data"), (2, "one"), (2, "two")]);
+    symbols.shrink_to_fit();
+    let mut extra = debug[2].clone();
+    extra.low_pc = 3;
+    add_debug_names(&mut symbols, &[extra], &mut budget);
+    assert_eq!(symbols.len(), 5);
+    assert_eq!(symbols.capacity(), 5);
 }
 
 /// A shared string spends the allowance for whole keys. Both a previously

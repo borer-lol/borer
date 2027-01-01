@@ -497,6 +497,8 @@ fn add_debug_names(symbols: &mut Vec<Symbol>, debug: &[dwarf::Subprogram], names
     let unnamed = debug
         .iter()
         .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc));
+    // Keep the symbol budget even when one new name meets a full table.
+    symbols.reserve_exact(unnamed.clone().count());
     symbols.extend(unnamed.map(|sub| Symbol {
         name: names.take(&sub.name),
         addr: sub.low_pc,
@@ -1573,9 +1575,7 @@ impl Program {
                 headers = loaded.headers;
                 relocs = loaded.relocs;
                 fit.add(loaded.fit);
-                if let Some(why) = loaded.lenient {
-                    lenient.push(why);
-                }
+                lenient.extend(loaded.lenient);
             }
             goblin::Object::Archive(_) => format = BinaryFormat::Archive,
             _ => {}
