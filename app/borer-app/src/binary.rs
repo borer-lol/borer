@@ -509,18 +509,40 @@ impl Binary {
         }));
     }
 
+    /// Picks one file for the document that opened the dialog.
+    ///
+    /// # Arguments
+    ///
+    /// * `then` - Opens the chosen file if the same document is still open.
+    /// * `cx` - Binary context.
+    fn pick_file(
+        &mut self,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Context<'_, Self>) + 'static,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let document = self.open_document();
+        self.pick(
+            ONE_FILE,
+            move |binary, mut paths, cx| {
+                if binary.open_document() == document
+                    && let Some(path) = paths.pop()
+                {
+                    then(binary, path, cx);
+                }
+            },
+            cx,
+        );
+    }
+
     /// Opens the system file dialog and loads the chosen binary in the background.
     ///
     /// # Arguments
     ///
     /// * `cx` - Binary context spawning the dialog receiver task.
     pub fn prompt_open(&mut self, cx: &mut Context<'_, Self>) {
-        self.pick(
-            ONE_FILE,
-            |binary, mut paths, cx| {
-                if let Some(path) = paths.pop() {
-                    binary.open_path(path, cx);
-                }
+        self.pick_file(
+            |binary, path, cx| {
+                binary.open_path(path, cx);
             },
             cx,
         );
@@ -940,22 +962,8 @@ impl Binary {
     /// * `window` - Window the questions about it are asked in.
     /// * `cx` - Binary context.
     pub fn prompt_open_project(&mut self, window: AnyWindowHandle, cx: &mut Context<'_, Self>) {
-        let options = PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        };
-        let document = self.open_document();
-        self.pick(
-            options,
-            move |binary, mut paths, cx| {
-                if binary.open_document() == document
-                    && let Some(path) = paths.pop()
-                {
-                    binary.open_project(path, window, cx);
-                }
-            },
+        self.pick_file(
+            move |binary, path, cx| binary.open_project(path, window, cx),
             cx,
         );
     }
