@@ -1794,6 +1794,7 @@ fn section_leaders(program: &Program, recs: &[(u64, InstrRec)]) -> Vec<u64> {
 /// * `recs` - The decoded instructions in address order.
 /// * `tables` - Resolved jump tables, by site.
 /// * `tail_nops` - The `nop`s that end the function after such a call, sorted.
+///   One that starts a block ends it as [`BlockTerm::Invalid`]: nothing runs it.
 /// * `ended` - The calls the walk found never return, sorted: each ends
 ///   its block with no successor, though the instruction after it may
 ///   start a block other paths reach.
@@ -1862,11 +1863,13 @@ fn build_blocks(
         block.end = rec.next;
         match rec.flow {
             FlowControl::Next if tail => {
-                block.term = BlockTerm::Call;
+                if block.term == BlockTerm::Fall {
+                    block.term = BlockTerm::Invalid;
+                }
                 block.successors.retain(|s| *s != addr);
             }
             FlowControl::Next => {}
-            FlowControl::ConditionalBranch => {
+            FlowControl::ConditionalBranch | FlowControl::XbeginXabortXend => {
                 block.term = BlockTerm::Cond;
                 if let Some(t) = rec.target {
                     block.successors.push(t);
@@ -1896,13 +1899,6 @@ fn build_blocks(
             }
             FlowControl::Return => block.term = BlockTerm::Ret,
             FlowControl::Interrupt | FlowControl::Exception => block.term = BlockTerm::Invalid,
-            FlowControl::XbeginXabortXend => {
-                block.term = BlockTerm::Cond;
-                if let Some(t) = rec.target {
-                    block.successors.push(t);
-                }
-                block.successors.push(rec.next);
-            }
         }
     }
     if let Some(b) = current {
@@ -2105,7 +2101,8 @@ mod tests {
     }
 
     /// Padding another section holds is a block of its own after its call,
-    /// with no edge to the code behind it that another path reaches.
+    /// with no edge to the code behind it that another path reaches. It is no
+    /// call, which would count as one that resolves to no target.
     ///
     /// # Panics
     ///
@@ -2128,7 +2125,7 @@ mod tests {
             read,
             [
                 (0, 1, BlockTerm::Call, vec![]),
-                (1, 2, BlockTerm::Call, vec![]),
+                (1, 2, BlockTerm::Invalid, vec![]),
                 (2, 3, BlockTerm::Ret, vec![]),
                 (3, 4, BlockTerm::Jmp, vec![2]),
             ]
