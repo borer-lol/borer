@@ -1163,13 +1163,13 @@ pub(super) fn dataflow<L: Lifter>(
     earlier: Option<(Round, Lifts)>,
 ) -> (Round, Lifts) {
     let n = code.len();
+    let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut ins: Vec<Env> = vec![Env::unknown(); n];
     let mut outs: Vec<Env> = vec![Env::unknown(); n];
     let mut processed = vec![false; n];
     let mut recorded: Vec<SlotRec> = vec![SlotRec::default(); n];
     let mut ran: Vec<Option<Ran>> = vec![None; n];
     let mut assumes = vec![None; n];
-    let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut passes = 0usize;
     let mut escapes_seen = ctx.escape_floor;
     let mut clock = 0u64;
