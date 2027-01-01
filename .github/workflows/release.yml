@@ -367,7 +367,11 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.NAME }}
-          path: ${{ env.NAME }}.*
+          path: |
+            ${{ env.NAME }}.zip
+            ${{ env.NAME }}.tar.gz
+            ${{ env.NAME }}.msi
+            ${{ env.NAME }}.dmg
           if-no-files-found: error
 
   # The rolling preview, only by hand: the release and tag `dev-build` are
@@ -418,11 +422,12 @@ jobs:
             exit 1
           fi
 
-  # A failed app build leaves the server's release whole, without that archive.
+  # Wait for all archives before creating the release. A rerun cannot add
+  # missing installers to an already published tag with gh release create.
   release:
     name: publish
     needs: [build, app]
-    if: ${{ !cancelled() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v') && !inputs.dev_build }}
+    if: ${{ success() && startsWith(github.ref, 'refs/tags/v') && !inputs.dev_build }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
