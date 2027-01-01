@@ -412,6 +412,32 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// Collects the float declarations that give a bare variable its lane
+    /// during replay. A global's first declaration fixes both its type and
+    /// the width of the key it applies to.
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters as printed in the function header.
+    fn replay_floats(&self, params: &[String]) -> BTreeMap<Key, Ty> {
+        self.reg_ty
+            .iter()
+            .chain(&self.declared)
+            .map(|(&key, &ty)| (key, ty))
+            .chain(
+                self.global_types
+                    .iter()
+                    .map(|(&at, &ty)| (Key::Global(at, ty.bits()), ty)),
+            )
+            .filter(|(_, ty)| ty.is_float())
+            .chain(params.iter().enumerate().filter_map(|(i, p)| {
+                let floats = [("float ", Ty::F32), ("double ", Ty::F64)];
+                let (_, ty) = floats.into_iter().find(|(t, _)| p.starts_with(t))?;
+                Some((Key::Param(u8::try_from(i).ok()?), ty))
+            }))
+            .collect()
+    }
+
     /// Takes the convention and the parameters a function's shape states.
     ///
     /// # Arguments
@@ -2032,18 +2058,7 @@ fn decompile_in<L: Lifter>(
                 .iter()
                 .map(|(o, ty)| (*o, ty.bits()))
                 .collect(),
-            reg_ty: ctx
-                .reg_ty
-                .iter()
-                .chain(&ctx.declared)
-                .filter(|(_, ty)| matches!(ty, Ty::F32 | Ty::F64))
-                .map(|(k, ty)| (*k, *ty))
-                .chain(params.iter().enumerate().filter_map(|(i, p)| {
-                    let floats = [("float ", Ty::F32), ("double ", Ty::F64)];
-                    let (_, ty) = floats.into_iter().find(|(t, _)| p.starts_with(t))?;
-                    Some((Key::Param(u8::try_from(i).ok()?), ty))
-                }))
-                .collect(),
+            reg_ty: ctx.replay_floats(&params),
         })
     });
     lap.end(crate::timing::Step::Header);
