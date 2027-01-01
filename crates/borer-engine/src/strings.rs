@@ -192,7 +192,15 @@ impl RawStringSpan {
         let held = literals
             .partition_point(|l| l.off <= self.off)
             .checked_sub(1)
-            .and_then(|k| literals.get(k));
+            .and_then(|k| literals.get(k))
+            .filter(|l| {
+                // A page index omits short single lines. Its predecessor
+                // can belong to a different literal, even a different walk.
+                let delta = self.off.saturating_sub(l.off);
+                l.encoding == self.encoding
+                    && delta.is_multiple_of(unit)
+                    && (delta / unit).saturating_add(u64::from(self.len)) <= u64::from(l.len)
+            });
         let text = self.whole_text(bytes).into_owned();
         let Some(&literal) = held else {
             return cut_decoded(text, &[]);

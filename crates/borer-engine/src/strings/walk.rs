@@ -167,7 +167,7 @@ pub(crate) struct StringWalks {
     /// A .NET assembly's user strings in place of the runs walked in its
     /// `#US`; empty for every other program.
     user: Vec<StringHit>,
-    /// Default literal boundaries, grouped lazily per encoding on the first visible page.
+    /// Multiline and long literal boundaries, grouped on the first visible page.
     literals: [OnceLock<Vec<RawStringSpan>>; 3],
 }
 
@@ -239,11 +239,10 @@ impl StringWalks {
     /// * `encoding` - Which walks to include.
     /// * `min` - Shortest run kept.
     fn runs(&self, encoding: StringEncoding, min: usize) -> impl Iterator<Item = RawStringSpan> {
-        let (ascii, wide) = (self.ascii.as_slice(), self.utf16.as_slice());
-        let (ascii, wide) = match encoding {
-            StringEncoding::Ascii => (ascii, &[][..]),
-            StringEncoding::Utf16 => (&[][..], wide),
-            StringEncoding::Both => (ascii, wide),
+        let (ascii, wide): (&[RawStringSpan], &[RawStringSpan]) = match encoding {
+            StringEncoding::Ascii => (&self.ascii, &[]),
+            StringEncoding::Utf16 => (&[], &self.utf16),
+            StringEncoding::Both => (&self.ascii, &self.utf16),
         };
         let (mut left, mut right) = (ascii.iter(), wide.iter());
         std::iter::from_fn(
@@ -287,6 +286,33 @@ impl StringWalks {
             })
         })
     }
+}
+
+/// Groups runs across the entire walk, keeping only those that need more
+/// context than the displayed line. Short single lines already have all
+/// their tokens checked at display time. A long line may close a pair
+/// beyond the display cutoff.
+///
+/// # Arguments
+///
+/// * `bytes` - The file the runs refer to.
+/// * `runs` - All eligible spans in offset order, before filtering or paging.
+fn page_literals(bytes: &[u8], runs: impl Iterator<Item = RawStringSpan>) -> Vec<RawStringSpan> {
+    let mut runs = runs.peekable();
+    let mut kept = Vec::new();
+    while let Some(mut group) = runs.next() {
+        let first = group.len;
+        while let Some(&next) = runs.peek()
+            && let Some(len) = super::joined(bytes, group, next)
+        {
+            group.len = len;
+            let _ = runs.next();
+        }
+        if group.len != first || usize::try_from(first).unwrap_or(usize::MAX) > super::DISPLAY_MAX {
+            kept.push(group);
+        }
+    }
+    kept
 }
 
 /// Returns the program's walked strings, walked on the first ask and kept
@@ -588,7 +614,7 @@ pub fn string_rows(
             total += 1;
         }
     }
-    let grouped = || super::literals(&p.bytes, walk.runs(encoding, min).collect());
+    let grouped = || page_literals(&p.bytes, walk.runs(encoding, min));
     let local;
     let literals: &[RawStringSpan] = if page.is_empty() {
         &[]
@@ -1008,6 +1034,51 @@ off=0x16 15 utf16 \"wide stringxyzw\"
         assert_eq!(crate::text::aimed_lines(&all), 2, "{all}");
         let last = page(2);
         assert!(last.contains("0x13 9 ascii \"<\\/system>\""), "{last}");
+    }
+
+    /// NUL-separated short messages need no second table of spans.
+    ///
+    /// # Panics
+    ///
+    /// If the first page allocates any space for a redundant literal index.
+    #[test]
+    fn independent_messages_need_no_literal_storage() {
+        let p = raw(b"an ordinary message\0".repeat(4096));
+        let a = Analysis::default();
+        let page = string_rows(&p, &a, StringEncoding::Both, WALK_MIN, None, 0, 1);
+        assert_eq!(page.total, 4096);
+        assert_eq!(page.rows[0].text, "an ordinary message");
+        let held = walks(&p, &a);
+        let index = held.literals[StringEncoding::Both as usize].get().unwrap();
+        assert_eq!(index.capacity(), 0);
+    }
+
+    /// Lines that open and close a pair must still be read together,
+    /// including when the closing tag falls past the display cutoff.
+    ///
+    /// # Panics
+    ///
+    /// If the sparse index displays any line differently from full grouping.
+    #[test]
+    fn sparse_page_groups_keep_pairs_across_lines_and_beyond_the_cutoff() {
+        let long = format!("<system>{}</system>", "x".repeat(250));
+        let text = format!("<system>\nexample\n</system>\0{long}\0short\0");
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.extend([0, 0]);
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let p = raw(bytes);
+        let a = Analysis::default();
+        let held = walks(&p, &a);
+        let encoding = StringEncoding::Both;
+        let runs: Vec<_> = held.runs(encoding, WALK_MIN).collect();
+        let full = crate::strings::literals(&p.bytes, runs.clone());
+        let page = string_rows(&p, &a, encoding, WALK_MIN, None, 0, runs.len());
+        assert_eq!(page.rows.len(), runs.len());
+        let sparse = held.literals[encoding as usize].get().unwrap();
+        assert_eq!(sparse.len(), 4);
+        for (row, run) in page.rows.iter().zip(runs) {
+            assert_eq!(row.text, run.text_in(&p.bytes, &full));
+        }
     }
 
     /// Repeated default pages reuse literal boundaries across filters.
