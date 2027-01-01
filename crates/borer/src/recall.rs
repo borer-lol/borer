@@ -46,6 +46,20 @@ impl Tag {
         )))
     }
 
+    /// Appends the tag line to the whole answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The answer without its tag line.
+    fn append_to(self, mut text: String) -> String {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let mark = if mermaid(&text) { "%%" } else { "#" };
+        let _ = writeln!(text, "{mark} {SINCE_ARG}={self}");
+        text
+    }
+
     /// Reads a tag a reader passed back, as the `# since=` line prints it.
     ///
     /// # Arguments
@@ -246,12 +260,14 @@ impl Recall {
         request: &str,
         since: Option<Tag>,
         again: &str,
-        mut text: String,
+        text: String,
     ) -> String {
         if text.len() < RECALL_MIN {
             return text;
         }
-        let tag = Tag::of(&text);
+        let mut previous = self.texts.get_mut(request);
+        let same = previous.as_deref_mut().filter(|held| held.text == text);
+        let tag = same.as_ref().map_or_else(|| Tag::of(&text), |h| h.tag);
         if since == Some(tag) {
             return format!(
                 "# unchanged since the answer tagged {tag}: {} lines, {} bytes; this note stands in for that text, and {again} returns it in full\n",
@@ -261,7 +277,11 @@ impl Recall {
         }
         self.asked += 1;
         let asked = self.asked;
-        if let Some(held) = self.texts.get_mut(request)
+        if let Some(held) = same {
+            held.used = asked;
+            return tag.append_to(text);
+        }
+        if let Some(held) = previous
             && since == Some(held.tag)
             && text.len() <= DELTA_TEXT_MAX
             && let Some(d) = line_delta(&held.text, &text)
@@ -305,12 +325,7 @@ impl Recall {
             );
             self.keep_within(TEXTS_BUDGET);
         }
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        let mark = if mermaid(&text) { "%%" } else { "#" };
-        let _ = writeln!(text, "{mark} {SINCE_ARG}={tag}");
-        text
+        tag.append_to(text)
     }
 }
 
@@ -466,6 +481,31 @@ mod tests {
         assert_eq!(r.answer("short", Some(tag), AGAIN, "a".to_owned()), "a");
         assert!(Tag::parse("").is_err() && Tag::parse("123456789").is_err());
         assert!(Tag::parse("e33afeg5").is_err());
+    }
+
+    /// Repeating a whole answer refreshes its place in the cache while
+    /// keeping the existing text buffer, including its spare capacity.
+    ///
+    /// # Panics
+    ///
+    /// When a repeat replaces the buffer, changes the answer or evicts it first.
+    #[test]
+    fn a_repeated_answer_reuses_the_kept_text() {
+        let mut r = Recall::default();
+        let body = "x".repeat(super::RECALL_MIN);
+        let whole = r.answer("a", None, AGAIN, body.clone());
+        let kept = &mut r.texts.get_mut("a").expect("answer kept").text;
+        kept.reserve(body.len());
+        let capacity = kept.capacity();
+        let _ = r.answer("b", None, AGAIN, body.clone());
+        assert_eq!(r.answer("a", None, AGAIN, body), whole);
+        assert_eq!(r.texts["a"].text.capacity(), capacity);
+        assert_eq!(r.bytes, 2 * super::RECALL_MIN);
+        r.keep_within(r.bytes - 1);
+        assert!(r.holds("a") && !r.holds("b"));
+        let edited = "y".repeat(super::RECALL_MIN);
+        let tag = Tag::of(&edited);
+        assert_eq!(tag_line(&r.answer("a", None, AGAIN, edited)), tag);
     }
 
     /// A changed answer goes to the reader holding the old one's tag as the
