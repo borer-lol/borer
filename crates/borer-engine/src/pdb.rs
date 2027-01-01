@@ -1425,7 +1425,7 @@ mod tests {
         for rva in [12, 4, 8, 16] {
             gathered.found.insert(rva, format!("proc{rva}"));
             if rva != 8 {
-                sigs.insert(rva, super::Signature::default());
+                sigs.insert(rva, Signature::default());
             }
             if rva != 16 {
                 gathered
