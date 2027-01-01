@@ -346,7 +346,7 @@ fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject
     let text = skip.apply(Pass::SelectStatements, text, |t| {
         selects::select_statements(t, word, &taken)
     });
-    let text = text.map(|text| {
+    let text = text.respell(|text| {
         let mut out = String::with_capacity(text.len() + 1);
         for (i, line) in text.lines().enumerate() {
             if i > 0 {

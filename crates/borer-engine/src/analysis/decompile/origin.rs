@@ -15,7 +15,9 @@
 //! runs, and the cleanup rounds through [`Lines`]) carries the origins over
 //! the rewrite. A pass that reports which old line each of its lines was
 //! written from ([`LineMap`], [`Traced::map_lines`]) is carried through that
-//! map, a line it added standing for none; the other passes are diffed.
+//! map, a line it added standing for none. A pass that respells each line
+//! independently keeps its origins ([`Traced::respell`]). The other passes
+//! are diffed.
 //! The lines both texts begin and end with keep theirs; the
 //! lines between are matched by the shortest edit script
 //! ([`crate::text::edit_script`]), indentation aside. A line the script
@@ -613,6 +615,31 @@ impl Traced {
         self.map_with(|text| (rewrite(text), ())).0
     }
 
+    /// Returns the same statements spelled differently, keeping their origins.
+    ///
+    /// # Arguments
+    ///
+    /// * `rewrite` - A pass that writes one line per input line in order,
+    ///   changing only that line's spelling. A pass that moves or combines
+    ///   statements must use [`Self::map`] or [`Self::map_lines`].
+    ///
+    /// # Returns
+    ///
+    /// All lines are unknown on cancellation or a change in line count.
+    #[must_use]
+    pub(super) fn respell(self, rewrite: impl FnOnce(&str) -> String) -> Self {
+        let text = rewrite(&self.text);
+        let origins = self.origins.map(|o| {
+            let n = text.lines().count();
+            if o.len() == n && !Cancel::raised() {
+                o
+            } else {
+                Origins::unknown(n)
+            }
+        });
+        Self { text, origins }
+    }
+
     /// Returns [`Traced::map`]'s text when `run` holds, else this text.
     ///
     /// # Arguments
@@ -1022,6 +1049,21 @@ mod tests {
             super::shape("return a1 == 0x1337abcd;")
         );
         assert_ne!(super::shape("f(a1)(x);"), super::shape("f(x);"));
+    }
+
+    /// A spelling change keeps an unknown line unknown.
+    ///
+    /// # Panics
+    ///
+    /// When a line gains an origin or a change in line count keeps one.
+    #[test]
+    fn respelling_never_fills_in_an_unknown_origin() {
+        let start = Some(super::Origins(vec![Some(0x10), None]));
+        let t = Traced::new("x = x + 1;\ny = y + 2;\n".into(), start);
+        let short = t.respell(|_| "x += 1;\ny += 2;\n".into());
+        assert_eq!(origins(&short), [Some(0x10), None]);
+        let lost = short.respell(|_| "x += 1;\n".into());
+        assert_eq!(origins(&lost), [None]);
     }
 
     /// A jump rewritten in place into a return is another statement: its

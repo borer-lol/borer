@@ -122,7 +122,7 @@ pub enum Pass {
     CompoundAssign,
     /// Writes `x != 0 ? x : y` as `x ?: y`.
     Elvis,
-    /// Writes pointer arithmetic as indexing.
+    /// Writes pointer arithmetic as indexing, one line at a time.
     SpellIndex,
     /// Spells the function's own enum constants.
     SpellOwnEnum,
@@ -449,7 +449,8 @@ impl Passes {
 
     /// Runs a rewrite of a text when its pass is not left out and the text
     /// holds a phrase the pass needs ([`Pass::needs`]), carrying the origins
-    /// of its lines over the rewrite ([`Traced::map`]).
+    /// of its lines over the rewrite. [`Pass::SpellIndex`] respells each
+    /// line independently, even when dropping a cast changes its shape.
     ///
     /// # Arguments
     ///
@@ -479,6 +480,9 @@ impl Passes {
         super::retyped::enter(pass, &text);
         let needs = pass.needs();
         if needs.is_empty() || needs.iter().any(|phrase| text.contains(phrase)) {
+            if pass == Pass::SpellIndex {
+                return text.respell(rewrite);
+            }
             return text.map(rewrite);
         }
         debug_assert!(
