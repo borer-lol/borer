@@ -42,6 +42,28 @@ pub(crate) fn ready(p: Program) -> Ready {
     Ready { p, a, o, entries }
 }
 
+/// Builds a session ledger with interleaved questions and findings.
+///
+/// # Arguments
+///
+/// * `n` - The number of comments.
+///
+/// # Returns
+///
+/// The overlay to page without a loaded image.
+pub(crate) fn comments(n: usize) -> Overlay {
+    let mut o = Overlay::default();
+    for k in 0..n {
+        let text = if k.is_multiple_of(4) {
+            "? check name"
+        } else {
+            "name confirmed"
+        };
+        o.comments.insert(family_entry(k), text.to_owned());
+    }
+    o
+}
+
 /// Returns `n` as the 32-bit field a file format holds.
 ///
 /// # Arguments

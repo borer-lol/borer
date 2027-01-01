@@ -326,6 +326,71 @@ pub fn row_limit(text: &str) -> Result<usize, String> {
         })
 }
 
+/// Counts matches and formats only rows needed by the filter or the page.
+pub(crate) struct RowPage<'a> {
+    /// Lowered substring, absent for an unfiltered page.
+    filter: Option<&'a crate::text::Filter>,
+    /// Matching rows to skip.
+    offset: usize,
+    /// Most rows to keep.
+    limit: usize,
+    /// Matches across all pages.
+    pub(crate) total: usize,
+    /// Rows written into the body.
+    pub(crate) shown: usize,
+    /// Visible rows with their trailing line breaks.
+    pub(crate) body: String,
+}
+
+impl<'a> RowPage<'a> {
+    /// Opens a page of a listing filtered by its displayed text.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The whole-row substring filter.
+    /// * `offset` - Matching rows to skip.
+    /// * `limit` - Matching rows to keep, zero to count alone.
+    ///
+    /// # Returns
+    ///
+    /// An empty page with no storage allocated for rows.
+    pub(crate) fn new(filter: &'a crate::text::Filter, offset: usize, limit: usize) -> Self {
+        Self {
+            filter: filter
+                .needle()
+                .is_some_and(|s| !s.is_empty())
+                .then_some(filter),
+            offset,
+            limit,
+            total: 0,
+            shown: 0,
+            body: String::new(),
+        }
+    }
+
+    /// Counts a row, spelling it only when its text matters.
+    ///
+    /// # Arguments
+    ///
+    /// * `render` - Produces the row without a trailing line break.
+    pub(crate) fn push<T: AsRef<str>>(&mut self, render: impl FnOnce() -> T) {
+        let visible = self.total >= self.offset && self.shown < self.limit;
+        if visible || self.filter.is_some() {
+            let row = render();
+            let text = row.as_ref();
+            if self.filter.is_some_and(|filter| !filter.accepts(text)) {
+                return;
+            }
+            if visible {
+                self.body.push_str(text);
+                self.body.push('\n');
+                self.shown += 1;
+            }
+        }
+        self.total += 1;
+    }
+}
+
 /// The rows a listing that pages itself shows, and the URI that reads the
 /// next page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -396,6 +461,34 @@ pub fn next_page(total: usize, next: usize, again: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Line, classify, columns, page, records};
+
+    /// Unfiltered pages skip formatting outside the window. A filter
+    /// still sees every row and counts matches past the requested page.
+    ///
+    /// # Panics
+    ///
+    /// If rows are formatted unnecessarily or either count changes.
+    #[test]
+    fn row_pages_render_only_the_text_they_need() {
+        for (query, limit, calls, total, body) in [
+            (None, 0, 0, 4, ""),
+            (Some(""), 1, 1, 4, "skip\n"),
+            (Some("É"), 1, 4, 3, "été\n"),
+        ] {
+            let filter = crate::text::Filter::new(query);
+            let mut page = super::RowPage::new(&filter, 1, limit);
+            let mut rendered = 0;
+            for text in ["Été", "skip", "été", "café"] {
+                page.push(|| {
+                    rendered += 1;
+                    text
+                });
+            }
+            assert_eq!(rendered, calls);
+            assert_eq!(page.total, total);
+            assert_eq!(page.body, body);
+        }
+    }
 
     /// A header is the tab-separated line of names before the first row,
     /// or the tab-separated note right before it; a padded listing has

@@ -20,7 +20,7 @@ use super::params::{
     HexdumpParams, Page, QueryParams, ReadParams, SearchKind, SearchParams, StringsParams,
     SymbolsParams, TypesParams, count_param, to_usize,
 };
-use super::{Failure, Held, run, tabled};
+use super::{Failure, Held, run};
 
 /// Disassembles a run of instructions at an address or name.
 ///
@@ -339,7 +339,6 @@ pub fn strings(h: &dyn Held, p: &StringsParams) -> Result<String, Failure> {
     let encoding = p.encoding.unwrap_or_default().into();
     let page = Page::new(p.offset, p.limit, p.count_only, 200, 500)?;
     run(h, Need::Best(Feature::Discover), |s| {
-        let limit = if page.count_only { 0 } else { page.limit.n };
         let rows = string_rows(
             s.program(),
             s.analysis(),
@@ -347,7 +346,7 @@ pub fn strings(h: &dyn Held, p: &StringsParams) -> Result<String, Failure> {
             min,
             p.filter.as_deref(),
             page.offset,
-            limit,
+            page.rows(),
         );
         Ok(if page.count_only {
             rows.counted()
@@ -382,7 +381,7 @@ pub fn symbols(h: &dyn Held, p: &SymbolsParams) -> Result<String, Failure> {
             want,
             p.filter.as_deref(),
             page.offset,
-            page.limit.n,
+            page.rows(),
         );
         Ok(if page.count_only {
             rows.counted()
@@ -537,7 +536,19 @@ pub fn types(h: &dyn Held, p: &TypesParams) -> Result<String, Failure> {
         50,
         borer_engine::analysis::utypes::TYPES_ROWS_MAX,
     )?;
-    let o = tabled(&h.user_overlay());
+    let o = h.user_overlay();
+    let count = |total: usize| {
+        format!(
+            "# {total} rows ({} type(s), {} applied)\n",
+            o.types.len(),
+            o.applied.len()
+        )
+    };
+    if page.count_only && p.filter.as_deref().is_none_or(str::is_empty) {
+        return Ok(count(
+            o.types.len() + o.applied.len() + stated::row_count(&o),
+        ));
+    }
     let rows = stated::rows(&o);
     let (_, total, table) = borer_engine::analysis::utypes::list_tsv(
         &o.types,
@@ -545,14 +556,10 @@ pub fn types(h: &dyn Held, p: &TypesParams) -> Result<String, Failure> {
         &rows,
         p.filter.as_deref(),
         page.offset,
-        page.limit.n,
+        page.rows(),
     );
     if page.count_only {
-        return Ok(format!(
-            "# {total} rows ({} type(s), {} applied)\n",
-            o.types.len(),
-            o.applied.len()
-        ));
+        return Ok(count(total));
     }
     Ok(page.limit.noted(table))
 }
@@ -577,7 +584,7 @@ pub fn annotations(h: &dyn Held, p: &AnnotationsParams) -> Result<String, Failur
         render::LEDGER_ROWS_MAX,
     )?;
     let out = render::annotations_tsv(
-        &tabled(&h.user_overlay()),
+        &h.user_overlay(),
         &borer_engine::text::Filter::new(p.filter.as_deref()),
         page.offset,
         page.limit.n,

@@ -192,14 +192,14 @@ fn itanium(sites: &[ThrowSite]) -> Vec<Guard> {
 /// The same addresses as sorted disjoint ranges.
 pub(crate) fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (s, e) in ranges {
-        match out.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            Some(_) | None => out.push((s, e)),
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            return false;
         }
-    }
-    out
+        last.1 = last.1.max(next.1);
+        true
+    });
+    ranges
 }
 
 #[cfg(test)]
@@ -218,6 +218,16 @@ mod tests {
             merged(vec![(10, 20), (0, 5), (5, 8), (15, 30)]),
             vec![(0, 8), (10, 30)]
         );
+    }
+
+    /// A contained interval must not shorten the range before the next join.
+    #[test]
+    fn nested_and_duplicate_ranges_merge_in_place() {
+        let ranges = vec![(3, 5), (1, 9), (1, 9), (8, 12), (12, 14), (18, 19)];
+        let storage = ranges.as_ptr();
+        let result = merged(ranges);
+        assert_eq!(result, [(1, 14), (18, 19)]);
+        assert_eq!(result.as_ptr(), storage);
     }
 
     /// The call sites that share a catching landing pad are one `try`,

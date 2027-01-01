@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 
 use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
-use super::render::{FunctionRow, RowSource, symbol_addr, symbol_module};
+use super::render::{RowSource, symbol_addr, symbol_module};
 use super::{
     Analysis, Function, Overlay, bare_name, edit::open_question, name_of, resolve, rva_va,
     striped_with,
@@ -535,9 +535,7 @@ fn functions(a: &Analysis, o: &Overlay, m: &Matcher<'_>, found: &mut Found) {
             best.offer(rank, Some(f.entry), text, f);
         }
     }
-    best.keep(found, |f: &Function| {
-        Source::Function(FunctionRow::of(a, o, f).src)
-    });
+    best.keep(found, |f: &Function| Source::Function(RowSource::of(o, f)));
 }
 
 /// Most bytes of text kept of a symbol between finds for each byte of its
@@ -751,7 +749,7 @@ fn strings(p: &Program, a: &Analysis, m: &Matcher<'_>, found: &mut Found) {
     for h in walked.user() {
         let text = h.full_text(&p.bytes);
         if let Some(rank) = m.rank(&text) {
-            best.offer(rank, p.offset_to_va(h.off), text, (h.off, h.encoding));
+            best.offer(rank, p.offset_to_va(h.off()), text, (h.off(), h.encoding()));
         }
     }
     best.keep(found, |(off, encoding)| Source::String {

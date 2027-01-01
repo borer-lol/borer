@@ -482,22 +482,22 @@ pub(crate) fn named_code(symbols: &[Symbol]) -> BTreeSet<u64> {
         .collect()
 }
 
-/// Adds a symbol for each function debug information names where the file has
-/// no other.
+/// Adds debug names only where no code symbol in the file owns the address.
 ///
 /// # Arguments
 ///
-/// * `symbols` - The symbols read so far, which grow by no more than those.
-/// * `functions` - The functions.
-/// * `names` - The load's name budget, charged with the names copied.
-fn name_functions(symbols: &mut Vec<Symbol>, functions: &[dwarf::Subprogram], names: &mut Names) {
+/// * `symbols` - The file's symbols, followed by any additions.
+/// * `debug` - Debug records in declaration order.
+/// * `names` - The remaining budget for copied names.
+fn add_debug_names(symbols: &mut Vec<Symbol>, debug: &[dwarf::Subprogram], names: &mut Names) {
+    if debug.is_empty() {
+        return;
+    }
     let already = named_code(symbols);
-    let unnamed: Vec<&dwarf::Subprogram> = functions
+    let unnamed = debug
         .iter()
-        .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc))
-        .collect();
-    symbols.reserve_exact(unnamed.len());
-    symbols.extend(unnamed.into_iter().map(|sub| Symbol {
+        .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc));
+    symbols.extend(unnamed.map(|sub| Symbol {
         name: names.take(&sub.name),
         addr: sub.low_pc,
         kind: SymbolKind::Local,
@@ -1627,7 +1627,7 @@ impl Program {
             }
             _ => None,
         };
-        name_functions(&mut symbols, &named, &mut names);
+        add_debug_names(&mut symbols, &named, &mut names);
         function_ranges.sort_unstable();
         function_ranges.dedup();
         phases.mark("load finish");

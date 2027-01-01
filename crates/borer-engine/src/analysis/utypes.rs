@@ -1798,52 +1798,47 @@ pub fn list_tsv(
     offset: usize,
     limit: usize,
 ) -> (usize, usize, String) {
-    let mut rows: Vec<String> = Vec::new();
+    let filter = crate::text::Filter::new(filter);
+    let mut page = crate::table::RowPage::new(&filter, offset, limit);
     for (name, ty) in types {
-        match ty {
+        page.push(|| match ty {
             UserType::Struct(s) => {
-                let fields = s
-                    .fields
-                    .iter()
-                    .map(|(off, f)| format!("{off:#x} {} {}", f.name, f.ty.spell()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                rows.push(format!("struct\t{name}\t{:#x}\t{fields}", s.size));
+                let mut row = format!("struct\t{name}\t{:#x}\t", s.size);
+                for (i, (off, f)) in s.fields.iter().enumerate() {
+                    if i != 0 {
+                        row.push_str(", ");
+                    }
+                    let _ = write!(row, "{off:#x} {} {}", f.name, f.ty.spell());
+                }
+                row
             }
             UserType::Enum(e) => {
-                let values = e
-                    .values
-                    .iter()
-                    .map(|(value, value_name)| format!("{value_name} = {value}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                rows.push(format!("enum\t{name}\t{:#x}\t{values}", e.size));
+                let mut row = format!("enum\t{name}\t{:#x}\t", e.size);
+                for (i, (value, value_name)) in e.values.iter().enumerate() {
+                    if i != 0 {
+                        row.push_str(", ");
+                    }
+                    let _ = write!(row, "{value_name} = {value}");
+                }
+                row
             }
-            UserType::Alias(inner) => {
-                rows.push(format!("typedef\t{name}\t-\t{}", inner.spell()));
-            }
-        }
+            UserType::Alias(inner) => format!("typedef\t{name}\t-\t{}", inner.spell()),
+        });
     }
     for (addr, ty) in applied {
-        rows.push(format!("applied\t{addr:#x}\t-\t{}", ty.spell()));
+        page.push(|| format!("applied\t{addr:#x}\t-\t{}", ty.spell()));
     }
-    rows.extend(stated.iter().cloned());
-    if let Some(q) = filter {
-        let q = q.to_lowercase();
-        rows.retain(|r| r.to_lowercase().contains(q.as_str()));
+    for row in stated {
+        page.push(|| row);
     }
-    let total = rows.len();
-    let shown = total.saturating_sub(offset).min(limit);
+    let (shown, total) = (page.shown, page.total);
     let mut out = format!(
         "# showing {shown} of {total} rows ({} type(s), {} applied)\n",
         types.len(),
         applied.len()
     );
     out.push_str("# kind\tname\tsize\tfields\n");
-    for row in rows.iter().skip(offset).take(limit) {
-        out.push_str(row);
-        out.push('\n');
-    }
+    out.push_str(&page.body);
     (shown, total, out)
 }
 
