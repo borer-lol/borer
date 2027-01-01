@@ -13,7 +13,8 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use borer_front::places;
 use db::kvp::KeyValueStore;
-use futures::future::OptionFuture;
+use futures::FutureExt as _;
+use futures::future::{OptionFuture, Shared};
 use gpui::{
     App, AppContext as _, Context, Entity, Global, PathPromptOptions, Task, WeakEntity, Window,
 };
@@ -80,23 +81,25 @@ pub struct SavedTab {
 ///
 /// Returns an error when the store cannot be read or what it holds does not parse.
 pub fn read<T: DeserializeOwned + Default>(key: Key, cx: &App) -> anyhow::Result<T> {
-    let name = key.name();
-    parse(name, KeyValueStore::global(cx).scoped(SCOPE).read(name)?)
+    read_record(key, &KeyValueStore::global(cx))
 }
 
-/// Returns what `text`, the store's record under `key`, holds; the type's default when
-/// there is none.
+/// Reads one record from a store that a pending write can use after its window closes.
 ///
 /// # Arguments
 ///
-/// * `key` - The key the record is under, for the error.
-/// * `text` - The record, `None` when there is none.
+/// * `key` - The record, defaulted when absent.
+/// * `store` - The app's key-value store.
 ///
 /// # Errors
 ///
-/// Returns an error when the record does not parse.
-fn parse<T: DeserializeOwned + Default>(key: &str, text: Option<String>) -> anyhow::Result<T> {
-    let Some(text) = text else {
+/// Returns an error when the record cannot be read or parsed.
+fn read_record<T: DeserializeOwned + Default>(
+    key: Key,
+    store: &KeyValueStore,
+) -> anyhow::Result<T> {
+    let key = key.name();
+    let Some(text) = store.scoped(SCOPE).read(key)? else {
         return Ok(T::default());
     };
     serde_json::from_str(&text).with_context(|| format!("parsing the app's {key} record"))
@@ -114,10 +117,30 @@ fn parse<T: DeserializeOwned + Default>(key: &str, text: Option<String>) -> anyh
 ///
 /// The write, which fails when the store refuses it or `value` does not serialize.
 pub fn write<T: Serialize>(key: Key, value: &T, cx: &App) -> Task<anyhow::Result<()>> {
-    let kvp = KeyValueStore::global(cx);
-    let text = serde_json::to_string(value);
-    let name = key.name();
-    cx.background_spawn(async move { kvp.scoped(SCOPE).write(name.to_owned(), text?).await })
+    let store = KeyValueStore::global(cx);
+    cx.background_spawn(write_record(key, serde_json::to_string(value), store))
+}
+
+/// Writes a serialized record to the app's store without needing the UI thread.
+///
+/// # Arguments
+///
+/// * `key` - The record.
+/// * `text` - The serialized value or the error that prevented serialization.
+/// * `store` - The app's key-value store.
+///
+/// # Errors
+///
+/// Returns any serialization or database error.
+async fn write_record(
+    key: Key,
+    text: serde_json::Result<String>,
+    store: KeyValueStore,
+) -> anyhow::Result<()> {
+    store
+        .scoped(SCOPE)
+        .write(key.name().to_owned(), text?)
+        .await
 }
 
 /// Returns the code tabs open at the last quit, in tab order.
@@ -258,33 +281,44 @@ fn listed(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// Changes one open setting with `change`, saves it, and says on `binary`'s status line what
-/// it is now, which the next open uses.
+/// The most recent open settings write, shared by every window using the record.
+#[derive(Default)]
+struct OpenWrites(Option<Shared<Task<String>>>);
+
+impl Global for OpenWrites {}
+
+/// Changes one open setting after earlier writes finish, so each change reads what
+/// the last one saved. The requesting window's status line reports the result.
 ///
 /// # Arguments
 ///
-/// * `binary` - The binary whose status line takes the answer.
 /// * `change` - Changes the settings and says what they hold now.
 /// * `cx` - Binary context.
 fn update(
-    binary: &mut Binary,
-    change: impl FnOnce(&mut OpenSettings) -> String,
+    change: impl FnOnce(&mut OpenSettings) -> String + Send + 'static,
     cx: &mut Context<'_, Binary>,
 ) {
-    let mut settings = match open_settings(cx) {
-        Ok(settings) => settings,
-        Err(err) => {
-            binary.set_status(format!("open settings not changed: {err:#}"), cx);
-            return;
-        }
-    };
-    let said = change(&mut settings);
-    let saving = write(Key::Open, &settings, cx);
+    let store = KeyValueStore::global(cx);
+    let before = cx.default_global::<OpenWrites>().0.take();
+    let saving = cx
+        .background_spawn(async move {
+            if let Some(before) = before {
+                drop(before.await);
+            }
+            let mut settings = match read_record(Key::Open, &store) {
+                Ok(settings) => settings,
+                Err(err) => return format!("open settings not changed: {err:#}"),
+            };
+            let said = change(&mut settings);
+            match write_record(Key::Open, serde_json::to_string(&settings), store).await {
+                Ok(()) => format!("{said}; the next open uses it"),
+                Err(err) => format!("open settings not saved: {err:#}"),
+            }
+        })
+        .shared();
+    cx.default_global::<OpenWrites>().0 = Some(saving.clone());
     cx.spawn(async move |this, cx| {
-        let status = match saving.await {
-            Ok(()) => format!("{said}; the next open uses it"),
-            Err(err) => format!("open settings not saved: {err:#}"),
-        };
+        let status = saving.await;
         if let Some(this) = this.upgrade() {
             this.update(cx, |binary, cx| binary.set_status(status, cx));
         }
@@ -311,9 +345,8 @@ pub fn choose(what: Choice, binary: &Entity<Binary>, cx: &mut App) {
     binary.update(cx, |binary, cx| {
         binary.pick(
             options,
-            move |binary, picked, cx| {
+            move |_, picked, cx| {
                 update(
-                    binary,
                     move |settings| match what {
                         Choice::SymbolCache => {
                             let dir = picked.into_iter().next().unwrap_or_default();
@@ -343,10 +376,9 @@ pub fn choose(what: Choice, binary: &Entity<Binary>, cx: &mut App) {
 /// * `binary` - The binary whose status line says what changed.
 /// * `cx` - Application context.
 pub fn forget(what: Choice, binary: &Entity<Binary>, cx: &mut App) {
-    binary.update(cx, |binary, cx| {
+    binary.update(cx, |_, cx| {
         update(
-            binary,
-            |settings| match what {
+            move |settings| match what {
                 Choice::SymbolCache => {
                     settings.symbol_cache = None;
                     default_sources().0.symbol_cache.map_or_else(
@@ -395,8 +427,8 @@ pub fn register(workspace: &mut Workspace, binary: &Entity<Binary>) {
 /// start restores ([`Binary::restore`]).
 ///
 /// It runs on quit, and as a window closes, before it goes; with no app window left it
-/// writes nothing, so the tabs the last window kept as it closed stay. A write that fails
-/// is said on stderr.
+/// leaves the tabs the last window kept in place. A failed tab write is said on stderr.
+/// It also waits for open settings writes already queued, even with no windows left.
 ///
 /// # Arguments
 ///
@@ -414,14 +446,23 @@ pub(crate) fn keep_open_tabs(cx: &mut App) -> impl Future<Output = ()> + use<> {
         .flat_map(|shell| open_tabs(shell.workspace().read(app), app))
         .collect();
     let keep = (!shells.is_empty()).then(|| keep_tabs(&tabs, cx));
+    let settings = cx
+        .try_global::<OpenWrites>()
+        .and_then(|writes| writes.0.clone());
     async move {
         if let Some(Err(err)) = OptionFuture::from(keep).await {
             eprintln!("borer-app: open tabs not kept: {err:#}");
+        }
+        if let Some(settings) = settings {
+            drop(settings.await);
         }
     }
 }
 
 /// Returns the code tabs of `workspace`'s panes that show a function, by place, in tab order.
+///
+/// Skips paths that cannot be stored as UTF-8. Otherwise one tab prevents the whole
+/// record from replacing the previous session's tabs.
 ///
 /// # Arguments
 ///
@@ -436,7 +477,7 @@ pub(crate) fn open_tabs(workspace: &Workspace, cx: &App) -> Vec<SavedTab> {
             let place = place_of(&item, cx)?;
             let item = item.read(cx);
             Some(SavedTab {
-                path: item.loaded().path.clone(),
+                path: item.loaded().path.to_str()?.into(),
                 sha256: item.loaded().identity.clone(),
                 place,
                 top: item.top_line(),
@@ -484,11 +525,80 @@ pub(crate) fn restore_places(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test; gpui::test hides each body in an undocumented fn"
+)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{OpenSettings, merged};
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::{
+        Choice, Key, OpenSettings, forget, keep_open_tabs, merged, open_settings, update, write,
+    };
+    use crate::binary::Binary;
     use crate::worker::Sources;
+
+    /// Two windows can forget different settings before either write runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store fails or either setting reappears.
+    #[gpui::test]
+    async fn quick_open_settings_changes_keep_both_updates(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let settings = OpenSettings {
+            symbol_cache: Some(PathBuf::from("chosen-cache")),
+            packs: vec![PathBuf::from("chosen.borer")],
+        };
+        cx.update(|cx| write(Key::Open, &settings, cx))
+            .await
+            .unwrap();
+        let first = cx.new(|cx| Binary::new(cx));
+        let second = cx.new(|cx| Binary::new(cx));
+        cx.update(|cx| {
+            forget(Choice::SymbolCache, &first, cx);
+            forget(Choice::Packs, &second, cx);
+        });
+        drop(first);
+        cx.run_until_parked();
+        assert_eq!(cx.read(open_settings).unwrap(), OpenSettings::default());
+    }
+
+    /// A cancelled close leaves its queued write in order, and quit waits for both
+    /// settings after the last window is gone.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either change is missing when the quit hook finishes.
+    #[gpui::test]
+    async fn quitting_waits_for_the_open_settings_queue(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let binary = cx.new(|cx| Binary::new(cx));
+        binary.update(cx, |_, cx| {
+            update(
+                |settings| {
+                    settings.symbol_cache = Some(PathBuf::from("cache"));
+                    String::new()
+                },
+                cx,
+            );
+            drop(keep_open_tabs(cx));
+            update(
+                |settings| {
+                    settings.packs.push(PathBuf::from("test.borer"));
+                    String::new()
+                },
+                cx,
+            );
+        });
+        drop(binary);
+        cx.update(keep_open_tabs).await;
+        let settings = cx.read(open_settings).unwrap();
+        assert_eq!(settings.symbol_cache, Some(PathBuf::from("cache")));
+        assert_eq!(settings.packs, [PathBuf::from("test.borer")]);
+    }
 
     /// The person's symbol cache and pack files go over the defaults, an unset cache keeps
     /// the default one, and settings that do not read leave the defaults with a note after

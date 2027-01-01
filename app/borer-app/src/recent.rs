@@ -327,7 +327,7 @@ impl PickerDelegate for RecentBinaries {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::{RECENT_MAX, RecentBinary, encode, parse, remembered};
@@ -380,14 +380,14 @@ mod tests {
 
     /// Returns a path that is not UTF-8.
     #[cfg(windows)]
-    fn not_utf8() -> PathBuf {
+    pub(crate) fn not_utf8() -> PathBuf {
         use std::os::windows::ffi::OsStringExt as _;
         PathBuf::from(std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x2e, 0x62]))
     }
 
     /// Returns a path that is not UTF-8.
     #[cfg(unix)]
-    fn not_utf8() -> PathBuf {
+    pub(crate) fn not_utf8() -> PathBuf {
         use std::os::unix::ffi::OsStrExt as _;
         PathBuf::from(std::ffi::OsStr::from_bytes(b"x\xff.bin"))
     }

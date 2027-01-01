@@ -498,6 +498,10 @@ impl Render for StartItem {
         let pane = width - left - right;
         let (left, right) = centring(width, left, pane);
         let available = pane - left - right - px(SIDE_PX * 2.0);
+        let mut root = div()
+            .id("start")
+            .debug_selector(|| "start-item".to_owned())
+            .track_focus(&self.focus_handle);
         let column = v_flex().w_full().items_center().gap_4();
         let binary = self.binary.read(cx);
         let column = if let Some(busy) = binary.busy() {
@@ -520,6 +524,13 @@ impl Render for StartItem {
                 );
             column.child(reading)
         } else {
+            root = row_keys(root.key_context("StartItem"), cx)
+                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                    this.activate(window, cx);
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    this.open_by_digit(event, cx);
+                }));
             let error = binary.load_error().map(|e| {
                 Label::new(e.to_owned())
                     .size(LabelSize::Small)
@@ -535,19 +546,7 @@ impl Render for StartItem {
                 })
             })
         });
-        let root = div()
-            .id("start")
-            .debug_selector(|| "start-item".to_owned())
-            .key_context("StartItem")
-            .track_focus(&self.focus_handle);
-        row_keys(root, cx)
-            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                this.activate(window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.open_by_digit(event, cx);
-            }))
-            .relative()
+        root.relative()
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(watch)
@@ -696,6 +695,29 @@ mod tests {
             start.read_with(cx, |start, _| start.pane),
             Edges::BESIDE_RAIL
         );
+    }
+
+    /// Enter and Down leave the hidden launcher alone until its rows return.
+    #[gpui::test]
+    fn loading_hides_the_launcher_keys_with_its_rows(cx: &mut TestAppContext) {
+        let app_state = init(cx);
+        let (app, cx) = open(&app_state, cx);
+        cx.run_until_parked();
+        let missing = std::env::temp_dir().join("borer-app-missing-start-file.exe");
+        assert!(
+            app.binary
+                .update(cx, |binary, cx| binary.open_path(missing, cx))
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("enter down");
+        assert!(!cx.did_prompt_for_paths());
+        assert!(
+            app.binary
+                .read_with(cx, |binary, _| binary.busy().is_none())
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(cx.did_prompt_for_paths());
     }
 
     /// Enter on an action row runs its action: the palette row opens the command palette.
