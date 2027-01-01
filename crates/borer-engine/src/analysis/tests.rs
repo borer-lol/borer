@@ -837,13 +837,48 @@ fn a_recharged_item_frees_what_it_holds() {
     let derived = Derived::default();
     let held = NUMBERS.get_or_build(&derived, 0, 1, || 1, |_| NUMBER_WEIGHT);
     let built = derived.item_bytes();
-    NUMBERS.recharge(&derived, 0, 1, &std::sync::Arc::new(1), (NUMBER_WEIGHT, 7));
+    let replace = || (NUMBER_WEIGHT, 7);
+    NUMBERS.recharge(&derived, 0, 1, &std::sync::Arc::new(1), replace);
     assert_eq!(derived.item_bytes(), built);
-    NUMBERS.recharge(&derived, 0, 1, &held, (NUMBER_WEIGHT, 7));
+    NUMBERS.recharge(&derived, 0, 1, &held, replace);
     assert_eq!(derived.item_bytes(), built - NUMBER_WEIGHT + 7);
-    NUMBERS.recharge(&derived, 0, 1, &held, (7, 250));
+    NUMBERS.recharge(&derived, 0, 1, &held, || (7, 250));
     assert_eq!(derived.item_bytes(), built - NUMBER_WEIGHT + 250);
     NUMBERS.let_go(&derived, 0, 1, &held);
+    assert_eq!(derived.item_bytes(), 0);
+}
+
+/// An edit between lookup and replacement keeps a moved item and its
+/// charge together. Only the caller under the new names may change them.
+///
+/// # Panics
+///
+/// When the item is lost, a stale replacement runs, or the charge drifts.
+#[test]
+fn a_moved_item_rejects_a_stale_replacement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let analysis = Analysis::default();
+    let derived = &analysis.derived;
+    let items = ItemKind::<u64, AtomicUsize>::new("sizes");
+    let mut before = super::Overlay::default();
+    before.comments.insert(2, "first".to_owned());
+    let mut after = before.clone();
+    after.comments.insert(2, "second".to_owned());
+    let (old, new) = (before.fingerprint(), after.fingerprint());
+    let make = || AtomicUsize::new(NUMBER_WEIGHT);
+    let weigh = |size: &AtomicUsize| size.load(Ordering::Relaxed);
+    let held = items.get_or_build(derived, old, 1, make, weigh);
+    let built = derived.item_bytes();
+    derived.moved(&analysis, &before, &after);
+    let replace = || (held.swap(7, Ordering::Relaxed), 7);
+    items.recharge(derived, old, 1, &held, replace);
+    assert_eq!(weigh(&held), NUMBER_WEIGHT);
+    assert_eq!(derived.item_bytes(), built);
+    items.recharge(derived, new, 1, &held, replace);
+    assert_eq!(weigh(&held), 7);
+    assert_eq!(derived.item_bytes(), built - NUMBER_WEIGHT + 7);
+    items.let_go(derived, new, 1, &held);
     assert_eq!(derived.item_bytes(), 0);
 }
 
