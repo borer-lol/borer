@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use crate::pegen::{CODE, DATA, HEADERS, IMAGE_BASE, Sec, pe, put16, put32, put64};
+use crate::pegen::{CODE, DATA, HEADERS, IMAGE_BASE, PE_AT, Sec, pe, put16, put32, put64};
 use borer_engine::program::{Program, SymbolKind};
 
 /// The export directory's slot.
@@ -135,6 +135,51 @@ fn a_damaged_relocation_block_ends_the_table() {
     ] {
         let words = relocated(&[sound.clone(), last.clone()], Some(size));
         assert_eq!(words, want, "a table of {what}");
+    }
+}
+
+/// A base relocation table that states more than its section holds gives the blocks
+/// that are there, and the summary says how much is missing.
+#[test]
+fn a_relocation_table_past_its_section_gives_what_it_holds() {
+    let mut table = block(TEXT, 12, &[0xa010, 0]);
+    table.resize(0x200, 0);
+    for (what, rva, size, words, held) in [
+        (
+            "whole",
+            TABLE,
+            0x200,
+            [IMAGE_BASE + 0x1010].as_slice(),
+            None,
+        ),
+        (
+            "a byte past",
+            TABLE,
+            0x201,
+            &[IMAGE_BASE + 0x1010],
+            Some(0x200),
+        ),
+        (
+            "all ones",
+            TABLE,
+            u32::MAX,
+            &[IMAGE_BASE + 0x1010],
+            Some(0x200),
+        ),
+        ("nowhere", NOWHERE, 12, &[], Some(0)),
+    ] {
+        let mut bytes = image(RELOCATION_DIR, vec![0; 0x200], table.clone(), size);
+        put32(&mut bytes, PE_AT + 24 + 112 + RELOCATION_DIR * 8, rva);
+        let p = load(bytes);
+        assert_eq!(p.relocated_words(), words, "{what}");
+        let note = held.map(|held| {
+            format!(
+                "the base relocation table states {size} bytes, its section holds {held}: the pointers past them are not known"
+            )
+        });
+        let notes = p.headers.lenient.iter();
+        let mut notes = notes.filter(|n| n.starts_with("the base relocation table"));
+        assert_eq!(notes.next(), note.as_ref(), "{what}");
     }
 }
 
@@ -349,23 +394,25 @@ fn exports() -> Vec<u8> {
     b
 }
 
-/// Returns the exports read of [`exports`] with 32-bit words replaced, as
-/// `(name, address relative to the image base, forwarder)`.
-fn exported(damage: &[(usize, u32)]) -> Vec<(String, u64, bool)> {
+/// Returns what is read of [`exports`] with 32-bit words replaced: each export as
+/// `(name, address relative to the image base, forwarder)`, and the notes on the
+/// table.
+fn exported(damage: &[(usize, u32)]) -> (Vec<(String, u64, bool)>, Vec<String>) {
     let mut table = exports();
     for &(at, v) in damage {
         put32(&mut table, at, v);
     }
     let p = load(image(EXPORT_DIR, vec![0; 0x200], table, 0x100));
     assert_eq!(p.headers.implausible_exports, None);
-    p.symbols
-        .iter()
-        .filter_map(|s| match s.kind {
-            SymbolKind::Export => Some((s.name.clone(), s.addr - IMAGE_BASE, false)),
-            SymbolKind::Forwarder => Some((s.name.clone(), s.addr - IMAGE_BASE, true)),
-            _ => None,
-        })
-        .collect()
+    let notes = p.headers.lenient.iter();
+    let notes = notes.filter(|n| n.starts_with("the export table"));
+    let read = p.symbols.iter();
+    let read = read.filter_map(|s| match s.kind {
+        SymbolKind::Export => Some((s.name.clone(), s.addr - IMAGE_BASE, false)),
+        SymbolKind::Forwarder => Some((s.name.clone(), s.addr - IMAGE_BASE, true)),
+        _ => None,
+    });
+    (read.collect(), notes.cloned().collect())
 }
 
 /// An export table's names, its forwarder and the code only an ordinal
@@ -402,17 +449,45 @@ fn an_export_table_loses_only_what_is_damaged() {
             &[("sub_1000", 0x1000, false), forwarder, unnamed],
         ),
         ("no names", &[(24, 0)], &by_ordinal),
+        ("names nowhere", &[(32, NOWHERE)], &by_ordinal),
         ("ordinals nowhere", &[(36, NOWHERE)], &by_ordinal),
         ("addresses nowhere", &[(28, NOWHERE)], &[]),
         ("no addresses", &[(20, 0)], &[]),
         ("fewer addresses than ordinals", &[(20, 1)], &[alpha]),
     ] {
-        let read = exported(damage);
+        let (read, _) = exported(damage);
         let read: Vec<_> = read
             .iter()
             .map(|(n, at, f)| (n.as_str(), *at, *f))
             .collect();
         assert_eq!(read, want, "{what}");
+    }
+}
+
+/// An export table says how many of its names and addresses the file lacks, and
+/// nothing when it holds them all.
+#[test]
+fn a_damaged_export_table_says_what_is_missing() {
+    let names = |lost: u32| {
+        format!(
+            "the export table states 2 names, {lost} of them with no name, ordinal or address in the file: a function left without a name is listed by its ordinal"
+        )
+    };
+    let addresses =
+        "the export table states 4 addresses, the file holds 0: the others are not listed";
+    for (what, damage, want) in [
+        ("nothing", (24, 2), vec![]),
+        ("no names", (24, 0), vec![]),
+        ("names nowhere", (32, NOWHERE), vec![names(2)]),
+        ("ordinals nowhere", (36, NOWHERE), vec![names(2)]),
+        ("an ordinal past the addresses", (0x80, 9), vec![names(1)]),
+        (
+            "addresses nowhere",
+            (28, NOWHERE),
+            vec![names(2), addresses.to_owned()],
+        ),
+    ] {
+        assert_eq!(exported(&[damage]).1, want, "{what}");
     }
 }
 

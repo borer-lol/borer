@@ -56,6 +56,26 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
     options
 }
 
+/// Changes what the parser cannot be shown, for the length of a parse.
+///
+/// That is a PE's damaged headers ([`loosen_pe`](super::pe::loosen_pe)) or an
+/// ELF's unmapped dynamic tables ([`loosen_elf`](super::elf::loosen_elf)).
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file, patched in place.
+///
+/// # Returns
+///
+/// What was changed, and a note for each damage found.
+pub(super) fn loosen(bytes: &mut [u8]) -> (super::pe::Loosened, Vec<String>) {
+    if bytes.starts_with(goblin::elf::header::ELFMAG) {
+        super::elf::loosen_elf(bytes)
+    } else {
+        super::pe::loosen_pe(bytes)
+    }
+}
+
 /// Parses a byte image into a goblin object, retrying a damaged one leniently.
 ///
 /// A protector rewrites the section table and data directories so a strict
@@ -126,7 +146,12 @@ pub(super) fn parse_object<'b>(
         return Ok((goblin::Object::Unknown(0), None));
     }
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {
-        Ok(obj) => return Ok((obj, None)),
+        Ok(mut obj) => {
+            if let goblin::Object::Elf(elf) = &mut obj {
+                super::elf::drop_unmapped_symbols(elf, bytes);
+            }
+            return Ok((obj, None));
+        }
         Err(e) => e,
     };
     let lenient = match bytes.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)) {
@@ -136,7 +161,10 @@ pub(super) fn parse_object<'b>(
         Some(0x7f45_4c46) => caught(|| {
             goblin::elf::Elf::parse_with_opts(bytes, &goblin::options::ParseOptions::permissive())
         })?
-        .map(goblin::Object::Elf),
+        .map(|mut elf| {
+            super::elf::drop_unmapped_symbols(&mut elf, bytes);
+            goblin::Object::Elf(elf)
+        }),
         Some(0xfeed_face | 0xfeed_facf | 0xcefa_edfe | 0xcffa_edfe | 0xcafe_babe) => {
             caught(|| goblin::mach::Mach::parse_lossy(bytes))?.map(goblin::Object::Mach)
         }
@@ -159,6 +187,15 @@ const PERMISSIVE_STRTAB_BYTES_PER_ENTRY: usize = 8;
 /// Entries the permissive preparse may hold however small the file, so a
 /// tiny damaged file with a few short names still reads.
 const PERMISSIVE_STRTAB_ENTRIES_MIN: usize = 4096;
+
+/// Returns the most entries the string tables of a file may take in goblin's preparse.
+///
+/// # Arguments
+///
+/// * `file_len` - Bytes in the whole file.
+pub(super) fn strtab_entries_max(file_len: usize) -> usize {
+    (file_len / PERMISSIVE_STRTAB_BYTES_PER_ENTRY).max(PERMISSIVE_STRTAB_ENTRIES_MIN)
+}
 
 /// Counts the byte-scan steps and entries goblin's permissive `Strtab` loop
 /// takes on `bytes[offset..offset + len]`, stopping past the permissive caps.
@@ -233,28 +270,10 @@ fn strtab_cost(bytes: &[u8], offset: usize, len: usize, entries_max: u128) -> (u
 ///
 /// When inspecting the ELF headers panics inside the underlying parser.
 fn permissive_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
-    use goblin::container::{Container, Ctx, Endian};
+    use goblin::elf::Dynamic;
     use goblin::elf::section_header::{SHN_XINDEX, SHT_SYMTAB, SectionHeader};
-    use goblin::elf::{Dynamic, Elf, ProgramHeader};
     caught(|| {
-        let Ok(header) = Elf::parse_header(bytes) else {
-            return true;
-        };
-        let Ok(lazy) = Elf::lazy_parse(header) else {
-            return true;
-        };
-        let container = if lazy.is_64 {
-            Container::Big
-        } else {
-            Container::Little
-        };
-        let ctx = Ctx::new(container, Endian::from(lazy.little_endian));
-        let Ok(phdrs) = ProgramHeader::parse(
-            bytes,
-            saturating_usize(header.e_phoff),
-            usize::from(header.e_phnum),
-            ctx,
-        ) else {
+        let Some((header, ctx, phdrs)) = super::elf::segments(bytes) else {
             return true;
         };
         let shdrs = SectionHeader::parse(
@@ -280,10 +299,7 @@ fn permissive_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
             .ok()
             .flatten()
             .map(|d| (d.info.strtab, d.info.strsz));
-        let entries_max = u128::try_from(
-            (bytes.len() / PERMISSIVE_STRTAB_BYTES_PER_ENTRY).max(PERMISSIVE_STRTAB_ENTRIES_MIN),
-        )
-        .unwrap_or(u128::MAX);
+        let entries_max = u128::try_from(strtab_entries_max(bytes.len())).unwrap_or(u128::MAX);
         let mut steps: u128 = 0;
         let mut entries: u128 = 0;
         for (off, len) in [sec_range(usize::from(header.e_shstrndx)), sym_str, dyn_str]
