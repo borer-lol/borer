@@ -26,8 +26,10 @@ use borer_engine::program::Program;
 use borer_engine::table::Window;
 use rayon::prelude::*;
 
+mod hits;
 mod key;
 mod memo;
+use hits::matching_lines;
 use key::require_cache_dir;
 pub use key::{cache_dir, index_key};
 
@@ -131,8 +133,8 @@ impl CodeIndex {
 /// so it scans as before, in stripes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Postings {
-    /// [`TRIGRAMS`] lists, one per trigram in id order, each holding the
-    /// ascending indices of the functions whose text spells it.
+    /// One list per trigram in id order, each holding the ascending indices
+    /// of functions spelling it. Empty when no trigrams were indexed.
     lists: Vec<Vec<u32>>,
 }
 
@@ -218,12 +220,15 @@ fn trigram_ids(text: &str) -> impl Iterator<Item = usize> {
 /// The postings over their texts; an id's list holds each function
 /// index once, ascending.
 fn trigram_postings(functions: &[IndexedFunction]) -> Postings {
-    let mut lists = vec![Vec::<u32>::new(); TRIGRAMS];
+    let mut lists = Vec::new();
     for (i, f) in functions.iter().enumerate() {
         let Some(i) = u32::try_from(i).ok() else {
             continue;
         };
         for id in trigram_ids(&f.text) {
+            if lists.is_empty() {
+                lists.resize_with(TRIGRAMS, Vec::new);
+            }
             let list = &mut lists[id];
             if list.last() != Some(&i) {
                 list.push(i);
@@ -633,7 +638,10 @@ fn read(input: impl Read, len: u64) -> Option<CodeIndex> {
     if present > TRIGRAMS {
         return None;
     }
-    let mut lists = vec![Vec::<u32>::new(); TRIGRAMS];
+    let mut lists = Vec::new();
+    if present > 0 {
+        lists.resize_with(TRIGRAMS, Vec::new);
+    }
     for _ in 0..present {
         let id = usize::try_from(r.u32()?).ok()?;
         let len = usize::try_from(r.u32()?).ok()?;
@@ -893,13 +901,13 @@ pub fn load_or_build(
 /// Finds every pseudo-C line `matcher` accepts, in entry then line order.
 ///
 /// A literal query is prefetched through the postings: the functions whose
-/// folded texts hold every trigram of the literal's runs are the only ones
+/// folded texts hold the sampled trigrams of the literal's runs are the only ones
 /// whose lines are scanned, and they are scanned in stripes. An
 /// expression, or a literal too short to spell a trigram, scans every
 /// function the name filter leaves.
 ///
 /// A function whose statements hit loses its declaration-line hits
-/// ([`function_hits`]).
+/// ([`hits::function_hits`]).
 ///
 /// # Arguments
 ///
@@ -913,93 +921,14 @@ pub fn load_or_build(
 /// The matching lines, every one of them; callers page.
 #[must_use]
 pub fn grep(index: &CodeIndex, matcher: &Matcher, function_filter: &str) -> Vec<GrepHit> {
-    if matcher.matches_nothing() {
-        return Vec::new();
-    }
-    let q = function_filter.to_lowercase();
-    let candidates = match matcher.literal().and_then(|lit| literal_scope(index, lit)) {
-        Some(ids) => rayon::iter::Either::Left(ids.filter_map(|i| index.functions.get(i))),
-        None => rayon::iter::Either::Right(index.functions.par_iter()),
-    };
-    candidates
-        .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
-        .flat_map_iter(|f| function_hits(f, matcher))
-        .collect()
-}
-
-/// The lines of one function `matcher` accepts, less its declaration lines
-/// when a statement hits too.
-///
-/// A function whose statements hit loses its declaration-line hits: the
-/// line declaring every local names each of them, and repeated it in every
-/// answer for a `local_N`. A hit only the declarations hold stays.
-///
-/// # Arguments
-///
-/// * `f` - The function.
-/// * `matcher` - The text or expression a line must hold.
-///
-/// # Returns
-///
-/// The kept lines, in line order.
-fn function_hits(f: &IndexedFunction, matcher: &Matcher) -> Vec<GrepHit> {
-    let mut hits: Vec<GrepHit> = f
-        .text
-        .lines()
-        .map(str::trim)
-        .enumerate()
-        .filter(|(_, line)| matcher.is_match(line))
-        .map(|(i, line)| GrepHit {
-            entry: f.entry,
-            name: f.name.clone(),
-            line_no: i + 1,
-            line: line.to_owned(),
+    matching_lines(index, matcher, function_filter)
+        .map(|hit| GrepHit {
+            entry: hit.function.entry,
+            name: hit.function.name.clone(),
+            line_no: hit.line_no,
+            line: hit.line.to_owned(),
         })
-        .collect();
-    if hits.len() > 1
-        && let Some(end) = borer_engine::analysis::decompile::declarations_end(&f.text)
-    {
-        let declares = |h: &GrepHit| h.line_no <= end && !h.line.starts_with("//");
-        if hits.iter().any(|h| !declares(h)) {
-            hits.retain(|h| !declares(h));
-        }
-    }
-    hits
-}
-
-/// Yields function indices that could contain a literal, in index order.
-///
-/// Only the shortest posting list needs walking. Test its entries against
-/// the others in increasing order of length, stopping at the first miss.
-///
-/// # Arguments
-///
-/// * `index` - The index whose postings are intersected.
-/// * `literal` - The text every matching line contains.
-///
-/// # Returns
-///
-/// The intersection, or `None` when there is no index or no trigram.
-fn literal_scope(index: &CodeIndex, literal: &str) -> Option<impl ParallelIterator<Item = usize>> {
-    let lists = &index.postings.lists;
-    if lists.len() != TRIGRAMS {
-        return None;
-    }
-    let mut needed: Vec<_> = trigram_ids(literal).collect();
-    needed.sort_unstable();
-    needed.dedup();
-    needed.sort_unstable_by_key(|&id| lists[id].len());
-    let first = &lists[*needed.first()?];
-    Some(
-        first
-            .par_iter()
-            .filter(move |i| {
-                needed[1..]
-                    .iter()
-                    .all(|&id| lists[id].binary_search(i).is_ok())
-            })
-            .filter_map(|&i| usize::try_from(i).ok()),
-    )
+        .collect()
 }
 
 /// Renders a grep as a `#`-headed table, paged, with names from the overlay.
@@ -1035,32 +964,23 @@ pub fn grep_tsv(
 ) -> Result<String, String> {
     let Window { skip, limit, .. } = window;
     let matcher = Matcher::parse(pattern)?;
-    let hits = grep(index, &matcher, function_filter);
-    let functions = hits.chunk_by(|x, y| x.entry == y.entry).count();
+    let hits: Vec<_> = matching_lines(index, &matcher, function_filter)
+        .map(|h| (h.function, h.line_no - 1))
+        .collect();
+    let functions = hits.chunk_by(|x, y| x.0.entry == y.0.entry).count();
     let total = hits.len();
     let shown = total.saturating_sub(skip).min(limit);
     let mut body = String::new();
     let mut any_context = false;
-    let page = hits.get(skip..).unwrap_or_default();
-    let page = &page[..shown];
-    for group in page.chunk_by(|x, y| x.entry == y.entry) {
-        let Some(entry) = group.first().map(|h| h.entry) else {
+    let page: Vec<_> = hits.into_iter().skip(skip).take(limit).collect();
+    for group in page.chunk_by(|x, y| std::ptr::eq(x.0, y.0)) {
+        let Some(&(f, _)) = group.first() else {
             continue;
         };
+        let entry = f.entry;
         let name = name_of(analysis, overlay, entry);
-        let Some(f) = index
-            .functions
-            .binary_search_by_key(&entry, |f| f.entry)
-            .ok()
-            .and_then(|at| index.functions.get(at))
-        else {
-            for h in group {
-                let _ = writeln!(body, "{entry:#x}\t{name}\t{}\t{}", h.line_no, h.line);
-            }
-            continue;
-        };
         let lines: Vec<&str> = f.text.lines().collect();
-        let picked: Vec<usize> = group.iter().map(|h| h.line_no.saturating_sub(1)).collect();
+        let picked: Vec<usize> = group.iter().map(|&(_, i)| i).collect();
         let context = render::scope_headers(&lines, &picked);
         any_context |= !context.is_empty();
         let mut rows = picked;
@@ -1089,6 +1009,7 @@ pub fn grep_tsv(
 #[cfg(test)]
 #[expect(clippy::disallowed_methods, reason = "the tests read their own files")]
 mod tests {
+    use super::hits::{function_hits, literal_scope};
     use super::*;
 
     /// The program half of an index key is SHA-256, not a hash a file can
@@ -1196,11 +1117,15 @@ mod tests {
 
     /// Repeated, overlapping runs leave one posting per function and one
     /// hit per matching line, even with repeated trigrams in the query.
+    ///
+    /// # Panics
+    ///
+    /// When a function or a matching line is duplicated or lost.
     #[test]
     fn repeated_trigrams_keep_one_candidate_per_function() {
         let mut index = sample();
         for f in &mut index.functions {
-            f.text = "aaaaaa + AAA;\naaaaa;".to_owned();
+            f.text = "x = aaaaaa + AAA;\naaaaa;".to_owned();
         }
         index.postings = trigram_postings(&index.functions);
         assert_eq!(index.postings.lists[trigram(0, 0, 0)], [0, 1]);
@@ -1210,6 +1135,33 @@ mod tests {
         assert_eq!(grep_shape(&index, &query, ""), expected);
         index.postings = Postings::default();
         assert_eq!(grep_shape(&index, &query, ""), expected);
+        let mut bytes = Vec::new();
+        encode(&index, &mut bytes).expect("encodes");
+        let decoded = decode(&bytes).expect("reads an index without postings");
+        assert_eq!(grep_shape(&decoded, &query, ""), expected);
+    }
+
+    /// Two records sharing an entry must render lines from their own text.
+    ///
+    /// # Panics
+    ///
+    /// When a page uses another record's line numbers or loses the full count.
+    #[test]
+    fn a_page_borrows_the_record_that_matched() {
+        let mut index = sample();
+        index.functions[1].entry = index.functions[0].entry;
+        let page = grep_tsv(
+            &index,
+            &Analysis::default(),
+            &Overlay::default(),
+            "return",
+            "",
+            Window::first(1),
+        )
+        .expect("a literal parses");
+        assert!(page.starts_with("# 2 lines in 1 functions contain 'return', showing 1 from 0"));
+        assert!(page.contains("\t3\treturn;\n"));
+        assert!(!page.contains("return x;"));
     }
 
     /// The encoding reads back equal, and a truncated or foreign file is
@@ -1594,7 +1546,7 @@ mod tests {
             .iter()
             .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
             .flat_map(|f| function_hits(f, matcher))
-            .map(|h| (h.entry, h.line_no, h.line))
+            .map(|h| (h.function.entry, h.line_no, h.line.to_owned()))
             .collect()
     }
 
@@ -2031,6 +1983,7 @@ mod tests {
             functions: Vec::new(),
             postings: trigram_postings(&[]),
         };
+        assert_eq!(index.postings.lists.capacity(), 0);
         let mut bytes = Vec::new();
         encode(&index, &mut bytes).expect("encodes");
         assert_eq!(decode(&bytes), Some(index.clone()));
