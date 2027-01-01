@@ -92,11 +92,7 @@ impl Field {
 /// One row per class, prototype and individual variable.
 #[must_use]
 pub fn row_count(overlay: &Overlay) -> usize {
-    let variables: usize = overlay
-        .vars
-        .values()
-        .map(std::collections::BTreeMap::len)
-        .sum();
+    let variables: usize = overlay.vars.values().map(BTreeMap::len).sum();
     overlay.fields.len() + overlay.prototypes.len() + variables
 }
 

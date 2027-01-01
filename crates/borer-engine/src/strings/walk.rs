@@ -308,9 +308,10 @@ impl StringWalks {
 }
 
 /// Groups runs across the entire walk, keeping only those that need more
-/// context than the displayed line. Short single lines already have all
-/// their tokens checked at display time. A long line may close a pair
-/// beyond the display cutoff.
+/// context than the displayed line.
+///
+/// Short lines have all their tokens checked at display time. A long
+/// line may close a pair beyond the display cutoff.
 ///
 /// # Arguments
 ///
