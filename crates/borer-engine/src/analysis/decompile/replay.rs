@@ -1676,7 +1676,7 @@ struct Text<'t, M> {
     /// compare's `Cmp` no differently from an integer one. Empty once the
     /// block's statements are replayed, so a condition carried into a
     /// successor claims no instruction.
-    flag_setters: (Vec<(u64, bool)>, Vec<u64>),
+    flag_setters: (&'t [(u64, bool)], &'t [u64]),
 }
 
 impl<M: Bench> Text<'_, M> {
@@ -2339,7 +2339,7 @@ impl<M: Bench> Text<'_, M> {
     fn cond_at(&self, c: &Cond, d: u8) -> Option<bool> {
         if let Flags::Cmp(a, b, w) = &c.flags {
             let from_float = || {
-                let (setters, readers) = &self.flag_setters;
+                let (setters, readers) = self.flag_setters;
                 readers
                     .iter()
                     .rev()
@@ -2709,6 +2709,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let end = End::of::<L>(code)?;
         *room = room.checked_sub(1).ok_or(OVER_BUDGET)?;
         self.borne(b, out).then_some(()).ok_or(edge::ASSUMED)?;
+        let scan = &LazyCell::new(|| subset::Scan::of::<L>(code));
         let pool = LazyCell::new(|| L::comparands(code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
@@ -2721,7 +2722,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 break;
             }
             let pool: &[u64] = if trial == 0 { &[] } else { &pool };
-            match self.trial(b, block, code, sp, end, pool, trial, &none, &mut seen, out) {
+            match self.trial(b, block, scan, sp, end, pool, trial, &none, &mut seen, out) {
                 Ok((w, _)) => {
                     compared += 1;
                     if wrote.is_none() && self.sampling == Sampling::UntilProved && seen.is_empty()
@@ -2751,11 +2752,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         Ok(match (wrote, early) {
             (Some(_), Some((proof, _))) if seen.is_empty() => {
-                self.settle(b, block, code, sp, end, proof, out)
+                self.settle(b, block, scan, sp, end, proof, out)
             }
             (Some(wrote), None) if seen.is_empty() => {
-                let proof = prove(&wrote);
-                self.settle(b, block, code, sp, end, proof, out)
+                self.settle(b, block, scan, sp, end, prove(&wrote), out)
             }
             (_, Some((_, (lifting, nodes)))) => {
                 *self.lifting.borrow_mut() = lifting;
@@ -2831,7 +2831,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
-    /// * `code` - Its instructions.
+    /// * `scan` - The block's instruction properties shared by its trials.
     /// * `sp` - The stack pointer at its start, from the function's entry.
     /// * `end` - How it ends.
     /// * `proof` - The block's proof from the bytes a run from the first
@@ -2849,7 +2849,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
-        code: &[L::Insn],
+        scan: &subset::Scan,
         sp: i64,
         end: End<L::Insn>,
         proof: prove::Proof,
@@ -2873,7 +2873,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             let ran = self.trial(
                 b,
                 block,
-                code,
+                scan,
                 sp,
                 end,
                 &[],
@@ -3029,7 +3029,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
-    /// * `code` - Its instructions.
+    /// * `scan` - The block's instruction properties shared by its trials.
     /// * `sp` - The stack pointer at its start, from the function's entry.
     /// * `end` - How it ends.
     /// * `pool` - The values the state's variables are drawn from.
@@ -3054,7 +3054,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
-        code: &[L::Insn],
+        scan: &subset::Scan,
         sp: i64,
         end: End<L::Insn>,
         pool: &[u64],
@@ -3070,7 +3070,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let _ = rng.next();
         let fill = rng.next();
         let mut emu = self.template.clone();
-        emu.set_budget(L::budget(code));
+        emu.set_budget(scan.budget);
         emu.set_permissive();
         emu.set_fill(Some(fill));
         let rsp = emu
@@ -3106,7 +3106,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             slot_bits: &w.slot_bits,
             reg_ty: &w.reg_ty,
             result_ty: self.entry_result_ty(b),
-            flag_setters: L::flag_setters(code),
+            flag_setters: (&scan.flags.0, &scan.flags.1),
         };
         text.vars.reserve(self.regs.len() + self.vectors.len());
         for &(_, k) in &self.regs {
@@ -3134,7 +3134,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             let v = text.var(k).unwrap_or(0);
             text.vars.insert(k, edge::under(v, c, n) & mask);
         }
-        if L::scans(code)
+        if scan.has_bit_scan
             && let Some((c, taken)) = self.guard(b)
             && text.cond(c) == Some(!taken)
             && !text.steer(c, taken, inn)
@@ -3151,12 +3151,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             };
             emu.set_register(name, v & mask);
         }
-        let whole = L::whole_lanes(code);
         text.vecs.reserve(self.vectors.len());
         for (n, &k) in self.vectors.iter().enumerate() {
             let lo = text.drawn(k);
             let mut v = u128::from(lo);
-            if whole {
+            if scan.whole_lanes {
                 v |= u128::from(mix(lo)) << 64;
             }
             text.vars.insert(k, lo);
@@ -3198,9 +3197,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 }
             }
         }
-        emu.stop_at(Some(end.stop::<L>()));
+        let stop = end.stop::<L>();
+        emu.stop_at(Some(stop));
         let run = emu.run(block.start);
-        ran_to(&run, end.stop::<L>(), block.start..block.end)?;
+        ran_to(&run, stop, block.start..block.end)?;
         let written: FxHashSet<u64> = run.history.iter().map(|x| x.addr).collect();
         text.rsp = emu.register(<L::Rig<'p> as Bench>::SP);
         let frame = (sp0, rsp, mask);
@@ -3223,7 +3223,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         for e in &self.effects[b] {
             self.replay_effect(&mut t, start, end, block, e, out);
         }
-        t.text.flag_setters = (Vec::new(), Vec::new());
+        t.text.flag_setters = (&[], &[]);
         let last = end.last();
         t.called |= last.is_some_and(|i| L::transfer(&i) == Transfer::Call);
         let last = last.as_ref().map_or(start, L::start);

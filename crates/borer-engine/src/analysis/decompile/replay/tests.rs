@@ -1287,6 +1287,28 @@ const THREE_BLOCKS: [u8; 15] = [
     0xc3, // ASM: ret
 ];
 
+/// Checks that a recheck compares the branch in each requested state.
+///
+/// # Panics
+///
+/// When the replay misses a comparison, disagrees or leaves the branch unproved.
+#[test]
+fn a_recheck_compares_the_branch_in_every_state() {
+    let p = Program::raw_x64(&THREE_BLOCKS);
+    let a = Analysis::compute(&p);
+    for trials in [3, 7, 32] {
+        let only = Sampling::Recheck {
+            block: 0x1000,
+            trials,
+        };
+        let r = replayed_sampled(&p, &a, 0x1000, (7, only), |_| {}, |_| {});
+        let states = usize::try_from(trials).expect("small state count");
+        assert_eq!((r.trials, r.proved), (states, 1));
+        assert_eq!(r.compared.get(&Claim::Branch), Some(&states));
+        assert!(r.disagreements.is_empty(), "{}", replay_tsv(&r));
+    }
+}
+
 /// An answer says what of it was checked against the binary, on its
 /// second line, and the text every other reader parses says nothing.
 ///

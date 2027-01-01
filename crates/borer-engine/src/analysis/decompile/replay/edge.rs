@@ -397,7 +397,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let ran = self.trial(
             p,
             block,
-            code,
+            &super::subset::Scan::of::<L>(code),
             sp,
             end,
             &[],
