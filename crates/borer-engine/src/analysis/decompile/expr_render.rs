@@ -816,7 +816,9 @@ fn wild_float(bits: u64, ty: Ty) -> Option<String> {
 /// Renders a signed decimal whose positive digits fit a signed C type.
 ///
 /// The minus sign is an operator, so the magnitude of `i64::MIN` needs
-/// two terms. A hex literal could make a signed division unsigned.
+/// two terms. MSVC can take even decimal digits above `INT_MAX` through
+/// `UINT_MAX` as unsigned. Give those magnitudes a signed suffix before
+/// applying the sign, including when a negative divisor follows.
 ///
 /// # Arguments
 ///
@@ -824,6 +826,8 @@ fn wild_float(bits: u64, ty: Ty) -> Option<String> {
 pub(super) fn signed_decimal(value: i64) -> String {
     if value == i64::MIN {
         format!("(-{} - 1)", i64::MAX)
+    } else if (0x8000_0000..=0xffff_ffff).contains(&value.unsigned_abs()) {
+        format!("{value}LL")
     } else {
         value.to_string()
     }

@@ -50,7 +50,10 @@ fn a_negative_constant_dividend_agrees_with_the_emulator() {
         let a = Analysis::compute(&p);
         let o = Overlay::default();
         let text = crate::decompile(&p, &a, &o, entry).expect("a signed division");
-        assert!(text.contains(op) && !text.contains("/* asm"), "{text}");
+        assert!(
+            text.contains(&format!("-2166572391LL{op}")) && !text.contains("/* asm"),
+            "{text}"
+        );
         let v = verify(&p, &a, &[entry], 1);
         assert_eq!(v.checked, 1, "{}", verify_tsv(&v));
         assert_eq!(v.facts[&Fact::Register].unreadable, 0, "{}", verify_tsv(&v));

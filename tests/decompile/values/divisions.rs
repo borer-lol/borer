@@ -34,7 +34,7 @@ fn a_large_positive_dividend_keeps_the_divisor_signed() {
         0x48, 0x98, 0xc3, // ASM: cdqe; ret
     ];
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
-    assert!(text.contains("2166572391 / "), "{text}");
+    assert!(text.contains("2166572391LL / "), "{text}");
 }
 
 /// A negative dividend above the minimum is its own remainder. The

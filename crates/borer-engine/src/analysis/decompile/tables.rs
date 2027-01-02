@@ -458,6 +458,9 @@ fn mixed_table_casts_preserve_element_priority() {
 #[test]
 fn the_minimum_signed_entry_uses_representable_constants() {
     assert_eq!(entry(1 << 63, 8, true), "(-9223372036854775807 - 1)");
+    assert_eq!(entry(1 << 31, 4, true), "-2147483648LL");
+    assert_eq!(entry(0xffff_ffff_0000_0001, 8, true), "-4294967295LL");
+    assert_eq!(entry(0xffff_ffff_8000_0001, 8, true), "-2147483647");
     assert_eq!(entry(u64::MAX, 8, true), "-1");
     assert_eq!(entry(0x80, 1, true), "-128");
 }
