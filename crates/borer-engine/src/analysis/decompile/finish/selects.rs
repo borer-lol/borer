@@ -737,7 +737,7 @@ fn truth_diamond(lines: &mut Vec<String>, k: usize) -> bool {
 fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     let Some((pad, a)) = lines
         .get(k)
-        .and_then(|l| Some((indent_of(l), if_opener(l.trim())?.to_owned())))
+        .and_then(|l| Some((indent_of(l), if_opener(l.trim())?)))
     else {
         return false;
     };
@@ -746,6 +746,9 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     else {
         return false;
     };
+    if close < k + 4 {
+        return false;
+    }
     let Some(m) = (k + 1..close).find(|&j| {
         lines
             .get(j)
@@ -790,7 +793,7 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     }
     let only_here = temps.iter().all(|(v, _)| {
         mentions_ident(&b, v)
-            && !mentions_ident(&a, v)
+            && !mentions_ident(a, v)
             && temps.iter().all(|(_, r)| !mentions_ident(r, v))
             && lines
                 .iter()
@@ -809,11 +812,11 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
         rename_word(&b, v, &if simple { r.clone() } else { format!("({r})") })
     });
     let pad_s = " ".repeat(pad);
-    let [ta, tb] = [&a, &b].map(|c| {
+    let [ta, tb] = [a, b.as_str()].map(|c| {
         if c.contains(" || ") || c.contains(" ? ") {
             format!("({c})")
         } else {
-            c.clone()
+            c.to_owned()
         }
     });
     let head = format!("{pad_s}if ({ta} && {tb}) {{");
@@ -842,24 +845,24 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
 ///
 /// Whether the copy was hoisted.
 fn hoist_break_copy(lines: &mut Vec<String>, k: usize) -> bool {
+    let Some(stop) = lines.get(k + 2).filter(|l| l.trim() == "break;") else {
+        return false;
+    };
     let Some(open) = lines.get(k) else {
         return false;
     };
     let pad = indent_of(open);
-    let Some(cond) = if_opener(open.trim()).map(str::to_owned) else {
+    let Some(cond) = if_opener(open.trim()) else {
         return false;
     };
     let Some((lhs, rhs)) = lines
         .get(k + 1)
         .filter(|l| indent_of(l) == pad + 2)
         .and_then(|l| plain_assignment(l))
-        .map(|(a, b)| (a.to_owned(), b.to_owned()))
     else {
         return false;
     };
-    let matches_tail = lines
-        .get(k + 2)
-        .is_some_and(|l| indent_of(l) == pad + 2 && l.trim() == "break;")
+    let matches_tail = indent_of(stop) == pad + 2
         && lines
             .get(k + 3)
             .is_some_and(|l| indent_of(l) == pad && l.trim() == "}")
@@ -867,12 +870,11 @@ fn hoist_break_copy(lines: &mut Vec<String>, k: usize) -> bool {
             .get(k + 4)
             .is_some_and(|l| indent_of(l) == pad && l.trim() == format!("{lhs} = {rhs};"));
     if !matches_tail
-        || !is_ident(&lhs)
-        || !is_ident(&rhs)
+        || !is_ident(rhs)
         || lhs == rhs
-        || !private(lines, &lhs)
-        || changes_state(&cond)
-        || mentions_ident(&cond, &lhs)
+        || !private(lines, lhs)
+        || changes_state(cond)
+        || mentions_ident(cond, lhs)
     {
         return false;
     }

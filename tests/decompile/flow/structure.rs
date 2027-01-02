@@ -802,6 +802,24 @@ fn nested_calls_keep_their_guard_depth() {
     assert_eq!(cleanup(&text), text);
 }
 
+/// Empty lines inside a branch must not terminate it, and adjacent
+/// guards must keep independent, ordered calls.
+#[test]
+fn consecutive_guards_preserve_each_call() {
+    let mut text = String::new();
+    for i in 1..=64 {
+        let _ = writeln!(text, "if (a1 > {i}) {{\n  sub_1({i});\n\n  sub_2({i});\n}}");
+    }
+    text.push_str("return 0;\n");
+    let out = cleanup(&text);
+    let nonempty = |body: &str| {
+        body.lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect::<String>()
+    };
+    assert_eq!(nonempty(&out), nonempty(&text));
+}
+
 /// Two calls with the same text are two calls: a run of assignments
 /// chained by value stops at a call.
 #[test]

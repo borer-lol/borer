@@ -937,18 +937,13 @@ fn binds_break(t: &str) -> bool {
 /// * `k` - The opening line.
 /// * `pad` - Its indentation.
 pub(super) fn closing(lines: &[String], k: usize, pad: usize) -> Option<usize> {
-    (k + 1..lines.len())
-        .find(|&j| {
-            lines
-                .get(j)
-                .map(|l| (indent_of(l), l.len()))
-                .is_some_and(|(at, len)| at < len && at <= pad)
-        })
-        .filter(|&j| {
-            lines
-                .get(j)
-                .is_some_and(|l| indent_of(l) == pad && l.trim_start().starts_with('}'))
-        })
+    for (j, line) in lines.iter().enumerate().skip(k + 1) {
+        let at = indent_of(line);
+        if at < line.len() && at <= pad {
+            return (at == pad && line.as_bytes().get(at) == Some(&b'}')).then_some(j);
+        }
+    }
+    None
 }
 
 /// The step a loop body ends with, for a `for` header.
