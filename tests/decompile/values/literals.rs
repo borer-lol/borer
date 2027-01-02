@@ -6,6 +6,90 @@ use borer_engine::analysis::Analysis;
 use borer_engine::analysis::decompile::literal_at;
 use borer_engine::program::{Arch, Program, Section};
 
+/// A Go switch returning integer constants can compile to `table[i - 1]`.
+/// The first entry, 32, also reads as a space followed by a terminator.
+#[test]
+fn an_indexed_integer_table_keeps_its_address_and_displacement() {
+    use borer_engine::analysis::{Overlay, decompile::decompile, render::run_tsv};
+    let data = [32u64, 15, 18].map(u64::to_le_bytes).concat();
+    for (read, want) in [
+        (&[0x48, 0x8b, 4, 0xca][..], "0xf"), // ASM: mov rax,[rdx+rcx*8]
+        (&[0x48, 0x8b, 0x44, 0xca, 0xf8], "0x20"), // ASM: mov rax,[rdx+rcx*8-8]
+        (&[0x8b, 0x44, 0x8a, 4], "0xf"),     // ASM: mov eax,[rdx+rcx*4+4]
+    ] {
+        let address = [0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0]; // ASM: lea rdx,[rip+0xff9]
+        let code = [&address[..], read, &[0xc3]].concat(); // ASM: ret
+        let p = crate::program64_with_data(&code, &data);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let text = decompile(&p, &a, &o, 0x1_4000_1000).expect("a table read");
+        assert!(
+            text.contains("140002000") && !text.contains("\" \""),
+            "{text}"
+        );
+        let out = run_tsv(&p, &a, &o, "0x140001000/1").expect("one index");
+        assert!(
+            out.contains(&format!("\t{want}\treturned\t")) && out.contains("\tagrees\n"),
+            "{text}\n{out}"
+        );
+    }
+}
+
+/// A displacement is in bytes even when a name could make the address a typed pointer.
+#[test]
+fn a_named_table_does_not_scale_the_displacement_twice() {
+    use borer_engine::analysis::{Overlay, decompile::decompile};
+    let code = [
+        0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0, // ASM: lea rdx,[rip+0xff9]
+        0x48, 0x8b, 0x44, 0xca, 0xf8, 0xc3, // ASM: mov rax,[rdx+rcx*8-8]; ret
+    ];
+    let data = [32u64, 15, 18].map(u64::to_le_bytes).concat();
+    let p = crate::program64_with_data(&code, &data);
+    let mut o = Overlay::default();
+    o.names.insert(0x1_4000_2000, "table".to_owned());
+    let text = decompile(&p, &Analysis::compute(&p), &o, 0x1_4000_1000).expect("a table read");
+    assert!(
+        text.contains("140002000 - 8") && !text.contains("&table -"),
+        "{text}"
+    );
+}
+
+/// A copied table base still points to the same words after alignment padding.
+#[test]
+fn a_copied_table_base_agrees_with_the_emulator() {
+    let code = [
+        0x83, 0xe1, 1, // ASM: and ecx,1
+        0x48, 0x8d, 0x15, 0xf6, 0x0f, 0, 0, // ASM: lea rdx,[rip+0xff6]
+        0x49, 0x89, 0xd0, // ASM: mov r8,rdx
+        0x90, // ASM: nop
+        0x49, 0x8b, 0x44, 0xc8, 8, 0xc3, // ASM: mov rax,[r8+rcx*8+8]; ret
+    ];
+    let data = [32u64, 15, 18].map(u64::to_le_bytes).concat();
+    let text = crate::runs_agree(&crate::program64_with_data(&code, &data), 0x1_4000_1000);
+    assert!(
+        text.contains("140002000") && !text.contains("\" \""),
+        "{text}"
+    );
+}
+
+/// A plain address still names its literal, as does a UTF-16 character load.
+#[test]
+fn character_width_reads_keep_their_literals() {
+    let address = [
+        0x48, 0x8d, 5, 0xf9, 0x0f, 0, 0, 0xc3, // ASM: lea rax,[rip+0xff9]; ret
+    ];
+    let p = crate::program64_with_data(&address, b" \0");
+    let text = crate::decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("\" \""), "{text}");
+    let wide = [
+        0x48, 0x8d, 0x15, 0xf9, 0x0f, 0, 0, // ASM: lea rdx,[rip+0xff9]
+        0x0f, 0xb7, 4, 0x4a, 0xc3, // ASM: movzx eax,word [rdx+rcx*2]; ret
+    ];
+    let p = crate::program64_with_data(&wide, b"A\0B\0C\0D\0\0\0");
+    let text = crate::decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("L\"ABCD\""), "{text}");
+}
+
 /// Where [`holding`] places its text.
 const AT: u64 = 0x2000;
 

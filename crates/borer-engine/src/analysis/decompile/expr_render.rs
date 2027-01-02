@@ -206,7 +206,8 @@ impl Names<'_> {
         if v == self.program.image_base && self.program.format == BinaryFormat::Pe {
             return Some("&__ImageBase".to_owned());
         }
-        let mapped = self.program.declared_at(v).is_some();
+        let section = self.program.declared_at(v);
+        let mapped = section.is_some();
         if mapped && let Some(n) = self.overlay.names.get(&v) {
             return Some(format!("&{n}"));
         }
@@ -238,7 +239,9 @@ impl Names<'_> {
         {
             return Some(text);
         }
-        if super::globals::rip_data(self.program, self.analysis).contains(&v) {
+        if section.is_some_and(|s| s.file_size == 0 && !s.executable)
+            && super::globals::rip_data(self.program, self.analysis).contains(&v)
+        {
             let bits = self
                 .global_types
                 .get(&v)
@@ -1924,7 +1927,9 @@ pub(super) const TEB_FIELDS: [(&str, u64, u64); 9] = [
 /// the global there (`g64_2f64f0`, the name [`Names::key`] gives it), and a
 /// byte read at a data symbol plus a variable is the symbol's table indexed
 /// (`sqlite3UpperToLower[c]`, `(int8_t)yyRuleInfoNRhs[r]` for a signed
-/// one).
+/// one). An indexed load wider than either character type uses the table's
+/// address even if the first entry happens to spell a string. A displacement
+/// on the load stays with that address.
 ///
 /// # Arguments
 ///
@@ -1967,7 +1972,22 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
         return element;
     }
     if let Some((base, index)) = indexed(a, ty) {
-        let (bs, bp) = base.render_prec(n, true, true);
+        let (bs, bp) = match &base {
+            Expr::Const(_) if ty.bits() > 16 => number(&base, n, true),
+            Expr::Bin(Op::Add, p, q)
+                if ty.bits() > 16
+                    && let Expr::Const(address) = **p
+                    && let Expr::Const(k) = **q =>
+            {
+                let at = render_number(address, true, n.word);
+                let offset = match negative_magnitude(k, n.word) {
+                    Some(m) => format!("- {m}"),
+                    None => format!("+ {}", render_number(k, true, n.word)),
+                };
+                (format!("{at} {offset}"), Op::Add.prec())
+            }
+            _ => base.render_prec(n, true, true),
+        };
         let bs = if bp < UNARY { format!("({bs})") } else { bs };
         let is = match &index {
             Expr::Ternary(c, x, y) => choice(c, x, y, n, true),

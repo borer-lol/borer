@@ -679,7 +679,7 @@ impl Exec<'_, '_> {
                 let (a, c) = (self.lea(instr), &*self.ctx);
                 let v = match a {
                     Expr::Const(t) if !c.overlay.names.contains_key(&t) => {
-                        literal_at(c.program, c.analysis, t, &c.own_name).map_or(a, Expr::Str)
+                        self.lea_literal(instr, t).map_or(a, Expr::Str)
                     }
                     other => other,
                 };
