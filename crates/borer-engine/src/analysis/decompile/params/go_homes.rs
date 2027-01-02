@@ -99,11 +99,10 @@ fn saves(ctx: &Ctx<'_>, mut code: &[Instruction], args: &[Register]) -> bool {
         && sub.op0_kind() == OpKind::Register
         && sub.op0_register() == Register::RSP
     {
-        let Some(delta) = sp_move(ctx, &mut InstructionInfoFactory::new(), sub).filter(|n| *n < 0)
-        else {
+        let Ok(frame @ 1..0x10_0000) = sub.try_immediate(1) else {
             return false;
         };
-        offset = offset.saturating_sub(delta);
+        offset = offset.saturating_add(frame.cast_signed());
         code = tail;
     }
     let Some(stores) = code.get(..args.len()) else {
