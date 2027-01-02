@@ -384,9 +384,7 @@ impl Origins {
         if !self.known() || Cancel::raised() {
             return Self::unknown(new.lines().count());
         }
-        let old: Vec<&str> = old.lines().collect();
-        let new: Vec<&str> = new.lines().collect();
-        self.stepped(&old, &new)
+        self.stepped(old.lines(), new.lines())
     }
 
     /// Returns the origins of the lines of a text a rewrite made of the
@@ -432,9 +430,13 @@ impl Origins {
     /// # Returns
     ///
     /// One origin per line of `new`.
-    fn stepped<A: AsRef<str>, B: AsRef<str>>(&self, old: &[A], new: &[B]) -> Self {
-        let old: Vec<&str> = old.iter().map(|l| l.as_ref().trim()).collect();
-        let new: Vec<&str> = new.iter().map(|l| l.as_ref().trim()).collect();
+    fn stepped<'l>(
+        &self,
+        old: impl Iterator<Item = &'l str>,
+        new: impl Iterator<Item = &'l str>,
+    ) -> Self {
+        let old: Vec<&str> = old.map(str::trim).collect();
+        let new: Vec<&str> = new.map(str::trim).collect();
         let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
         let tail = old
             .iter()
@@ -576,8 +578,8 @@ impl Traced {
     /// The traced text; every line is unknown when `origins` are not of as
     /// many lines as `text` has, which is a bug a debug build stops on.
     pub(super) fn new(text: String, origins: Option<Origins>) -> Self {
-        let lines = text.lines().count();
         let origins = origins.map(|o| {
+            let lines = text.lines().count();
             debug_assert_eq!(o.len(), lines, "the origins of another text");
             if o.len() == lines {
                 o
@@ -916,7 +918,9 @@ impl Lines for Shadowed {
         if !self.origins.known() || Cancel::raised() {
             self.origins = Origins::unknown(self.lines.len());
         } else if self.kept != self.lines {
-            self.origins = self.origins.stepped(&self.kept, &self.lines);
+            let old = self.kept.iter().map(String::as_str);
+            let new = self.lines.iter().map(String::as_str);
+            self.origins = self.origins.stepped(old, new);
             self.kept.clone_from(&self.lines);
         }
     }

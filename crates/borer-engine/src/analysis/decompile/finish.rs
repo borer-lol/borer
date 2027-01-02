@@ -237,6 +237,9 @@ thread_local! {
 
 /// Runs the passes of [`polish_skipping`] before the parameter types.
 ///
+/// [`field_accesses`] needs a `*(` before it can name a layout. A traced
+/// text still needs the line map even when only labels regain origins.
+///
 /// # Arguments
 ///
 /// * `text` - The decompiled function, and the origins of its lines.
@@ -266,11 +269,41 @@ fn before_types(
     let text = skip.apply(Pass::GuardedLoops, text, |t| {
         loops::guarded_loops(t.to_owned(), word_bits, &shown.seen)
     });
-    let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
+    let run = skip.runs(Pass::ApplyLayouts) && (text.origins().is_some() || text.contains("*("));
+    let text = text.map_lines(run, apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
     skip.apply(Pass::LaneLocals, text, |t| {
         lane_locals(t, word_bits, &shown.seen)
     })
+}
+
+/// Plain text without a dereference needs no layout or line map.
+///
+/// # Panics
+///
+/// If the buffer is replaced, a field is missed or cancelled origins survive.
+#[cfg(test)]
+#[test]
+fn only_plain_text_without_field_accesses_skips_the_layout_map() {
+    let skip = Pass::ALL
+        .into_iter()
+        .filter(|&p| p != Pass::ApplyLayouts)
+        .fold(Passes::NONE, Passes::without);
+    let packs = crate::pack::Packs::default();
+    let run = |t| before_types(t, 64, &packs, skip, &Shown::default());
+    let raw = "L_10:\r\nreturn a1->x + a1->y;";
+    let plain = Traced::new(raw.into(), None);
+    let buffer = plain.as_ptr();
+    let kept = run(plain);
+    assert_eq!(kept.as_ptr(), buffer);
+    assert_eq!(&*kept, raw);
+    let access = Traced::new(format!("v = *(uint32_t*)a1;\n{raw}"), None);
+    assert!(run(access).contains("// layout a1:"));
+    let traced = Traced::seeded(raw.into(), Some(&Spelled::default()));
+    let cut = crate::cancel::Cancel::new();
+    cut.raise();
+    let stopped = cut.within(|| run(traced));
+    assert!(stopped.origins().is_some_and(|o| !o.known()));
 }
 
 /// Types the parameters of a text, the notes on its callees written first
