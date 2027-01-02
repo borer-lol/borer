@@ -157,21 +157,21 @@ pub(super) fn literal_scope(
     literal: &str,
 ) -> Option<impl ParallelIterator<Item = usize>> {
     let lists = &index.postings.lists;
-    if lists.len() != TRIGRAMS {
+    if lists.count() == 0 {
         return None;
     }
     let mut needed: Vec<_> = trigram_ids(literal).take(TRIGRAMS).collect();
     needed.sort_unstable();
     needed.dedup();
-    needed.sort_unstable_by_key(|&id| lists[id].len());
-    let first = &lists[*needed.first()?];
+    needed.sort_unstable_by_key(|&id| lists.get(id).len());
+    let first = lists.get(*needed.first()?);
     Some(
         first
             .par_iter()
             .filter(move |i| {
                 needed[1..]
                     .iter()
-                    .all(|&id| lists[id].binary_search(i).is_ok())
+                    .all(|&id| lists.get(id).binary_search(i).is_ok())
             })
             .filter_map(|&i| usize::try_from(i).ok()),
     )

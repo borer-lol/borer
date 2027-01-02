@@ -25,10 +25,12 @@ use borer_engine::pack::Packs;
 use borer_engine::program::Program;
 use borer_engine::table::Window;
 
+mod directory;
 mod hits;
 mod key;
 mod listing;
 mod memo;
+use directory::Directory;
 use key::require_cache_dir;
 pub use key::{cache_dir, index_key};
 pub use listing::{grep, grep_cached_tsv, grep_tsv};
@@ -135,9 +137,8 @@ impl CodeIndex {
 /// so it scans as before, in stripes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Postings {
-    /// One list per trigram in id order, each holding the ascending indices
-    /// of functions spelling it. Empty when no trigrams were indexed.
-    lists: Vec<Vec<u32>>,
+    /// Each indexed trigram's list of function indices in ascending order.
+    lists: Directory,
 }
 
 /// The symbols a trigram is spelled over: the ASCII letters case-folded,
@@ -222,16 +223,15 @@ fn trigram_ids(text: &str) -> impl Iterator<Item = usize> {
 /// The postings over their texts; an id's list holds each function
 /// index once, ascending.
 fn trigram_postings(functions: &[IndexedFunction]) -> Postings {
-    let mut lists = Vec::new();
+    let mut lists = Directory::default();
     for (i, f) in functions.iter().enumerate() {
         let Some(i) = u32::try_from(i).ok() else {
             continue;
         };
         for id in trigram_ids(&f.text) {
-            if lists.is_empty() {
-                lists.resize_with(TRIGRAMS, Vec::new);
-            }
-            let list = &mut lists[id];
+            let Some(list) = lists.entry(id) else {
+                return Postings::default();
+            };
             if list.last() != Some(&i) {
                 list.push(i);
             }
@@ -448,18 +448,13 @@ fn digest(functions: &[IndexedFunction], postings: &Postings) -> u64 {
             fnv1a(fnv1a(h, &len.to_le_bytes()), bytes)
         })
     });
-    postings
-        .lists
-        .iter()
-        .enumerate()
-        .filter(|(_, list)| !list.is_empty())
-        .fold(h, |h, (id, list)| {
-            let id = u32::try_from(id).unwrap_or(u32::MAX);
-            let len = u32::try_from(list.len()).unwrap_or(u32::MAX);
-            let h = fnv1a(h, &id.to_le_bytes());
-            let h = fnv1a(h, &len.to_le_bytes());
-            list.iter().fold(h, |h, i| fnv1a(h, &i.to_le_bytes()))
-        })
+    postings.lists.present().fold(h, |h, (id, list)| {
+        let id = u32::try_from(id).unwrap_or(u32::MAX);
+        let len = u32::try_from(list.len()).unwrap_or(u32::MAX);
+        let h = fnv1a(h, &id.to_le_bytes());
+        let h = fnv1a(h, &len.to_le_bytes());
+        list.iter().fold(h, |h, i| fnv1a(h, &i.to_le_bytes()))
+    })
 }
 
 /// A record field as the file holds it: its length as a `u32` and as many
@@ -517,21 +512,13 @@ pub fn encode(index: &CodeIndex, out: &mut impl std::io::Write) -> std::io::Resu
             out.write_all(bytes)?;
         }
     }
-    let present: Vec<usize> = index
-        .postings
-        .lists
-        .iter()
-        .enumerate()
-        .filter(|(_, list)| !list.is_empty())
-        .map(|(id, _)| id)
-        .collect();
+    let lists = &index.postings.lists;
     out.write_all(
-        &u32::try_from(present.len())
+        &u32::try_from(lists.count())
             .unwrap_or(u32::MAX)
             .to_le_bytes(),
     )?;
-    for id in present {
-        let list = &index.postings.lists[id];
+    for (id, list) in lists.present() {
         out.write_all(&u32::try_from(id).unwrap_or(u32::MAX).to_le_bytes())?;
         out.write_all(&u32::try_from(list.len()).unwrap_or(u32::MAX).to_le_bytes())?;
         for i in list {
@@ -644,13 +631,11 @@ fn read(input: impl Read, len: u64) -> Option<CodeIndex> {
         functions.push(IndexedFunction { entry, name, text });
     }
     let present = r.u32()?;
-    if usize::try_from(present).ok()? > TRIGRAMS || u64::from(present) > r.left / 12 {
+    let capacity = usize::try_from(present).ok()?;
+    if capacity > TRIGRAMS || u64::from(present) > r.left / 12 {
         return None;
     }
-    let mut lists = Vec::new();
-    if present > 0 {
-        lists.resize_with(TRIGRAMS, Vec::new);
-    }
+    let mut lists = Directory::with_capacity(capacity);
     let mut next = 0;
     for _ in 0..present {
         let id = usize::try_from(r.u32()?).ok()?;
@@ -658,7 +643,7 @@ fn read(input: impl Read, len: u64) -> Option<CodeIndex> {
         if id < next || len == 0 || len > count || u64::from(len) > r.left / 4 {
             return None;
         }
-        let list = lists.get_mut(id)?;
+        let list = lists.entry(id)?;
         next = id + 1;
         list.reserve_exact(usize::try_from(len.min(1 << 16)).ok()?);
         for _ in 0..len {
@@ -1065,7 +1050,7 @@ mod tests {
             f.text = "x = aaaaaa + AAA;\naaaaa;".to_owned();
         }
         index.postings = trigram_postings(&index.functions);
-        assert_eq!(index.postings.lists[trigram(0, 0, 0)], [0, 1]);
+        assert_eq!(index.postings.lists.get(trigram(0, 0, 0)), [0, 1]);
         let query = Matcher::Literal("aaaaa".to_owned());
         let expected = brute_hits(&index, &query, "");
         assert_eq!(expected.len(), 4);
@@ -1920,7 +1905,7 @@ mod tests {
             functions: Vec::new(),
             postings: trigram_postings(&[]),
         };
-        assert_eq!(index.postings.lists.capacity(), 0);
+        assert_eq!(index.postings.lists.count(), 0);
         let mut bytes = Vec::new();
         encode(&index, &mut bytes).expect("encodes");
         assert_eq!(decode(&bytes), Some(index.clone()));
@@ -2150,11 +2135,9 @@ mod tests {
             trigram(3, 4, 5),
         );
         let made = |lists: Vec<(usize, Vec<u32>)>| {
-            let mut postings = Postings {
-                lists: vec![Vec::new(); TRIGRAMS],
-            };
+            let mut postings = Postings::default();
             for (id, list) in lists {
-                postings.lists[id] = list;
+                *postings.lists.entry(id).expect("a trigram") = list;
             }
             CodeIndex {
                 key: IndexKey {
