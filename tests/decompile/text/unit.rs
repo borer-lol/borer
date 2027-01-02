@@ -495,6 +495,9 @@ fn go_symbols_have_distinct_c_identifiers() {
         "main.שלום",
         "main.世界",
         "type:.eq.[2]int",
+        "type:.eq.struct { X string; Y interface { M() } }",
+        "go:itab.main.T,interface { M() }",
+        "main.minOf[go.shape.struct { X int `tag:\"::\"` }]",
         "go:marker",
     ] {
         p.symbols[1].name = name.to_owned();

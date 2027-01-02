@@ -116,15 +116,20 @@ fn c_spelling(name: &str) -> std::borrow::Cow<'_, str> {
             || name
                 .split_once('[')
                 .is_some_and(|(base, _)| base.contains('.') && !base.contains('(')));
-    let kept = name.contains("::") || name.contains('(') && !typed;
+    let explicit = name.starts_with("go:") || name.starts_with("type:");
+    let kept = !explicit
+        && (name
+            .split_once('[')
+            .map_or(name, |(base, _)| base)
+            .contains("::")
+            || name.contains('(') && !typed);
     super::unreserved(if kept {
         Cow::Borrowed(name)
     } else if typed
-        || name.starts_with("go:")
+        || explicit
         || dotted
             && (!name.is_ascii()
                 || name.contains(['/', '-', '%'])
-                || name.starts_with("type:")
                 || name.starts_with(|c: char| c.is_ascii_digit()))
     {
         let package = name.split(['[', '(']).next().unwrap_or(name);
