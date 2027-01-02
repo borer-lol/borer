@@ -37,22 +37,24 @@ use super::*;
 ///
 /// The text with those locals declared at the width their writes used.
 pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> String {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let declared = uint64_names(&lines);
-    if declared.is_empty() {
+    let declared = uint64_names(text.lines());
+    if declared.is_empty()
+        || (!declared.iter().any(|name| vars::is_var_name(name)) && !text.contains(mask_text(32)))
+    {
         return text.to_owned();
     }
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let uses = WordLines::of_words(&lines, &declared);
     let narrow = narrow_declarations(&lines);
-    let low = low_demand(&lines, &uses, &declared, &narrow);
-    let mut sinks: BTreeSet<&str> = low.iter().map(String::as_str).collect();
-    sinks.extend(
-        narrow
-            .iter()
-            .filter(|(_, ty)| integer_bits(ty).is_some())
-            .map(|(n, _)| n.as_str()),
-    );
-    let mut held: BTreeSet<&str> = low.iter().map(String::as_str).collect();
+    let (low, sinks) = low_demand(&lines, &uses, &declared, &narrow);
+    let masked: BTreeSet<&str> = lines
+        .iter()
+        .filter_map(|line| masked_target(line))
+        .collect();
+    if masked.is_empty() && low.is_empty() {
+        return text.to_owned();
+    }
+    let mut held = low.clone();
     held.extend(
         narrow
             .iter()
@@ -61,20 +63,22 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     );
     let casts = Casts::of(&lines);
     let typed: Vec<(String, &'static str)> = declared
-        .into_iter()
+        .iter()
         .filter_map(|name| {
-            let at: Vec<usize> = (uses.on(&name).iter().copied())
-                .filter(|&k| !uses.declares(k))
-                .collect();
-            let ty = lane_type(&lines, &at, &name, &sinks, &held)
-                .or_else(|| low.contains(&name).then_some("uint32_t"))?;
-            let reads = at.iter().filter_map(|&k| lines.get(k));
-            let narrower = inferred_type_on(&casts, reads, &name)
+            let reads = (uses.on(name).iter())
+                .filter(|&&k| !uses.declares(k))
+                .filter_map(|&k| lines.get(k));
+            let ty = masked
+                .get(name.as_str())
+                .and_then(|target| lane_type(reads.clone(), target, &sinks, &held))
+                .or_else(|| low.contains(name.as_str()).then_some("uint32_t"))?;
+            let narrower = inferred_type_on(&casts, reads, name)
                 .and_then(integer_bits)
                 .is_some_and(|bits| bits < 32);
-            (!narrower).then_some((name, ty))
+            (!narrower).then(|| (name.clone(), ty))
         })
         .collect();
+    drop(masked);
     drop(casts);
     drop(held);
     drop(sinks);
@@ -163,10 +167,11 @@ pub(super) fn strip_widths(
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
-pub(super) fn uint64_names(lines: &[String]) -> Vec<String> {
+pub(super) fn uint64_names<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<String> {
     let mut out = Vec::new();
     for line in lines {
         let Some(rest) = line
+            .as_ref()
             .strip_prefix("uint64_t ")
             .and_then(|r| r.strip_suffix(';'))
         else {
@@ -193,21 +198,18 @@ pub(super) fn uint64_names(lines: &[String]) -> Vec<String> {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function.
-/// * `at` - The lines that name `name`, in order, declarations left out.
-/// * `name` - A `uint64_t` local.
+/// * `reads` - Lines naming `name`, in order, declarations left out.
+/// * `name` - A `uint64_t` local written through a mask ([`masked_target`]).
 /// * `sinks` - The locals only the low 32 bits of a value reach
 ///   ([`masked_read`]).
 /// * `held` - The locals that hold an unsigned value of at most 32 bits,
 ///   which a plain write may copy.
-fn lane_type(
-    lines: &[String],
-    at: &[usize],
+fn lane_type<'a>(
+    reads: impl Iterator<Item = &'a String>,
     name: &str,
     sinks: &BTreeSet<&str>,
     held: &BTreeSet<&str>,
 ) -> Option<&'static str> {
-    let mut masked = false;
     let mut signed = false;
     let mut unsigned = false;
     let mut returned = false;
@@ -215,21 +217,22 @@ fn lane_type(
     let mut compared = false;
     let mut compound = false;
     let mut whole = false;
-    for line in at.iter().filter_map(|&k| lines.get(k)) {
+    for line in reads {
         if line.starts_with("//") {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed == format!("return {name};") {
+        if trimmed
+            .strip_prefix("return ")
+            .and_then(|s| s.strip_suffix(';'))
+            == Some(name)
+        {
             returned = true;
-        }
-        if for_step_masked(trimmed, name) {
-            masked = true;
+            continue;
         }
         let chained = const_chain(trimmed).is_some_and(|chain| chain.contains(&name));
         if !chained {
             if let Some(rhs) = masked_rhs(trimmed, name) {
-                masked = true;
                 if rhs.contains('=') {
                     return None;
                 }
@@ -269,7 +272,7 @@ fn lane_type(
             return None;
         }
     }
-    if !masked || (compared && (compound || !vars::is_var_name(name))) {
+    if compared && (compound || !vars::is_var_name(name)) {
         return None;
     }
     if indexed || returned || unsigned || whole || !signed {
@@ -439,9 +442,6 @@ fn lane_use(line: &str, at: usize, name: &str, sinks: &BTreeSet<&str>) -> bool {
         return true;
     }
     let trimmed = line.trim();
-    if trimmed == format!("return {name};") {
-        return true;
-    }
     if masked_rhs(trimmed, name).is_some() && head.trim().is_empty() {
         return true;
     }
@@ -580,12 +580,11 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
         let op = OPS.iter().find(|op| rest.starts_with(**op))?;
         return rest.get(op.len()..);
     }
-    let store = [
-        "uint32_t", "int32_t", "uint16_t", "int16_t", "uint8_t", "int8_t",
-    ]
-    .iter()
-    .any(|ty| t.starts_with(&format!("*({ty}*)")));
-    if !store {
+    let (ty, _) = t.strip_prefix("*(")?.split_once("*)")?;
+    if !matches!(
+        ty,
+        "uint32_t" | "int32_t" | "uint16_t" | "int16_t" | "uint8_t" | "int8_t"
+    ) {
         return None;
     }
     let mut depth = 0i32;
@@ -635,13 +634,14 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
 ///
 /// # Returns
 ///
-/// The locals whose reads need only their low 32 bits.
-fn low_demand(
+/// The locals whose reads need only their low 32 bits, and all sinks
+/// including those already declared narrow.
+fn low_demand<'a>(
     lines: &[String],
     uses: &WordLines<'_>,
-    declared: &[String],
-    narrow: &[(String, &'static str)],
-) -> BTreeSet<String> {
+    declared: &'a [String],
+    narrow: &'a [(String, &'static str)],
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
     let narrow_sinks: BTreeSet<&str> = narrow
         .iter()
         .filter(|(_, ty)| integer_bits(ty).is_some())
@@ -673,7 +673,7 @@ fn low_demand(
             })
             .collect();
         if gone.is_empty() {
-            return low.into_iter().map(str::to_owned).collect();
+            return (low, sinks);
         }
         for name in &gone {
             low.remove(name);
@@ -950,12 +950,20 @@ fn masked_rhs<'a>(trimmed: &'a str, name: &str) -> Option<&'a str> {
 ///
 /// * `trimmed` - One trimmed line.
 fn masked_assign(trimmed: &str) -> Option<(&str, &str)> {
-    let body = trimmed.strip_suffix(';')?;
-    let (lhs, rhs) = body.split_once(" = ")?;
+    masked_write(trimmed.strip_suffix(';')?)
+}
+
+/// Splits a masked assignment in a statement or a `for` step.
+///
+/// # Arguments
+///
+/// * `body` - The assignment without a semicolon.
+fn masked_write(body: &str) -> Option<(&str, &str)> {
+    let (lhs, expr) = body.strip_suffix(mask_text(32))?.split_once(" = ")?;
     if !is_ident(lhs) {
         return None;
     }
-    let expr = rhs.strip_suffix(" & 0xffffffff")?.trim();
+    let expr = expr.trim();
     balanced(expr).then_some((lhs, expr))
 }
 
@@ -1201,22 +1209,21 @@ fn low_bits(value: &str, bits: u8, floats: &BTreeSet<String>) -> Option<String> 
 fn for_clauses(line: &str) -> Option<(&str, &str, &str)> {
     let rest = line.trim().strip_prefix("for (")?;
     let header = rest.strip_suffix(") {")?;
-    let mut parts: Vec<&str> = Vec::new();
     let mut depth = 0i32;
-    let mut start = 0usize;
-    for (i, c) in header.char_indices() {
+    let mut parts = header.split(|c| {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
-            ';' if depth == 0 => {
-                parts.push(header.get(start..i)?.trim());
-                start = i + 1;
-            }
             _ => {}
         }
-    }
-    parts.push(header.get(start..)?.trim());
-    (parts.len() == 3).then_some((parts[0], parts[1], parts[2]))
+        c == ';' && depth == 0
+    });
+    let clauses = (
+        parts.next()?.trim(),
+        parts.next()?.trim(),
+        parts.next()?.trim(),
+    );
+    parts.next().is_none().then_some(clauses)
 }
 
 /// Tells whether `name` at `at` is the initializer, the compare, or the
@@ -1231,8 +1238,7 @@ fn for_part_use(line: &str, at: usize, name: &str) -> bool {
     let Some((init, _cond, step)) = for_clauses(line) else {
         return false;
     };
-    let step_stmt = format!("{step};");
-    let Some((lhs, _)) = masked_assign(&step_stmt) else {
+    let Some((lhs, _)) = masked_write(step) else {
         return false;
     };
     if lhs != name {
@@ -1295,18 +1301,18 @@ fn for_part_use(line: &str, at: usize, name: &str) -> bool {
     }
 }
 
-/// Tells whether a `for` step writes `name` through a 32-bit mask.
+/// Returns the target of a masked statement or `for` step. Only these
+/// names need the checks in [`lane_type`].
 ///
 /// # Arguments
 ///
-/// * `trimmed` - The line, trimmed.
-/// * `name` - The variable.
-fn for_step_masked(trimmed: &str, name: &str) -> bool {
-    let Some((_, _, step)) = for_clauses(trimmed) else {
-        return false;
-    };
-    let stmt = format!("{step};");
-    masked_assign(&stmt).is_some_and(|(lhs, _)| lhs == name)
+/// * `line` - One emitted line.
+fn masked_target(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let body = t
+        .strip_suffix(';')
+        .or_else(|| for_clauses(t).map(|p| p.2))?;
+    masked_write(body).map(|(name, _)| name)
 }
 
 /// Rewrites a `for` step `name = (name + n) & 0xffffffff` as `name += n`.
@@ -1319,14 +1325,11 @@ fn for_step_masked(trimmed: &str, name: &str) -> bool {
 /// * `lanes` - The locals declared at 32 bits.
 fn unwrap_for_step(line: &str, lanes: &BTreeSet<&str>) -> Option<String> {
     let (init, cond, step) = for_clauses(line)?;
-    let stmt = format!("{step};");
-    let (lhs, expr) = masked_assign(&stmt)?;
-    let lhs = lhs.to_owned();
-    let expr = expr.to_owned();
-    if !lanes.contains(lhs.as_str()) {
+    let (lhs, expr) = masked_write(step)?;
+    if !lanes.contains(lhs) {
         return None;
     }
-    let rewritten = compound_of(&lhs, peel(&expr))?;
+    let rewritten = compound_of(lhs, peel(expr))?;
     let indent_len = line.len() - line.trim_start().len();
     let indent = line.get(..indent_len).unwrap_or("");
     Some(format!("{indent}for ({init}; {cond}; {rewritten}) {{"))
@@ -1452,6 +1455,51 @@ mod lane_tests {
     use std::collections::BTreeSet;
 
     use super::lane_locals;
+
+    /// A signed counter's only mask can be in a loop step, while a copy
+    /// into a 32-bit store needs no mask at all.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn loop_steps_and_low_reads_give_independent_widths() {
+        let text = concat!(
+            "uint64_t eax, var1, var10;\r\n",
+            "\r\n",
+            "var1 = a2;\r\n",
+            "var10 = a3;\r\n",
+            "for (eax = 0; (int32_t)eax < 7; eax = (eax + 1) & 0xffffffff) {\r\n",
+            "  *(uint32_t*)a1 = var1;\r\n",
+            "}\r\n",
+            "return var10;",
+        );
+        let out = lane_locals(text, 64, &BTreeSet::new());
+        assert!(out.lines().any(|l| l == "int32_t eax;"), "{out}");
+        assert!(out.contains("uint32_t var1;"), "{out}");
+        assert!(out.contains("uint64_t var10;"), "{out}");
+        assert!(out.contains("eax += 1) {"), "{out}");
+        assert!(out.ends_with("return var10;\n"), "{out}");
+        assert!(!out.contains('\r'), "{out}");
+    }
+
+    /// Missing clauses and masks on unrelated names leave a wide read
+    /// alone, including its original line endings.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn only_a_masked_write_of_the_named_local_counts() {
+        for text in [
+            "uint64_t local_20;\r\nreturn local_20;",
+            "uint64_t eax;\r\nreturn (uint32_t)eax;",
+            "uint64_t var1;\r\nfor (var1) {\r\n}\r\nreturn var1;",
+            "uint64_t var1;\r\nvar10 = a2 & 0xffffffff;\r\nreturn var1;",
+        ] {
+            assert_eq!(lane_locals(text, 64, &BTreeSet::new()), text);
+        }
+    }
 
     /// Reads under a 32-bit mask inside a condition, an index or a `for`
     /// header are 32-bit reads, so the bounds of a binary search are
