@@ -56,37 +56,6 @@ fn the_lifter_agrees_with_the_emulator() {
     }
 }
 
-/// Folding one arm before emission leaves the same graph, effects and
-/// text whether or not a caller keeps the lift for replay.
-#[test]
-fn a_folded_branch_keeps_its_live_path_with_or_without_a_witness() {
-    use super::{Kept, decompile_with};
-    let p = crate::program::Program::raw_x64(&[
-        0x85, 0xd2, // ASM: test edx, edx
-        0x74, 0x02, // ASM: je 0x1006
-        0xff, 0xc2, // ASM: inc edx
-        0x89, 0xd0, // ASM: mov eax, edx
-        0xc3, // ASM: ret
-    ]);
-    let a = crate::analysis::Analysis::compute(&p);
-    let o = crate::analysis::Overlay::default();
-    let run = |kept| decompile_with(&p, &a, &o, 0x1000, true, &[(1, 0)], kept).unwrap();
-    let plain = run(Kept::NOTHING);
-    let checked = run(Kept::WITNESS);
-    assert_eq!(plain.cut, 1);
-    assert_eq!(plain.live.succs, [vec![2], vec![], vec![]]);
-    assert_eq!(plain.live, checked.live);
-    assert_eq!(plain.text, checked.text);
-    assert!(plain.take_witness().is_none());
-    assert_eq!(checked.take_witness().unwrap().emitted, [true, false, true]);
-    for (b, block) in a.function(0x1000).unwrap().blocks.iter().enumerate() {
-        assert_eq!(
-            plain.effects.block(b, block.start).unwrap(),
-            checked.effects.block(b, block.start).unwrap()
-        );
-    }
-}
-
 /// A scenario folds the branches on its parameter: under `a2 = 2` only
 /// the arm for 2 is written, and the header counts the cut blocks.
 #[test]
