@@ -136,6 +136,28 @@ fn leaves() -> Program {
     program
 }
 
+/// A cached grep filters by the stored name and displays the current one.
+#[test]
+fn cached_grep_agrees_with_analysis_before_and_after_a_rename() {
+    use borer::index::{build, grep_cached_tsv, grep_tsv};
+    use borer_engine::analysis::{Analysis, Overlay};
+    use borer_engine::table::Window;
+
+    let program = leaves();
+    let analysis = Analysis::compute(&program);
+    let mut overlay = Overlay::default();
+    let index = build(&program, &analysis, &overlay);
+    let page = |names: &Overlay| {
+        let cached = grep_cached_tsv(&index, names, "re:.+", "LEAF0", Window::first(3));
+        let live = grep_tsv(&index, &analysis, names, "re:.+", "LEAF0", Window::first(3));
+        assert_eq!(cached, live);
+        cached.expect("a valid expression")
+    };
+    assert!(page(&overlay).contains("0x1000\tleaf0\t"));
+    overlay.names.insert(0x1000, "chosen".to_owned());
+    assert!(page(&overlay).contains("0x1000\tchosen\t"));
+}
+
 /// An index build over leaves rebuilds nothing under a small memo.
 ///
 /// It checks each function once, in its sweep: on functions that call no

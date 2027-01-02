@@ -506,23 +506,18 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
             );
         }
         Query::Index => {
-            let a = s.analysis(Feature::Decompile)?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the CLI tells the user how long indexing took"
-            )]
-            let t0 = std::time::Instant::now();
-            let (index, path, built) =
-                borer::index::load_or_build(&s.program, &a).map_err(anyhow::Error::msg)?;
-            if built {
-                eprintln!("indexed in {:.3} s", t0.elapsed().as_secs_f64());
-            }
+            let (index, path, elapsed) = s.index()?;
+            let status = if let Some(time) = elapsed {
+                eprintln!("indexed in {:.3} s", time.as_secs_f64());
+                "indexed"
+            } else {
+                "already indexed"
+            };
             if let Some(steps) = decompile::step_times() {
                 eprint!("{steps}");
             }
             println!(
-                "# {} {} functions, {} bytes of pseudo-C -> {}",
-                if built { "indexed" } else { "already indexed" },
+                "# {status} {} functions, {} bytes of pseudo-C -> {}",
                 index.functions.len(),
                 index.text_bytes(),
                 path.display()
@@ -536,19 +531,16 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
             borer::index::Matcher::parse(pattern).map_err(anyhow::Error::msg)?;
             let filter = args.get(3).map_or("", String::as_str);
             let (skip, limit) = cli_page(args, 4, 100, 500)?;
-            let a = s.analysis(Feature::Decompile)?;
-            let (index, _, built) =
-                borer::index::load_or_build(&s.program, &a).map_err(anyhow::Error::msg)?;
-            if built {
+            let (index, _, elapsed) = s.index()?;
+            if elapsed.is_some() {
                 eprintln!(
                     "there was no index for this program; every function was decompiled once"
                 );
             }
             print!(
                 "{}",
-                borer::index::grep_tsv(
+                borer::index::grep_cached_tsv(
                     &index,
-                    &a,
                     &s.overlay,
                     pattern,
                     filter,

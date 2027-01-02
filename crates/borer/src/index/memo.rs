@@ -1,15 +1,17 @@
-//! What every index read works out again, kept once per analysis in
-//! [`Analysis::derived`]: the key the program's index is stored under, and
-//! the index file read back.
+//! Reads an index before computing an analysis for a one-shot command.
+//! For callers with an analysis, [`Analysis::derived`] keeps the key and
+//! the file read back across repeated queries.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::pack::Packs;
 use borer_engine::program::Program;
 
-use super::{CodeIndex, IndexKey, index_key, load_from};
+use super::key::require_cache_dir;
+use super::{CACHE_MAX, CodeIndex, IndexKey, build_keyed, index_key, load_from, load_in, save_in};
 
 /// Returns the key the program's index is stored under ([`index_key`]),
 /// worked out once per analysis.
@@ -83,15 +85,176 @@ pub(super) fn held(
     Some((index, path))
 }
 
+/// Builds a complete index and stores it under the lookup key.
+///
+/// # Arguments
+///
+/// * `dir` - The index directory.
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
+/// * `key` - The key used to look for an existing index.
+/// * `cap` - Most bytes the directory keeps.
+///
+/// # Returns
+///
+/// The new index, its path and `true` to indicate a build.
+///
+/// # Errors
+///
+/// When the deadline cut the build short or the index cannot be written.
+fn build_and_save(
+    dir: &Path,
+    program: &Program,
+    analysis: &Analysis,
+    key: IndexKey,
+    cap: u64,
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
+    let built = build_keyed(program, analysis, &Overlay::default(), key);
+    let whole = borer_engine::cancel::Cancel::whole(built)?;
+    save_in(dir, whole, cap).map(|(index, path)| (Arc::new(index), path, true))
+}
+
+/// Reads the cache before asking a one-shot command for an analysis.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `packs` - Its fitted packs.
+/// * `analyze` - Supplies the analysis of `program` using the same packs
+///   allocation, only when no valid index is cached.
+///
+/// # Returns
+///
+/// The index, its path, and whether this call built it.
+///
+/// # Errors
+///
+/// When the cache is unavailable, the analysis used different packs,
+/// the build was cut short or the file cannot be written.
+pub fn load_or_analyze(
+    program: &Program,
+    packs: &Packs,
+    analyze: impl FnOnce() -> Analysis,
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
+    load_or_analyze_in(&require_cache_dir()?, program, packs, analyze)
+}
+
+/// Reads or builds an index in a particular directory.
+///
+/// # Arguments
+///
+/// * `dir` - The index directory.
+/// * `program` - The loaded image.
+/// * `packs` - Its fitted packs.
+/// * `analyze` - As in [`load_or_analyze`].
+///
+/// # Returns
+///
+/// The index, its path, and whether this call built it.
+///
+/// # Errors
+///
+/// As in [`load_or_analyze`].
+fn load_or_analyze_in(
+    dir: &Path,
+    program: &Program,
+    packs: &Packs,
+    analyze: impl FnOnce() -> Analysis,
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
+    let key = index_key(program, packs);
+    if let Some((index, path)) = load_in(dir, key) {
+        return Ok((Arc::new(index), path, false));
+    }
+    let analysis = analyze();
+    if !std::ptr::eq(packs, analysis.packs.as_ref()) {
+        return Err("cannot index an analysis made with different packs".to_owned());
+    }
+    build_and_save(dir, program, &analysis, key, CACHE_MAX)
+}
+
+/// Reads the index for `program` from `dir`, or builds and stores it there
+/// when none holds this program, borer build and set of packs.
+///
+/// # Arguments
+///
+/// * `dir` - The index directory.
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
+/// * `cap` - Most bytes the directory keeps after a build.
+///
+/// # Returns
+///
+/// The index, its path, and whether it was built by this call.
+///
+/// # Errors
+///
+/// When the index had to be built and the file cannot be written, or the
+/// request's deadline passed while it was built: a partial index is never
+/// stored ([`borer_engine::cancel::Cancel::whole`]).
+pub(super) fn load_or_build_in(
+    dir: &Path,
+    program: &Program,
+    analysis: &Analysis,
+    cap: u64,
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
+    if let Some((index, path)) = held(dir, program, analysis) {
+        return Ok((index, path, false));
+    }
+    build_and_save(dir, program, analysis, key(program, analysis), cap)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use borer_engine::analysis::{Analysis, Overlay};
-    use borer_engine::program::{Arch, Program, Section};
+    use borer_engine::program::{Arch, Program, Section, checked_metadata};
 
-    use super::held;
+    use super::{held, load_or_analyze_in};
+    use crate::index::tests::scratch;
     use crate::index::{IndexedFunction, build, save_to};
+
+    /// Only a complete index under the requested key avoids analysis.
+    ///
+    /// # Panics
+    ///
+    /// When a cancelled build writes a file or prevents a clean retry,
+    /// a hit requests analysis, a miss stores the wrong packs, or a
+    /// truncated or misplaced index does not rebuild to the same contents.
+    #[test]
+    fn only_a_valid_cached_index_skips_analysis() {
+        let dir = scratch("index_before_analysis");
+        let text = Section::mapped(".text", 0x1000, 0, 1, false, true);
+        let program = Program::raw(vec![0xc3], Arch::X86_64, 0, Some(0x1000), vec![text]);
+        let packs = Arc::default();
+        let analyze = || Analysis::compute_with(&program, Arc::clone(&packs));
+        let cancel = borer_engine::cancel::Cancel::new();
+        cancel.raise();
+        let cut = cancel.within(|| load_or_analyze_in(&dir, &program, &packs, analyze));
+        assert!(cut.is_err());
+        let target = dir.join(super::index_key(&program, &packs).file_name());
+        assert!(matches!(checked_metadata(&target), Ok(None)));
+
+        let load = || load_or_analyze_in(&dir, &program, &packs, analyze).expect("loads");
+        let (first, path, built) = load();
+        assert_eq!(path, target);
+        assert!(built && !first.functions.is_empty());
+        let hit = load_or_analyze_in(&dir, &program, &packs, || panic!("analyzed a cache hit"));
+        assert_eq!(
+            hit.expect("reads"),
+            (Arc::clone(&first), path.clone(), false)
+        );
+
+        std::fs::write(&path, b"BORERIDX").expect("truncates");
+        assert!(load_or_analyze_in(&dir, &program, &packs, Analysis::default).is_err());
+        assert_eq!(load(), (Arc::clone(&first), path.clone(), true));
+
+        let mut misplaced = first.as_ref().clone();
+        misplaced.key.engine ^= 1;
+        save_to(&misplaced, &path).expect("stores a different key");
+        assert_eq!(load(), (first, path, true));
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
 
     /// A file is read once per version, and a rewritten file replaces the
     /// copy read before it rather than joining it; a removed file is found
