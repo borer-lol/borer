@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::protos::{CallConv, Proto};
-use crate::analysis::prototypes::{Pops, Prototype};
+use crate::analysis::prototypes::{Pops, Prototype, passed};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
 use crate::analysis::utypes::UserType;
@@ -679,41 +679,6 @@ pub(in crate::analysis::decompile) fn stated_prototype(
     Some(passed(&passes, bitness, pops, stated.variadic))
 }
 
-/// Counts what a call passes for parameters that pass so.
-///
-/// On a 64-bit target a parameter is one position, a float one in a vector
-/// register; on a 32-bit target it is the stack words it takes (two for a
-/// 64-bit integer or a `double`).
-///
-/// # Arguments
-///
-/// * `passes` - How each fixed parameter passes.
-/// * `bitness` - 32 or 64.
-/// * `pops` - Who pops the stack arguments.
-/// * `variadic` - A variable argument list follows.
-fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> Prototype {
-    let params = if bitness == 32 {
-        passes.iter().map(|p| typelib::words32(*p)).sum()
-    } else {
-        passes.len()
-    };
-    let mask = |of: fn(Option<Pass>) -> bool| {
-        (0..8)
-            .zip(passes)
-            .filter(|(_, p)| of(**p))
-            .fold(0u8, |m, (i, _)| m | (1 << i))
-    };
-    Prototype {
-        params: u8::try_from(params).unwrap_or(u8::MAX),
-        this: false,
-        pops,
-        hidden_return: false,
-        variadic,
-        floats: mask(|p| matches!(p, Some(Pass::Float(_)))),
-        singles: mask(|p| matches!(p, Some(Pass::Float(32)))),
-    }
-}
-
 /// Returns what a declaration states a callee hands back: the prototype
 /// stated for the function the call enters, else what declares the import
 /// it reaches ([`callee_declared`]).
@@ -849,19 +814,57 @@ impl Popped {
 /// # Arguments
 ///
 /// * `ctx` - The program, its analysis and the target.
-/// * `target` - The callee's entry, when the call names it.
-/// * `reached` - The callee's entry or the import slot the call goes
-///   through.
+/// * `instr` - The call instruction.
+/// * `sp` - The stack offset before the call.
 ///
 /// # Returns
 ///
 /// The bytes, or `None` when nothing states them.
 pub(in crate::analysis::decompile) fn stated_pop(
     ctx: &Ctx<'_>,
-    target: Option<u64>,
-    reached: Option<u64>,
+    instr: &Instruction,
+    sp: Option<i64>,
 ) -> Option<u32> {
-    pop_evidence(ctx, target, reached).bytes
+    let target = near_target(instr);
+    let reached = target.or_else(|| static_target(instr));
+    pop_evidence(ctx, target, reached, instr, sp).bytes
+}
+
+/// Checks whether a Win32 call pops a result pointer in addition to its
+/// fixed arguments. Only a straight-line return with a balanced stack proves it.
+///
+/// # Arguments
+///
+/// * `program` - The caller's image.
+/// * `va` - The return address.
+/// * `sp` - The caller's pre-call stack offset relative to its entry.
+/// * `fixed` - Bytes occupied by the fixed arguments.
+///
+/// # Returns
+///
+/// The pop in bytes including the pointer, or `None` without proof.
+pub(crate) fn result_pop(program: &Program, mut va: u64, sp: i64, fixed: u32) -> Option<u32> {
+    /// Most instructions followed after the call.
+    const WINDOW: usize = 48;
+    let extra = fixed.checked_add(4)?;
+    let mut depth = sp.checked_add(i64::from(extra))?;
+    let mut info = InstructionInfoFactory::new();
+    for _ in 0..WINDOW {
+        let i = crate::analysis::functions::decode_at(program, 32, va)?;
+        if i.mnemonic() == Mnemonic::Ret {
+            return (depth == 0).then_some(extra);
+        }
+        let restore = i.mnemonic() == Mnemonic::Pop
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().is_gpr32()
+            && i.op0_register() != Register::ESP;
+        if i.flow_control() != FlowControl::Next || (i.is_stack_instruction() && !restore) {
+            return None;
+        }
+        depth = depth.checked_add(super::super::params::stack_step(32, &mut info, &i)?)?;
+        va = i.next_ip();
+    }
+    None
 }
 
 /// The count and its evidence from a single callee lookup.
@@ -873,6 +876,8 @@ pub(super) struct PopEvidence {
     pub(super) proved: bool,
     /// A stated import declaration supplies a checkable 32-bit count.
     pub(super) claimed: bool,
+    /// Words including an aggregate result pointer the caller proves it passes.
+    result_words: Option<u32>,
 }
 
 /// Looks up the pop and its source together for call-site checks.
@@ -882,6 +887,8 @@ pub(super) struct PopEvidence {
 /// * `ctx` - The function being lifted.
 /// * `target` - The callee's entry when named directly.
 /// * `reached` - The callee's entry or the import slot.
+/// * `instr` - The call instruction.
+/// * `sp` - The caller's pre-call stack offset, when known.
 ///
 /// # Returns
 ///
@@ -890,6 +897,8 @@ pub(super) fn pop_evidence(
     ctx: &Ctx<'_>,
     target: Option<u64>,
     reached: Option<u64>,
+    instr: &Instruction,
+    sp: Option<i64>,
 ) -> PopEvidence {
     let bits32 = ctx.bitness == 32;
     if let Some(f) = target.and_then(|t| ctx.analysis.function(t)) {
@@ -903,7 +912,7 @@ pub(super) fn pop_evidence(
             return PopEvidence {
                 bytes: Some(pop),
                 proved: true,
-                claimed: false,
+                ..PopEvidence::default()
             };
         }
     }
@@ -919,7 +928,14 @@ pub(super) fn pop_evidence(
             at,
         )
     });
+    let mut result_words = None;
     let bytes = match proto.map(|p| (p.pops, p)) {
+        Some((Pops::Unstated, p)) if bits32 && !stated => {
+            let fixed = u32::from(p.stack_params()) * word;
+            let extra = sp.and_then(|s| result_pop(ctx.program, instr.next_ip(), s, fixed));
+            result_words = extra.map(|n| n / 4);
+            Some(extra.unwrap_or(fixed))
+        }
         Some((Pops::Callee, p)) if bits32 => Some(u32::from(p.stack_params()) * word),
         Some((Pops::Callee | Pops::Caller, _)) => Some(0),
         Some((Pops::Unstated, _)) | None => (!bits32 || runtime_import(ctx, reached)).then_some(0),
@@ -928,6 +944,7 @@ pub(super) fn pop_evidence(
         bytes,
         proved: false,
         claimed: bits32 && bytes.is_some() && stated,
+        result_words,
     }
 }
 
@@ -974,7 +991,9 @@ impl Exec<'_, '_> {
             bytes: stated,
             proved,
             claimed,
-        } = pop_evidence(self.ctx, target, reached);
+            result_words,
+        } = pop_evidence(self.ctx, target, reached, instr, self.env.sp);
+        self.cleaned = result_words;
         let alone = self.entry && !self.pop_unproved;
         self.pop_unproved |= !proved;
         let after = (stated.is_none() || claimed).then(|| self.stack_after(instr));

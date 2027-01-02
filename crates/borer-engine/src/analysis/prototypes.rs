@@ -29,6 +29,9 @@ use std::sync::LazyLock;
 
 use msvc_demangler::{CallingConv, FuncClass, StorageClass, Type};
 
+use crate::analysis::typelib::{self, Pass};
+use crate::program::Arch;
+
 /// Who pops a call's stack arguments on return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pops {
@@ -44,9 +47,9 @@ pub enum Pops {
 /// What a call must supply, and who cleans up after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prototype {
-    /// Declared parameters, `this` excluded; a variadic tail is not counted.
-    /// From the table on a 32-bit target, the stack words they take: a
-    /// `double` or a `LARGE_INTEGER` passed by value takes two.
+    /// Fixed parameters, excluding a register receiver. For an x86 stack
+    /// call, the words they take, including a stacked receiver. A `double`
+    /// or a `LARGE_INTEGER` passed by value takes two.
     pub params: u8,
     /// The callee takes `this` first: in `ecx` on a 32-bit `__thiscall`, in
     /// the first argument register of a 64-bit method.
@@ -86,7 +89,7 @@ impl Prototype {
     }
 }
 
-/// Reads an import's prototype from its MSVC-mangled name.
+/// Reads the declared parameters of an MSVC-mangled name before ABI lowering.
 ///
 /// # Arguments
 ///
@@ -96,52 +99,121 @@ impl Prototype {
 ///
 /// The prototype, or `None` when the name is not an MSVC-mangled function.
 pub fn msvc_prototype(name: &str) -> Option<Prototype> {
+    msvc_call(name, Arch::Unknown)
+}
+
+/// Reads an MSVC import, counting words for x86 stack arguments.
+///
+/// Only expand parameters where every declared argument goes on the
+/// stack. In `__fastcall`, for example, an `int` after a `double` can
+/// travel in `ecx`, so counting both as stack arguments overstates the pop.
+///
+/// # Arguments
+///
+/// * `name` - The bare import name.
+/// * `arch` - The caller's architecture, or `Unknown` for the declared count.
+///
+/// # Returns
+///
+/// The prototype, or `None` for a name that declares no function. An x86
+/// nonstatic member returning a class takes a hidden pointer even for a
+/// small class. Free and static functions may return it in registers,
+/// so their names alone cannot justify counting an extra stack word.
+pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<Prototype> {
     if !name.starts_with('?') {
         return None;
     }
     let parsed = msvc_demangler::parse(name).ok()?;
-    let (conv, params, ret, this) = match parsed.symbol_type {
+    let (conv, params, ret, member, this) = match parsed.symbol_type {
         Type::MemberFunction(class, conv, params, this, ret) => {
-            let own = !class.contains(FuncClass::STATIC);
+            let own = !class.intersects(FuncClass::STATIC | FuncClass::GLOBAL);
             let this = conv == CallingConv::Thiscall || (own && this.contains(StorageClass::PTR64));
-            (conv, params, ret, this)
+            (conv, params, ret, own, this)
         }
-        Type::NonMemberFunction(conv, params, _, ret) => (conv, params, ret, false),
+        Type::NonMemberFunction(conv, params, _, ret) => (conv, params, ret, false, false),
         _ => return None,
     };
-    let hidden_return = matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
-    let fixed: Vec<&Type<'_>> = params
+    let aggregate = matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
+    let hidden_return = (arch != Arch::X86 || member) && aggregate;
+    let fixed: Vec<_> = params
         .types
         .iter()
         .filter(|t| !matches!(t, Type::Void(_) | Type::VarArgs | Type::EmptyParameterPack))
+        .map(|t| match t {
+            Type::Float(_) => Some(Pass::Float(32)),
+            Type::Double(_) | Type::Ldouble(_) => Some(Pass::Float(64)),
+            Type::Int64(_) | Type::Uint64(_) => Some(Pass::Int {
+                bits: 64,
+                signed: matches!(t, Type::Int64(_)),
+            }),
+            _ => None,
+        })
         .collect();
-    let mask = |of: fn(&Type<'_>) -> bool| {
+    let pops = if arch == Arch::X86 && !member && aggregate && conv == CallingConv::Stdcall {
+        Pops::Unstated
+    } else if matches!(
+        conv,
+        CallingConv::Thiscall | CallingConv::Stdcall | CallingConv::Fastcall | CallingConv::Pascal
+    ) {
+        Pops::Callee
+    } else {
+        Pops::Caller
+    };
+    let variadic = params.types.iter().any(|t| matches!(t, Type::VarArgs));
+    let stack = arch == Arch::X86
+        && matches!(
+            conv,
+            CallingConv::Thiscall | CallingConv::Stdcall | CallingConv::Cdecl
+        );
+    let mut p = Prototype {
+        this,
+        hidden_return,
+        ..passed(&fixed, if stack { 32 } else { 64 }, pops, variadic)
+    };
+    if stack && member && !this {
+        p.params = p.params.saturating_add(1);
+    }
+    Some(p)
+}
+
+/// Counts what a call passes for parameters that pass so.
+///
+/// On a 64-bit target a parameter is one position, a float one in a vector
+/// register; on a 32-bit target it is the stack words it takes (two for a
+/// 64-bit integer or a `double`).
+///
+/// # Arguments
+///
+/// * `passes` - How each fixed parameter passes.
+/// * `bitness` - 32 or 64.
+/// * `pops` - Who pops the stack arguments.
+/// * `variadic` - A variable argument list follows.
+pub(crate) fn passed(
+    passes: &[Option<Pass>],
+    bitness: u32,
+    pops: Pops,
+    variadic: bool,
+) -> Prototype {
+    let params = if bitness == 32 {
+        passes.iter().map(|p| typelib::words32(*p)).sum()
+    } else {
+        passes.len()
+    };
+    let mask = |of: fn(Option<Pass>) -> bool| {
         (0..8)
-            .zip(&fixed)
-            .filter(|(_, t)| of(t))
+            .zip(passes)
+            .filter(|(_, p)| of(**p))
             .fold(0u8, |m, (i, _)| m | (1 << i))
     };
-    let singles = mask(|t| matches!(t, Type::Float(_)));
-    let floats = singles | mask(|t| matches!(t, Type::Double(_) | Type::Ldouble(_)));
-    Some(Prototype {
-        params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
-        this,
-        pops: if matches!(
-            conv,
-            CallingConv::Thiscall
-                | CallingConv::Stdcall
-                | CallingConv::Fastcall
-                | CallingConv::Pascal
-        ) {
-            Pops::Callee
-        } else {
-            Pops::Caller
-        },
-        hidden_return,
-        variadic: params.types.iter().any(|t| matches!(t, Type::VarArgs)),
-        floats,
-        singles,
-    })
+    Prototype {
+        params: u8::try_from(params).unwrap_or(u8::MAX),
+        this: false,
+        pops,
+        hidden_return: false,
+        variadic,
+        floats: mask(|p| matches!(p, Some(Pass::Float(_)))),
+        singles: mask(|p| matches!(p, Some(Pass::Float(32)))),
+    }
 }
 
 /// Tells whether a library is a C runtime, whose exports are `__cdecl`.
@@ -404,6 +476,23 @@ mod tests {
         );
         assert_eq!(msvc_prototype("?x@@3HA"), None);
         assert_eq!(msvc_prototype("CreateFileW"), None);
+    }
+
+    /// A `long long` and an `int` occupy three words on the x86 stack.
+    /// The x86 `__fastcall` version passes the `int` in `ecx`, and the
+    /// x64 version uses one register per parameter.
+    #[test]
+    fn wide_arguments_expand_only_on_the_x86_stack() {
+        use super::{Arch, msvc_call};
+        let count = |name, arch| msvc_call(name, arch).map(|p| p.params);
+        assert_eq!(count("?record@@YAX_JH@Z", Arch::X86), Some(3));
+        assert_eq!(count("?record@@YGX_JH@Z", Arch::X86), Some(3));
+        assert_eq!(count("?record@@YIX_JH@Z", Arch::X86), Some(2));
+        assert_eq!(count("?record@@YAX_JH@Z", Arch::X86_64), Some(2));
+        assert_eq!(
+            msvc_call("?get_small@@YG?AUSmall@@_JH@Z", Arch::X86).map(|p| p.stack_params()),
+            Some(3)
+        );
     }
 
     /// The C runtimes are `__cdecl`; the rest of Windows is not.

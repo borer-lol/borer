@@ -23,6 +23,7 @@ use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 mod arguments;
 mod bits;
 mod classes;
+mod cpp;
 mod flags;
 mod floats;
 mod frames;

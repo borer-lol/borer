@@ -838,7 +838,7 @@ impl Exec<'_, '_> {
                 (FlowControl::Call | FlowControl::IndirectCall, _, _) => {
                     let target = near_target(&i);
                     let reached = target.or_else(|| static_target(&i));
-                    let pop = pop_evidence(self.ctx, target, reached);
+                    let pop = pop_evidence(self.ctx, target, reached, &i, None);
                     unproved |= !pop.proved;
                     match pop.bytes {
                         Some(0) => {
@@ -1929,7 +1929,7 @@ impl Exec<'_, '_> {
         self.cleaned = cdecl
             .then(|| self.stack_after(instr))
             .filter(|(args, popped, _)| *popped == 0 && *args > 0)
-            .map(|(args, ..)| args);
+            .map_or(self.cleaned, |(args, ..)| Some(args));
         self.call_through = direct
             .is_none()
             .then(|| self.through_register(instr))
