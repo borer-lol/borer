@@ -177,10 +177,9 @@ fn a_flagged_answer_carries_the_note_only_for_a_value_that_differs() {
 /// The repair search's rendering is shown only where the text check flags
 /// the function, and its check line is the check of that rendering.
 ///
-/// The search would mask the quotient 0x1000 returns to its lane, which
-/// the text widens by its sign; the replay bears the text out, so the
-/// answer is the plain text. The memo is then filled as if the check had
-/// flagged it and the search had kept the mask.
+/// The plain text casts the quotient to its lane and the replay agrees.
+/// The memo is then filled as if the check had flagged it and the search
+/// had kept the equivalent explicit mask.
 #[test]
 fn only_a_flagged_answer_shows_the_rendering_the_search_kept() {
     let mut code = vec![

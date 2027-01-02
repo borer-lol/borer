@@ -10,7 +10,7 @@
     reason = "assertions are the point of a test"
 )]
 
-use borer_engine::analysis::decompile::{Site, decompile_named};
+use borer_engine::analysis::decompile::decompile_named;
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::{
     Verdict, blame_tsv, check_generated_iso, next_steps, triage_tsv,
@@ -171,14 +171,17 @@ fn a_local_a_modeled_call_fills_in_part_still_differs() {
 /// float code, and `unchecked` where the code beside it is a vector store
 /// the check does not compute.
 ///
-/// The machine returns the full first argument. The prototype keeps
-/// its inputs 64 bits wide while the forced return mask deliberately
-/// discards the upper half in the text. The check runs the float lines
-/// and reports that difference. Every run of the vector case stops at
-/// the store before comparing the result.
+/// A deliberately signed parameter makes C fill the upper half by
+/// sign where the machine's logical shift clears it. The check runs the
+/// float lines and reports the difference. Every run of the vector case
+/// stops at the store before comparing the result.
 #[test]
 fn blame_reads_an_integer_result_beside_float_code() {
-    let identity = [0x48, 0x89, 0xc8, 0xc3]; // ASM: mov rax,rcx; ret
+    let high = [
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,32
+        0xc3, // ASM: ret
+    ];
     let float: [u8; 12] = [
         0xf2, 0x0f, 0x10, 0x02, // ASM: movsd xmm0,[rdx]
         0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
@@ -190,19 +193,19 @@ fn blame_reads_an_integer_result_beside_float_code() {
         0xf3, 0x0f, 0x7f, 0x02, // ASM: movdqu [rdx],xmm0
     ];
     let blamed = |beside: &[u8], signature: &str| {
-        let p = image(Arch::X86_64, &[beside, &identity[..]].concat(), &[]);
+        let p = image(Arch::X86_64, &[beside, &high[..]].concat(), &[]);
         let a = Analysis::compute(&p);
-        let mut o = Site::Return.moved(&Overlay::default());
+        let mut o = Overlay::default();
         o.prototypes
             .insert(BASE, Proto::parse(signature).expect("a prototype"));
         blame_tsv(&p, &a, &o, "0x401000,count=16").expect("blames")
     };
-    let out = blamed(&float, "uint64_t echo(uint64_t value, double *p)");
+    let out = blamed(&float, "uint64_t high(int64_t value, double *p)");
     assert!(
         out.contains("\ndiffers\t") && out.contains("the low 32 bits agree"),
         "{out}"
     );
-    let out = blamed(&vector, "uint64_t echo(uint64_t value, uint8_t *p)");
+    let out = blamed(&vector, "uint64_t high(int64_t value, uint8_t *p)");
     assert!(
         out.contains("\nunchecked\t16\ta 128-bit value this does not compute\n"),
         "{out}"
