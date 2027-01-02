@@ -70,7 +70,6 @@ use super::classes::class_of;
 use super::decompile::abi::Placement;
 use super::descriptors::unanimous;
 use super::functions::string_at;
-use super::naming::in_data;
 use super::{Analysis, Function, HandedBack, NameSource, RefKind, single, unique_name};
 use crate::program::Program;
 
@@ -488,7 +487,7 @@ impl Scan {
     }
 }
 
-/// Tells whether an address lies in Go's function value records.
+/// Tells whether a section contains Go's function value records.
 ///
 /// Adjacent function values start with code pointers and their addresses
 /// can be stored on the stack, which also happens with C++ vtables.
@@ -497,9 +496,9 @@ impl Scan {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
-/// * `va` - A candidate table's virtual address.
-fn go_record(program: &Program, va: u64) -> bool {
-    program.go.is_some() && program.section_at(va).is_some_and(|s| s.name == ".go.func")
+/// * `name` - Name of the section containing the candidate.
+fn go_section(program: &Program, name: &str) -> bool {
+    program.go.is_some() && name == ".go.func"
 }
 
 /// Fills the class tables (`analysis.classes`) from the named
@@ -524,7 +523,11 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             continue;
         };
         let scan = scan_function(program, f, bitness, &conv);
-        if let Some(v) = scan.table_vote(dtor).filter(|&v| !go_record(program, v)) {
+        if let Some(v) = scan.table_vote(dtor).filter(|&v| {
+            !program
+                .section_at(v)
+                .is_some_and(|s| go_section(program, &s.name))
+        }) {
             *votes
                 .entry(class.to_owned())
                 .or_default()
@@ -562,10 +565,12 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .filter_map(|c| c.vtable.map(|v| (v, c.slots.clone())))
         .collect();
     let mut singles: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for &target in analysis.xrefs.keys().filter(|&&v| !go_record(program, v)) {
+    for &target in analysis.xrefs.keys() {
         if tables.contains_key(&target)
             || analysis.jump_tables.contains_key(&target)
-            || !in_data(program, target)
+            || !program
+                .section_at(target)
+                .is_some_and(|s| s.readable && !s.executable && !go_section(program, &s.name))
         {
             continue;
         }
@@ -664,7 +669,11 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .chain(tables.keys().copied())
         .collect();
     for target in stored {
-        if vtables.contains_key(&target) || go_record(program, target) {
+        if vtables.contains_key(&target)
+            || program
+                .section_at(target)
+                .is_some_and(|s| go_section(program, &s.name))
+        {
             continue;
         }
         if let Some((class, base)) = super::rtti::secondary(program, target) {
