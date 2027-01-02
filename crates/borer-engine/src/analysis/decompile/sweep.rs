@@ -31,6 +31,9 @@ struct Filed {
     /// The pointer to a named type its own text gives each parameter
     /// ([`Begun::pointer_types`]).
     types: Vec<Option<String>>,
+    /// Width of a narrow integer in the unpolished header. A caller
+    /// reading a narrow register does not prove the function returns one.
+    result: Option<u8>,
     /// Its own text, for a callee small enough for a unit to define
     /// ([`BODY_INSTRUCTIONS_MAX`]): the only other thing a caller reads.
     body: Option<Mutex<Arc<Body>>>,
@@ -295,6 +298,35 @@ pub(super) fn filed_types(callee: Subject<'_>) -> Option<Vec<Option<String>>> {
     let (_, analysis, overlay, entry) = callee;
     let filed = FILINGS.peek(&analysis.derived, overlay.fingerprint(), entry)?;
     Some(filed.types.clone())
+}
+
+/// Returns the narrow result width from the raw header. A sweep that
+/// already built the callee supplies it without another decompilation.
+///
+/// # Arguments
+///
+/// * `callee` - The small callee and the image and names in force.
+pub(super) fn result_width(callee: Subject<'_>) -> Option<u8> {
+    let (program, analysis, overlay, entry) = callee;
+    let names = overlay.fingerprint();
+    if let Some(filed) = FILINGS.peek(&analysis.derived, names, entry) {
+        return filed.result;
+    }
+    let d = decompiled_cached(program, analysis, overlay, names, entry);
+    narrow_result(d.as_ref().as_ref()?)
+}
+
+/// Reads the integer width a zero test may safely use in full.
+///
+/// # Arguments
+///
+/// * `d` - The callee before its callers' types are considered.
+fn narrow_result(d: &Decompiled) -> Option<u8> {
+    let sig = d
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("// signature: "))?;
+    super::integer_bits(crate::analysis::schema::result_type(sig)?)
 }
 
 /// Returns the direct calls between the functions of a sweep.
@@ -763,6 +795,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
                 reads::absorb(&read);
                 Filed {
                     types: own.pointer_types(),
+                    result: narrow_result(d),
                     body: fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
                         .then(|| Mutex::new(Arc::new(Body::Raw(d.text.clone(), d.shown.clone())))),
                     holders: AtomicUsize::new(0),

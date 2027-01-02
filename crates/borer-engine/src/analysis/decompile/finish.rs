@@ -368,7 +368,10 @@ fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject
         )
     });
     let text = skip.apply(Pass::NormalizeTemps, text, normalize_temps);
-    let text = skip.apply(Pass::QuietZeroTests, text, quiet_zero_tests);
+    let text = skip.apply(Pass::QuietZeroTests, text, |t| match callers {
+        Some(scope) => quiet_zero_tests_with(t, callee::result_fits(scope)),
+        None => quiet_zero_tests(t),
+    });
     let text = skip.apply(Pass::GuardedCompares, text, signs::guarded_compares);
     let text = skip.apply(
         Pass::DropRepeatedAssignments,

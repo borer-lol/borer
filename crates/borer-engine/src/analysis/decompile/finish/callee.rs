@@ -29,6 +29,35 @@ const TAGS: [&str; 3] = ["struct", "union", "enum"];
 /// Bytes a callee's parameter types are charged in the memo.
 const TYPES_WEIGHT: usize = 256;
 
+/// Checks the width the callee returns before dropping a zero-test cast.
+///
+/// A caller can read just the low dword of a 64-bit sum. The width
+/// inferred from callers alone cannot establish that the high bits are
+/// zero. Use the small callee's own header, before polishing its calls.
+///
+/// # Arguments
+///
+/// * `scope` - The caller and its image, analysis and names.
+pub(super) fn result_fits(scope: Subject<'_>) -> impl FnMut(&str, u8) -> bool {
+    let (program, analysis, overlay, caller) = scope;
+    let mut remaining = CALLEES_MAX;
+    move |name, bits| {
+        let Some(entry) = unit::function_named(program, analysis, overlay, name) else {
+            let word = word_width(bitness(program));
+            return typelib::declared(name, program.format).is_none_or(|decl| {
+                matches!(typelib::pass_of(decl.ret, word, program.format),
+                    Some(typelib::Pass::Int { bits: width, .. }) if width <= bits)
+            });
+        };
+        if entry == caller || remaining == 0 || !fits(analysis, entry, unit::BODY_INSTRUCTIONS_MAX)
+        {
+            return false;
+        }
+        remaining -= 1;
+        sweep::result_width((program, analysis, overlay, entry)).is_some_and(|width| width <= bits)
+    }
+}
+
 /// Writes the callee notes under the signature line.
 ///
 /// A callee is named when one of the function's parameters still typed

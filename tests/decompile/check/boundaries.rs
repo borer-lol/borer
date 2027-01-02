@@ -29,7 +29,7 @@ const WORDS: [u64; 8] = [
 ///
 /// # Arguments
 ///
-/// * `code` - A Windows x64 leaf taking two integers.
+/// * `code` - A Windows x64 function taking two integers.
 /// * `values` - The eight values to pass in each position.
 /// * `source` - The function's result in Rust, in the return width.
 ///
@@ -313,6 +313,54 @@ fn a_byte_test_selects_a_wider_result() {
         if lo8(x) == 0xff { y } else { 0 }
     })
     .expect("signed byte sentinel");
+}
+
+/// One call uses the full sum, so the other must test just the low
+/// byte, word or dword even when the next higher bit is set.
+#[test]
+fn a_zero_test_reads_only_part_of_a_call_result() {
+    let edges = [
+        0,
+        1,
+        0x80,
+        0x100,
+        0x8000,
+        0x1_0000,
+        0x8000_0000,
+        0x1_0000_0000,
+    ];
+    for (test, mask) in [
+        (&[0x85, 0xc0][..], 0xffff_ffff), // ASM: test eax,eax
+        (&[0x84, 0xc0][..], 0xffu64),     // ASM: test al,al
+        (&[0x66, 0x85, 0xc0], 0xffff),    // ASM: test ax,ax
+    ] {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x48, 0x83, 0xfa, 0x01, 0x75, 0x0d, // ASM: cmp rdx,1; jne narrow
+            0xe8, 0x31, 0, 0, 0, // ASM: call sum
+            0x48, 0xff, 0xc0, // ASM: inc rax
+            0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+            0xe8, 0x24, 0, 0, 0, // ASM: narrow: call sum
+        ];
+        code.extend_from_slice(test);
+        code.extend([
+            0x74, 0x07, // ASM: jz zero
+            0x31, 0xc0, // ASM: xor eax,eax
+            0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+            0xb8, 1, 0, 0, 0, // ASM: zero: mov eax,1
+            0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+        ]);
+        code.resize(0x40, 0xcc);
+        code.extend([0x48, 0x8d, 0x04, 0x11, 0xc3]); // ASM: sum: lea rax,[rcx+rdx]; ret
+        compare(&code, &edges, |x, y| {
+            if y == 1 {
+                x + y + 1
+            } else {
+                u64::from((x + y) & mask == 0)
+            }
+        })
+        .expect("narrow zero test of a wide sum");
+    }
 }
 
 /// A byte at offset one and an unaligned word at offset three each

@@ -14,6 +14,7 @@ mod regions;
 mod steps;
 mod strips;
 mod zero;
+pub(super) use zero::{quiet_zero_tests, quiet_zero_tests_with};
 
 pub(super) use super::signature::{signature_params, signature_places};
 pub(super) use infer::{Casts, inferred_type_on, scalar_width, signature_result, type_parameters};
@@ -1947,34 +1948,6 @@ pub(super) fn unwrap_parens(line: &str, name: &str) -> String {
         rest = rest.get(i + wrapped.len()..).unwrap_or("");
     }
     out.push_str(rest);
-    out
-}
-
-/// Drops a width cast from a zero test when the declaration already says it.
-///
-/// `test eax, eax` after a call prints `(uint32_t)f() == 0`. The cast is
-/// the register the test read, and it hides the call: a zero test of a
-/// call, of a pointer, or of a name declared no wider than the cast reads
-/// the same without it. A wider integer keeps the cast because its high
-/// bits can be set where the field tested is zero.
-///
-/// The first zero test of a cast name reads the integer declarations for
-/// the whole pass. Tests of calls need no declarations.
-///
-/// # Arguments
-///
-/// * `text` - A decompiled function, types already applied.
-pub(super) fn quiet_zero_tests(text: &str) -> String {
-    let widths = LazyCell::new(|| infer::integer_widths(text));
-    let mut out = String::with_capacity(text.len());
-    for line in text.lines() {
-        if line.starts_with("//") || !line.contains("= 0") || line.contains('"') {
-            out.push_str(line);
-        } else {
-            zero::strip_zero_casts(&mut out, line, |name| widths.get(name).copied());
-        }
-        out.push('\n');
-    }
     out
 }
 

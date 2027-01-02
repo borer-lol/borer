@@ -1,6 +1,43 @@
 //! Width casts in integer comparisons against zero.
 
-use super::{is_ident, operand_is_whole, tests_zero};
+use std::cell::LazyCell;
+
+use super::{infer, is_ident, operand_is_whole, tests_zero};
+
+/// Drops a width cast from a zero test when the declaration already says it.
+///
+/// Standalone text has no image to ask about calls. The register tested
+/// after a call is taken as the call's result width in that case.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, types already applied.
+pub(in crate::analysis::decompile) fn quiet_zero_tests(text: &str) -> String {
+    quiet_zero_tests_with(text, |_, _| true)
+}
+
+/// Keeps the cast when a call can set bits above the field tested.
+///
+/// # Arguments
+///
+/// * `text` - The typed function.
+/// * `fits` - Whether a call result fits the test width.
+pub(in crate::analysis::decompile) fn quiet_zero_tests_with(
+    text: &str,
+    mut fits: impl FnMut(&str, u8) -> bool,
+) -> String {
+    let widths = LazyCell::new(|| infer::integer_widths(text));
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.starts_with("//") || !line.contains("= 0") || line.contains('"') {
+            out.push_str(line);
+        } else {
+            strip_zero_casts(&mut out, line, |name| widths.get(name).copied(), &mut fits);
+        }
+        out.push('\n');
+    }
+    out
+}
 
 /// Reads one of the fixed-width casts the renderer writes.
 ///
@@ -31,7 +68,13 @@ fn cast_at(text: &str) -> Option<(&'static str, u8)> {
 /// * `out` - The text so far.
 /// * `line` - One line, without string literals.
 /// * `width` - The declared width of a name, when known.
-pub(super) fn strip_zero_casts(out: &mut String, line: &str, width: impl Fn(&str) -> Option<u8>) {
+/// * `fits` - Whether a named call returns no more bits than the test reads.
+fn strip_zero_casts(
+    out: &mut String,
+    line: &str,
+    width: impl Fn(&str) -> Option<u8>,
+    mut fits: impl FnMut(&str, u8) -> bool,
+) {
     let mut rest = line;
     while let Some((at, (mut field, mut bits))) = rest
         .match_indices('(')
@@ -67,7 +110,11 @@ pub(super) fn strip_zero_casts(out: &mut String, line: &str, width: impl Fn(&str
                     None if casts != field => (),
                     _ => keep = "",
                 }
-            } else if casts == field && operand.contains('(') && !operand.starts_with('(') {
+            } else if casts == field
+                && let Some((name, _)) = operand.split_once('(')
+                && !name.is_empty()
+                && fits(name, bits)
+            {
                 keep = "";
             }
         }
