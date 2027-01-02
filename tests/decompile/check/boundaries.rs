@@ -24,8 +24,8 @@ const WORDS: [u64; 8] = [
 
 /// Checks every ordered pair against an independent source expression.
 ///
-/// The returned number is the machine's. Each row must also say that
-/// running the printed C returned the same number on that input.
+/// The machine may print the 64-bit result as a signed decimal. Each row
+/// must also say that running the printed C returned the same bits.
 ///
 /// # Arguments
 ///
@@ -40,7 +40,7 @@ const WORDS: [u64; 8] = [
 /// # Panics
 ///
 /// When a row names the wrong arguments or result.
-fn compare(code: &[u8], values: &[u64; 8], source: fn(u64, u64) -> u64) -> Result<(), String> {
+fn compare(code: &[u8], values: &[u64; 8], source: impl Fn(u64, u64) -> u64) -> Result<(), String> {
     let p = program64(code);
     let a = Analysis::compute(&p);
     let o = Overlay::default();
@@ -72,8 +72,12 @@ fn compare(code: &[u8], values: &[u64; 8], source: fn(u64, u64) -> u64) -> Resul
         assert_eq!(number(left), Some(i128::from(x)), "{row}");
         assert_eq!(number(right), Some(i128::from(y)), "{row}");
         assert_eq!(
-            number(result),
-            Some(i128::from(source(x, y))),
+            number(result).and_then(|v| {
+                u64::try_from(v)
+                    .ok()
+                    .or_else(|| i64::try_from(v).ok().map(i64::cast_unsigned))
+            }),
+            Some(source(x, y)),
             "{row}\n{text}"
         );
     }
@@ -150,6 +154,61 @@ fn a_scaled_sum_wraps_at_32_bits() {
     .expect("wrapping sum");
 }
 
+/// The sum wraps before a wide product reads its zero or sign extension.
+#[test]
+fn a_wide_product_extends_the_wrapped_sum() {
+    let sum = [0x89, 0xc8, 0x01, 0xd0]; // ASM: mov eax,ecx; add eax,edx
+    let scale = [0x48, 0x6b, 0xc0, 7, 0xc3]; // ASM: imul rax,rax,7; ret
+    let unsigned = [&sum[..], &scale].concat();
+    let signed = [&sum[..], &[0x48, 0x98], &scale].concat(); // ASM: cdqe
+    compare(&unsigned, &WORDS, |x, y| {
+        u64::from(lo32(x).wrapping_add(lo32(y))) * 7
+    })
+    .expect("zero-extended product");
+    compare(&signed, &WORDS, |x, y| {
+        (i64::from(lo32(x).wrapping_add(lo32(y)).cast_signed()) * 7).cast_unsigned()
+    })
+    .expect("sign-extended product");
+}
+
+/// Dividing two signed dwords in a wide register can produce 2^31.
+/// Even the remainder needs a wide division for that pair in C.
+#[test]
+fn a_wide_division_of_signed_dwords_agrees_with_the_emulator() {
+    let code = [
+        0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+        0x48, 0x63, 0xca, // ASM: movsxd rcx,edx
+        0x48, 0x99, // ASM: cqo
+        0x48, 0xf7, 0xf9, // ASM: idiv rcx
+    ];
+    let quotient = [&code[..], &[0xc3]].concat(); // ASM: ret
+    let remainder = [&code[..], &[0x48, 0x89, 0xd0, 0xc3]].concat(); // ASM: mov rax,rdx; ret
+    let edges = [
+        1,
+        2,
+        7,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0xffff_fffe,
+        0x1_0000_0001,
+    ];
+    let signed = |x| i64::from(lo32(x).cast_signed());
+    compare(&quotient, &edges, |x, y| {
+        (signed(x) / signed(y)).cast_unsigned()
+    })
+    .expect("wide signed quotient");
+    compare(&remainder, &edges, |x, y| {
+        (signed(x) % signed(y)).cast_unsigned()
+    })
+    .expect("wide signed remainder");
+    let text = crate::decompiled(&program64(&remainder), 0x1_4000_1000);
+    assert!(
+        text.contains("(int64_t)") && text.contains(" % ") && !text.contains("(int64_t)(int64_t)"),
+        "{text}"
+    );
+}
+
 /// One path returns all of `rdx`. The other returns a signed quotient or
 /// remainder in `eax`, so even its negative results have a zero high half.
 #[test]
@@ -180,6 +239,44 @@ fn a_dword_division_in_a_wide_return_agrees_with_the_emulator() {
         }
     })
     .expect("zero-extended remainder");
+}
+
+/// A divisor saved as a dword is guarded and divided at its narrower width.
+#[test]
+fn a_divisor_guard_reads_only_the_signed_field() {
+    let edges = [
+        0,
+        1,
+        0x80,
+        0x100,
+        0x8000,
+        0x1_0000,
+        0x8000_0000,
+        0xffff_ffff,
+    ];
+    for extension in [0xbe, 0xbf] {
+        let code = [
+            0x89, 0x54, 0x24, 0x10, // ASM: mov [rsp+16],edx
+            0x0f, extension, 0x44, 0x24, 0x10, // ASM: movsx eax,byte/word [rsp+16]
+            0x85, 0xc0, 0x75, 0x03, // ASM: test eax,eax; jnz divide
+            0x31, 0xc0, 0xc3, // ASM: xor eax,eax; ret
+            0x48, 0x63, 0xc1, // ASM: divide: movsxd rax,ecx
+            0x48, 0x0f, extension, 0x4c, 0x24, 0x10, // ASM: movsx rcx,byte/word [rsp+16]
+            0x48, 0x99, 0x48, 0xf7, 0xf9, 0xc3, // ASM: cqo; idiv rcx; ret
+        ];
+        compare(&code, &edges, |x, y| {
+            let divisor = if extension == 0xbe {
+                i64::from(lo8(y).cast_signed())
+            } else {
+                i64::from(lo16(y).cast_signed())
+            };
+            i64::from(lo32(x).cast_signed())
+                .checked_div(divisor)
+                .unwrap_or(0)
+                .cast_unsigned()
+        })
+        .expect("narrow divisor guard");
+    }
 }
 
 /// A byte at offset one and an unaligned word at offset three each

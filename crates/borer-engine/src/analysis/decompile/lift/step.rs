@@ -850,13 +850,7 @@ impl Exec<'_, '_> {
                 let b = self.val(instr, 0);
                 let signed = mn == Mnemonic::Idiv;
                 let (a, b) = (widen(a, 16, signed), widen(b, 8, signed));
-                let (q, r) = if mn == Mnemonic::Div {
-                    (Op::Div, Op::Rem)
-                } else {
-                    (Op::SDiv, Op::SRem)
-                };
-                let quot = fold(q, a.clone(), b.clone(), 16);
-                let rem = fold(r, a, b, 16);
+                let (quot, rem) = division(mn, a, b, 16);
                 self.flags = Flags::Unknown;
                 self.reg_write_all(vec![
                     (Register::AH, rem),
@@ -874,13 +868,7 @@ impl Exec<'_, '_> {
                     spread,
                 );
                 let b = widen(self.val(instr, 0), bits, mn == Mnemonic::Idiv);
-                let (q, r) = if mn == Mnemonic::Div {
-                    (Op::Div, Op::Rem)
-                } else {
-                    (Op::SDiv, Op::SRem)
-                };
-                let quot = fold(q, a.clone(), b.clone(), bits);
-                let rem = fold(r, a, b, bits);
+                let (quot, rem) = division(mn, a, b, bits);
                 self.flags = Flags::Unknown;
                 self.reg_write_all(vec![
                     (sized_register(self.rdx(), bits), rem),
@@ -1752,6 +1740,36 @@ impl Exec<'_, '_> {
         self.flags = shift_flags(mn, dst, &cnt, &v, bits, &self.flags, self.flags_needed);
         self.write_op0(instr, v);
     }
+}
+
+/// Forms the quotient and remainder at the instruction's width.
+///
+/// Two sign-extended fields can print as C `int` operands. Keep the wide
+/// dividend explicit where the quotient of `INT32_MIN` and -1 can be 2^31.
+/// Even `%` requires that quotient to fit. A dword `idiv` cannot return it.
+///
+/// # Arguments
+///
+/// * `mn` - The signed or unsigned divide instruction.
+/// * `a` - The dividend with its high half accounted for.
+/// * `b` - The divisor at its signed or unsigned width.
+/// * `bits` - The dividend width in bits.
+fn division(mn: Mnemonic, a: Expr, b: Expr, bits: u8) -> (Expr, Expr) {
+    let (q, r) = if mn == Mnemonic::Div {
+        (Op::Div, Op::Rem)
+    } else {
+        (Op::SDiv, Op::SRem)
+    };
+    let a = if mn == Mnemonic::Idiv
+        && bits == 64
+        && matches!(a, Expr::Sext(_, 32))
+        && matches!(b, Expr::Sext(_, 8 | 16 | 32) | Expr::Const(u64::MAX))
+    {
+        Expr::Sext(Box::new(a), 64)
+    } else {
+        a
+    };
+    (fold(q, a.clone(), b.clone(), bits), fold(r, a, b, bits))
 }
 
 /// Returns `e` taken at its width: sign-extended from `bits` when `signed`,

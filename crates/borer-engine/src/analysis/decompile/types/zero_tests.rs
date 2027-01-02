@@ -1,5 +1,23 @@
 use super::quiet_zero_tests;
 
+/// A narrowing byte or word guard is still needed on a dword. An equal
+/// width cast may go on zero alone, never on a longer hexadecimal literal.
+#[test]
+fn zero_tests_compare_the_field_with_the_declaration() {
+    let text = concat!(
+        "// signature: int f(uint32_t a1, int16_t a2)\n",
+        "uint32_t x, y;\n",
+        "if ((uint32_t)(int64_t)(int8_t)y != 0 && (uint16_t)x == 0) {\n",
+        "  return (int16_t)a1 != 0 || (uint8_t)a2 == 0;\n",
+        "}\n",
+        "return (uint16_t)a2 == 0 || (uint16_t)a2 == 0xffff;\n",
+    );
+    assert_eq!(
+        quiet_zero_tests(text),
+        text.replace("(uint16_t)a2 == 0 ||", "a2 == 0 ||")
+    );
+}
+
 /// A cast on a wide parameter or local stays even after another cast on
 /// the same line goes. Header comments and empty lines stay in place.
 #[test]

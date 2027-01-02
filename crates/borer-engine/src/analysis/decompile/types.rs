@@ -702,9 +702,7 @@ fn char_indexes(line: &str, chars: &BTreeMap<String, &'static str>) -> String {
         let stored = [" = ", " += ", " -= ", " |= ", " &= ", " ^= "]
             .iter()
             .any(|op| tail.starts_with(op));
-        let zero_test = [" != 0", " == 0"].iter().any(|op| {
-            tail.strip_prefix(op).is_some_and(boundary_after) && operand_is_whole(prefix)
-        });
+        let zero_test = tests_zero(tail.trim_start()) && operand_is_whole(prefix);
         out.push_str(line.get(from..at).unwrap_or(""));
         if reads == read || stored || zero_test {
             out.push_str(&element);
@@ -1956,63 +1954,40 @@ pub(super) fn unwrap_parens(line: &str, name: &str) -> String {
 /// `test eax, eax` after a call prints `(uint32_t)f() == 0`. The cast is
 /// the register the test read, and it hides the call: a zero test of a
 /// call, of a pointer, or of a name declared no wider than the cast reads
-/// the same without it. A `uint64_t` or `int64_t` that nothing narrowed
-/// keeps the cast, because its high half can be set where the low half is
-/// zero.
+/// the same without it. A wider integer keeps the cast because its high
+/// bits can be set where the field tested is zero.
 ///
-/// The first zero test of a cast name reads the wide declarations for
+/// The first zero test of a cast name reads the integer declarations for
 /// the whole pass. Tests of calls need no declarations.
 ///
 /// # Arguments
 ///
 /// * `text` - A decompiled function, types already applied.
 pub(super) fn quiet_zero_tests(text: &str) -> String {
-    let wide = LazyCell::new(|| wide_names(text));
+    let widths = LazyCell::new(|| infer::integer_widths(text));
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         if line.starts_with("//") || !line.contains("= 0") {
             out.push_str(line);
         } else {
-            strip_zero_casts(&mut out, line, |name| wide.contains(name));
+            strip_zero_casts(&mut out, line, |name, bits| {
+                widths.get(name).is_some_and(|&width| width > bits)
+            });
         }
         out.push('\n');
     }
     out
 }
 
-/// The names a 64-bit integer declaration still lists.
+/// Tells whether the operand is compared with zero, excluding literals like `0xff`.
 ///
 /// # Arguments
 ///
-/// * `text` - The function.
-fn wide_names(text: &str) -> BTreeSet<&str> {
-    let mut out = BTreeSet::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("uint64_t ")
-            .or_else(|| trimmed.strip_prefix("int64_t "))
-            .and_then(|r| r.strip_suffix(';'))
-        {
-            out.extend(rest.split(", ").map(str::trim).filter(|n| is_ident(n)));
-        }
-        let Some(params) = trimmed
-            .strip_prefix("// signature: ")
-            .and_then(|sig| sig.rsplit_once('('))
-            .and_then(|(_, rest)| rest.rsplit_once(')').map(|(inner, _)| inner))
-        else {
-            continue;
-        };
-        for param in params.split(',') {
-            let Some((ty, name)) = param.trim().rsplit_once(' ') else {
-                continue;
-            };
-            if matches!(ty.trim(), "uint64_t" | "int64_t") && is_ident(name.trim()) {
-                out.insert(name.trim());
-            }
-        }
-    }
-    out
+/// * `tail` - The text following the operand, leading spaces removed.
+fn tests_zero(tail: &str) -> bool {
+    ["== 0", "!= 0"]
+        .iter()
+        .any(|op| tail.strip_prefix(op).is_some_and(boundary_after))
 }
 
 /// Appends one line with redundant width casts on zero tests removed.
@@ -2021,19 +1996,19 @@ fn wide_names(text: &str) -> BTreeSet<&str> {
 ///
 /// * `out` - The text so far.
 /// * `rest` - One line.
-/// * `wide` - Whether a name is still declared as a 64-bit integer.
-fn strip_zero_casts(out: &mut String, mut rest: &str, wide: impl Fn(&str) -> bool) {
-    const CASTS: [&str; 6] = [
-        "(uint32_t)",
-        "(int32_t)",
-        "(uint16_t)",
-        "(int16_t)",
-        "(uint8_t)",
-        "(int8_t)",
+/// * `wide` - Whether a name is declared wider than the cast.
+fn strip_zero_casts(out: &mut String, mut rest: &str, wide: impl Fn(&str, u8) -> bool) {
+    const CASTS: [(&str, u8); 6] = [
+        ("(uint32_t)", 32),
+        ("(int32_t)", 32),
+        ("(uint16_t)", 16),
+        ("(int16_t)", 16),
+        ("(uint8_t)", 8),
+        ("(int8_t)", 8),
     ];
-    while let Some((at, cast)) = rest.match_indices('(').find_map(|(at, _)| {
+    while let Some((at, (cast, bits))) = rest.match_indices('(').find_map(|(at, _)| {
         let tail = rest.get(at..)?;
-        Some((at, CASTS.into_iter().find(|&c| tail.starts_with(c))?))
+        Some((at, CASTS.into_iter().find(|&(c, _)| tail.starts_with(c))?))
     }) {
         let after = rest.get(at + cast.len()..).unwrap_or("");
         let Some(end) = operand_end(after) else {
@@ -2043,9 +2018,9 @@ fn strip_zero_casts(out: &mut String, mut rest: &str, wide: impl Fn(&str) -> boo
         };
         let operand = after.get(..end).unwrap_or("");
         let following = after.get(end..).unwrap_or("").trim_start();
-        let zero = following.starts_with("== 0") || following.starts_with("!= 0");
         let call = operand.contains('(') && !operand.starts_with('(');
-        let drop_cast = zero && (call || (is_ident(operand) && !wide(operand)));
+        let drop_cast =
+            tests_zero(following) && (call || (is_ident(operand) && !wide(operand, bits)));
         out.push_str(rest.get(..at).unwrap_or(""));
         if !drop_cast {
             out.push_str(cast);

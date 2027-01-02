@@ -847,6 +847,41 @@ fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
     Some((ty.trim(), std::iter::once(first).chain(names)))
 }
 
+/// Returns the widths of declared integers that can lose bits in a zero test.
+///
+/// # Arguments
+///
+/// * `text` - The function.
+pub(super) fn integer_widths(text: &str) -> BTreeMap<&str, u8> {
+    let mut out = BTreeMap::new();
+    let width = |ty: &str| match ty {
+        "uint64_t" | "int64_t" => Some(64),
+        _ => integer_bits(ty).filter(|&bits| bits > 8),
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((ty, names)) = declaration(trimmed)
+            && let Some(bits) = width(ty)
+        {
+            out.extend(names.filter(|n| is_ident(n)).map(|n| (n, bits)));
+        }
+        let Some(range) = signature::parameter_range(trimmed) else {
+            continue;
+        };
+        for param in trimmed[range].split(',') {
+            let Some((ty, name)) = param.trim().rsplit_once(' ') else {
+                continue;
+            };
+            if let Some(bits) = width(ty.trim())
+                && is_ident(name)
+            {
+                out.insert(name, bits);
+            }
+        }
+    }
+    out
+}
+
 /// The narrow integer a C type name denotes, as [`inferred_type_on`] spells it.
 ///
 /// # Arguments
