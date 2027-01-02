@@ -121,7 +121,7 @@ use emit::*;
 pub use enums::*;
 use fields::*;
 pub use finish::*;
-use go::GoCheck;
+use go::{GoCheck, fold_go_check};
 use kept::{Cut, Declared, LINE_MAX, Operand, fates};
 use line::*;
 pub(crate) use literal::empty_literal_at;
@@ -1369,40 +1369,6 @@ fn decompile_in_run(
     done
 }
 
-/// Finds the Go stack check and excludes a verified arm64 retry from
-/// dataflow so its reloads never join the incoming arguments at entry.
-/// The decoded blocks and the analysis's original edges stay intact.
-///
-/// # Arguments
-///
-/// * `ctx` - The function's context.
-/// * `f` - The function being lifted.
-/// * `code` - Each block's instructions.
-/// * `idx` - Block indices by start address.
-/// * `succs` - The decompiler's local successors, before computing predecessors.
-///
-/// # Returns
-///
-/// The branch and header note, or `None` if no check was recognized.
-fn fold_go_check<L: Lifter>(
-    ctx: &Ctx<'_>,
-    f: &Function,
-    code: &[Vec<L::Insn>],
-    idx: &BTreeMap<u64, usize>,
-    succs: &mut [Vec<usize>],
-) -> Option<GoCheck> {
-    let check = L::go_check(ctx, f.entry, code, idx)?;
-    if ctx.program.arch == crate::program::Arch::Arm64 {
-        let fall = idx.get(&f.blocks.get(ctx.entry_block)?.end)?;
-        let exits = succs.get_mut(ctx.entry_block)?;
-        if exits.len() != 2 || !exits.contains(fall) {
-            return None;
-        }
-        exits.retain(|s| s == fall);
-    }
-    Some(check)
-}
-
 /// [`decompile_with`] for one instruction set's lifter.
 ///
 /// # Arguments
@@ -1432,20 +1398,7 @@ fn decompile_in<L: Lifter>(
     let f = analysis.function(entry)?;
     let (blocks, n) = (&f.blocks, f.blocks.len());
 
-    let idx: BTreeMap<u64, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let mut succs: Vec<Vec<usize>> = blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
+    let (idx, mut succs) = lift::indexed_edges(f);
     let mut ctx = new_ctx(
         program,
         analysis,

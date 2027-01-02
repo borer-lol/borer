@@ -3,6 +3,7 @@
 use super::*;
 
 /// A recognized guard and the annotation retained in the decompilation.
+#[derive(Clone)]
 pub(super) struct GoCheck {
     /// Conditional branch to the stack growth code.
     pub(super) branch: u64,
@@ -10,6 +11,51 @@ pub(super) struct GoCheck {
     pub(super) underflow: Option<u64>,
     /// Human-readable evidence of the folded check.
     pub(super) note: String,
+}
+
+impl GoCheck {
+    /// Tests whether this guard owns the branch.
+    ///
+    /// # Arguments
+    ///
+    /// * `ip` - The branch instruction's address.
+    pub(super) fn matches(&self, ip: u64) -> bool {
+        self.branch == ip || self.underflow == Some(ip)
+    }
+}
+
+/// Finds the Go stack check and excludes a verified arm64 retry from
+/// dataflow so its reloads never join the incoming arguments at entry.
+/// The decoded blocks and the analysis's original edges stay intact.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context.
+/// * `f` - The function being lifted.
+/// * `code` - Each block's instructions.
+/// * `idx` - Block indices by start address.
+/// * `succs` - The decompiler's local successors, before computing predecessors.
+///
+/// # Returns
+///
+/// The branch and header note, or `None` if no check was recognized.
+pub(super) fn fold_go_check<L: Lifter>(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: &[Vec<L::Insn>],
+    idx: &BTreeMap<u64, usize>,
+    succs: &mut [Vec<usize>],
+) -> Option<GoCheck> {
+    let check = L::go_check(ctx, f.entry, code, idx)?;
+    if ctx.program.arch == crate::program::Arch::Arm64 {
+        let fall = idx.get(&f.blocks.get(ctx.entry_block)?.end)?;
+        let exits = succs.get_mut(ctx.entry_block)?;
+        if exits.len() != 2 || !exits.contains(fall) {
+            return None;
+        }
+        exits.retain(|s| s == fall);
+    }
+    Some(check)
 }
 
 /// Checks an exact Go runtime entry rather than accepting a name prefix.
