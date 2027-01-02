@@ -464,7 +464,7 @@ fn each_until(s: &Stmt, f: &mut dyn FnMut(&Stmt) -> bool) -> bool {
 }
 
 /// Returns the statement lists a statement holds directly, an `else if`'s
-/// included. The two arms of an `if` fit inline on every walk of the tree.
+/// included.
 ///
 /// # Arguments
 ///
@@ -473,44 +473,33 @@ fn each_until(s: &Stmt, f: &mut dyn FnMut(&Stmt) -> bool) -> bool {
 /// # Returns
 ///
 /// The lists, in the order the statement prints them.
-pub(super) fn lists(s: &mut Stmt) -> SmallVec<[&mut Vec<Stmt>; 2]> {
-    let mut out = SmallVec::new();
-    push_lists(s, &mut out);
-    out
-}
-
-/// Appends child lists in print order, sharing one buffer down an `else if` chain.
-///
-/// # Arguments
-///
-/// * `s` - The statement.
-/// * `out` - The lists collected so far.
-fn push_lists<'a>(s: &'a mut Stmt, out: &mut SmallVec<[&'a mut Vec<Stmt>; 2]>) {
+pub(super) fn lists(s: &mut Stmt) -> Vec<&mut Vec<Stmt>> {
     match &mut s.kind {
         StmtKind::If { then, other, .. } => {
-            out.push(then);
+            let mut out = vec![then];
             match other {
                 None => {}
                 Some(Else::Block(b)) => out.push(b),
-                Some(Else::If(next)) => push_lists(next, out),
+                Some(Else::If(next)) => out.extend(lists(next)),
             }
+            out
         }
-        StmtKind::Guard { then, .. } => push_lists(then, out),
+        StmtKind::Guard { then, .. } => lists(then),
         StmtKind::While { body, .. }
         | StmtKind::DoWhile { body, .. }
         | StmtKind::For { body, .. }
-        | StmtKind::Block(body) => out.push(body),
-        StmtKind::Switch { arms, .. } => {
-            for a in arms {
-                match &mut a.body {
-                    ArmBody::Inline(x) => push_lists(x, out),
-                    ArmBody::Block(b) => out.push(b),
-                }
-            }
-        }
+        | StmtKind::Block(body) => vec![body],
+        StmtKind::Switch { arms, .. } => arms
+            .iter_mut()
+            .flat_map(|a| match &mut a.body {
+                ArmBody::Inline(x) => lists(x),
+                ArmBody::Block(b) => vec![b],
+            })
+            .collect(),
         StmtKind::Try { body, handlers, .. } => {
-            out.push(body);
+            let mut out = vec![body];
             out.extend(handlers.iter_mut().map(|h| &mut h.body));
+            out
         }
         StmtKind::Expr(_)
         | StmtKind::Return(_)
@@ -521,7 +510,7 @@ fn push_lists<'a>(s: &'a mut Stmt, out: &mut SmallVec<[&'a mut Vec<Stmt>; 2]>) {
         | StmtKind::Comment(_)
         | StmtKind::Asm(_)
         | StmtKind::Blank
-        | StmtKind::Raw(_) => {}
+        | StmtKind::Raw(_) => Vec::new(),
     }
 }
 

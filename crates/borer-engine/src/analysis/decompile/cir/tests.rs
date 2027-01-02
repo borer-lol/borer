@@ -471,25 +471,6 @@ goto L_1010;
     assert!(text.ends_with(TEXT), "{text}");
 }
 
-/// An `if` keeps both arms inline and a longer chain keeps their print order.
-#[test]
-fn branch_lists_keep_their_order_across_inline_storage() {
-    let mut body = build(concat!(
-        "if (a) {\n  a1();\n} else {\n  a2();\n}\n",
-        "if (b) {\n  b1();\n} else if (c) {\n  b2();\n} else {\n  b3();\n}\n",
-    ));
-    let mut text = String::new();
-    for (stmt, count) in body.stmts.iter_mut().zip([2, 3]) {
-        let lists = wrap::lists(stmt);
-        assert_eq!(lists.len(), count);
-        assert_eq!(lists.spilled(), count > 2);
-        for list in lists {
-            print::stmts(list, 0, &mut text);
-        }
-    }
-    assert_eq!(text, "a1();\na2();\nb1();\nb2();\nb3();\n");
-}
-
 /// A label inside a nested block names that block's code only: the
 /// statement after the block is back on the label it opened under.
 #[test]
