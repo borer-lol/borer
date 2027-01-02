@@ -103,6 +103,33 @@ fn a_returned_flag_chain_still_loses_its_zero_tests() {
     }
 }
 
+/// A comparison inside a bitwise expression cannot invert the entire
+/// condition. A grouped mask or a pointer operand can still be compared.
+#[test]
+fn a_bitwise_condition_inverts_as_a_whole() {
+    let packs = borer_engine::pack::Packs::default();
+    let check = |cond: &str, inverse: &str| {
+        let raw = format!("x = {cond} ? x : y;\n");
+        assert_eq!(
+            polish(&raw, 64, &packs),
+            format!("if ({inverse}) {{\n  x = y;\n}}\n"),
+            "{cond}"
+        );
+    };
+    for op in ["&", "|", "^"] {
+        for cond in [format!("n {op} mask == 0"), format!("n < limit {op} mask")] {
+            check(&cond, &format!("!({cond})"));
+        }
+        check(
+            &format!("(n {op} mask) == 0"),
+            &format!("(n {op} mask) != 0"),
+        );
+    }
+    check("n & mask == 0 || *p > 3", "!(n & mask == 0 || *p > 3)");
+    check("(n & mask) == 0 && *p != 0", "(n & mask) != 0 || *p == 0");
+    check("p == &item || *p > 3", "p != &item && *p <= 3");
+}
+
 /// A nonzero value is evaluated again when chosen. An increment, an
 /// assignment, an indirect call or a volatile read must run again too.
 #[test]
