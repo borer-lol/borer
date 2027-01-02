@@ -26,6 +26,7 @@
 //! and no value moves into or out of the region.
 
 use smallvec::{SmallVec, smallvec};
+use std::collections::btree_map::Entry;
 
 use super::lexer::{Lex, Line, Tok};
 use super::traces::{Handler, Stmt, statements};
@@ -829,17 +830,20 @@ const REACH: usize = 8;
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
-/// * `then` - Takes the split text, or `text` where nothing splits, with
-///   the names a fold tracks ([`foldable`]).
+/// * `then` - Takes the split text with the names a fold tracks
+///   ([`foldable`]).
 ///
 /// # Returns
 ///
-/// What `then` returns, or `None` when the text declares no such name or
-/// holds no body.
+/// What `then` returns, or `None` when there is no body or nothing to
+/// fold. With no change and no declared `varN`, a fold would read the
+/// same graph and find only pinned webs again, or fail to read it again.
 fn after_split<R>(text: &str, then: impl FnOnce(Source<'_>) -> R) -> Option<R> {
-    let mut source = Source::read(text, foldable)?;
-    source.track(splits);
+    let mut source = Source::read(text, splits)?;
     let Some((rewrite, fresh_of)) = renamed(&source) else {
+        if !source.types.keys().any(|n| is_var_name(n)) {
+            return None;
+        }
         source.track(foldable);
         return Some(then(source));
     };
@@ -848,9 +852,7 @@ fn after_split<R>(text: &str, then: impl FnOnce(Source<'_>) -> R) -> Option<R> {
     split.change(&respelled, &rewrite.gone);
     let head = split.declaring(&fresh_of);
     drop((fresh_of, rewrite.gone));
-    let mut split = split.under(&head);
-    split.track(foldable);
-    Some(then(split))
+    Some(then(split.under(&head)))
 }
 
 /// [`split_webs`] before the folding, `None` where the text stays as it is.
@@ -1100,7 +1102,7 @@ struct Text<'t> {
     touch: Vec<Vec<usize>>,
 }
 
-/// One tracked token in the final text: where it is and its web.
+/// One token of an unpinned web in the final text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Seen {
     /// The body line.
@@ -1111,8 +1113,6 @@ struct Seen {
     var: usize,
     /// The web's root.
     root: usize,
-    /// Whether the web keeps the register's name.
-    pinned: bool,
 }
 
 impl<'t> Text<'t> {
@@ -1378,8 +1378,7 @@ impl<'t> Text<'t> {
         changed
     }
 
-    /// Lists every tracked token left in the text with its web, in text
-    /// order.
+    /// Lists the tokens that take new names with their webs, in text order.
     fn seen(&self) -> Vec<Seen> {
         let mut seen: Vec<Seen> = Vec::new();
         let mut w = Webs::over(self.graph.nodes.len());
@@ -1406,13 +1405,14 @@ impl<'t> Text<'t> {
                     .map(|(_, k)| (*k, false));
                 for (tok, def) in defs.chain(reads) {
                     let root = if def { w.def_at(i) } else { w.read_at(i) };
-                    let pinned = w.pinned(root);
+                    if w.pinned(root) {
+                        continue;
+                    }
                     seen.push(Seen {
                         line,
                         tok,
                         var: v,
                         root,
-                        pinned,
                     });
                 }
             }
@@ -1431,6 +1431,9 @@ impl<'t> Text<'t> {
     /// `None` when nothing changes.
     fn rename(&self) -> Option<(Rewrite, FreshNames)> {
         let seen = self.seen();
+        if seen.is_empty() && self.dropped.is_empty() && self.gone.is_empty() {
+            return None;
+        }
         let taken: BTreeSet<&str> = self
             .lines
             .iter()
@@ -1440,20 +1443,13 @@ impl<'t> Text<'t> {
             .collect();
         let mut named: BTreeMap<(usize, usize), (usize, String)> = BTreeMap::new();
         let mut fresh = fresh_names(&taken);
-        for s in &seen {
-            if !s.pinned && !named.contains_key(&(s.var, s.root)) {
-                named.extend(fresh.next().map(|name| ((s.var, s.root), name)));
-            }
-        }
-        if named.is_empty() && self.dropped.is_empty() && self.gone.is_empty() {
-            return None;
-        }
         let mut edits: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
-        for s in &seen {
-            if let (Some((_, name)), Some(t)) = (
-                named.get(&(s.var, s.root)),
-                self.lines.get(s.line).and_then(|l| l.toks.get(s.tok)),
-            ) {
+        for s in seen {
+            let (_, name) = match named.entry((s.var, s.root)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(fresh.next()?),
+            };
+            if let Some(t) = self.lines.get(s.line).and_then(|l| l.toks.get(s.tok)) {
                 edits
                     .entry(s.line)
                     .or_default()
@@ -1486,12 +1482,9 @@ impl<'t> Text<'t> {
             .filter_map(|&i| self.graph.nodes.get(i).and_then(|n| n.line))
             .collect();
         let mut fresh_of = FreshNames::new();
-        for ((v, _), (number, name)) in &named {
-            if let Some(var) = self.vars.names.get(*v) {
-                fresh_of
-                    .entry(var.clone())
-                    .or_default()
-                    .push((*number, name.clone()));
+        for ((v, _), name) in named {
+            if let Some(var) = self.vars.names.get(v) {
+                fresh_of.entry(var.clone()).or_default().push(name);
             }
         }
         Some((Rewrite { edits, gone }, fresh_of))

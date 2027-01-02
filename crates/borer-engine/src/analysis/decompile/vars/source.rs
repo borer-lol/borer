@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::lexer::{Lex, Line};
 use super::super::line::header_len;
 use super::super::traces::blank;
-use super::{Parts, declaration, is_var_name, parts, return_type};
+use super::{Parts, declaration, foldable, is_var_name, parts, return_type};
 
 /// Per variable, the numbers and names it takes: a split register's one per
 /// web, a renumbered variable's one.
@@ -185,11 +185,13 @@ impl<'t> Source<'t> {
     ///
     /// # Returns
     ///
-    /// The lines, or `None` when the text has nothing to track or no body.
+    /// The lines, or `None` when the text declares no [`foldable`] name
+    /// or has no body. A text with only `varN` names still goes to folding
+    /// when the split tracks no register.
     pub(super) fn read(text: &'t str, track: fn(&str) -> bool) -> Option<Self> {
         let Parts { head, decls, body } = parts(text)?;
         let types = declared(head.get(decls..)?);
-        if !types.keys().any(|n| track(n)) {
+        if !types.keys().any(|n| foldable(n)) {
             return None;
         }
         let mut source = Self {
@@ -221,8 +223,7 @@ impl<'t> Source<'t> {
             .collect();
     }
 
-    /// Puts the body under another header, whose declarations are then the
-    /// text's, with every name they declare still there.
+    /// Puts the body under the split header and tracks its foldable names.
     ///
     /// # Arguments
     ///
@@ -230,13 +231,15 @@ impl<'t> Source<'t> {
     pub(super) fn under(self, head: &'t [String]) -> Self {
         let head: Vec<&'t str> = head.iter().map(String::as_str).collect();
         let decls = header_len(&head);
-        Self {
+        let mut source = Self {
             types: declared(head.get(decls..).unwrap_or_default()),
             head,
             decls,
             left: BTreeSet::new(),
             ..self
-        }
+        };
+        source.track(foldable);
+        source
     }
 
     /// Tells whether a line changed or went since the text was read.
@@ -495,6 +498,30 @@ mod tests {
             assert!(checked.is_some(), "{text}");
         }
         assert!(rewritten > 0, "no text split");
+    }
+
+    /// An unchanged register web needs no second reading. The same text
+    /// with a declared variable can still fold that variable.
+    #[test]
+    fn only_a_declared_variable_can_fold_after_an_unchanged_split() {
+        let pinned = "uint64_t rax;\n\nsub_1(rax);\nreturn 7;\n";
+        assert!(after_split(pinned, |_| ()).is_none());
+        assert_eq!(split_webs(pinned), pinned);
+        let mixed = "uint64_t var1, rax;\n\nvar1 = 7;\nsub_1(rax);\nreturn var1;\n";
+        assert_eq!(split_webs(mixed), pinned);
+        let variable = "uint64_t var1;\n\nvar1 = 7;\nreturn var1;\n";
+        assert_eq!(split_webs(variable), "\nreturn 7;\n");
+    }
+
+    /// Two reads of a new web share the first free name even when a
+    /// pinned register is read before it and the text already uses `var1`.
+    #[test]
+    fn a_pinned_register_takes_no_number() {
+        let text = "uint64_t rax, rcx, var1;\n\n\
+            sub_1(rax);\nrcx = sub_2();\nsub_3(rcx, rcx, var1, rax);\n";
+        let want = "uint64_t var2, rax, var1;\n\n\
+            sub_1(rax);\nvar2 = sub_2();\nsub_3(var2, var2, var1, rax);\n";
+        assert_eq!(split_webs(text), want);
     }
 
     /// A text with no newline at its end, all of whose lines go, leaves its
