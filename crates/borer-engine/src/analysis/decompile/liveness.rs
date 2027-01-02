@@ -167,13 +167,13 @@ fn live_out(succs: &[usize], regs: &[FxHashMap<Key, u8>]) -> FxHashMap<Key, u8> 
 /// Slot accesses of one block as recorded by the lifter.
 #[derive(Debug, Default, Clone)]
 pub(super) struct SlotRec {
-    /// Slot offsets read before being written in the block.
+    /// Slots read before being written, filled by [`widen_slots`].
     pub(super) uses: BTreeSet<i64>,
-    /// Slot offsets written in the block.
+    /// Slots written in full, filled by [`widen_slots`].
     pub(super) defs: BTreeSet<i64>,
-    /// The widest read in bits at each offset in `uses`.
+    /// The widest read in bits at each offset read before being written.
     pub(super) reads: BTreeMap<i64, u8>,
-    /// The longest store in bytes at each offset in `defs`.
+    /// The longest store in bytes at each offset written.
     pub(super) stores: BTreeMap<i64, i64>,
     /// The block's calls and other reads of the frame, against its
     /// stores; [`widen_slots`] finds the slots those stores cover.
@@ -206,8 +206,8 @@ impl SlotRec {
     /// * `escapes` - The frame addresses that escaped by its end.
     fn of(program: &Program, out: BlockOut, escapes: Escapes) -> SlotRec {
         SlotRec {
-            uses: out.slot_use.keys().copied().collect(),
-            defs: out.slot_def.keys().copied().collect(),
+            uses: BTreeSet::new(),
+            defs: BTreeSet::new(),
             reads: out.slot_use,
             stores: out.slot_def,
             frame_reads: out.frame_reads,
@@ -453,7 +453,8 @@ fn held_fact<L: Lifter>(
 /// block's stores before it cover whole. A slot spans the widest access to
 /// it anywhere in the function.
 ///
-/// PERF: what the stores cover is found once per block, store by store
+/// PERF: only the first round's final records need the two sets, so they
+/// are built here once per block. What the stores cover is found store by store
 /// ([`lift::FrameReads::cover`]), and each call reads it by its count of stores
 /// before it, so no call holds or scans a set of the frame.
 ///
@@ -473,16 +474,15 @@ fn widen_slots(recorded: &mut [SlotRec]) {
     let reach = span.values().copied().max().unwrap_or(1);
     let near = |o: i64, n: i64| span.range(o.saturating_sub(reach - 1)..o.saturating_add(n));
     for r in recorded.iter_mut() {
-        let read: Vec<i64> = r
-            .reads
-            .iter()
-            .flat_map(|(&u, &b)| {
+        for (&u, &b) in &r.reads {
+            r.uses.insert(u);
+            r.uses.extend(
                 near(u, bytes(b))
-                    .filter(move |&(&o, &len)| o.saturating_add(len) > u)
-                    .map(|(&o, _)| o)
-            })
-            .collect();
-        let written: Vec<i64> = r
+                    .filter(|&(&o, &len)| o != u && o.saturating_add(len) > u)
+                    .map(|(&o, _)| o),
+            );
+        }
+        r.defs = r
             .stores
             .iter()
             .flat_map(|(&d, &n)| {
@@ -492,8 +492,6 @@ fn widen_slots(recorded: &mut [SlotRec]) {
                     .map(|(&o, _)| o)
             })
             .collect();
-        r.uses.extend(read);
-        r.defs = written.into_iter().collect();
         if r.frame_reads.reads().is_empty() {
             continue;
         }
@@ -1874,6 +1872,24 @@ mod tests {
         r.uses = r.reads.keys().copied().collect();
         r.defs = r.stores.keys().copied().collect();
         r
+    }
+
+    /// Only widening builds the slot sets. A read keeps its own offset
+    /// even where its end saturates, and a partial store defines no whole
+    /// slot at its own offset.
+    #[test]
+    fn slot_sets_are_built_only_when_widened() {
+        let p = crate::program::Program::raw_x64(&[]);
+        let out = lift::BlockOut {
+            slot_use: BTreeMap::from([(0, 64), (i64::MAX, 8)]),
+            slot_def: BTreeMap::from([(0, 2), (4, 4)]),
+            ..lift::BlockOut::default()
+        };
+        let mut recorded = [SlotRec::of(&p, out, super::Escapes::default())];
+        assert!(recorded[0].uses.is_empty() && recorded[0].defs.is_empty());
+        widen_slots(&mut recorded);
+        assert_eq!(recorded[0].uses, BTreeSet::from([0, 4, i64::MAX]));
+        assert_eq!(recorded[0].defs, BTreeSet::from([4]));
     }
 
     /// Widening by stores counted agrees with widening by the bytes read.

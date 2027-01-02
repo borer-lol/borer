@@ -238,8 +238,8 @@ impl<L: Lifter> Start<'_, L> {
 impl SlotRec {
     /// Tells whether two runs of a block recorded the same.
     ///
-    /// The slots in `uses` and `defs` are those of `reads` and `stores`,
-    /// until [`widen_slots`](super::widen_slots) widens them, as one of the two may have been.
+    /// Only [`widen_slots`](super::widen_slots) fills `uses` and `defs`,
+    /// so a fresh lift and one kept from the first round may differ there.
     ///
     /// # Arguments
     ///
