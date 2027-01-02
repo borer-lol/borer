@@ -532,12 +532,47 @@ enum Tok<'t> {
     Punct(&'static str),
 }
 
-/// The operators and punctuation, longest first.
-const PUNCTS: [&str; 47] = [
-    "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=",
-    "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "+", "-", "*", "/", "%", "&", "|", "^", "~",
-    "!", "<", ">", "=", "?", ":", "(", ")", "[", "]", "{", "}", ",", ";", ".",
-];
+/// Reads the longest punctuation token starting at the next byte.
+///
+/// Only spellings with that first byte compete, longest first.
+///
+/// # Arguments
+///
+/// * `text` - The unread part of the expression.
+///
+/// # Returns
+///
+/// The token's spelling, or `None` if no punctuation starts there.
+fn punctuation(text: &str) -> Option<&'static str> {
+    let choices: &[&str] = match *text.as_bytes().first()? {
+        b'<' => &["<<=", "<<", "<=", "<"],
+        b'>' => &[">>=", ">>", ">=", ">"],
+        b'-' => &["->", "--", "-=", "-"],
+        b'+' => &["++", "+=", "+"],
+        b'&' => &["&&", "&=", "&"],
+        b'|' => &["||", "|=", "|"],
+        b'*' => &["*=", "*"],
+        b'/' => &["/=", "/"],
+        b'%' => &["%=", "%"],
+        b'^' => &["^=", "^"],
+        b'=' => &["==", "="],
+        b'!' => &["!=", "!"],
+        b':' => &["::", ":"],
+        b'.' => &["...", "."],
+        b'~' => return Some("~"),
+        b'?' => return Some("?"),
+        b'(' => return Some("("),
+        b')' => return Some(")"),
+        b'[' => return Some("["),
+        b']' => return Some("]"),
+        b'{' => return Some("{"),
+        b'}' => return Some("}"),
+        b',' => return Some(","),
+        b';' => return Some(";"),
+        _ => return None,
+    };
+    choices.iter().find(|p| text.starts_with(**p)).copied()
+}
 
 /// Splits text into tokens with the byte offset each starts at.
 ///
@@ -633,7 +668,7 @@ fn lex(text: &str) -> Option<Vec<(Tok<'_>, usize)>> {
             out.push((Tok::Word(&rest[..end]), at));
             end
         } else {
-            let p = PUNCTS.iter().find(|p| rest.starts_with(**p))?;
+            let p = punctuation(rest)?;
             out.push((Tok::Punct(p), at));
             p.len()
         };
@@ -1034,5 +1069,33 @@ impl<'t> Parser<'_, 't> {
                 return Some(e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::punctuation;
+
+    /// Checks every pair of adjacent tokens against a longest-first scan.
+    ///
+    /// # Panics
+    ///
+    /// When a spelling is missing or a shorter prefix wins.
+    #[test]
+    fn punctuation_takes_the_longest_spelling() {
+        const TOKENS: &str = "<<= >>= ... -> ++ -- << >> <= >= == != && || += -= *= /= %= \
+                              &= |= ^= :: + - * / % & | ^ ~ ! < > = ? : ( ) [ ] { } , ; .";
+        for first in TOKENS.split_ascii_whitespace() {
+            assert_eq!(punctuation(first), Some(first));
+            for second in TOKENS.split_ascii_whitespace() {
+                let pair = format!("{first}{second}");
+                let want = TOKENS
+                    .split_ascii_whitespace()
+                    .find(|p| pair.starts_with(*p));
+                assert_eq!(punctuation(&pair), want, "{pair}");
+            }
+        }
+        assert_eq!(punctuation(""), None);
+        assert_eq!(punctuation("@"), None);
     }
 }
