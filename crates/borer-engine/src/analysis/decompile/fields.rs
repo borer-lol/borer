@@ -206,42 +206,32 @@ pub(super) const LAYOUT_RUN: usize = 8;
 /// Longest layout header line; longer layouts continue on `//  ` lines.
 pub(super) const LAYOUT_WIDTH: usize = 100;
 
-/// Drops the runs of [`LAYOUT_RUN`] or more consecutive same-width offsets
-/// from a layout.
+/// Returns the agreed fields in offset order, leaving out arrays.
+///
+/// A conflict contributes no field. Of those left, a run of [`LAYOUT_RUN`]
+/// or more consecutive offsets of one type is an array.
 ///
 /// # Arguments
 ///
-/// * `fields` - Offset to type letter, edited in place.
-pub(super) fn drop_array_runs(fields: &mut BTreeMap<i64, &'static str>) {
-    let entries: Vec<(i64, &'static str)> = fields.iter().map(|(o, l)| (*o, *l)).collect();
-    let width = |letter: &str| {
-        letter
+/// * `offsets` - Per offset, the agreed type letter or `None` on conflict.
+fn layout_fields(offsets: BTreeMap<i64, Option<&'static str>>) -> Vec<(i64, &'static str)> {
+    let mut fields = Vec::with_capacity(offsets.len());
+    fields.extend(offsets.into_iter().filter_map(|(off, ty)| Some((off, ty?))));
+    if fields.len() < LAYOUT_RUN {
+        return fields;
+    }
+    let runs = fields.chunk_by(|&(off, letter), &(next, other)| {
+        let width = letter
             .get(1..)
             .and_then(|w| w.parse::<i64>().ok())
             .unwrap_or(0)
-            / 8
-    };
-    let mut run: Vec<i64> = Vec::new();
-    let mut drop: Vec<i64> = Vec::new();
-    for (k, (off, letter)) in entries.iter().enumerate() {
-        let continues = k > 0
-            && entries[k - 1].1 == *letter
-            && width(letter) > 0
-            && entries[k - 1].0 + width(letter) == *off;
-        if !continues {
-            if run.len() >= LAYOUT_RUN {
-                drop.extend(&run);
-            }
-            run.clear();
-        }
-        run.push(*off);
-    }
-    if run.len() >= LAYOUT_RUN {
-        drop.extend(&run);
-    }
-    for off in drop {
-        fields.remove(&off);
-    }
+            / 8;
+        letter == other && width > 0 && off.checked_add(width) == Some(next)
+    });
+    runs.filter(|run| run.len() < LAYOUT_RUN)
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// One width a layout header names.
@@ -536,7 +526,7 @@ pub(super) fn offset_text(off: u64) -> String {
 /// copied out of a `uint64_t` field would convert the value where the
 /// machine moves the bits,
 /// as do the segment bases and runs of consecutive same-width offsets long
-/// enough to be an array ([`drop_array_runs`]).
+/// enough to be an array ([`layout_fields`]).
 ///
 /// # Arguments
 ///
@@ -548,7 +538,7 @@ pub(super) fn offset_text(off: u64) -> String {
 /// was rewritten from: every line keeps its place but the layout lines,
 /// which are new.
 pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
-    let mut seen: BTreeMap<&str, BTreeMap<i64, BTreeSet<&str>>> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, BTreeMap<i64, Option<&'static str>>> = BTreeMap::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut assigned: BTreeMap<&str, usize> = BTreeMap::new();
     for line in text.lines() {
@@ -558,39 +548,32 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
             }
         }
         for (base, off, letter) in field_accesses(line) {
-            seen.entry(base)
+            let field = seen
+                .entry(base)
                 .or_default()
                 .entry(off)
-                .or_default()
-                .insert(letter);
+                .or_insert(Some(letter));
+            if let Some(old) = *field
+                && old != letter
+            {
+                let pair = old.get(1..) == letter.get(1..)
+                    && [old, letter].iter().all(|l| l.starts_with(['i', 'u']));
+                *field = pair.then_some(if old.starts_with('i') { old } else { letter });
+            }
             *counts.entry(base).or_default() += 1;
         }
         note_assigned_line(line.trim_start(), &mut assigned);
     }
     let mut headers: Vec<String> = Vec::new();
     let mut renames = Vec::new();
-    for (base, offsets) in &seen {
+    for (base, offsets) in seen {
         if counts.get(base).copied().unwrap_or(0) < LAYOUT_MIN
             || assigned.get(base).copied().unwrap_or(0) > 1
-            || matches!(*base, "gs" | "fs")
+            || matches!(base, "gs" | "fs")
         {
             continue;
         }
-        let mut fields: BTreeMap<i64, &'static str> = BTreeMap::new();
-        for (off, letters) in offsets {
-            let letter = match letters.iter().copied().collect::<Vec<_>>().as_slice() {
-                [one] => *one,
-                [a, b]
-                    if a.get(1..) == b.get(1..)
-                        && [a, b].iter().all(|l| l.starts_with(['i', 'u'])) =>
-                {
-                    if a.starts_with('i') { *a } else { *b }
-                }
-                _ => continue,
-            };
-            fields.insert(*off, letter);
-        }
-        drop_array_runs(&mut fields);
+        let fields = layout_fields(offsets);
         if fields.is_empty() {
             continue;
         }
@@ -616,13 +599,13 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
             .collect();
         let below: TypedFields = fields
             .iter()
-            .filter(|(o, _)| **o < 0)
+            .filter(|(o, _)| *o < 0)
             .map(|(o, l)| {
                 let off = o.unsigned_abs();
                 (off, (format!("field_neg{off:#x}"), *l))
             })
             .collect();
-        renames.push(((*base).to_owned(), format!(" + {base})"), above, below));
+        renames.push((base.to_owned(), format!(" + {base})"), above, below));
     }
     if renames.is_empty() {
         let kept = LineMap::inserted(text.lines().count(), 0, 0);
@@ -1593,6 +1576,38 @@ while (sub_1(var1) != 0) {{
 {body}"
         );
         assert!(apply_layouts(&once).0.contains("// layout var1:"), "{once}");
+    }
+
+    /// Signed and unsigned reads agree in either order. Once a width
+    /// or float conflicts, further reads cannot restore the field.
+    #[test]
+    fn a_layout_keeps_only_compatible_reads_at_each_offset() {
+        for (a, b) in [("int32_t", "uint32_t"), ("uint32_t", "int32_t")] {
+            let reads = format!("x = *({a}*)p;\ny = *({b}*)p;\nz = *({a}*)p;\n");
+            let (laid, _) = apply_layouts(&reads);
+            assert!(laid.starts_with("// layout p: 0x0 i32\n"), "{laid}");
+            for other in ["float", "uint16_t"] {
+                let mixed = format!("{reads}x = *({other}*)p;\n{reads}");
+                assert_eq!(apply_layouts(&mixed).0, mixed);
+            }
+        }
+    }
+
+    /// Only whole runs of at least eight matching fields are arrays.
+    /// A conflict leaves a gap, and offsets near the limit do not wrap.
+    #[test]
+    fn a_layout_excludes_only_complete_array_runs() {
+        let mut offsets: BTreeMap<_, _> = (0..16).map(|k| (4 * k, Some("u32"))).collect();
+        offsets.insert(-4, Some("i32"));
+        offsets.insert(28, None);
+        offsets.insert(i64::MAX - 1, Some("u32"));
+        offsets.insert(i64::MAX, Some("u32"));
+        let fields = super::layout_fields(offsets);
+        assert_eq!(fields.len(), 10);
+        assert_eq!(fields[0], (-4, "i32"));
+        assert_eq!(fields[7], (24, "u32"));
+        assert_eq!(fields[8], (i64::MAX - 1, "u32"));
+        assert_eq!(fields[9], (i64::MAX, "u32"));
     }
 
     /// The layout pass reports each line it wrote from the line it
