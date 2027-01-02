@@ -149,3 +149,35 @@ fn a_scaled_sum_wraps_at_32_bits() {
     })
     .expect("wrapping sum");
 }
+
+/// One path returns all of `rdx`. The other returns a signed quotient or
+/// remainder in `eax`, so even its negative results have a zero high half.
+#[test]
+fn a_dword_division_in_a_wide_return_agrees_with_the_emulator() {
+    let code = [
+        0xf6, 0xc2, 0x01, // ASM: test dl,1
+        0x75, 0x04, // ASM: jnz divide
+        0x48, 0x89, 0xd0, 0xc3, // ASM: mov rax,rdx; ret
+        0x89, 0xc8, 0x99, // ASM: divide: mov eax,ecx; cdq
+        0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx,7
+        0xf7, 0xf9, // ASM: idiv ecx
+    ];
+    let quotient = [&code[..], &[0xc3]].concat(); // ASM: ret
+    let remainder = [&code[..], &[0x89, 0xd0, 0xc3]].concat(); // ASM: mov eax,edx; ret
+    compare(&quotient, &WORDS, |x, y| {
+        if y & 1 == 0 {
+            y
+        } else {
+            u64::from((lo32(x).cast_signed() / 7).cast_unsigned())
+        }
+    })
+    .expect("zero-extended quotient");
+    compare(&remainder, &WORDS, |x, y| {
+        if y & 1 == 0 {
+            y
+        } else {
+            u64::from((lo32(x).cast_signed() % 7).cast_unsigned())
+        }
+    })
+    .expect("zero-extended remainder");
+}

@@ -148,7 +148,8 @@ impl Exec<'_, '_> {
     /// 64-bit return type by its sign, where a machine that wrote `eax`
     /// cleared the upper half. Its literal rung masks the value to its
     /// 32-bit lane, which C computes as `unsigned int` and so widens with
-    /// zeros.
+    /// zeros. A signed quotient or remainder left in `eax` always needs
+    /// that zero extension, so its ordinary rendering casts to `uint32_t`.
     ///
     /// # Arguments
     ///
@@ -168,6 +169,10 @@ impl Exec<'_, '_> {
         self.ctx.sites.insert(Site::Return);
         if self.ctx.overlay.choices.literal(Site::Return) {
             Expr::Bin(Op::And, Box::new(v), Box::new(Expr::Const(0xffff_ffff)))
+        } else if matches!(v, Expr::Bin(Op::SDiv | Op::SRem, ..))
+            && self.env.narrow.get(&Key::Reg(Register::RAX)) == Some(&32)
+        {
+            IntCast::Trunc.cast(v, Ty::U32)
         } else {
             v
         }
