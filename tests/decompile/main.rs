@@ -33,6 +33,7 @@ mod calls;
 mod check;
 mod floats;
 mod flow;
+mod go_homes;
 mod go_stack;
 mod rv;
 mod text;

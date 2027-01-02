@@ -10,6 +10,8 @@ use crate::cancel::Cancel;
 use abi::{ArgReads, Elsewhere, Placement};
 use lift::{Forwarded, Homes};
 
+mod go_homes;
+
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
 struct Seen {
@@ -824,7 +826,8 @@ fn arg_reads(
 /// The registers are those [`detect_params`] finds, cut at the fixed ones
 /// of a variadic function. The stack words are the most the frame scan
 /// found, the body reads through the stack pointer followed from the
-/// entry ([`stack_params_read`]), or a tail jump hands on to a callee that
+/// entry ([`stack_params_read`]), discounting Go register saves
+/// ([`go_homes::counts`]), or a tail jump hands on to a callee that
 /// takes them ([`forwarded_stack`]); a 32-bit `__thiscall` or `__fastcall`
 /// that reads none and whose `ret` pops nothing hands none on. A
 /// declaration ([`declared_arity`])
@@ -869,7 +872,7 @@ pub(super) fn shape_of(
         .max()
         .map_or(0, |p| p + 1);
     let loaded = stack_params_read(ctx, code, succs, entry);
-    let own = f.stack_args.max(loaded);
+    let (own, loaded) = go_homes::counts(ctx, f, code.get(entry).map(Vec::as_slice), loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
         0
