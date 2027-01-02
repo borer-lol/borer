@@ -509,7 +509,10 @@ pub(super) fn mark_signed_reads(lines: &[String], reads: &mut BTreeMap<&str, boo
     let returns32 = signature_result(lines)
         .and_then(scalar_width)
         .is_some_and(|w| matches!(w, "int32_t" | "uint32_t"));
-    for line in lines.iter().filter(|l| !l.starts_with("//") && !declares(l)) {
+    for line in lines
+        .iter()
+        .filter(|l| !l.starts_with("//") && !declares(l))
+    {
         for name in tokens(line) {
             let Some(read) = reads.get_mut(name) else {
                 continue;
@@ -546,7 +549,7 @@ pub(super) fn mark_signed_reads(lines: &[String], reads: &mut BTreeMap<&str, boo
 ///
 /// Each such name in the order the declarations list it.
 pub(super) fn narrowed_words(lines: &mut [String]) -> Vec<(String, &'static str)> {
-    let names = uint64_names(lines);
+    let names = uint64_names(lines.iter());
     if names.is_empty() {
         return Vec::new();
     }

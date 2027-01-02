@@ -637,7 +637,7 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
 /// The locals whose reads need only their low 32 bits, and all sinks
 /// including those already declared narrow.
 fn low_demand<'a>(
-    lines: &[String],
+    lines: &'a [String],
     uses: &WordLines<'_>,
     declared: &'a [String],
     narrow: &'a [(String, &'static str)],

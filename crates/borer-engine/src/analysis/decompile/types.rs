@@ -1786,7 +1786,10 @@ fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
 ///
 /// * `line` - One line of the text.
 fn declares(line: &str) -> bool {
-    is_declaration(line) || line.find("; //").is_some_and(|k| is_declaration(&line[..=k]))
+    is_declaration(line)
+        || line
+            .find("; //")
+            .is_some_and(|k| is_declaration(&line[..=k]))
 }
 
 /// The width in bits of a narrow integer type a declaration gives, when
