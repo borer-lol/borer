@@ -111,7 +111,8 @@ impl Body {
 /// even with one core, so neither starts a thread of its own; work a
 /// render fans out further (a class's methods, voted on in stripes) may
 /// still. What no worker took is rendered on this thread: all of it when
-/// no thread is to be had.
+/// no thread is to be had. The scheduling tables are freed before the
+/// ordered result takes a slot per entry alongside the workers' results.
 ///
 /// A sweep outlives one bad function: a render that panics leaves that
 /// function without a text, as one that does not decompile does, and
@@ -174,6 +175,7 @@ pub(super) fn render_all<T: Send + Clone>(
     stripes.push(take());
     let held = ready.take_filed(&mut ready.lock(), 0..entries.len());
     ready.give_up(held);
+    drop(ready);
     let mut out: Vec<Option<T>> = vec![None; entries.len()];
     for (i, text) in stripes.into_iter().flatten() {
         if let Some(slot) = out.get_mut(i) {
