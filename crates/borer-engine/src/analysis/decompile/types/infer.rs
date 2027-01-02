@@ -824,8 +824,8 @@ thread_local! {
     static DECLARATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The type and names of a declaration line with no initializer, call or
-/// pointer: `uint8_t a, b;`.
+/// Returns the type and plain names in a declaration without an initializer
+/// or call. In `uint8_t a, *p, b;` only `a` and `b` have the stated width.
 ///
 /// # Arguments
 ///
@@ -839,12 +839,17 @@ fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
         .unwrap_or(line)
         .trim()
         .strip_suffix(';')?;
-    if code.contains(['=', '(', '*']) {
+    if code.contains(['=', '(']) {
         return None;
     }
-    let mut names = code.split(", ");
-    let (ty, first) = names.next()?.rsplit_once(' ')?;
-    Some((ty.trim(), std::iter::once(first).chain(names)))
+    let mut names = code.split(',').map(str::trim);
+    let head = names.next()?;
+    let (ty, first) = match head.find('*') {
+        Some(at) => head.split_at(at),
+        None => head.rsplit_once(' ')?,
+    };
+    let plain = std::iter::once(first).chain(names).filter(|n| is_ident(n));
+    Some((ty.trim(), plain))
 }
 
 /// Returns the declared widths of integers used by the zero test pass.
@@ -863,7 +868,7 @@ pub(super) fn integer_widths(text: &str) -> BTreeMap<&str, u8> {
         if let Some((ty, names)) = declaration(trimmed)
             && let Some(bits) = width(ty)
         {
-            out.extend(names.filter(|n| is_ident(n)).map(|n| (n, bits)));
+            out.extend(names.map(|n| (n, bits)));
         }
         let Some(range) = signature::parameter_range(trimmed) else {
             continue;

@@ -1,5 +1,28 @@
 use super::quiet_zero_tests;
 
+/// An integer declared beside a pointer can have nonzero high bits even
+/// when its low dword is zero.
+///
+/// # Panics
+///
+/// When the pointer hides an integer's width or inherits the pointee's width.
+#[test]
+fn a_pointer_in_a_declaration_does_not_hide_integer_widths() {
+    for decl in [
+        "uint64_t x, *p;",
+        "uint64_t *p, x;",
+        "uint64_t y, **p, x;",
+        "uint64_t* p,x; // locals",
+    ] {
+        let text = format!("{decl}\n\nconsume(x, p);\nreturn (uint32_t)x == 0;\n");
+        let result = quiet_zero_tests(&text);
+        assert_eq!(result, text);
+        assert_eq!(super::infer::integer_widths(&text).get("p"), None);
+    }
+    let text = "uint16_t *p, x;\nreturn (uint32_t)(uint16_t)x != 0;\n";
+    assert_eq!(quiet_zero_tests(text), "uint16_t *p, x;\nreturn x != 0;\n");
+}
+
 /// Removing the last cast in a sum can turn zero into 256 when x is 128.
 /// A cast in a quoted diagnostic is part of the message.
 ///
