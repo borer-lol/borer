@@ -514,6 +514,25 @@ fn stated_items(text: &str, stated: &[(&str, Vec<String>)]) -> (String, Vec<Stri
     (out, decls.into_keys().collect())
 }
 
+/// A PE unit keeps `nullptr` with or without a library constant and
+/// leaves a constant shadowed by a local alone.
+///
+/// # Panics
+///
+/// When the first constant is missed, a local is defined or `nullptr`
+/// is left undefined.
+#[test]
+fn a_pe_unit_checks_constants_against_its_declarations() {
+    let null = "#define nullptr ((void *)0)\n";
+    let both = format!("{null}#define AF_INET6 23\n");
+    let plain = "int x;\n\nreturn f(nullptr, x);\n";
+    let named = "int x;\n\nreturn f(nullptr, AF_INET6);\n";
+    let local = "int AF_INET6;\n\nreturn f(nullptr, AF_INET6);\n";
+    assert_eq!(stated_items(plain, &[]).0, null);
+    assert_eq!(stated_items(named, &[]).0, both);
+    assert_eq!(stated_items(local, &[]).0, null);
+}
+
 /// Returns `ws` as owned words.
 ///
 /// # Arguments

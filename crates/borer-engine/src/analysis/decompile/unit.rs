@@ -492,6 +492,10 @@ fn under_header(text: &str, head: &str, tables: &[Table]) -> String {
 /// alias [`ALIASES_MAX`] cuts, so no `extern` spells a type the unit
 /// leaves undefined.
 ///
+/// Only ELF units get library types, data objects and thread bases.
+/// Elsewhere a unit without typedefs or stated type names needs its
+/// declarations parsed only to check whether they shadow a constant.
+///
 /// # Arguments
 ///
 /// * `text` - The decompilation.
@@ -517,9 +521,20 @@ fn library_items(
     own: &str,
     decls: &mut BTreeMap<String, Declared>,
 ) -> Vec<Item> {
+    let nullptr = used.iter().any(|w| w == "nullptr").then_some(Item::Nullptr);
+    let mut constants = used
+        .iter()
+        .filter(|w| !w.contains(|c: char| c.is_ascii_lowercase()))
+        .filter_map(|w| crate::analysis::typelib::value_of(w, format).map(|v| (w, v)))
+        .peekable();
+    let elf = format == crate::program::BinaryFormat::Elf;
+    let has_stated = decls.values().any(|d| !d.words.is_empty());
+    if !elf && typedefs.is_empty() && !has_stated && constants.peek().is_none() {
+        return nullptr.into_iter().collect();
+    }
     let (types, declared) = typed_words(text);
     let declared: BTreeSet<String> = declared.into_iter().collect();
-    if decls.values().any(|d| !d.words.is_empty()) {
+    if has_stated {
         let typed: BTreeSet<&str> = types.iter().map(String::as_str).collect();
         let other: BTreeSet<&str> = used
             .iter()
@@ -578,10 +593,8 @@ fn library_items(
         }
     }
     decls.retain(|_, d| d.words.iter().all(|w| aliased.contains(w)));
-    if used.iter().any(|w| w == "nullptr") {
-        items.push(Item::Nullptr);
-    }
-    if format == crate::program::BinaryFormat::Elf {
+    items.extend(nullptr);
+    if elf {
         items.extend(
             THREAD_BASES
                 .iter()
@@ -592,14 +605,9 @@ fn library_items(
         );
     }
     items.extend(
-        used.iter()
-            .filter(|w| {
-                !declared.contains(w.as_str()) && !w.contains(|c: char| c.is_ascii_lowercase())
-            })
-            .filter_map(|w| {
-                crate::analysis::typelib::value_of(w, format)
-                    .map(|v| Item::Constant(Name::of(w), v))
-            }),
+        constants
+            .filter(|(w, _)| !declared.contains(w.as_str()))
+            .map(|(w, v)| Item::Constant(Name::of(w), v)),
     );
     items.extend(
         objects
