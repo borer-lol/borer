@@ -102,8 +102,8 @@ pub(super) fn page<'a>(
 /// A function whose statements hit loses its declaration-line hits: the
 /// line declaring every local names each of them, and repeated it in every
 /// answer for a `local_N`. A hit only the declarations hold stays. A
-/// lookahead over the borrowed lines settles that choice before yielding
-/// the first match, so counting needs no list of lines.
+/// lookahead keeps the first statement hit ready to yield. If it finds
+/// none, only the matching declarations need another walk.
 ///
 /// # Arguments
 ///
@@ -129,13 +129,23 @@ pub(super) fn function_hits<'a>(
             line,
         })
         .peekable();
-    let end = hits
-        .peek()
+    let first = hits.peek();
+    let end = first
         .and_then(|_| borer_engine::analysis::decompile::declarations_end(&f.text))
         .unwrap_or(0);
     let declares = move |h: &MatchedLine<'_>| h.line_no <= end && !h.line.starts_with("//");
-    let hide = end > 0 && hits.clone().any(|h| !declares(&h));
-    hits.filter(move |h| !hide || !declares(h))
+    if first.is_some_and(declares) {
+        let mut body = hits.clone();
+        let mut count = 0;
+        while body.next_if(declares).is_some() {
+            count += 1;
+        }
+        if body.peek().is_none() {
+            return rayon::iter::Either::Left(hits.take(count));
+        }
+        hits = body;
+    }
+    rayon::iter::Either::Right(hits.filter(move |h| !declares(h)))
 }
 
 /// Yields function indices that could contain a literal, in index order.
@@ -204,6 +214,36 @@ mod tests {
             postings: trigram_postings(&functions),
             functions,
         }
+    }
+
+    /// A long run without a hit leaves just the declarations unless a
+    /// comment or the final statement also matches.
+    ///
+    /// # Panics
+    ///
+    /// When a match is lost, repeated or hidden incorrectly.
+    #[test]
+    fn declaration_hits_depend_on_comments_and_late_statements() {
+        let f = IndexedFunction {
+            entry: 1,
+            name: "f".to_owned(),
+            text: format!(
+                "// item\nuint32_t item;\nuint32_t count;\n\n{}return count;\n",
+                "step();\n".repeat(4096)
+            ),
+        };
+        let lines = |pattern: &str| {
+            let matcher = Matcher::parse(pattern).expect("a valid pattern");
+            function_hits(&f, &matcher)
+                .map(|h| h.line_no)
+                .collect::<Vec<_>>()
+        };
+        assert!(lines("missing").is_empty());
+        assert_eq!(lines("item;"), [2]);
+        assert_eq!(lines("item"), [1]);
+        assert_eq!(lines("uint32_t"), [2, 3]);
+        assert_eq!(lines("re:count"), [4101]);
+        assert_eq!(lines("return"), [4101]);
     }
 
     /// A page crossing records with the same entry keeps each record's own

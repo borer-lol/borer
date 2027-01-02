@@ -418,6 +418,29 @@ fn sweeps() -> Vec<Scenario> {
     ]
 }
 
+/// Builds an index whose records share a body and need a line scan.
+///
+/// # Arguments
+///
+/// * `n` - The number of functions.
+/// * `text` - The body of each function.
+fn grep_index(n: usize, text: &str) -> CodeIndex {
+    CodeIndex {
+        key: index::IndexKey {
+            program: 0,
+            engine: 0,
+        },
+        functions: (0..n)
+            .map(|i| index::IndexedFunction {
+                entry: borer_engine::num::from_usize(i),
+                name: format!("function_{i}"),
+                text: text.to_owned(),
+            })
+            .collect(),
+        postings: index::Postings::default(),
+    }
+}
+
 /// The `index` area: the code index, and greps over it.
 fn indexes() -> Vec<Scenario> {
     /// Builds the index of a program.
@@ -473,23 +496,7 @@ fn indexes() -> Vec<Scenario> {
             "index/grep-page",
             "a short page from a match on every long line",
             sizes(),
-            |n| {
-                let text = format!("value = {};\n", "x".repeat(240)).repeat(4);
-                CodeIndex {
-                    key: index::IndexKey {
-                        program: 0,
-                        engine: 0,
-                    },
-                    functions: (0..n)
-                        .map(|i| index::IndexedFunction {
-                            entry: borer_engine::num::from_usize(i),
-                            name: format!("function_{i}"),
-                            text: text.clone(),
-                        })
-                        .collect(),
-                    postings: index::Postings::default(),
-                }
-            },
+            |n| grep_index(n, &format!("value = {};\n", "x".repeat(240)).repeat(4)),
             |i| {
                 index::grep_tsv(
                     i,
@@ -502,6 +509,14 @@ fn indexes() -> Vec<Scenario> {
                 .expect("a literal parses")
             },
             shown,
+        ),
+        of(
+            "index/grep-declaration",
+            "one matching declaration followed by 128 nonmatching statements",
+            |n| {
+                let text = format!("uint32_t item;\n\n{}", "value += 1;\n".repeat(128));
+                (grep_index(n, &text), Matcher::Literal("item".to_owned()))
+            },
         ),
         of("index/grep-text", "a literal one function holds", |n| {
             let i = built(&ready(programs::family(n)));
