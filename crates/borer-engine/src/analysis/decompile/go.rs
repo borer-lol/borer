@@ -81,7 +81,7 @@ pub(super) fn morestack<'a>(ctx: &'a Ctx<'_>, entry: u64, target: u64) -> Option
     .then_some(name)
 }
 
-/// Checks the retry sequence after both branches of a large frame guard.
+/// Checks paired argument saves around a stack call and the jump back to entry.
 ///
 /// # Arguments
 ///
@@ -96,32 +96,72 @@ fn retries(entry: u64, save: &[Instruction], resume: &[Instruction]) -> bool {
     let [restore @ .., retry] = resume else {
         return false;
     };
-    if retry.mnemonic() != Mnemonic::Jmp
-        || lift::near_target(retry) != Some(entry)
-        || save.len() != restore.len()
-        || save.len() > abi::GO_X64.args.len()
-    {
+    if retry.mnemonic() != Mnemonic::Jmp || lift::near_target(retry) != Some(entry) {
         return false;
     }
+    let padding = |i: &Instruction| {
+        i.mnemonic() == Mnemonic::Nop
+            || i.mnemonic() == Mnemonic::Xchg
+                && i.op0_register() == Register::AX
+                && i.op1_register() == Register::AX
+    };
+    let save = match save {
+        [body @ .., pad] if padding(pad) => body,
+        _ => save,
+    };
+    let restore = match restore {
+        [body @ .., pad] if padding(pad) => body,
+        _ => restore,
+    };
+    let mut ints = abi::GO_X64.args.iter();
+    let mut floats = abi::GO_X64.float_args.iter();
     let slot = |i: &Instruction| {
-        i.mnemonic() == Mnemonic::Mov
-            && i.memory_base() == Register::RSP
+        i.memory_base() == Register::RSP
             && i.memory_index() == Register::None
             && i.segment_prefix() == Register::None
     };
-    save.iter()
-        .zip(restore)
-        .zip(abi::GO_X64.args)
-        .enumerate()
-        .all(|(n, ((a, b), &r))| {
-            slot(a)
-                && slot(b)
-                && a.op0_kind() == OpKind::Memory
-                && a.op1_register() == r
-                && b.op1_kind() == OpKind::Memory
-                && b.op0_register() == r
-                && a.memory_displacement64() == (crate::num::from_usize(n) + 1) * 8
-                && a.memory_displacement64() == b.memory_displacement64()
+    let mut end = 8u64;
+    save.len() == restore.len()
+        && save.iter().zip(restore).all(|(a, b)| {
+            let start = a.memory_displacement64();
+            let width = crate::num::from_usize(a.memory_size().size());
+            if a.op0_kind() != OpKind::Memory
+                || b.op1_kind() != OpKind::Memory
+                || !slot(a)
+                || !slot(b)
+                || !matches!(width, 1 | 2 | 4 | 8)
+                || start < end
+                || !start.is_multiple_of(width)
+                || start > u64::from(i32::MAX.cast_unsigned())
+                || start != b.memory_displacement64()
+                || a.memory_size().size() != b.memory_size().size()
+            {
+                return false;
+            }
+            end = start + width;
+            let src = a.op1_register();
+            let dst = b.op0_register();
+            match a.mnemonic() {
+                Mnemonic::Mov
+                    if src.is_gpr()
+                        && !matches!(
+                            src,
+                            Register::AH | Register::BH | Register::CH | Register::DH
+                        ) =>
+                {
+                    let r = src.full_register();
+                    ints.next() == Some(&r)
+                        && (b.mnemonic() == Mnemonic::Mov && dst == src
+                            || b.mnemonic() == Mnemonic::Movzx
+                                && width < 4
+                                && dst.is_gpr32()
+                                && dst.full_register() == r)
+                }
+                Mnemonic::Movsd | Mnemonic::Movss => {
+                    b.mnemonic() == a.mnemonic() && dst == src && floats.next() == Some(&src)
+                }
+                _ => false,
+            }
         })
 }
 
@@ -175,9 +215,12 @@ pub(super) fn stack_check(
         return None;
     }
     let callee = morestack(ctx, entry, lift::near_target(call)?)?;
+    if !retries(entry, save, block(call.next_ip())?) {
+        return None;
+    }
     let mut note = String::new();
     if let Some((sub, jb)) = large {
-        if lift::near_target(jb)? != slow || !retries(entry, save, block(call.next_ip())?) {
+        if lift::near_target(jb)? != slow {
             return None;
         }
         note = format!("sub r12, {:#x}; jb {callee}; ", sub.immediate32to64());

@@ -30,6 +30,15 @@ fn both_arms_of_a_go_guard_must_cover_the_home() {
         let text = decompiled(&amd64(&partial, &funcs), 0x1000);
         assert!(text.contains("a10"), "{i}: {text}");
     }
+    for (i, byte) in [(16, 0x40), (18, 0x4c), (31, 0xc3)] {
+        let mut different = code;
+        different[i] = byte;
+        let text = decompiled(&amd64(&different, &funcs), 0x1000);
+        assert!(
+            text.contains("runtime_morestack") && !text.contains("go stack check folded:"),
+            "{i}: {text}"
+        );
+    }
 }
 
 /// A framed leaf saves its register arguments in the caller's frame.
