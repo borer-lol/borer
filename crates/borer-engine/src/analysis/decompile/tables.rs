@@ -419,14 +419,12 @@ fn declaration(t: &Table, program: &Program) -> Option<String> {
 /// * `size` - Its width in bytes.
 /// * `signed` - The element type is signed.
 fn entry(v: u64, size: u64, signed: bool) -> String {
-    let bits = u32::try_from(size * 8).unwrap_or(64);
-    let sign_bit = 1u64.checked_shl(bits - 1).unwrap_or(0);
-    if signed && v & sign_bit != 0 {
-        if v == i64::MIN.cast_unsigned() {
-            return format!("(-{} - 1)", i64::MAX);
+    if signed {
+        let bits = u8::try_from(size * 8).unwrap_or(64);
+        let value = expr::sext(v, bits).cast_signed();
+        if value < 0 {
+            return expr_render::signed_decimal(value);
         }
-        let magnitude = (!v).wrapping_add(1) & 1u64.checked_shl(bits).map_or(u64::MAX, |m| m - 1);
-        return format!("-{magnitude}");
     }
     if v < 0x1_0000 {
         v.to_string()

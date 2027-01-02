@@ -1,5 +1,4 @@
-//! Signed divisions by a constant a compiler writes as shifts: read back
-//! only where the shift that adds the sign has the division's width.
+//! Signed divisions and remainders with constant operands and shifts.
 
 #![expect(
     clippy::missing_panics_doc,
@@ -22,6 +21,35 @@ use crate::rv_image::{AT, assemble, image};
 fn arm64(words: &[u32]) -> Program {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     crate::raw::image(Arch::Arm64, &code, &[])
+}
+
+/// The zero high half makes the dividend positive. With a divisor of -3
+/// the quotient is -722190797, while an unsigned hex literal gives zero.
+#[test]
+fn a_large_positive_dividend_keeps_the_divisor_signed() {
+    let code = [
+        0xb8, 0x67, 0x45, 0x23, 0x81, // ASM: mov eax,0x81234567
+        0x31, 0xd2, // ASM: xor edx,edx
+        0xf7, 0xf9, // ASM: idiv ecx
+        0x48, 0x98, 0xc3, // ASM: cdqe; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("2166572391 / "), "{text}");
+}
+
+/// A negative dividend above the minimum is its own remainder. The
+/// divisor's magnitude alone would turn that remainder unsigned.
+#[test]
+fn the_minimum_signed_divisor_keeps_the_remainder_signed() {
+    let code = [
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0x99, // ASM: cqo
+        0x49, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0x80, // ASM: mov r8,0x8000000000000000
+        0x49, 0xf7, 0xf8, // ASM: idiv r8
+        0x48, 0x89, 0xd0, 0xc3, // ASM: mov rax,rdx; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("% (-9223372036854775807 - 1)"), "{text}");
 }
 
 /// A 64-bit shift by 31 is no 32-bit sign, so what it rounds is no division.
