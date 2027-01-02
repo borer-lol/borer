@@ -281,6 +281,18 @@ fn flags_in_a_chain_are_bare() {
     );
 }
 
+/// A chain can test byte globals without declarations. The same text
+/// inside a comment or literal stays as written.
+#[test]
+fn a_chain_reads_the_width_from_each_global_name() {
+    let notes = "  // (g8_1 == 0 || g8_2 != 0)\nsay(\"(g8_1 == 0 || g8_2 != 0)\");\n";
+    let text = format!("{notes}return (g8_1 == 0 || g8_2 != 0 && xg8_2 != 0);\n");
+    assert_eq!(
+        select_statements(&text, "uint64_t", &[]),
+        format!("{notes}return (!g8_1 || g8_2 && xg8_2 != 0);\n")
+    );
+}
+
 /// A flag whose name ends or begins another's is bare only where it stands
 /// whole, and a line reads its own flags, not every flag of the function.
 ///

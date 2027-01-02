@@ -62,18 +62,13 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
             Some(Step::Next) | None => k + 1,
         };
     }
-    let flags = if lines.iter().any(|l| joins_conditions(l)) {
-        byte_names(&lines)
-    } else {
-        BTreeSet::new()
-    };
-    for line in lines
-        .iter_mut()
-        .filter(|l| !l.trim_start().starts_with("//"))
-    {
-        if let Some(quiet) = quiet_flags(line, &flags) {
-            *line = quiet;
-            changed = true;
+    if let Some(first) = lines.iter().position(|l| tests_flag(l)) {
+        let flags = byte_names(&lines);
+        for line in lines[first..].iter_mut().filter(|l| tests_flag(l)) {
+            if let Some(quiet) = quiet_flags(line, &flags) {
+                *line = quiet;
+                changed = true;
+            }
         }
     }
     if !changed {
@@ -309,8 +304,10 @@ const RULES: [Rule; 15] = [
     },
 ];
 
-/// The names the function declares a byte wide: `uint8_t` and `bool`
-/// locals and parameters, and the `g8_` globals.
+/// Returns the `uint8_t` and `bool` locals and parameters.
+///
+/// A `g8_` global names its width at each use, so [`quiet_flags`] can
+/// recognize it there without tokenizing every line of the function.
 ///
 /// # Arguments
 ///
@@ -338,23 +335,22 @@ fn byte_names(lines: &[String]) -> BTreeSet<String> {
                 }
             }
         }
-        out.extend(
-            tokens(t)
-                .filter(|w| w.starts_with("g8_"))
-                .map(str::to_owned),
-        );
     }
     out
 }
 
-/// Tells whether a line joins conditions with `&&` or `||`, the only lines
-/// [`quiet_flags`] rewrites.
+/// Tells whether a line could contain a flag test in a chain.
+///
+/// Both zero tests [`quiet_flags`] rewrites end in `= 0`.
 ///
 /// # Arguments
 ///
 /// * `line` - One line.
-fn joins_conditions(line: &str) -> bool {
-    line.contains(" && ") || line.contains(" || ")
+fn tests_flag(line: &str) -> bool {
+    line.contains("= 0")
+        && (line.contains(" && ") || line.contains(" || "))
+        && !line.trim_start().starts_with("//")
+        && !line.contains(['"', '\''])
 }
 
 /// Writes the zero tests on byte-wide truth values that stand as operands
@@ -368,19 +364,21 @@ fn joins_conditions(line: &str) -> bool {
 ///
 /// # Arguments
 ///
-/// * `line` - One line.
+/// * `line` - One candidate line ([`tests_flag`]).
 /// * `flags` - The byte-wide names ([`byte_names`]).
 ///
 /// # Returns
 ///
 /// The line rewritten, or `None` when no such test is in it.
 fn quiet_flags(line: &str, flags: &BTreeSet<String>) -> Option<String> {
-    if !joins_conditions(line) || line.contains(['"', '\'']) {
+    let named: BTreeSet<&str> = tokens(line)
+        .filter(|w| w.starts_with("g8_") || flags.contains(*w))
+        .collect();
+    if named.is_empty() {
         return None;
     }
     let mut out = line.to_owned();
     let mut changed = false;
-    let named: BTreeSet<&str> = tokens(line).filter(|w| flags.contains(*w)).collect();
     for name in named {
         for (test, neg) in [(" != 0", ""), (" == 0", "!")] {
             let pat = format!("{name}{test}");
