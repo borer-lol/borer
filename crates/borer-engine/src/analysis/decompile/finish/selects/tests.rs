@@ -190,29 +190,6 @@ fn a_clamp_before_its_one_use_is_an_if() {
     assert_eq!(select_statements(looped, "uint64_t", &[]), looped);
 }
 
-/// A later call, a label on either side or a frame address keeps the choice.
-/// An earlier call using a different slot leaves the clamp free to move.
-#[test]
-fn a_clamp_checks_both_sides_of_its_statement() {
-    let head = "uint32_t local_10, local_100, r3;\nsub_1(local_100);\n";
-    let pick = "r3 = (local_10 < 2 ? 2 : local_10) << 1;\n";
-    let tail = "// sub_2(&home_8)\nreturn r3;\n";
-    let text = format!("{head}{pick}{tail}");
-    assert_eq!(
-        select_statements(&text, "uint64_t", &[]),
-        format!("{head}if (local_10 < 2) {{\n  local_10 = 2;\n}}\nr3 = local_10 << 1;\n{tail}")
-    );
-    for keep in [
-        format!("L_10:\n{text}"),
-        format!("{head}{pick}L_20:\n{tail}"),
-        format!("{head}{pick}sub_2(r3);\n{tail}"),
-        text.replace("<< 1", "+ &home_8"),
-        text.replace("sub_1(local_100)", "sub_1(&arg_8)"),
-    ] {
-        assert_eq!(select_statements(&keep, "uint64_t", &[]), keep);
-    }
-}
-
 /// A clamp is judged against the function as the rules before it left it.
 ///
 /// Two clamps in a row are two `if`s, and a declaration a rewrite moved

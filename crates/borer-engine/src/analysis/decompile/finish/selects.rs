@@ -456,55 +456,6 @@ fn kept_select(line: &str) -> Option<Vec<String>> {
 /// reach a buffer whose address the function hands on.
 const FRAME: [&str; 3] = ["local_", "arg_", "home_"];
 
-/// Checks a clamp's declaration, other uses, control flow and frame
-/// escapes in one walk of the lines as earlier rewrites left them.
-///
-/// Look backwards first so a nearby assignment rejects the clamp early.
-/// A slot's address matters even on the line being rewritten.
-///
-/// # Arguments
-///
-/// * `lines` - The body lines.
-/// * `k` - The line containing the clamp.
-/// * `name` - The variable the clamp would assign.
-/// * `level` - The clamp's indentation, in bytes.
-fn clamp_target(lines: &[String], k: usize, name: &str, mut level: usize) -> bool {
-    let frame = |s: &str| FRAME.iter().any(|f| s.starts_with(f));
-    let slot = frame(name);
-    let mut declared = is_param_name(name);
-    let all = lines.iter().enumerate();
-    for (i, line) in all.clone().take(k).rev().chain(all.skip(k)) {
-        if is_label(line) {
-            return false;
-        }
-        if i < k && level > 0 {
-            let pad = indent_of(line);
-            if pad < level && pad < line.len() {
-                let t = line.trim();
-                if ["while (", "for (", "do {"]
-                    .iter()
-                    .any(|p| t.starts_with(p))
-                {
-                    return false;
-                }
-                level = pad;
-            }
-        }
-        let code = !line.trim_start().starts_with("//");
-        if line.contains(name) && mentions_ident(line, name) {
-            if declares(line) {
-                declared = true;
-            } else if code && i != k {
-                return false;
-            }
-        }
-        if slot && code && (line.split('&').skip(1).any(frame) || i > k && impure(line)) {
-            return false;
-        }
-    }
-    declared
-}
-
 /// Writes a choice that keeps a variable on one side, inside a larger
 /// statement, as the `if` that sets the variable first: `y = (x < 2 ? 2 :
 /// x) << 28;` as `if (x < 2) { x = 2; } y = x << 28;`.
@@ -546,7 +497,14 @@ fn clamp_hoist(lines: &mut Vec<String>, k: usize) -> bool {
     {
         return false;
     }
-    let pad = indent_of(line);
+    let code = |l: &&String| !l.trim_start().starts_with("//");
+    let frame_addressed = || {
+        lines
+            .iter()
+            .filter(code)
+            .any(|l| FRAME.iter().any(|f| l.contains(&format!("&{f}"))))
+            || lines.iter().skip(k + 1).filter(code).any(|l| impure(l))
+    };
     let Some((open, close, cond, value, v)) =
         t.char_indices()
             .filter(|&(_, c)| c == ')')
@@ -574,15 +532,38 @@ fn clamp_hoist(lines: &mut Vec<String>, k: usize) -> bool {
                     || word_positions(t, v).len() != word_positions(span, v).len()
                     || mentions_ident(value, v)
                     || plain_assignment(t).is_some_and(|(lhs, _)| lhs == v)
-                    || !clamp_target(lines, k, v, pad)
                 {
                     return None;
                 }
-                Some((open, close, cond, value.to_owned(), v.to_owned()))
+                let before = lines.iter().take(k).rev();
+                let elsewhere = before
+                    .chain(lines.iter().skip(k + 1))
+                    .filter(code)
+                    .any(|l| mentions_ident(l, v) && !declares(l))
+                    || (FRAME.iter().any(|f| v.starts_with(f)) && frame_addressed());
+                let declared =
+                    is_param_name(v) || lines.iter().any(|l| declares(l) && mentions_ident(l, v));
+                (!elsewhere && declared)
+                    .then(|| (open, close, cond, value.to_owned(), v.to_owned()))
             })
     else {
         return false;
     };
+    let pad = indent_of(line);
+    let looped = (0..k).rev().try_fold(pad, |level, o| {
+        let l = lines.get(o)?;
+        if l.trim().is_empty() || indent_of(l) >= level {
+            return Some(level);
+        }
+        let o = l.trim();
+        let loop_head = ["while (", "for (", "do {"]
+            .iter()
+            .any(|p| o.starts_with(p));
+        (!loop_head).then(|| indent_of(l))
+    });
+    if looped.is_none() || lines.iter().any(|l| is_label(l)) {
+        return false;
+    }
     let pad_s = " ".repeat(pad);
     let rest = format!(
         "{pad_s}{}{v}{}",
