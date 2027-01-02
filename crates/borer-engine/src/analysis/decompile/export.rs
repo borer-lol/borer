@@ -38,6 +38,7 @@
 pub mod records;
 
 use super::Origins;
+use super::origin::LineMap;
 use super::{Analysis, BTreeMap, BTreeSet, Function, Overlay, Program, name_of};
 use crate::analysis::NameSource;
 use crate::cancel::Cancel;
@@ -422,8 +423,9 @@ impl Hoisted {
         let body = lines.get(decls_end..).unwrap_or_default();
         let blank = body.iter().take_while(|l| l.is_empty()).count();
         let skip = if locals { 0 } else { blank };
+        let mut labels = trailing_labels(body).into_iter().peekable();
         let mut head_run = true;
-        for line in body.get(skip..).unwrap_or_default() {
+        for (i, line) in body.iter().enumerate().skip(skip) {
             head_run &= !line.is_empty();
             if line.is_empty() {
                 out.push('\n');
@@ -436,6 +438,8 @@ impl Hoisted {
                 } else {
                     let _ = writeln!(out, "  // omitted conflicting declaration {line}");
                 }
+            } else if labels.next_if_eq(&i).is_some() {
+                let _ = writeln!(out, "  {line} ;");
             } else {
                 let _ = writeln!(out, "  {line}");
             }
@@ -517,6 +521,31 @@ impl Hoisted {
     }
 }
 
+/// Returns the line numbers of labels that need a null statement before
+/// their closing brace in C before C23.
+///
+/// # Arguments
+///
+/// * `body` - The lines inside the function, without its outer braces.
+fn trailing_labels(body: &[&str]) -> Vec<usize> {
+    let mut labels = Vec::new();
+    if !body.iter().any(|line| super::is_label(line)) {
+        return labels;
+    }
+    let mut pending = None;
+    let mut comment = false;
+    for (i, line) in body.iter().enumerate() {
+        if let Some(at) = super::step_block_comment(line, &mut comment) {
+            if super::closes_scope(&line[at..]) {
+                labels.extend(pending);
+            }
+            pending = super::is_label(line).then_some(i);
+        }
+    }
+    labels.extend(pending);
+    labels
+}
+
 /// One function's finished text as [`Hoisted::add`] splits it.
 struct Split<'t> {
     /// Its lines.
@@ -552,6 +581,34 @@ impl<'t> Split<'t> {
             decls_end,
             head,
         }
+    }
+
+    /// Carries the origins of the body lines [`Hoisted::add`] copied.
+    ///
+    /// After any leading blanks it skips, the writer emits one line per
+    /// body line through the end. Count back from its closing brace so
+    /// hoisted and split declarations cannot shift the match. A global
+    /// rewritten as an extern or a comment carries no origin.
+    ///
+    /// # Arguments
+    ///
+    /// * `origins` - The origins of the text before the split.
+    /// * `definition` - The definition from its head to its final blank line.
+    fn origins(&self, origins: &Origins, definition: &str) -> Origins {
+        let mut map = LineMap(vec![None; definition.lines().count()]);
+        let mut output = map.0.iter_mut().rev().zip(definition.lines().rev());
+        if let (Some((_, "")), Some((_, "}"))) = (output.next(), output.next()) {
+            let body = self.lines.iter().enumerate().skip(self.decls_end).rev();
+            for ((slot, line), (i, &old)) in output.zip(body) {
+                if !old.is_empty()
+                    && let Some(new) = line.strip_prefix("  ")
+                    && (new == old || super::is_label(old) && new.strip_suffix(" ;") == Some(old))
+                {
+                    *slot = Some(i);
+                }
+            }
+        }
+        origins.through(&map, definition)
     }
 
     /// Returns the declarations the definition keeps as its locals, in
@@ -846,11 +903,11 @@ fn recorded(
 ) -> (Record, usize) {
     let skip = added.lines().take_while(|l| l.starts_with("//")).count();
     let definition = added.split_inclusive('\n').skip(skip).collect::<String>();
+    let split = Split::of(name, &rendered.text);
     let origins = rendered
         .origins
         .as_ref()
-        .map_or_else(Origins::default, |o| o.carried(&rendered.text, &definition));
-    let split = Split::of(name, &rendered.text);
+        .map_or_else(Origins::default, |o| split.origins(o, &definition));
     let locals = split.locals(functions);
     let bare = super::expr_render::bare(name);
     let w = records::Written {

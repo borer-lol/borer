@@ -14,7 +14,9 @@
     reason = "assertions are the point of a test"
 )]
 
-use crate::elfgen::{self, A, AX, EM_X86_64, ET_EXEC, PROGBITS, STRTAB, SYMTAB, Sec};
+use crate::elfgen::{
+    self, A, AX, EM_X86_64, ET_EXEC, GO_RECORD as RECORD, PROGBITS, STRTAB, SYMTAB, Sec, pclntab,
+};
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::{calls_tsv, emulate_tsv, why_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
@@ -34,61 +36,6 @@ const FUNCS: [(u32, &str); 3] = [
     (0x10, "main.add"),
     (0x30, "runtime.morestack_noctxt"),
 ];
-
-/// Bytes in one Go 1.20 `_func` record.
-const RECORD: usize = 44;
-
-/// A Go 1.20 `pclntab` over a text at `0x1000`, for 64-bit pointers.
-///
-/// The header, the function name table, then the function table (an entry
-/// offset and a record offset per function, and the end of the text) and
-/// the records, each stating its entry offset and its name's offset.
-///
-/// # Arguments
-///
-/// * `funcs` - The functions, as `(offset from the text, name)`.
-/// * `end` - The text's end, as an offset.
-fn pclntab(funcs: &[(u32, &str)], end: u32) -> Vec<u8> {
-    let mut names = Vec::new();
-    let mut name_offs = Vec::new();
-    for (_, name) in funcs {
-        name_offs.push(u32::try_from(names.len()).expect("fits"));
-        names.extend_from_slice(name.as_bytes());
-        names.push(0);
-    }
-    let pcln = (72 + names.len()).next_multiple_of(8);
-    let functab = (funcs.len() + 1) * 8;
-    let mut out = vec![0u8; pcln + functab + funcs.len() * RECORD];
-    out[0..8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
-    let pcln64 = u64::try_from(pcln).expect("fits");
-    for (k, v) in [
-        u64::try_from(funcs.len()).expect("fits"),
-        0,
-        MAIN,
-        72,
-        pcln64,
-        pcln64,
-        pcln64,
-        pcln64,
-    ]
-    .iter()
-    .enumerate()
-    {
-        out[8 + k * 8..16 + k * 8].copy_from_slice(&v.to_le_bytes());
-    }
-    out[72..72 + names.len()].copy_from_slice(&names);
-    for (i, (entry, _)) in funcs.iter().enumerate() {
-        let record = functab + i * RECORD;
-        out[pcln + i * 8..pcln + i * 8 + 4].copy_from_slice(&entry.to_le_bytes());
-        out[pcln + i * 8 + 4..pcln + i * 8 + 8]
-            .copy_from_slice(&u32::try_from(record).expect("fits").to_le_bytes());
-        out[pcln + record..pcln + record + 4].copy_from_slice(&entry.to_le_bytes());
-        out[pcln + record + 4..pcln + record + 8].copy_from_slice(&name_offs[i].to_le_bytes());
-    }
-    let last = pcln + funcs.len() * 8;
-    out[last..last + 4].copy_from_slice(&end.to_le_bytes());
-    out
-}
 
 /// One function of a table that carries sources, with the line runs its
 /// code states.
@@ -431,21 +378,8 @@ fn a_table_in_an_unnamed_section_is_found_by_its_magic() {
 /// its header states.
 #[test]
 fn an_arm64_table_names_its_functions() {
-    /// `EM_AARCH64`.
-    const EM_AARCH64: u16 = 183;
-    let mut table = pclntab(&FUNCS, 0x34);
-    table[6] = 4;
     // ASM: ret
-    let text = [0xd65f_03c0_u32; 13].iter().flat_map(|w| w.to_le_bytes());
-    let bytes = elfgen::build(
-        ET_EXEC,
-        EM_AARCH64,
-        MAIN,
-        &[
-            Sec::new(".text", PROGBITS, AX, 0x1000, text.collect()),
-            Sec::new(".gopclntab", PROGBITS, A, 0x2000, table),
-        ],
-    );
+    let bytes = elfgen::go_arm64(&[0xd65f_03c0; 13], &FUNCS);
     let p = Program::from_bytes(std::path::PathBuf::from("go-arm64.elf"), bytes)
         .expect("the image loads");
     assert_eq!(p.arch, borer_engine::program::Arch::Arm64);

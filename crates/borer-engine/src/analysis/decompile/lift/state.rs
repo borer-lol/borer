@@ -26,6 +26,19 @@ pub(super) fn memory_len(size: MemorySize) -> Option<u32> {
     u32::try_from(size.size()).ok().filter(|&n| n != 0)
 }
 
+/// Tells whether a load indexes elements wider than a character by their own size.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction reading the table.
+fn indexed_load(instr: &Instruction) -> bool {
+    let scale = instr.memory_index_scale();
+    matches!(scale, 4 | 8)
+        && instr.memory_index() != Register::None
+        && instr.op1_kind() == OpKind::Memory
+        && memory_len(instr.memory_size()) == Some(scale)
+}
+
 /// Tells whether a variable is a machine register whose pending value
 /// liveness may drop.
 ///
@@ -310,11 +323,66 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
+    /// Reads a literal for a `lea` unless a nearby indexed load needs the original address.
+    /// Tracks full copies through straight-line code. Even a partial or
+    /// conditional write to a base invalidates that copy.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The address computation.
+    /// * `at` - The computed address.
+    pub(super) fn lea_literal(&mut self, instr: &Instruction, at: u64) -> Option<String> {
+        /// A copy, an index adjustment and the load.
+        const WINDOW: usize = 3;
+        let c = &*self.ctx;
+        let literal = literal_at(c.program, c.analysis, at, &c.own_name)?;
+        let mut bases = [Register::None; WINDOW + 1];
+        bases[0] = instr.op0_register();
+        let mut ip = instr.next_ip();
+        for i in 1..=WINDOW {
+            let Some(next) = c.decode(ip) else { break };
+            if next.flow_control() != FlowControl::Next || next.mnemonic() == Mnemonic::Hlt {
+                break;
+            }
+            let live = &mut bases[..i];
+            if next.memory_base() != Register::None
+                && live.contains(&next.memory_base())
+                && indexed_load(&next)
+            {
+                return None;
+            }
+            if i == WINDOW {
+                break;
+            }
+            let copy = next.mnemonic() == Mnemonic::Mov
+                && next.op0_kind() == OpKind::Register
+                && next.op0_register().is_gpr()
+                && next.op1_kind() == OpKind::Register
+                && live.contains(&next.op1_register());
+            for used in self.info.info(&next).used_registers() {
+                if access_writes(used.access()) {
+                    for base in &mut *live {
+                        if base.full_register() == used.register().full_register() {
+                            *base = Register::None;
+                        }
+                    }
+                }
+            }
+            if copy {
+                bases[i] = next.op0_register();
+            }
+            ip = next.next_ip();
+        }
+        Some(literal)
+    }
+
     /// Builds the address [`Exec::addr`] builds, for a reader that keeps
     /// only its low bits: a `lea` into a 32-bit register keeps the low half
     /// of the sum, which the low halves of its registers decide
     /// ([`Exec::reg_low`]).
     ///
+    /// A static table's displacement stays separate from its base so an
+    /// indexed read can name the table at its original address.
     /// The sum is taken at 64 bits. In 32-bit code the machine wraps it at
     /// 4 GiB, so one that folds to a constant is cut there: `[ecx+8]` with
     /// `ecx` 0xffffffff is 7. A 32-bit address in 64-bit code
@@ -334,18 +402,33 @@ impl<'a> Exec<'_, 'a> {
             crate::disasm::displacement(instr, self.bitness()).cast_unsigned()
         };
         let base = instr.memory_base();
+        let index = instr.memory_index();
+        let index = (index != Register::None).then(|| self.reg_low(index, bits));
         let mut e = if instr.is_ip_rel_memory_operand() {
             Expr::Const(instr.ip_rel_memory_address())
         } else if base == Register::None {
             Expr::Const(disp)
         } else {
-            fold(Op::Add, self.reg_low(base, bits), Expr::Const(disp), 64)
+            let value = self.reg_low(base, bits);
+            if disp != 0
+                && let Expr::Const(at) = value
+                && indexed_load(instr)
+                && !matches!(index, Some(Expr::Const(_) | Expr::Deref(..)))
+                && self
+                    .ctx
+                    .program
+                    .declared_at(at)
+                    .is_some_and(|s| !s.executable)
+            {
+                Expr::Bin(Op::Add, Box::new(value), Box::new(Expr::Const(disp)))
+            } else {
+                fold(Op::Add, value, Expr::Const(disp), 64)
+            }
         };
-        let index = instr.memory_index();
-        if index != Register::None {
+        if let Some(index) = index {
             let scaled = fold(
                 Op::Mul,
-                self.reg_low(index, bits),
+                index,
                 Expr::Const(u64::from(instr.memory_index_scale())),
                 64,
             );

@@ -292,6 +292,44 @@ fn x64_lines_whose_register_became_variables_keep_their_block() {
     assert_eq!(r.blocks, whole(0x401000, &starts), "{text}");
 }
 
+/// The first call folds into a spill in the next block. The second call
+/// and the addition that consumes it keep their own, distinct blocks as
+/// the result register becomes a variable.
+#[test]
+fn a_folded_spill_keeps_the_next_calls_block_and_the_returns() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp, 0x38
+        0xb9, 0x05, 0x00, 0x00, 0x00, // ASM: mov ecx, 5
+        0xe8, 0x22, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20], rax
+        0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx, 7
+        0xe8, 0x13, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x48, 0x03, 0x44, 0x24, 0x20, // ASM: add rax, [rsp+0x20]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp, 0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc); // ASM: int3 padding
+    code.extend([
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0x48, 0xff, 0xc0, // ASM: inc rax
+        0xc3, // ASM: ret
+    ]);
+    let (text, r) = recorded(Arch::X86_64, &code);
+    let body = text
+        .lines()
+        .skip_while(|line| !line.starts_with("// sub_401000 @"))
+        .skip(1);
+    let lines: Vec<_> = body
+        .take_while(|line| *line != "}")
+        .enumerate()
+        .filter(|(_, l)| l.contains(" = sub_401030(") || l.trim().starts_with("return "))
+        .map(|(i, _)| r.lines.get(&DefLine(i + 1)).copied())
+        .collect();
+    assert_eq!(lines, [None, Some(0x40100e), Some(0x40101d)], "{text}");
+    assert_eq!(r.blocks[&0x40100e].starts, [0x40100e, 0x401013, 0x401018]);
+    assert_eq!(r.blocks[&0x40101d].starts, [0x40101d, 0x401022, 0x401026]);
+}
+
 /// 32-bit x86: `return sub_401010(1);` is spelled by the call's block and
 /// by the return's, so it stands for neither and the record names no
 /// block.
@@ -310,6 +348,24 @@ fn x86_a_return_of_a_call_two_blocks_spell_stands_for_none() {
     let (text, r) = recorded(Arch::X86, &code);
     assert!(text.contains("return sub_401010(1);"), "{text}");
     assert!(r.lines.is_empty() && r.blocks.is_empty(), "{text}\n{r:?}");
+}
+
+/// A label closing a block or the function gets a null statement on the
+/// same line. A following label or statement suffices, even across comments.
+#[test]
+fn only_the_last_label_before_a_closing_brace_gets_a_null_statement() {
+    use borer_engine::analysis::decompile::export::Hoisted;
+    let text = concat!(
+        "if (1) {\n  L_10:\n  L_20:\n\n  // exit\n} else {\n",
+        "  L_30:\n  /* note\n  L_40:\n  }\n  */\n  return;\n}\nL_50:\n",
+    );
+    let mut out = String::new();
+    Hoisted::default().add("f", 0, Some(text), &mut out);
+    let expected = concat!(
+        "void f(void)\n{\n  if (1) {\n    L_10:\n    L_20: ;\n\n    // exit\n  } else {\n",
+        "    L_30:\n    /* note\n    L_40:\n    }\n    */\n    return;\n  }\n  L_50: ;\n}\n\n",
+    );
+    assert_eq!(out, expected);
 }
 
 /// A conflicting global type stays visible in the affected definition.

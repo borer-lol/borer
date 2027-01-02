@@ -10,6 +10,8 @@ use crate::cancel::Cancel;
 use abi::{ArgReads, Elsewhere, Placement};
 use lift::{Forwarded, Homes};
 
+mod go_homes;
+
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
 struct Seen {
@@ -824,7 +826,8 @@ fn arg_reads(
 /// The registers are those [`detect_params`] finds, cut at the fixed ones
 /// of a variadic function. The stack words are the most the frame scan
 /// found, the body reads through the stack pointer followed from the
-/// entry ([`stack_params_read`]), or a tail jump hands on to a callee that
+/// entry ([`stack_params_read`]), discounting Go register saves
+/// ([`go_homes::counts`]), or a tail jump hands on to a callee that
 /// takes them ([`forwarded_stack`]); a 32-bit `__thiscall` or `__fastcall`
 /// that reads none and whose `ret` pops nothing hands none on. A
 /// declaration ([`declared_arity`])
@@ -869,7 +872,7 @@ pub(super) fn shape_of(
         .max()
         .map_or(0, |p| p + 1);
     let loaded = stack_params_read(ctx, code, succs, entry);
-    let own = f.stack_args.max(loaded);
+    let (own, loaded) = go_homes::counts(ctx, f, code, succs, loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
         0
@@ -2165,66 +2168,6 @@ pub(super) fn seh_frame(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
             .iter()
             .flatten()
             .any(|i| lift::is_seh_link(i) && !registers(i)))
-}
-
-/// Finds a Go function's stack-growth check, to fold it.
-///
-/// Every Go function the compiler did not mark `NOSPLIT` opens comparing
-/// the stack pointer, or a register `lea`'d below it for a large frame,
-/// with the goroutine's stack guard (`cmp rsp, [r14+0x10]`), and jumps
-/// below-or-equal to a block that calls `runtime.morestack` and starts
-/// over. It is the runtime's bookkeeping, not the function's logic: read
-/// as a branch it doubles every body with a path that re-enters it. Only
-/// a function taking Go's arguments ([`abi::takes_go_registers`]) is
-/// looked at, and only when the slow path's call is named
-/// `runtime.morestack*`.
-///
-/// # Arguments
-///
-/// * `ctx` - The function's context: its names.
-/// * `entry` - The function's entry.
-/// * `code` - Decoded instructions per block.
-/// * `idx` - Block index by start address.
-///
-/// # Returns
-///
-/// The `jbe`'s address and the note the header prints, or `None` when the
-/// function has no such check.
-pub(super) fn go_stack_check(
-    ctx: &Ctx<'_>,
-    entry: u64,
-    code: &[Vec<Instruction>],
-    idx: &BTreeMap<u64, usize>,
-) -> Option<(u64, String)> {
-    /// The stack guard's offset in the goroutine (`g.stackguard0`).
-    const STACKGUARD: u64 = 0x10;
-    if !abi::takes_go_registers(ctx.program, entry) {
-        return None;
-    }
-    let [.., cmp, jbe] = code.get(ctx.entry_block)?.as_slice() else {
-        return None;
-    };
-    let guard = cmp.mnemonic() == Mnemonic::Cmp
-        && cmp.op0_kind() == OpKind::Register
-        && cmp.op1_kind() == OpKind::Memory
-        && cmp.memory_base() == Register::R14
-        && cmp.memory_index() == Register::None
-        && cmp.memory_displacement64() == STACKGUARD;
-    if !guard || jbe.condition_code() != ConditionCode::be {
-        return None;
-    }
-    let slow = code.get(*idx.get(&lift::near_target(jbe)?)?)?;
-    let callee = slow
-        .iter()
-        .filter(|i| i.flow_control() == FlowControl::Call)
-        .filter_map(lift::near_target)
-        .map(|t| name_of(ctx.analysis, ctx.overlay, t))
-        .find(|name| name.starts_with("runtime.morestack"))?;
-    let reg = expr_render::reg_name(cmp.op0_register());
-    Some((
-        jbe.ip(),
-        format!("cmp {reg}, [r14+{STACKGUARD:#x}]; jbe {callee}"),
-    ))
 }
 
 /// Tells whether any non-call instruction writes the return register.

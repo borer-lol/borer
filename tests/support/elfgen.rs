@@ -107,6 +107,84 @@ fn put(out: &mut Vec<u8>, off: usize, v: u64, n: usize) {
     out[off..off + n].copy_from_slice(&v.to_le_bytes()[..n]);
 }
 
+/// Bytes in one Go 1.20 `_func` record.
+pub(crate) const GO_RECORD: usize = 44;
+
+/// A Go 1.20 `pclntab` over a text at `0x1000`, for 64-bit pointers.
+///
+/// The header, the function name table, then the function table (an entry
+/// offset and a record offset per function, and the end of the text) and
+/// the records, each stating its entry offset and its name's offset.
+///
+/// # Arguments
+///
+/// * `funcs` - The functions, as `(offset from the text, name)`.
+/// * `end` - The text's end, as an offset.
+pub(crate) fn pclntab(funcs: &[(u32, &str)], end: u32) -> Vec<u8> {
+    let mut names = Vec::new();
+    let mut name_offs = Vec::new();
+    for (_, name) in funcs {
+        name_offs.push(u32::try_from(names.len()).expect("fits"));
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+    }
+    let pcln = (72 + names.len()).next_multiple_of(8);
+    let functab = (funcs.len() + 1) * 8;
+    let mut out = vec![0u8; pcln + functab + funcs.len() * GO_RECORD];
+    out[0..8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+    let pcln64 = u64::try_from(pcln).expect("fits");
+    for (k, v) in [
+        u64::try_from(funcs.len()).expect("fits"),
+        0,
+        0x1000,
+        72,
+        pcln64,
+        pcln64,
+        pcln64,
+        pcln64,
+    ]
+    .iter()
+    .enumerate()
+    {
+        out[8 + k * 8..16 + k * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out[72..72 + names.len()].copy_from_slice(&names);
+    for (i, (entry, _)) in funcs.iter().enumerate() {
+        let record = functab + i * GO_RECORD;
+        out[pcln + i * 8..pcln + i * 8 + 4].copy_from_slice(&entry.to_le_bytes());
+        out[pcln + i * 8 + 4..pcln + i * 8 + 8]
+            .copy_from_slice(&u32::try_from(record).expect("fits").to_le_bytes());
+        out[pcln + record..pcln + record + 4].copy_from_slice(&entry.to_le_bytes());
+        out[pcln + record + 4..pcln + record + 8].copy_from_slice(&name_offs[i].to_le_bytes());
+    }
+    let last = pcln + funcs.len() * 8;
+    out[last..last + 4].copy_from_slice(&end.to_le_bytes());
+    out
+}
+
+/// Builds an arm64 ELF with a Go function table and four-byte PC quantum.
+///
+/// # Arguments
+///
+/// * `words` - The instructions at `0x1000`.
+/// * `funcs` - Functions as offsets from the text and names.
+pub(crate) fn go_arm64(words: &[u32], funcs: &[(u32, &str)]) -> Vec<u8> {
+    /// `EM_AARCH64`.
+    const EM_AARCH64: u16 = 183;
+    let text: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut table = pclntab(funcs, u32::try_from(text.len()).expect("small text"));
+    table[6] = 4;
+    build(
+        ET_EXEC,
+        EM_AARCH64,
+        0x1000,
+        &[
+            Sec::new(".text", PROGBITS, AX, 0x1000, text),
+            Sec::new(".gopclntab", PROGBITS, A, 0x2000, table),
+        ],
+    )
+}
+
 /// An `Elf64_Rela` entry.
 ///
 /// # Arguments

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::lexer::{Lex, Line};
-use super::super::line::header_len;
+use super::super::line::{header_len, parse_const};
+use super::super::origin::LineMap;
 use super::super::traces::blank;
 use super::{Parts, declaration, is_var_name, parts, return_type};
 
@@ -59,12 +60,77 @@ pub(super) struct Source<'t> {
     pub(super) lines: Vec<Line<'t>>,
     /// The body's lines as the statement parser reads them ([`blanked`]).
     pub(super) blanked: Vec<String>,
+    /// Input line of each body line, unknown after a fold, empty when untraced.
+    original: Vec<Option<usize>>,
     /// The names that stood on a line since changed or gone.
     left: BTreeSet<&'t str>,
     /// Whether a line changed or went since the text was read.
     changed: bool,
     /// Whether the text ends in a newline.
     newline: bool,
+}
+
+/// Splits a text's webs, carrying the original lines over the renaming.
+///
+/// # Arguments
+///
+/// * `text` - The function, including header and declarations.
+///
+/// # Returns
+///
+/// The rewritten text and surviving lines, or `None` if unchanged.
+pub(in crate::analysis::decompile) fn split_mapped(text: &str) -> Option<(String, LineMap)> {
+    let mut map = LineMap(Vec::new());
+    let out = split(text, Some(&mut map))?;
+    Some((out, map))
+}
+
+/// Writes the split and folded body under its new declarations.
+///
+/// The first blank line separates the new declarations and body as in
+/// [`parts`]. If the last statement went and the file had no final newline,
+/// a trailing blank line of the body may no longer be present in `lines()`.
+///
+/// # Arguments
+///
+/// * `text` - The function, including header and declarations.
+/// * `map` - Receives the lines the body kept when tracing.
+///
+/// # Returns
+///
+/// The new text or `None` if the original can be reused.
+pub(super) fn split(text: &str, map: Option<&mut LineMap>) -> Option<String> {
+    let changed = super::after_split(text, map.is_some(), |source| {
+        super::settle(source, super::FOLDS, |folded| {
+            folded.changed().then(|| {
+                let out = folded.written(&super::renumber(&folded, text));
+                (out, folded.original)
+            })
+        })
+    });
+    let (out, body) = changed.flatten()?;
+    if let Some(map) = map {
+        let n = out.lines().count();
+        let header = out
+            .lines()
+            .position(|l| l.trim().is_empty())
+            .map_or(n, |i| i + 1);
+        map.0.resize(header, None);
+        map.0.extend(body);
+        map.0.truncate(n);
+    }
+    Some(out)
+}
+
+/// Removes the same body lines from the text, tokens and origin map.
+///
+/// # Arguments
+///
+/// * `lines` - One item per body line, in order.
+/// * `gone` - Indices of the lines to discard, from zero.
+fn remove_lines<T>(lines: &mut Vec<T>, gone: &BTreeSet<usize>) {
+    let mut stays = (0..).map(|i: usize| !gone.contains(&i));
+    lines.retain(|_| stays.next() == Some(true));
 }
 
 /// Returns a line as the statement parser reads it: its strings and
@@ -201,12 +267,46 @@ impl<'t> Source<'t> {
             index: BTreeMap::new(),
             lines: body.iter().map(|l| Line::of(l)).collect(),
             blanked: body.iter().map(|l| blanked(l)).collect(),
+            original: Vec::new(),
             left: BTreeSet::new(),
             changed: false,
             newline: text.ends_with('\n'),
         };
         source.track(track);
         Some(source)
+    }
+
+    /// Starts recording the input line of each statement after the blank line.
+    pub(super) fn trace(&mut self) {
+        let first = self.head.len() + 1;
+        self.original = (first..).take(self.lines.len()).map(Some).collect();
+    }
+
+    /// Clears the origin of each line a fold may have made from several.
+    /// Substituting a literal in a return keeps the return instruction's
+    /// block. A call or an expression folded into it can span blocks.
+    ///
+    /// # Arguments
+    ///
+    /// * `edits` - The lines the fold rewrote, before any deletion.
+    pub(super) fn forget_edits(&mut self, edits: &Respelled) {
+        if self.original.is_empty() {
+            return;
+        }
+        for (&i, line) in edits.at.iter().zip(edits.text.lines()) {
+            if line
+                .trim()
+                .strip_prefix("return ")
+                .and_then(|v| v.strip_suffix(';'))
+                .and_then(parse_const)
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(origin) = self.original.get_mut(i) {
+                *origin = None;
+            }
+        }
     }
 
     /// Sets which declared names are analysed.
@@ -298,10 +398,9 @@ impl<'t> Source<'t> {
         for line in gone.iter().filter_map(|&i| self.lines.get(i)) {
             self.left.extend(line.names());
         }
-        let mut stays = (0..).map(|i: usize| !gone.contains(&i));
-        self.lines.retain(|_| stays.next() == Some(true));
-        let mut stays = (0..).map(|i: usize| !gone.contains(&i));
-        self.blanked.retain(|_| stays.next() == Some(true));
+        remove_lines(&mut self.lines, gone);
+        remove_lines(&mut self.blanked, gone);
+        remove_lines(&mut self.original, gone);
     }
 
     /// Spells the header lines, the declarations rewritten to match the
@@ -382,6 +481,48 @@ mod tests {
     use super::super::{FOLDS, after_split, fold, foldable, renumber, settle, split_webs};
     use super::{FreshNames, Source};
     use crate::analysis::decompile::verify::Rng;
+
+    /// Dropping a dead write and folding a constant into a call leave the
+    /// adjacent renamed statements on their input lines. Neither the folded
+    /// call nor the new declaration stands for one input statement.
+    #[test]
+    fn a_fold_keeps_the_lines_of_the_renamed_statements_beside_it() {
+        let text = concat!(
+            "// signature: uint64_t f(uint64_t a1)\n",
+            "uint64_t rax, rcx;\n\n",
+            "rax = 9;\n",
+            "rax = 5;\n",
+            "sub_2(rax, a1);\n",
+            "rcx = sub_1(a1);\n",
+            "sub_3(rcx, rcx);\n",
+            "return rcx;\n",
+        );
+        let (out, map) = super::split_mapped(text).expect("a fold");
+        assert_eq!(out, split_webs(text));
+        let body = "sub_2(5, a1);\nvar1 = sub_1(a1);\nsub_3(var1, var1);\nreturn var1;\n";
+        assert!(out.ends_with(body), "{out}");
+        assert_eq!(map.0, [None, None, None, None, Some(6), Some(7), Some(8)]);
+    }
+
+    /// Removing the entire body of a text without a final newline leaves
+    /// the two header lines, with no mapped statement or extra blank line.
+    #[test]
+    fn an_empty_body_has_no_statement_in_its_map() {
+        let text = "// f\n// signature: void f(void)\nuint64_t rax;\n\nrax = 1;";
+        let (out, map) = super::split_mapped(text).expect("a fold");
+        assert_eq!(out, "// f\n// signature: void f(void)\n");
+        assert_eq!(map.0, [None, None]);
+    }
+
+    /// A blank before a deleted last line can disappear with that line.
+    /// The call before both still follows the header's blank line.
+    #[test]
+    fn a_lost_trailing_blank_never_moves_the_call_onto_the_header() {
+        let text = "// signature: void f(void)\nuint64_t rax;\n\nsub_1();\n\nrax = 1;";
+        let (out, map) = super::split_mapped(text).expect("a fold");
+        assert_eq!(out, "// signature: void f(void)\n\nsub_1();\n");
+        assert_eq!(map.0, [None, None, Some(3)]);
+    }
 
     /// Draws a run of statements over a few variables: constants, copies,
     /// chains, calls, loads, stores, updates, and arms and loops of more.
@@ -477,7 +618,7 @@ mod tests {
         let mut rewritten = 0;
         for k in 0..4000 {
             let text = drawn_text(&mut draw, k);
-            let checked = after_split(&text, |handed| {
+            let checked = after_split(&text, false, |handed| {
                 let written = handed.written(&FreshNames::new());
                 let fresh = Source::read(&written, foldable).expect("the text declares names");
                 assert_eq!(handed.head, fresh.head, "{text}");
@@ -529,7 +670,7 @@ mod tests {
         let mut renumbered = 0;
         for k in 0..4000 {
             let text = drawn_text(&mut draw, k);
-            let checked = after_split(&text, |split| {
+            let checked = after_split(&text, false, |split| {
                 settle(split, FOLDS, |folded| {
                     let left = folded.written(&FreshNames::new());
                     let fresh = Source::read(&left, foldable).expect("the text declares names");

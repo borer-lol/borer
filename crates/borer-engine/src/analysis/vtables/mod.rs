@@ -70,7 +70,6 @@ use super::classes::class_of;
 use super::decompile::abi::Placement;
 use super::descriptors::unanimous;
 use super::functions::string_at;
-use super::naming::in_data;
 use super::{Analysis, Function, HandedBack, NameSource, RefKind, single, unique_name};
 use crate::program::Program;
 
@@ -488,6 +487,45 @@ impl Scan {
     }
 }
 
+/// Tells whether a section contains Go's function value records.
+///
+/// Adjacent function values start with code pointers and their addresses
+/// can be stored on the stack, which also happens with C++ vtables.
+/// The section name is evidence only alongside a validated Go table.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `name` - Name of the section containing the candidate.
+fn go_section(program: &Program, name: &str) -> bool {
+    program.go.is_some() && name == ".go.func"
+}
+
+/// Checks a possible constructor or secondary table against Go metadata.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `va` - The proposed table address.
+fn go_record(program: &Program, va: u64) -> bool {
+    program.go.is_some()
+        && program
+            .section_at(va)
+            .is_some_and(|s| go_section(program, &s.name))
+}
+
+/// Tests data permissions and Go provenance in one lookup per cross-reference.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `va` - The proposed table address.
+fn table_data(program: &Program, va: u64) -> bool {
+    program
+        .section_at(va)
+        .is_some_and(|s| s.readable && !s.executable && !go_section(program, &s.name))
+}
+
 /// Fills the class tables (`analysis.classes`) from the named
 /// constructors and destructors, names the unnamed ones, and hints the
 /// parameter classes of functions called with a method's `this`.
@@ -510,7 +548,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             continue;
         };
         let scan = scan_function(program, f, bitness, &conv);
-        if let Some(v) = scan.table_vote(dtor) {
+        if let Some(v) = scan.table_vote(dtor).filter(|&v| !go_record(program, v)) {
             *votes
                 .entry(class.to_owned())
                 .or_default()
@@ -551,7 +589,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     for &target in analysis.xrefs.keys() {
         if tables.contains_key(&target)
             || analysis.jump_tables.contains_key(&target)
-            || !in_data(program, target)
+            || !table_data(program, target)
         {
             continue;
         }
@@ -650,7 +688,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .chain(tables.keys().copied())
         .collect();
     for target in stored {
-        if vtables.contains_key(&target) {
+        if vtables.contains_key(&target) || go_record(program, target) {
             continue;
         }
         if let Some((class, base)) = super::rtti::secondary(program, target) {

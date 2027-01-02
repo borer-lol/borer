@@ -91,11 +91,12 @@ pub(super) fn data_name(raw: &str) -> String {
 
 /// Returns a symbol's name as the text spells it.
 ///
-/// Each `.`, `$` and `@` becomes `_`, unless the name is a qualified C++
-/// name (`ns::Class::member`) or holds a parenthesis, which keep their
-/// spelling. Either way a name that opens with a control word takes `_`
-/// after it ([`super::unreserved`]), so no name reads as a line the lifter
-/// writes.
+/// Each `.`, `$` and `@` becomes `_`. A Go path, receiver or type argument
+/// (`pkg/sub.(*Box[go.shape.int]).Get`) needs a whole identifier instead.
+/// The hash of the original spelling distinguishes names whose punctuation
+/// or Unicode letters disappear, such as `pkg.T.Get` and `pkg.(*T).Get`.
+/// Qualified C++ names and other parenthesized names keep their spelling.
+/// A control word takes `_` after it ([`super::unreserved`]).
 ///
 /// # Arguments
 ///
@@ -105,11 +106,39 @@ pub(super) fn data_name(raw: &str) -> String {
 ///
 /// The name, borrowed where nothing in it changes.
 fn c_spelling(name: &str) -> std::borrow::Cow<'_, str> {
-    let kept = name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']);
+    use std::borrow::Cow;
+
+    use crate::analysis::{modsdk::ident, reads::FactKey};
+
+    let dotted = name.contains('.');
+    let typed = dotted
+        && (name.contains(".(")
+            || name
+                .split_once('[')
+                .is_some_and(|(base, _)| base.contains('.') && !base.contains('(')));
+    let explicit = name.starts_with("go:") || name.starts_with("type:");
+    let kept = !explicit
+        && (name
+            .split_once('[')
+            .map_or(name, |(base, _)| base)
+            .contains("::")
+            || name.contains('(') && !typed);
     super::unreserved(if kept {
-        std::borrow::Cow::Borrowed(name)
+        Cow::Borrowed(name)
+    } else if typed
+        || explicit
+        || dotted
+            && (!name.is_ascii()
+                || name.contains(['/', '-', '%'])
+                || name.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        let package = name.split(['[', '(']).next().unwrap_or(name);
+        let stem = package.rfind('/').map_or(name, |p| &name[p + 1..]);
+        Cow::Owned(format!("{}_{:x}", ident(stem), name.fact()))
+    } else if dotted || name.contains(['$', '@']) {
+        Cow::Owned(name.replace(['.', '$', '@'], "_"))
     } else {
-        std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
+        Cow::Borrowed(name)
     })
 }
 
@@ -177,7 +206,8 @@ impl Names<'_> {
         if v == self.program.image_base && self.program.format == BinaryFormat::Pe {
             return Some("&__ImageBase".to_owned());
         }
-        let mapped = self.program.declared_at(v).is_some();
+        let section = self.program.declared_at(v);
+        let mapped = section.is_some();
         if mapped && let Some(n) = self.overlay.names.get(&v) {
             return Some(format!("&{n}"));
         }
@@ -209,7 +239,9 @@ impl Names<'_> {
         {
             return Some(text);
         }
-        if super::globals::rip_data(self.program, self.analysis).contains(&v) {
+        if section.is_some_and(|s| s.file_size == 0 && !s.executable)
+            && super::globals::rip_data(self.program, self.analysis).contains(&v)
+        {
             let bits = self
                 .global_types
                 .get(&v)
@@ -1895,7 +1927,9 @@ pub(super) const TEB_FIELDS: [(&str, u64, u64); 9] = [
 /// the global there (`g64_2f64f0`, the name [`Names::key`] gives it), and a
 /// byte read at a data symbol plus a variable is the symbol's table indexed
 /// (`sqlite3UpperToLower[c]`, `(int8_t)yyRuleInfoNRhs[r]` for a signed
-/// one).
+/// one). An indexed load wider than either character type uses the table's
+/// address even if the first entry happens to spell a string. A displacement
+/// on the load stays with that address.
 ///
 /// # Arguments
 ///
@@ -1938,7 +1972,22 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
         return element;
     }
     if let Some((base, index)) = indexed(a, ty) {
-        let (bs, bp) = base.render_prec(n, true, true);
+        let (bs, bp) = match &base {
+            Expr::Const(_) if ty.bits() > 16 => number(&base, n, true),
+            Expr::Bin(Op::Add, p, q)
+                if ty.bits() > 16
+                    && let Expr::Const(address) = **p
+                    && let Expr::Const(k) = **q =>
+            {
+                let at = render_number(address, true, n.word);
+                let offset = match negative_magnitude(k, n.word) {
+                    Some(m) => format!("- {m}"),
+                    None => format!("+ {}", render_number(k, true, n.word)),
+                };
+                (format!("{at} {offset}"), Op::Add.prec())
+            }
+            _ => base.render_prec(n, true, true),
+        };
         let bs = if bp < UNARY { format!("({bs})") } else { bs };
         let is = match &index {
             Expr::Ternary(c, x, y) => choice(c, x, y, n, true),
@@ -2309,6 +2358,20 @@ pub(super) fn compact_literal(quoted: &str, own_name: &str) -> String {
 #[cfg(test)]
 mod data_name_tests {
     use super::data_name;
+
+    /// C++ names and clone suffixes keep their established spellings.
+    ///
+    /// # Panics
+    ///
+    /// When a symbol changes beyond the usual C spelling.
+    #[test]
+    fn dotted_clones_and_cpp_names_keep_their_spelling() {
+        assert_eq!(super::bare("helper.isra.0"), "helper_isra_0");
+        assert_eq!(super::bare("lib!f@GLIBC_2.2"), "f_GLIBC_2_2");
+        for name in ["f(int) [clone .isra.0]", "ns::Foo::operator[]"] {
+            assert_eq!(super::bare(name), name);
+        }
+    }
 
     /// A static local's compiler name is a C identifier in the text, and a
     /// qualified C++ name keeps its spelling.

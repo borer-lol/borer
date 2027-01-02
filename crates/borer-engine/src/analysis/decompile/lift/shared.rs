@@ -146,6 +146,22 @@ impl FrameReads {
 /// [`Function::blocks`], and the index of the block at the entry (0 when
 /// none starts there).
 pub(in crate::analysis::decompile) fn edges(f: &Function) -> (Vec<Vec<usize>>, usize) {
+    let (idx, succs) = indexed_edges(f);
+    (succs, idx.get(&f.entry).copied().unwrap_or(0))
+}
+
+/// Indexes starts and successors once for the lifter and stack guard checks.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+///
+/// # Returns
+///
+/// The index by block address and successors in the same index space.
+pub(in crate::analysis::decompile) fn indexed_edges(
+    f: &Function,
+) -> (BTreeMap<u64, usize>, Vec<Vec<usize>>) {
     let idx: BTreeMap<u64, usize> = f
         .blocks
         .iter()
@@ -162,7 +178,7 @@ pub(in crate::analysis::decompile) fn edges(f: &Function) -> (Vec<Vec<usize>>, u
                 .collect()
         })
         .collect();
-    (succs, idx.get(&f.entry).copied().unwrap_or(0))
+    (idx, succs)
 }
 
 /// Fewest leading words of a table that must start functions for a jump

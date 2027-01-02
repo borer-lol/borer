@@ -51,6 +51,7 @@ pub(crate) mod floats;
 mod format;
 mod frame;
 mod globals;
+mod go;
 mod guarded;
 mod header;
 mod helper;
@@ -120,6 +121,7 @@ use emit::*;
 pub use enums::*;
 use fields::*;
 pub use finish::*;
+use go::{GoCheck, fold_go_check};
 use kept::{Cut, Declared, LINE_MAX, Operand, fates};
 use line::*;
 pub(crate) use literal::empty_literal_at;
@@ -235,10 +237,9 @@ struct Ctx<'a> {
     /// throws, so a store to one is written where it happens
     /// ([`lift::Exec::slot_write`]).
     handler_slots: BTreeSet<i64>,
-    /// A Go function's stack-growth check ([`go_stack_check`]): the address
-    /// of its `jbe` to the `runtime.morestack` call, which the lifter takes
-    /// as never taken, and the header's note of what was folded.
-    go_check: Option<(u64, String)>,
+    /// A Go function's stack-growth check ([`fold_go_check`]), the address
+    /// of the branch to the slow path and the header's note of the fold.
+    go_check: Option<GoCheck>,
     /// Parameters detected from calling-convention registers read first.
     params: Vec<Register>,
     /// Text variables assigned somewhere in the body, with their type.
@@ -1397,26 +1398,7 @@ fn decompile_in<L: Lifter>(
     let f = analysis.function(entry)?;
     let (blocks, n) = (&f.blocks, f.blocks.len());
 
-    let idx: BTreeMap<u64, usize> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let mut succs: Vec<Vec<usize>> = blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            preds[s].push(i);
-        }
-    }
+    let (idx, mut succs) = lift::indexed_edges(f);
     let mut ctx = new_ctx(
         program,
         analysis,
@@ -1428,6 +1410,13 @@ fn decompile_in<L: Lifter>(
     );
     ctx.spelled = kept.has(Kept::ORIGINS).then(Spelled::new);
     let code = L::decode_blocks(&ctx, f);
+    ctx.go_check = fold_go_check::<L>(&ctx, f, &code, &idx, &mut succs);
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(i);
+        }
+    }
     let twins = twin_tests::<L>(&code, &preds);
     for (&d, &o) in &twins {
         for p in std::mem::take(&mut preds[d]) {
@@ -1441,7 +1430,6 @@ fn decompile_in<L: Lifter>(
     }
     let at = |va: &u64| idx.get(va).map(|&i| twins.get(&i).copied().unwrap_or(i));
     ctx.seh_frame = L::seh_frame(&ctx, &code);
-    ctx.go_check = L::go_check(&ctx, f.entry, &code, &idx);
     let entry_block = ctx.entry_block;
     let shape = L::shape(&mut ctx, f, &code, &succs, entry_block);
     ctx.take_shape(&shape);
@@ -1459,8 +1447,7 @@ fn decompile_in<L: Lifter>(
             &code,
             &succs,
             f.signature.as_ref().map(|s| s.ret.as_str()),
-            analysis,
-            bitness,
+            &ctx,
         ),
     };
     ctx.ret_float = match declared_returns {
@@ -1756,7 +1743,7 @@ fn decompile_in<L: Lifter>(
     if let Some((file, line)) = &ctx.debug_source {
         let _ = writeln!(out, "// source: {file}:{line}");
     }
-    if let Some((_, folded)) = &ctx.go_check {
+    if let Some(GoCheck { note: folded, .. }) = &ctx.go_check {
         let _ = writeln!(out, "// go stack check folded: {folded}");
     }
     if let Some(folded) = &canary {
