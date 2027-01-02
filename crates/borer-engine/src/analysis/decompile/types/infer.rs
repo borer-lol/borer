@@ -497,6 +497,40 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
     ty
 }
 
+/// Marks the names read only through signed casts, dropping those read
+/// any other way. A write or a 32-bit return gives no evidence either way.
+///
+/// # Arguments
+///
+/// * `lines` - The function, including declarations and signature.
+/// * `reads` - The declared unsigned 32-bit names, initially all unread.
+pub(super) fn mark_signed_reads(lines: &[String], reads: &mut BTreeMap<&str, bool>) {
+    const WRITES: [&str; 5] = [" = ", " += ", " -= ", "++", "--"];
+    let returns32 = signature_result(lines)
+        .and_then(scalar_width)
+        .is_some_and(|w| matches!(w, "int32_t" | "uint32_t"));
+    for line in lines.iter().filter(|l| !l.starts_with("//") && !declares(l)) {
+        for name in tokens(line) {
+            let Some(read) = reads.get_mut(name) else {
+                continue;
+            };
+            let Some(span) = line.substr_range(name) else {
+                reads.clear();
+                return;
+            };
+            let head = &line[..span.start];
+            let tail = &line[span.end..];
+            let returned = returns32 && head.trim() == "return" && tail.starts_with(';');
+            let written = WRITES.iter().any(|w| tail.starts_with(w)) && !head.ends_with(['*', '&']);
+            if head.ends_with("(int32_t)") {
+                *read = true;
+            } else if !returned && !written {
+                reads.remove(name);
+            }
+        }
+    }
+}
+
 /// Returns the `uint64_t` registers and variables whose uses agree on a
 /// narrower type ([`inferred_type_on`]), with that type.
 ///

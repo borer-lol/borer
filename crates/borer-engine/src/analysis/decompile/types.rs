@@ -1658,6 +1658,9 @@ fn gap_for(lines: &mut Vec<String>, k: usize) -> bool {
 /// ([`super::vars::split_webs`]) move; a stack slot keeps the width its
 /// accesses gave it, which the overlap notes depend on.
 ///
+/// A line without parentheses or masks still needs checking when a
+/// word narrowed: a bare read might need its old width restored.
+///
 /// # Arguments
 ///
 /// * `text` - A decompiled function, headers and declarations included.
@@ -1669,7 +1672,7 @@ fn gap_for(lines: &mut Vec<String>, k: usize) -> bool {
 pub(super) fn type_locals(text: &str, word: u8) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut typed = infer::narrowed_words(&mut lines);
-    let signed = sign_signed_reads(&mut lines, word);
+    let signed = text.contains("(int32_t)") && sign_signed_reads(&mut lines, word);
     let declared_narrow = narrow_declarations(&lines);
     let grouped = |l: &String| l.contains(MASKED_GROUP) && !l.starts_with("//");
     if typed.is_empty() && declared_narrow.is_empty() && !signed && !lines.iter().any(grouped) {
@@ -1684,7 +1687,7 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
     typed.extend(declared_narrow);
     let types = Declared::read(&lines, word);
     strip_widths(&mut lines, &typed, words, &types, |l| {
-        !l.starts_with("//") && !is_declaration(l)
+        (words != 0 || l.contains(['(', '&'])) && !l.starts_with("//") && !is_declaration(l)
     });
     let widths: BTreeMap<&str, u8> = typed
         .iter()
@@ -1716,10 +1719,9 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
 /// bits in either type. A local the text reads any other way (its
 /// address, a partial read, an unsigned operation) keeps its type.
 ///
-/// PERF: each local's occurrences are read on the lines that hold it as a
-/// word ([`IndexedLines::words`]), not on every line: a function of thousands of
-/// lines declares hundreds of these locals, and the scan of every line for
-/// each was a sixth of its decompile.
+/// Only declared names need tracking. A signed cast marks a name read,
+/// and any conflicting use rules it out permanently. Reading the words
+/// once avoids indexing every word and searching its lines again.
 ///
 /// # Arguments
 ///
@@ -1730,38 +1732,8 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
 ///
 /// Whether any declaration changed.
 fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
-    const CASTS: [&str; 2] = ["(int64_t)(int32_t)", "(int32_t)"];
-    const WRITES: [&str; 5] = [" = ", " += ", " -= ", "++", "--"];
-    let returns32 = signature_result(lines)
-        .and_then(scalar_width)
-        .is_some_and(|w| matches!(w, "int32_t" | "uint32_t"));
-    let text = IndexedLines::new(lines);
-    let signed_only = |name: &str| {
-        let mut read = false;
-        let words = text.words();
-        for line in (words.on(name).iter())
-            .filter(|&&k| !words.declares(k))
-            .filter_map(|&k| lines.get(k))
-            .filter(|l| !l.starts_with("//") && !declares(l))
-        {
-            for at in word_positions(line, name) {
-                let head = line.get(..at).unwrap_or("");
-                let tail = line.get(at + name.len()..).unwrap_or("");
-                let returned = returns32 && head.trim() == "return" && tail.starts_with(';');
-                let written =
-                    WRITES.iter().any(|w| tail.starts_with(w)) && !head.ends_with(['*', '&']);
-                if CASTS.iter().any(|c| head.ends_with(c)) {
-                    read = true;
-                } else if !returned && !written {
-                    return false;
-                }
-            }
-        }
-        read
-    };
-    let mut out: Vec<String> = Vec::new();
-    let mut copied = 0;
-    let mut retyped: Vec<(String, &'static str)> = Vec::new();
+    let mut reads = BTreeMap::new();
+    let mut declarations = Vec::new();
     for (k, line) in lines.iter().enumerate() {
         let listed = (line.strip_prefix("uint32_t ")).and_then(|l| l.split_once(';'));
         let noted = |n: &str| n.strip_prefix(" //").is_some_and(|t| !t.is_empty());
@@ -1769,11 +1741,22 @@ fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
             continue;
         };
         let names: Vec<&str> = names.split(", ").map(str::trim).collect();
-        let (signed, kept): (Vec<&str>, Vec<&str>) = names
-            .iter()
-            .filter(|n| is_ident(n))
-            .partition(|n| signed_only(n));
-        if signed.is_empty() || signed.len() + kept.len() != names.len() {
+        if names.iter().all(|n| is_ident(n)) {
+            reads.extend(names.iter().map(|&name| (name, false)));
+            declarations.push((k, names, note));
+        }
+    }
+    if reads.is_empty() {
+        return false;
+    }
+    infer::mark_signed_reads(lines, &mut reads);
+    let mut out = Vec::new();
+    let mut copied = 0;
+    let mut retyped = Vec::new();
+    for (k, names, note) in declarations {
+        let (signed, kept): (Vec<_>, Vec<_>) =
+            names.into_iter().partition(|n| reads.get(n) == Some(&true));
+        if signed.is_empty() {
             continue;
         }
         out.extend_from_slice(&lines[copied..k]);
@@ -1791,7 +1774,7 @@ fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
     *lines = out;
     let types = Declared::read(lines, word);
     strip_widths(lines, &retyped, 0, &types, |l| {
-        !l.starts_with("//") && !declares(l)
+        l.contains(['(', '&']) && !l.starts_with("//") && !declares(l)
     });
     true
 }
@@ -1803,10 +1786,7 @@ fn sign_signed_reads(lines: &mut Vec<String>, word: u8) -> bool {
 ///
 /// * `line` - One line of the text.
 fn declares(line: &str) -> bool {
-    match line.split_once("; //") {
-        Some((decl, _)) => is_declaration(&format!("{decl};")),
-        None => is_declaration(line),
-    }
+    is_declaration(line) || line.find("; //").is_some_and(|k| is_declaration(&line[..=k]))
 }
 
 /// The width in bits of a narrow integer type a declaration gives, when
