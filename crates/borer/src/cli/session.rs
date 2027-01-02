@@ -62,10 +62,9 @@ pub(super) fn open(args: &[String], load: &Loading) -> anyhow::Result<(Arc<Packs
         .with_context(|| needs_a_binary(args.first().map_or("", String::as_str)))?;
     let file = std::path::Path::new(path);
     let max_file = crate::tools::load::configured_max_file();
-    crate::term::busy(
-        &format!("loading {}", file_name(file)),
-        &head_bytes(file, max_file),
-    );
+    crate::term::busy(&format!("loading {}", file_name(file)), || {
+        head_bytes(file, max_file)
+    });
     let (program, note) = crate::tools::load::load_program(file, apply_pdb, layout, max_file)
         .with_context(|| format!("loading {}", short_path(path)))?;
     if let Some(note) = note {
@@ -334,7 +333,10 @@ impl Session {
         if let Some(ready) = self.ready.take() {
             return ready;
         }
-        crate::term::busy(&format!("analyzing {}", file_name(&self.program.path)), &[]);
+        crate::term::busy(
+            &format!("analyzing {}", file_name(&self.program.path)),
+            Vec::new,
+        );
         Analysis::compute_with(&self.program, Arc::clone(&self.packs))
     }
 

@@ -209,11 +209,11 @@ fn hex_pairs(bytes: &[u8]) -> Vec<String> {
 /// # Arguments
 ///
 /// * `label` - What is happening, e.g. `loading notepad.exe`.
-/// * `bytes` - Some of the file's bytes to stream; empty for none.
-pub(crate) fn busy(label: &str, bytes: &[u8]) {
-    if !show_spinner(std::io::stderr().is_terminal()) {
+/// * `bytes` - Reads the bytes to stream on a terminal, empty for none.
+pub(crate) fn busy(label: &str, bytes: impl FnOnce() -> Vec<u8>) {
+    let Some(bytes) = spinner_bytes(std::io::stderr().is_terminal(), bytes) else {
         return;
-    }
+    };
     let mut slot = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(b) = slot.as_ref() {
         label.clone_into(&mut b.shown.lock().unwrap_or_else(PoisonError::into_inner).label);
@@ -227,7 +227,7 @@ pub(crate) fn busy(label: &str, bytes: &[u8]) {
     let (keep, done) = mpsc::channel();
     let shown = Arc::new(Mutex::new(Shown {
         label: label.to_owned(),
-        hex: hex_pairs(bytes),
+        hex: hex_pairs(&bytes),
         progress: None,
     }));
     let drew = Arc::new(AtomicBool::new(false));
@@ -400,7 +400,7 @@ fn frame(turn: usize, shown: &Shown, secs: f32, width: usize) -> String {
     line
 }
 
-/// Whether the loading line may be drawn.
+/// Reads the loading line's bytes only when it may be drawn.
 ///
 /// `FORCE_COLOR` still colors usage text on a pipe. The loading line is a
 /// cursor move, so it stays off unless stderr is a terminal.
@@ -408,8 +408,13 @@ fn frame(turn: usize, shown: &Shown, secs: f32, width: usize) -> String {
 /// # Arguments
 ///
 /// * `terminal` - Whether stderr is a terminal.
-fn show_spinner(terminal: bool) -> bool {
-    terminal && styled(terminal)
+/// * `read` - Reads the bytes to stream.
+///
+/// # Returns
+///
+/// The bytes, or `None` if the line stays off.
+fn spinner_bytes(terminal: bool, read: impl FnOnce() -> Vec<u8>) -> Option<Vec<u8>> {
+    (terminal && styled(terminal)).then(read)
 }
 
 /// Waits for the next frame, returning false if the line ends before it is due.
@@ -610,7 +615,7 @@ pub(crate) fn welcome() -> String {
 mod tests {
     use super::{
         Shown, WINDOW, clear_bytes, columns, finished, frame, hex_pairs, meter, publish_frame,
-        show_spinner,
+        spinner_bytes,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -764,10 +769,16 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// When a pipe draws a spinner, or clearing an undrawn line writes.
+    /// When a pipe reads or draws a spinner, or clearing an undrawn line writes.
     #[test]
     fn a_pipe_draws_no_spinner_and_an_undrawn_line_is_not_cleared() {
-        assert!(!show_spinner(false));
+        let mut read = false;
+        let bytes = spinner_bytes(false, || {
+            read = true;
+            Vec::new()
+        });
+        assert!(bytes.is_none());
+        assert!(!read);
         assert!(clear_bytes(false).is_empty());
         assert_eq!(clear_bytes(true), b"\r\x1b[2K");
     }

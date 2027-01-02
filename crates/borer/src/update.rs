@@ -899,7 +899,7 @@ fn step<T>(
     work: impl FnOnce() -> anyhow::Result<T>,
     done: impl FnOnce(&T) -> String,
 ) -> anyhow::Result<T> {
-    crate::term::busy(doing, &[]);
+    crate::term::busy(doing, Vec::new);
     let result = work();
     match &result {
         Ok(value) => crate::term::finish(true, &done(value)),
