@@ -1680,15 +1680,15 @@ impl Through {
 /// read before the next write needs 8 bits, so a byte write fully defines it
 /// and the value before the write is dead ([`reg_effects`]).
 ///
-/// Each block's instructions are replayed once into a summary
-/// ([`Through`]); the blocks then settle from a worklist
-/// ([`settle_backward`]), which meets a block again only when a
-/// successor's needs rose, never more often than a plain sweep. The needs
-/// per register form
-/// a lattice of finite height, joined by the widest lane, and the
-/// transfer is monotone in it: a wider need at a block's exit is never
-/// ended where a narrower one survives, and a read only raises. The
-/// answer is the least fixpoint, the one a plain sweep reaches.
+/// When every edge leads to a higher block, each successor's needs are
+/// final on the first visit by [`settle_backward`]. That visit applies
+/// [`transfer`] directly. Otherwise a block may be visited again, so its
+/// instructions are replayed once into a summary ([`Through`]).
+///
+/// The needs per register form a lattice of finite height, joined by
+/// the widest lane. The transfer is monotone because a wider need at a
+/// block's exit survives wherever a narrower one does, and a read only
+/// raises a need. The answer is the least fixpoint a plain sweep reaches.
 ///
 /// # Arguments
 ///
@@ -1704,7 +1704,12 @@ pub(in crate::analysis::decompile) fn live_from(
     effects: &[Vec<Effects>],
     succs: &[Vec<usize>],
 ) -> Option<Vec<FxHashMap<Key, u8>>> {
-    let through: Vec<Through> = effects.iter().map(|b| Through::of(b)).collect();
+    let may_repeat = succs
+        .iter()
+        .enumerate()
+        .any(|(b, next)| next.iter().any(|&s| s <= b));
+    let through: Option<Vec<Through>> =
+        may_repeat.then(|| effects.iter().map(|b| Through::of(b)).collect());
     let mut live: Vec<FxHashMap<Key, u8>> = vec![FxHashMap::default(); effects.len()];
     let mut need = FxHashMap::default();
     settle_backward(succs, |b, next| {
@@ -1712,7 +1717,13 @@ pub(in crate::analysis::decompile) fn live_from(
         for &s in next {
             join_need(&mut need, &live[s]);
         }
-        through[b].apply(&mut need);
+        if let Some(through) = &through {
+            through[b].apply(&mut need);
+        } else {
+            for (reads, writes) in effects[b].iter().rev() {
+                transfer(&mut need, reads, writes);
+            }
+        }
         let changed = need != live[b];
         if changed {
             std::mem::swap(&mut need, &mut live[b]);
@@ -2287,8 +2298,8 @@ mod tests {
             .collect()
     }
 
-    /// The worklist liveness over block summaries agrees with the plain
-    /// sweep over drawn graphs and partial reads and writes.
+    /// Register liveness agrees with a plain sweep on drawn graphs and
+    /// on their forward edges alone, including partial reads and writes.
     #[test]
     fn live_from_agrees_with_the_plain_sweep() {
         let mut draw = Rng(0x2545_f491_4f6c_dd1d);
@@ -2304,10 +2315,14 @@ mod tests {
             let succs: Vec<Vec<usize>> = (0..n)
                 .map(|_| (0..draw.below(3)).map(|_| draw.below(n)).collect())
                 .collect();
-            assert_eq!(
-                live_from(&effects, &succs),
-                Some(reference(&effects, &succs))
-            );
+            let forward: Vec<Vec<usize>> = succs
+                .iter()
+                .enumerate()
+                .map(|(b, next)| next.iter().copied().filter(|&s| s > b).collect())
+                .collect();
+            for graph in [&succs, &forward] {
+                assert_eq!(live_from(&effects, graph), Some(reference(&effects, graph)));
+            }
         }
     }
 }
