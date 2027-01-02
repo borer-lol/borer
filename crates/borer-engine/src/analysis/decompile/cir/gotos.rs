@@ -227,7 +227,9 @@ enum Valued {
 }
 
 /// Runs the rules of [`fold_jumps`] until none applies or the rounds are
-/// spent. When no label is referenced, only the local rules, dropping
+/// spent.
+///
+/// When no label is referenced, only the local rules, dropping
 /// labels, hoisting common statements and flipping loop tests can apply.
 ///
 /// # Arguments
