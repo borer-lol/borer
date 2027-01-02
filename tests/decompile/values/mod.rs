@@ -15,6 +15,7 @@ pub(crate) mod overlaps;
 mod partial_writes;
 mod rdtsc;
 mod riprel;
+mod rounding;
 mod solve;
 mod tables;
 mod widths;
