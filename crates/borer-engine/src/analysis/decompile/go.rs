@@ -9,6 +9,8 @@ pub(super) struct GoCheck {
     pub(super) branch: u64,
     /// Earlier branch to the same code if the prospective stack pointer wraps.
     pub(super) underflow: Option<u64>,
+    /// Dedicated arm64 reload block whose writes restore arguments only.
+    pub(super) reload: Option<usize>,
     /// Human-readable evidence of the folded check.
     pub(super) note: String,
 }
@@ -49,6 +51,10 @@ pub(super) fn fold_go_check<L: Lifter>(
     let check = L::go_check(ctx, f.entry, code, idx)?;
     if ctx.program.arch == crate::program::Arch::Arm64 {
         let fall = idx.get(&f.blocks.get(ctx.entry_block)?.end)?;
+        let reload = check.reload?;
+        if succs.iter().filter(|s| s.contains(&reload)).count() != 1 {
+            return None;
+        }
         let exits = succs.get_mut(ctx.entry_block)?;
         if exits.len() != 2 || !exits.contains(fall) {
             return None;
@@ -229,6 +235,7 @@ pub(super) fn stack_check(
     Some(GoCheck {
         branch: jbe.ip(),
         underflow: large.map(|(_, jb)| jb.ip()),
+        reload: None,
         note: format!("{note}cmp {reg}, [r14+0x10]; jbe {callee}"),
     })
 }

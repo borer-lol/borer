@@ -111,6 +111,19 @@ fn a_go_retry_rejects_mismatched_or_nonstandard_spills() {
     }
 }
 
+/// Reloading x0 on a retry does not give a plain setter a return value.
+#[test]
+fn a_go_retry_does_not_make_a_store_return_its_pointer() {
+    let mut store = SUM;
+    store[3] = 0xf900_0001; // ASM: str x1, [x0]
+    let text = decompiled(&image(&store, MORESTACK), ENTRY);
+    assert!(
+        text.contains("go stack check folded:") && text.contains("= a2"),
+        "{text}"
+    );
+    assert!(!text.contains("return a1;"), "{text}");
+}
+
 /// A medium frame checks the adjusted stack pointer. Its body tests
 /// the input separately and both results must survive the fold.
 #[test]

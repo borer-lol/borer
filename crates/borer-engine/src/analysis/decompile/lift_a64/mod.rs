@@ -263,7 +263,8 @@ pub(in crate::analysis::decompile) fn go_check(
         return None;
     }
     let name = super::go::morestack(ctx, entry, call.target()?)?;
-    let [restores @ .., retry] = code.get(*idx.get(&next(call))?)?.as_slice() else {
+    let reload = *idx.get(&next(call))?;
+    let [restores @ .., retry] = code.get(reload)?.as_slice() else {
         return None;
     };
     if retry.op != a64::Op::B || retry.target()? != entry || !go_spills(saves, restores) {
@@ -276,6 +277,7 @@ pub(in crate::analysis::decompile) fn go_check(
     Some(super::GoCheck {
         branch: branch.va,
         underflow: None,
+        reload: Some(reload),
         note: format!("ldr x16, [x28, #0x10]; {check}; b.ls {name}"),
     })
 }

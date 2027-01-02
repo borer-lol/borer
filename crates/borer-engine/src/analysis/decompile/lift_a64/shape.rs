@@ -684,8 +684,11 @@ pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
 /// * `code` - Each block's instructions.
 pub(in crate::analysis::decompile) fn writes_result(ctx: &Ctx<'_>, code: &[Vec<Insn>]) -> bool {
     let back = Key::A64(if ctx.ret_float { Reg::V(0) } else { Reg::X(0) });
+    let reload = ctx.go_check.as_ref().and_then(|g| g.reload);
     code.iter()
-        .flatten()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != reload)
+        .flat_map(|(_, block)| block)
         .filter(|i| i.flow != Flow::Call)
         .any(|i| live::effects(ctx, i).1.iter().any(|(k, _)| *k == back))
 }
