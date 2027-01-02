@@ -71,6 +71,18 @@ pub(super) fn noted(text: &str, word: &str, callers: Option<Subject<'_>>) -> Str
     if placed { out } else { text.to_owned() }
 }
 
+/// Returns each body line that could hold a call, with the part after
+/// its first `(` where an argument would have to occur.
+///
+/// # Arguments
+///
+/// * `text` - The function, header lines included.
+fn call_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .filter(|l| !l.starts_with("//"))
+        .filter_map(|line| Some((line, line.split_once('(')?.1)))
+}
+
 /// The callee notes of a text ([`noted`]).
 ///
 /// # Arguments
@@ -95,12 +107,13 @@ fn callee_lines(text: &str, word: &str, scope: Subject<'_>) -> Vec<String> {
     }
     let mut named = Vec::new();
     let mut seen = BTreeSet::new();
-    'lines: for line in (text.lines()).filter(|l| !l.starts_with("//") && l.contains('(')) {
+    'lines: for (line, args) in call_lines(text) {
+        if !untyped.iter().any(|name| args.contains(name)) {
+            continue;
+        }
         let l = Line::of(line);
-        for k in 0..l.toks.len() {
-            if l.toks.get(k).is_none_or(|t| t.lex != Lex::Name)
-                || !untyped.iter().any(|p| p == l.word(k))
-            {
+        for (k, t) in l.toks.iter().enumerate() {
+            if t.lex != Lex::Name || !untyped.iter().any(|p| p == l.word(k)) {
                 continue;
             }
             let Some((callee, _, _)) = evidence::argument_of(&l, k) else {
@@ -165,24 +178,23 @@ pub(in crate::analysis::decompile) fn agreed_params(
     let (program, analysis, overlay, entry) = scope;
     let typed: Vec<(String, String)> = signature_params(text)
         .into_iter()
-        .filter(|(_, ty)| {
-            named_pointer(ty).is_some() && !ty.split_whitespace().any(|w| TAGS.contains(&w))
-        })
+        .filter(|(_, ty)| named_pointer(ty) && !ty.split_whitespace().any(|w| TAGS.contains(&w)))
         .collect();
     if typed.is_empty() {
         return BTreeMap::new();
     }
-    let mut passed: BTreeMap<String, BTreeMap<usize, Vec<Option<&str>>>> = BTreeMap::new();
-    for line in text.lines().filter(|l| !l.starts_with("//")) {
+    let mut passed: BTreeMap<&str, BTreeMap<usize, Vec<Option<&str>>>> = BTreeMap::new();
+    for (line, _) in call_lines(text) {
         let l = Line::of(line);
-        for c in 0..l.toks.len() {
-            if l.toks.get(c).is_none_or(|t| t.lex != Lex::Name) || !l.is(c + 1, "(") {
+        for (c, t) in l.toks.iter().enumerate() {
+            if t.lex != Lex::Name || !l.is(c + 1, "(") {
                 continue;
             }
             let Some(close) = l.closing(c + 1) else {
                 continue;
             };
-            let slots = passed.entry(l.word(c).to_owned()).or_default();
+            let name = line.get(t.at..t.end).unwrap_or("");
+            let slots = passed.entry(name).or_default();
             let (mut slot, mut from, mut depth) = (0usize, c + 2, 0usize);
             for k in c + 2..=close {
                 if l.is(k, "(") || l.is(k, "[") {
@@ -210,8 +222,8 @@ pub(in crate::analysis::decompile) fn agreed_params(
                 && crate::analysis::runtime::helper(callee).is_none()
         })
         .filter_map(|(callee, slots)| {
-            let g = unit::function_named(program, analysis, overlay, &callee)
-                .filter(|&g| g != entry)?;
+            let g =
+                unit::function_named(program, analysis, overlay, callee).filter(|&g| g != entry)?;
             Some((callee, g, slots))
         })
         .take(CALLEES_MAX)
@@ -226,7 +238,7 @@ pub(in crate::analysis::decompile) fn agreed_params(
                     (same && theirs == first).then(|| (i, first.to_owned()))
                 })
                 .collect();
-            (callee, agreed)
+            (callee.to_owned(), agreed)
         })
         .collect()
 }
@@ -258,9 +270,10 @@ fn pointer_params(
     overlay: &Overlay,
     entry: u64,
 ) -> std::sync::Arc<Vec<Option<String>>> {
+    let names = overlay.fingerprint();
     analysis.derived.get_or_build_item(
         "callee_pointers",
-        overlay.fingerprint(),
+        names,
         entry,
         || {
             if !fits(analysis, entry, CALLEE_INSTRUCTIONS_MAX) {
@@ -272,7 +285,6 @@ fn pointer_params(
             };
             filed_types(callee)
                 .or_else(|| {
-                    let names = overlay.fingerprint();
                     let d = decompiled_cached(program, analysis, overlay, names, entry);
                     d.as_ref().as_ref().map(|d| typed(&d.text, &d.shown))
                 })
@@ -291,7 +303,7 @@ fn pointer_params(
 pub(super) fn pointer_types(text: &str) -> Vec<Option<String>> {
     signature_params(text)
         .into_iter()
-        .map(|(_, ty)| named_pointer(&ty))
+        .map(|(_, ty)| named_pointer(&ty).then_some(ty))
         .collect()
 }
 
@@ -313,14 +325,37 @@ pub(in crate::analysis::decompile) fn fits(
         .is_some_and(|f| f.instr_count <= instructions_max)
 }
 
-/// The type a signature gives a parameter, when it is a pointer to a
-/// named type: not `void *`, nor a function pointer.
+/// Tells whether a signature gives a parameter a pointer to a named type.
 ///
 /// # Arguments
 ///
-/// * `ty` - The parameter's type as the signature spells it.
-fn named_pointer(ty: &str) -> Option<String> {
-    let ty = ty.trim();
-    (ty.ends_with('*') && !ty.contains('(') && ty.trim_end_matches(['*', ' ']) != "void")
-        .then(|| ty.to_owned())
+/// * `ty` - The trimmed type from [`signature_params`].
+fn named_pointer(ty: &str) -> bool {
+    ty.ends_with('*') && !ty.contains('(') && ty.trim_end_matches(['*', ' ']) != "void"
+}
+
+/// Only a whole argument prompts a read of the callee's types, even in a
+/// nested call after an earlier mention of the callee on a non-call line.
+///
+/// # Panics
+///
+/// When either scan reads a non-call or overlooks the nested call.
+#[test]
+fn only_whole_arguments_read_a_callee() {
+    let p = Program::raw_x64(&[0xc3]); // ASM: ret
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let scope = (&p, &a, &o, 0x2000);
+    let text = "// signature: void f(uint64_t a1, char *a2)\n\
+                // sub_1000(a1, a2)\n\
+                target = sub_1000;\n\
+                a1 = sub_1000(a10);\n\
+                a2 = (char *)a1;\n";
+    assert!(callee_lines(text, "uint64_t", scope).is_empty());
+    assert!(agreed_params(text, scope).is_empty());
+    assert_eq!(a.derived.held("callee_pointers"), 0);
+    let called = format!("{text}outer(sub_1000(0, /* arg */ a1, a2));\n");
+    assert!(callee_lines(&called, "uint64_t", scope).is_empty());
+    assert_eq!(a.derived.held("callee_pointers"), 1);
+    assert!(agreed_params(&called, scope).contains_key("sub_1000"));
 }
