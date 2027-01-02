@@ -783,6 +783,25 @@ fn a_loop_break_does_not_move_into_a_switch_arm() {
     assert!(!out.contains("case 1: {"), "{out}");
 }
 
+/// Calls on both sides of each nested guard must keep their depth, even
+/// when consecutive braces span several full blocks of indentation.
+#[test]
+fn nested_calls_keep_their_guard_depth() {
+    let mut text = String::new();
+    for level in 0..40 {
+        let pad = "  ".repeat(level);
+        let _ = writeln!(text, "{pad}if (a1 > {level}) {{");
+        let _ = writeln!(text, "{pad}  sub_1({level});");
+    }
+    for level in (0..40).rev() {
+        let pad = "  ".repeat(level);
+        let _ = writeln!(text, "{pad}  sub_2({level});");
+        let _ = writeln!(text, "{pad}}}");
+    }
+    text.push_str("return 0;\n");
+    assert_eq!(cleanup(&text), text);
+}
+
 /// Two calls with the same text are two calls: a run of assignments
 /// chained by value stops at a call.
 #[test]
