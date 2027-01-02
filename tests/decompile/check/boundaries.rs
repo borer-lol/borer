@@ -108,6 +108,75 @@ fn signed_minimum_uses_the_low_words() {
     .expect("signed minimum");
 }
 
+/// Each result bit compares a signed byte or word with a negative immediate.
+#[test]
+fn narrow_signed_comparisons_use_negative_immediates() {
+    let code = [
+        0x80, 0xf9, 0xfb, // ASM: cmp cl,-5
+        0x0f, 0x9c, 0xc0, // ASM: setl al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0x66, 0x81, 0xfa, 0x01, 0x80, // ASM: cmp dx,-32767
+        0x0f, 0x9c, 0xc2, // ASM: setl dl
+        0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+        0x8d, 0x04, 0x50, // ASM: lea eax,[rax+rdx*2]
+        0xc3, // ASM: ret
+    ];
+    let edges = [0, 0x7f, 0x80, 0xfa, 0xfb, 0x7fff, 0x8000, 0x8001];
+    compare(&code, &edges, |x, y| {
+        u64::from(lo8(x).cast_signed() < -5) + 2 * u64::from(lo16(y).cast_signed() < -32767)
+    })
+    .expect("signed byte and word comparisons");
+}
+
+/// A status macro has signed type. Comparing it with a dword read from a
+/// wider variable must not sign-extend the macro to the wider type.
+#[test]
+fn a_named_status_keeps_its_dword_bits_in_an_unsigned_comparison() {
+    let mut code = [
+        0x48, 0x89, 0x4c, 0x24, 8, // ASM: mov [rsp+8],rcx
+        0x81, 0x7c, 0x24, 8, 1, 0, 0, 0x80, // ASM: cmp dword ptr [rsp+8],0x80000001
+        0x73, 4, // ASM: jae keep
+        0x48, 0x89, 0xd0, 0xc3, // ASM: mov rax,rdx; ret
+        0x48, 0x8b, 0x44, 0x24, 8, 0xc3, // ASM: keep: mov rax,[rsp+8]; ret
+    ];
+    for branch in [0x73, 0x75] {
+        code[13] = branch;
+        let p = program64(&code);
+        let text = crate::decompiled(&p, 0x1_4000_1000);
+        assert!(
+            text.contains("(uint32_t)STATUS_GUARD_PAGE_VIOLATION"),
+            "{text}"
+        );
+    }
+}
+
+/// A dword load clears the high bits. A direct qword comparison instead
+/// extends the same immediate with ones.
+#[test]
+fn wide_status_comparisons_distinguish_zero_and_sign_extension() {
+    let zero = [
+        0xb8, 1, 0, 0, 0x80, // ASM: mov eax,0x80000001
+        0x48, 0x3b, 0xc8, // ASM: cmp rcx,rax
+    ];
+    let sign = [0x48, 0x81, 0xf9, 1, 0, 0, 0x80]; // ASM: cmp rcx,-2147483647
+    for (prefix, cleared) in [(zero.as_slice(), true), (sign.as_slice(), false)] {
+        for cond in [0x44, 0x4c, 0x42] {
+            let mut code = prefix.to_vec();
+            code.extend([
+                0x48, 0x0f, cond, 0xca, // ASM: cmove, cmovl or cmovb rcx,rdx
+                0x48, 0x8b, 0xc1, 0xc3, // ASM: mov rax,rcx; ret
+            ]);
+            let text = crate::decompiled(&program64(&code), 0x1_4000_1000);
+            assert!(text.contains("STATUS_GUARD_PAGE_VIOLATION"), "{text}");
+            assert_eq!(
+                text.contains("(uint32_t)STATUS_GUARD_PAGE_VIOLATION"),
+                cleared,
+                "{text}"
+            );
+        }
+    }
+}
+
 /// Unsigned distance takes both subtraction paths across the sign bit.
 #[test]
 fn unsigned_distance_keeps_both_high_words() {

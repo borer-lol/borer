@@ -10,8 +10,13 @@ use super::*;
 /// A cast binds tighter than any binary operator, so non-atomic operands
 /// are parenthesized; an operand already carrying the signed cast of the
 /// compared width takes no second one, and a negative constant an `int` holds is the
-/// signed literal it prints as (`a1 < -12345`). An unsigned ordering of a
-/// value whose text may be below zero ([`typed()`]) casts it to the unsigned
+/// signed literal it prints as (`a1 < -12345`). Byte and word immediates
+/// take their sign from the compared field before C promotes them to
+/// `int`. A Windows status macro has signed type. Keep its low 32 bits
+/// in an unsigned dword comparison or when the instruction zero-extended
+/// the status to 64 bits. A sign-extended status already has the right value.
+/// An unsigned ordering of a value whose text may be below zero
+/// ([`typed()`]) casts it to the unsigned
 /// type of the compared width: `ja` after `movsxd
 /// rbx, ecx; cmp ebx, 0x40f` finds `-1` above `0x40f`, which C's signed
 /// `(int64_t)(int32_t)a1 <= 0x40f` does not, and `*(uint8_t*)p - 12` goes
@@ -44,13 +49,6 @@ pub(super) fn compare(
     bits: u8,
 ) -> String {
     let wide = bits > 32;
-    let shown = |e: &Expr, prec: u8| match e {
-        Expr::Const(_) => paren_compared(e, n, prec),
-        _ => {
-            let (s, p) = e.render_in(n, false, false, wide);
-            if p < prec { format!("({s})") } else { s }
-        }
-    };
     let equality = matches!(rel, "==" | "!=");
     let (word, below) = (n.word_bits(), bits < n.word_bits());
     let constant = |e: &Expr| matches!(e, Expr::Const(_));
@@ -72,18 +70,33 @@ pub(super) fn compare(
     };
     let named = equality && below && opens_with_name(r);
     let cast = |e: &Expr, unsigned: bool| -> String {
-        if signed && matches!(e, Expr::Const(_)) {
-            let text = shown(e, UNARY);
-            if text
-                .strip_prefix('-')
-                .and_then(|m| m.parse::<u32>().ok())
-                .is_some_and(|m| m <= 1 << 31)
+        let text = if let Expr::Const(c) = e {
+            if signed && matches!(bits, 8 | 16) {
+                return render_number(sext(*c, bits), false, n.word);
+            }
+            let text = paren_compared(e, n, UNARY);
+            if *c >= 1 << 31
+                && (bits == 32 && !signed && !unsigned || bits == 64 && u32::try_from(*c).is_ok())
+                && crate::winconst::name(*c) == Some(text.as_str())
+            {
+                return format!("(uint32_t){text}");
+            }
+            if signed
+                && (*c < 1 << 31 && !unsigned
+                    || text
+                        .strip_prefix('-')
+                        .and_then(|m| m.parse::<u32>().ok())
+                        .is_some_and(|m| m <= 1 << 31))
             {
                 return text;
             }
-        }
-        if signed && !matches!(e, Expr::Const(c) if *c < 1 << 31) {
-            let text = shown(e, UNARY);
+            text
+        } else {
+            let (s, p) = e.render_in(n, false, false, wide);
+            let prec = if signed || unsigned { UNARY } else { 7 };
+            if p < prec { format!("({s})") } else { s }
+        };
+        if signed {
             let ty = signed_ty(bits);
             if text
                 .strip_prefix('(')
@@ -92,12 +105,12 @@ pub(super) fn compare(
             {
                 text
             } else {
-                format!("({}){text}", signed_ty(bits))
+                format!("({ty}){text}")
             }
         } else if unsigned {
-            format!("({}){}", Ty::from_bits(bits).name(), shown(e, UNARY))
+            format!("({}){text}", Ty::from_bits(bits).name())
         } else {
-            shown(e, 7)
+            text
         }
     };
     format!(
