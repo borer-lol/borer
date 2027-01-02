@@ -391,9 +391,14 @@ impl<'a> Exec<'_, 'a> {
         } else {
             let value = self.reg_low(base, bits);
             if disp != 0
-                && matches!(value, Expr::Const(_))
+                && let Expr::Const(at) = value
                 && indexed_load(instr)
-                && !matches!(index, Some(Expr::Const(_)))
+                && !matches!(index, Some(Expr::Const(_) | Expr::Deref(..)))
+                && self
+                    .ctx
+                    .program
+                    .declared_at(at)
+                    .is_some_and(|s| !s.executable)
             {
                 Expr::Bin(Op::Add, Box::new(value), Box::new(Expr::Const(disp)))
             } else {
