@@ -1,7 +1,7 @@
 //! The high half of a constant dividend in x86 signed division.
 
 use borer_engine::analysis::decompile::verify::{Fact, verify, verify_tsv};
-use borer_engine::analysis::render::run_tsv;
+use borer_engine::analysis::render::{Verdict, answered, check_generated_iso, run_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Program;
 
@@ -110,4 +110,26 @@ fn unmatched_halves_do_not_become_a_single_word_dividend() {
         let text = decompiled(&p, 0x1_4000_1000);
         assert!(text.contains("/* asm:"), "{text}");
     }
+}
+
+/// A signed quotient in `eax` has the right high half before any repair.
+#[test]
+fn a_signed_quotient_agrees_with_the_emulator_before_repair() {
+    let code = [
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,0xfffffffb
+        0x99, // ASM: cdq
+        0xf7, 0xf9, // ASM: idiv ecx
+        0xc3, // ASM: ret
+    ];
+    let entry = 0x1_4000_1000;
+    let p = program64(&code);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let rows = check_generated_iso(&p, &a, &o, entry, 64, 1, 20_000).expect("the text reads");
+    assert_eq!(rows.len(), 64);
+    assert!(rows.iter().all(|(_, v)| *v == Verdict::Agrees), "{rows:?}");
+    let (same, note) = answered(&p, &a, &o, entry);
+    assert!(note.is_none());
+    assert_eq!(same.fingerprint(), o.fingerprint());
 }

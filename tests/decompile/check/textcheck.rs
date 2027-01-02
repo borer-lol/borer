@@ -776,27 +776,6 @@ fn values_that_double_each_round_are_checked_in_bounded_time() {
     assert!(header.contains("checked vs binary"), "{header}");
 }
 
-/// A signed quotient in `eax` has the right high half before any repair.
-#[test]
-fn a_signed_quotient_agrees_with_the_emulator_before_repair() {
-    let code = [
-        0x89, 0xc8, // ASM: mov eax,ecx
-        0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,0xfffffffb
-        0x99, // ASM: cdq
-        0xf7, 0xf9, // ASM: idiv ecx
-        0xc3, // ASM: ret
-    ];
-    let p = program(&code, &[]);
-    let a = Analysis::compute(&p);
-    let o = Overlay::default();
-    let rows = check_generated_iso(&p, &a, &o, TEXT, 64, 1, 20_000).expect("the text reads");
-    assert_eq!(rows.len(), 64);
-    assert!(rows.iter().all(|(_, v)| *v == Verdict::Agrees), "{rows:?}");
-    let (same, note) = answered(&p, &a, &o, TEXT);
-    assert!(note.is_none());
-    assert_eq!(same.fingerprint(), o.fingerprint());
-}
-
 /// The repair search masks a signed shift to its lane.
 ///
 /// Give a logical shift a deliberately signed parameter. The ISO check
