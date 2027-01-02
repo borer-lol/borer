@@ -1,9 +1,9 @@
 //! Parameters and the frame: which registers and stack slots a function reads
 //! as arguments, and its prologue.
 
-mod stack;
-
 use std::rc::Rc;
+
+mod stack;
 
 pub(super) use stack::stack_step;
 
