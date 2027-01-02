@@ -86,7 +86,8 @@ fn option_and_result_select_opposite_tags() {
 }
 
 /// `Option<NonZeroU64>` reserves only zero for `None`. A high bit alone
-/// is a payload even when the low word is zero.
+/// is a payload even when the low word is zero. The Elvis pass uses the
+/// tested word itself as the nonzero arm.
 #[test]
 fn a_nonzero_option_checks_the_whole_word() {
     let code = [
@@ -103,7 +104,7 @@ fn a_nonzero_option_checks_the_whole_word() {
         )
     });
     let text = source_answers(&code, &cases);
-    assert!(text.contains(" ? ") && text.contains("a2"), "{text}");
+    assert!(text.contains("return (a1 ?: a2);"), "{text}");
 }
 
 /// `checked_add` uses the overflow flag for `i64` and carry for `u64`.
