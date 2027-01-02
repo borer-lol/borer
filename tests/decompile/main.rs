@@ -35,6 +35,7 @@ mod floats;
 mod flow;
 mod go_homes;
 mod go_stack;
+mod go_vtables;
 mod rv;
 mod text;
 mod types;
