@@ -119,7 +119,13 @@ fn checked_add_distinguishes_signed_overflow_from_carry() {
         0xb8, 7, 0, 0, 0,    // ASM: fallback: mov eax,7
         0xc3, // ASM: ret
     ];
-    let inputs = [(5, 6), (i64::MAX, 1), (-1, 1), (i64::MIN, -1)];
+    let inputs = [
+        (5, 6),
+        (i64::MAX - 1, 1),
+        (i64::MAX, 1),
+        (-1, 1),
+        (i64::MIN, -1),
+    ];
     let signed = inputs.map(|(x, y)| {
         (
             format!("{x},{y}"),
