@@ -2,6 +2,10 @@ use super::quiet_zero_tests;
 
 /// Removing the last cast in a sum can turn zero into 256 when x is 128.
 /// A cast in a quoted diagnostic is part of the message.
+///
+/// # Panics
+///
+/// When the pass rewrites part of an operand or a quoted diagnostic.
 #[test]
 fn zero_tests_require_a_whole_operand() {
     let text = concat!(
@@ -16,6 +20,10 @@ fn zero_tests_require_a_whole_operand() {
 
 /// Only the narrowest field decides whether an integer is zero. Keep the
 /// original sequence when any other part of the comparison can use the sign.
+///
+/// # Panics
+///
+/// When the pass changes the wrong cast or changes the result on a second pass.
 #[test]
 fn zero_tests_keep_one_cast_at_the_smallest_width() {
     let text = concat!(
@@ -36,6 +44,10 @@ fn zero_tests_keep_one_cast_at_the_smallest_width() {
 
 /// A narrowing byte or word guard is still needed on a dword. An equal
 /// width cast may go on zero alone, never on a longer hexadecimal literal.
+///
+/// # Panics
+///
+/// When a guard loses its required width or a nonzero comparison changes.
 #[test]
 fn zero_tests_compare_the_field_with_the_declaration() {
     let text = concat!(

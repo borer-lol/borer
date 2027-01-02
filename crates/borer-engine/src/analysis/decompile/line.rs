@@ -1361,6 +1361,10 @@ mod tests {
 
     /// Indentation is a byte offset even when a partial group of spaces
     /// runs into a tab or a multibyte character.
+    ///
+    /// # Panics
+    ///
+    /// When the offset or the prefix differs from Unicode whitespace trimming.
     #[test]
     fn indentation_matches_unicode_trimming_at_every_alignment() {
         for spaces in 0..=96 {
