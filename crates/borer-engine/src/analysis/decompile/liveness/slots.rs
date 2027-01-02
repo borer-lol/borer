@@ -62,8 +62,8 @@ impl Reader {
 /// the fixpoint is the least one above the uses. The readers settle in one
 /// walk: no bit of one depends on another's, so each reaches the fixpoint it
 /// has alone, and the offsets, the stores and the worklist are built once.
-/// A reader that takes every read recorded as the one before does shares its
-/// answer.
+/// Readers share an answer when they agree on every read. With no offsets
+/// to mark, all three share the empty answer without walking the graph.
 ///
 /// # Arguments
 ///
@@ -85,6 +85,17 @@ pub(super) fn slot_liveness(
 ) -> Option<[Arc<SlotLive>; 3]> {
     let touched = recorded.iter().flat_map(|r| r.uses.iter().chain(&r.defs));
     let mut universe: Vec<i64> = touched.copied().collect();
+    if universe.is_empty() {
+        if !succs.is_empty() && crate::cancel::Cancel::raised() {
+            return None;
+        }
+        let empty = Arc::new(SlotLive {
+            universe: Arc::default(),
+            words: 0,
+            live: Vec::new(),
+        });
+        return Some([Arc::clone(&empty), Arc::clone(&empty), empty]);
+    }
     universe.sort_unstable();
     universe.dedup();
     let words = universe.len().div_ceil(64);

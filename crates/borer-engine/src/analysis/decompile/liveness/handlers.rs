@@ -158,6 +158,14 @@ pub(in crate::analysis::decompile) fn settle_slots(
         }
     }
     let [every, handed, own] = slot_liveness(recorded, &succs, ctx.escape_floor)?;
+    live.slots = Some(every);
+    if handed.universe.is_empty() {
+        live.past_calls = Some(PastCalls {
+            lost: handed,
+            passed: own,
+        });
+        return Some(());
+    }
     if !ctx.eh_roots.is_empty() {
         let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
         let handlers = handed.joined(&roots);
@@ -165,7 +173,6 @@ pub(in crate::analysis::decompile) fn settle_slots(
         ctx.handler_slots
             .extend(slots.filter(|&o| handlers.contains(0, o)));
     }
-    live.slots = Some(every);
     let lost = Arc::new(handed.joined(&succs));
     let passed = if Arc::ptr_eq(&handed, &own) {
         Arc::clone(&lost)
@@ -813,6 +820,7 @@ mod tests {
         Accesses, Ctx, Function, Live, PastCalls, Plan, Register, SlotRec, frame_accesses,
         settle_slots,
     };
+    use crate::analysis::decompile::arch::X86;
     use crate::analysis::decompile::lift::{FrameReads, SlotUse};
     use crate::analysis::decompile::new_ctx;
     use crate::analysis::decompile::verify_testing::{AT, image};
@@ -919,6 +927,31 @@ mod tests {
                 .expect("nothing cancels it");
             live.past_calls.expect("the slots are settled")
         })
+    }
+
+    /// With no slot offsets, even distinct frame reads share one empty
+    /// answer across entries and exits. A cancelled request gets none.
+    #[test]
+    fn empty_slot_sets_share_one_answer_unless_cancelled() {
+        // ASM: ret
+        in_ctx_32(&[0xc3], |ctx, _| {
+            let succs = [vec![0]];
+            let mut live = Live::of::<X86>(ctx, &[vec![]], &succs).unwrap();
+            let mut recorded = [SlotRec::default()];
+            recorded[0].frame_reads.push_read(SlotUse::Callee);
+            recorded[0].frame_reads.push_read(SlotUse::Escaped(-8));
+            let plan = Plan::default();
+            let mut run = || settle_slots(ctx, &mut live, &mut recorded, &succs, &plan);
+            let cut = crate::cancel::Cancel::new();
+            cut.raise();
+            assert!(cut.within(&mut run).is_none());
+            run().unwrap();
+            let entry = live.slots.unwrap();
+            let past = live.past_calls.unwrap();
+            assert!(!entry.contains(0, -8));
+            assert!(Arc::ptr_eq(&entry, &past.lost));
+            assert!(Arc::ptr_eq(&entry, &past.passed));
+        });
     }
 
     /// What a call may not drop of its own arguments is the answer for what
