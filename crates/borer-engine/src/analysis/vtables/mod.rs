@@ -501,6 +501,31 @@ fn go_section(program: &Program, name: &str) -> bool {
     program.go.is_some() && name == ".go.func"
 }
 
+/// Checks a possible constructor or secondary table against Go metadata.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `va` - The proposed table address.
+fn go_record(program: &Program, va: u64) -> bool {
+    program.go.is_some()
+        && program
+            .section_at(va)
+            .is_some_and(|s| go_section(program, &s.name))
+}
+
+/// Tests data permissions and Go provenance in one lookup per cross-reference.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `va` - The proposed table address.
+fn table_data(program: &Program, va: u64) -> bool {
+    program
+        .section_at(va)
+        .is_some_and(|s| s.readable && !s.executable && !go_section(program, &s.name))
+}
+
 /// Fills the class tables (`analysis.classes`) from the named
 /// constructors and destructors, names the unnamed ones, and hints the
 /// parameter classes of functions called with a method's `this`.
@@ -523,11 +548,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             continue;
         };
         let scan = scan_function(program, f, bitness, &conv);
-        if let Some(v) = scan.table_vote(dtor).filter(|&v| {
-            !program
-                .section_at(v)
-                .is_some_and(|s| go_section(program, &s.name))
-        }) {
+        if let Some(v) = scan.table_vote(dtor).filter(|&v| !go_record(program, v)) {
             *votes
                 .entry(class.to_owned())
                 .or_default()
@@ -568,9 +589,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     for &target in analysis.xrefs.keys() {
         if tables.contains_key(&target)
             || analysis.jump_tables.contains_key(&target)
-            || !program
-                .section_at(target)
-                .is_some_and(|s| s.readable && !s.executable && !go_section(program, &s.name))
+            || !table_data(program, target)
         {
             continue;
         }
@@ -669,11 +688,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .chain(tables.keys().copied())
         .collect();
     for target in stored {
-        if vtables.contains_key(&target)
-            || program
-                .section_at(target)
-                .is_some_and(|s| go_section(program, &s.name))
-        {
+        if vtables.contains_key(&target) || go_record(program, target) {
             continue;
         }
         if let Some((class, base)) = super::rtti::secondary(program, target) {
