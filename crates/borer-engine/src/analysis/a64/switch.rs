@@ -526,7 +526,9 @@ fn copied_from(insn: &Insn) -> Option<usize> {
 /// known address, the bound allows more than [`TABLE_ENTRIES_MAX`]
 /// entries, the image does not hold them, too many of them land outside the
 /// code ([`accept_table`]), or `left` is spent. A field bound requires
-/// the extraction and dispatch in one block and every target valid.
+/// the extraction and dispatch in one block and every target valid. The
+/// base must be formed after the extraction so a case returning to the
+/// extraction cannot change which table the dispatch reads.
 pub(super) fn resolve(
     program: &Program,
     text: &Text<'_>,
@@ -535,10 +537,8 @@ pub(super) fn resolve(
     left: &mut u64,
 ) -> Option<Table> {
     let addr = |va: u64, reg: usize| {
-        let (block, regs) = tracker.before(va)?;
-        if s.field
-            .is_some_and(|f| f < block.start || s.site >= block.end)
-        {
+        let (block, regs) = tracker.before(va, s.field)?;
+        if s.field.is_some() && s.site >= block.end {
             return None;
         }
         match regs.get(reg).copied().flatten()? {

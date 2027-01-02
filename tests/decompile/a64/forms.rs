@@ -619,6 +619,24 @@ fn an_unsigned_field_cannot_turn_a_callback_into_a_case() {
     let mut p = field_image(FIELD_DISPATCH, FIELD_TARGETS);
     p.symbols.push(local("callback", FIELD_TARGETS[2]));
     no_field_cases(&p);
+    for opening in [
+        0xd503_245f, // ASM: bti c
+        0xa9bf_7bfd, // ASM: stp x29, x30, [sp, #-16]!
+    ] {
+        let mut words = FIELD_DISPATCH;
+        words[6] = opening;
+        no_field_cases(&field_image(words, FIELD_TARGETS));
+    }
+}
+
+/// A case that returns to the extraction may have changed an earlier table base.
+#[test]
+fn an_unsigned_field_cannot_reuse_a_stale_table_address() {
+    let mut words = FIELD_DISPATCH;
+    words.swap(1, 2);
+    words[6] = 0x9100_8129; // ASM: add x9, x9, #32
+    words[7] = 0x17ff_fffb; // ASM: b 0x401008
+    no_field_cases(&field_image(words, FIELD_TARGETS));
 }
 
 /// A case that bypasses the extraction invalidates the entire speculative walk.

@@ -396,7 +396,7 @@ impl Known<'_> {
             || table
                 .targets
                 .iter()
-                .all(|&t| t == entry || !self.leaves(entry, t))
+                .all(|&t| t == entry || matches!(jump_kind(self, entry, t, false), Jump::Within))
     }
 }
 

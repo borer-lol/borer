@@ -150,18 +150,26 @@ impl<'a> Tracker<'a> {
     /// # Arguments
     ///
     /// * `va` - An instruction of the function.
+    /// * `since` - Only trust constants formed from this instruction onward
+    ///   in the same block, or `None` to include incoming constants.
     ///
     /// # Returns
     ///
-    /// The block and registers, or `None` when no block holds `va`.
-    pub(super) fn before(&self, va: u64) -> Option<(&BasicBlock, Regs)> {
+    /// The block and registers, or `None` when no block holds both addresses.
+    pub(super) fn before(&self, va: u64, since: Option<u64>) -> Option<(&BasicBlock, Regs)> {
         let k = self
             .blocks
             .partition_point(|b| b.start <= va)
             .checked_sub(1)?;
         let b = self.blocks.get(k).filter(|b| va < b.end)?;
-        let mut regs = *self.entry.get(k)?;
-        for i in block_insns(self.insns, b).iter().take_while(|i| i.va < va) {
+        let insns = block_insns(self.insns, b);
+        let (mut regs, insns) = if let Some(start) = since {
+            let first = insns.binary_search_by_key(&start, |i| i.va).ok()?;
+            ([None; REGS], insns.get(first..)?)
+        } else {
+            (*self.entry.get(k)?, insns)
+        };
+        for i in insns.iter().take_while(|i| i.va < va) {
             step(&mut regs, i, &mut |_, _| {});
         }
         Some((b, regs))
