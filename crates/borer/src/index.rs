@@ -17,10 +17,12 @@
 use std::fmt::Write as _;
 use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use borer_engine::analysis::decompile::decompile_shown_all;
 use borer_engine::analysis::{Analysis, Overlay, name_of, render};
+use borer_engine::cancel::Cancel;
 use borer_engine::pack::Packs;
 use borer_engine::program::Program;
 use borer_engine::table::Window;
@@ -117,6 +119,20 @@ pub struct CodeIndex {
 }
 
 impl CodeIndex {
+    /// Builds the postings once the records own their names and texts.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key used for the cache lookup.
+    /// * `functions` - The rendered functions in entry order.
+    fn new(key: IndexKey, functions: Vec<IndexedFunction>) -> Self {
+        Self {
+            key,
+            postings: trigram_postings(&functions),
+            functions,
+        }
+    }
+
     /// Sum of the text sizes, in bytes.
     #[must_use]
     pub fn text_bytes(&self) -> usize {
@@ -386,40 +402,40 @@ pub fn program_key(bytes: &[u8]) -> u64 {
 /// none, which [`borer_engine::cancel::Cancel::whole`] refuses to keep.
 #[must_use]
 pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeIndex {
-    build_keyed(program, analysis, overlay, memo::key(program, analysis))
+    let key = memo::key(program, analysis);
+    CodeIndex::new(key, render_functions(program, analysis, overlay))
 }
 
-/// Builds under the key already computed for the cache lookup.
+/// Renders the records that need the analysis, in entry order.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `analysis` - Its analysis.
 /// * `overlay` - Names applied to the text.
-/// * `key` - The key for this program and the packs that analyzed it.
-fn build_keyed(
+fn render_functions(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
-    key: IndexKey,
-) -> CodeIndex {
+) -> Vec<IndexedFunction> {
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
     let texts = decompile_shown_all(program, analysis, overlay, &entries);
-    let functions: Vec<IndexedFunction> = entries
-        .iter()
-        .zip(texts)
-        .take_while(|_| !borer_engine::cancel::Cancel::raised())
-        .map(|(&entry, text)| IndexedFunction {
-            entry,
-            name: name_of(analysis, overlay, entry),
-            text: text.unwrap_or_default(),
-        })
-        .collect();
-    CodeIndex {
-        key,
-        postings: trigram_postings(&functions),
-        functions,
+    drop(entries);
+    if Cancel::raised() {
+        return Vec::new();
     }
+    let mut functions = Vec::with_capacity(texts.len());
+    for (f, text) in analysis.functions.iter().zip(texts) {
+        if Cancel::raised() {
+            break;
+        }
+        functions.push(IndexedFunction {
+            entry: f.entry,
+            name: name_of(analysis, overlay, f.entry),
+            text: text.unwrap_or_default(),
+        });
+    }
+    functions
 }
 
 /// The FNV-1a digest of an index's records, exactly as [`encode`] writes
@@ -767,17 +783,23 @@ pub fn load_cached(program: &Program, packs: &Packs) -> Option<(CodeIndex, PathB
 ///
 /// # Returns
 ///
-/// The index and the path it was written to.
+/// The index, the path it was written to and `true` for a fresh build.
 ///
 /// # Errors
 ///
-/// When the directory cannot be created or the file cannot be written.
-fn save_in(dir: &Path, index: CodeIndex, cap: u64) -> Result<(CodeIndex, PathBuf), String> {
+/// When the build was cut short, the directory cannot be created or the
+/// file cannot be written.
+fn save_in(
+    dir: &Path,
+    index: CodeIndex,
+    cap: u64,
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
+    let index = Cancel::whole(index)?;
     let name = index.key.file_name();
     let path = dir.join(&name);
     save_to(&index, &path)?;
     prune(dir, &name, index.key.program, cap);
-    Ok((index, path))
+    Ok((Arc::new(index), path, true))
 }
 
 /// Removes what the index directory no longer needs, keeping `kept`.
@@ -862,7 +884,7 @@ fn prune(dir: &Path, kept: &str, program: u64, cap: u64) {
 pub fn load_or_build(
     program: &Program,
     analysis: &Analysis,
-) -> Result<(std::sync::Arc<CodeIndex>, PathBuf, bool), String> {
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
     load_or_build_in(&require_cache_dir()?, program, analysis, CACHE_MAX)
 }
 

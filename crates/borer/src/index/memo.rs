@@ -11,7 +11,9 @@ use borer_engine::pack::Packs;
 use borer_engine::program::Program;
 
 use super::key::require_cache_dir;
-use super::{CACHE_MAX, CodeIndex, IndexKey, build_keyed, index_key, load_from, load_in, save_in};
+use super::{
+    CACHE_MAX, CodeIndex, IndexKey, build, index_key, load_from, load_in, render_functions, save_in,
+};
 
 /// Returns the key the program's index is stored under ([`index_key`]),
 /// worked out once per analysis.
@@ -85,35 +87,6 @@ pub(super) fn held(
     Some((index, path))
 }
 
-/// Builds a complete index and stores it under the lookup key.
-///
-/// # Arguments
-///
-/// * `dir` - The index directory.
-/// * `program` - The loaded image.
-/// * `analysis` - Its analysis.
-/// * `key` - The key used to look for an existing index.
-/// * `cap` - Most bytes the directory keeps.
-///
-/// # Returns
-///
-/// The new index, its path and `true` to indicate a build.
-///
-/// # Errors
-///
-/// When the deadline cut the build short or the index cannot be written.
-fn build_and_save(
-    dir: &Path,
-    program: &Program,
-    analysis: &Analysis,
-    key: IndexKey,
-    cap: u64,
-) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
-    let built = build_keyed(program, analysis, &Overlay::default(), key);
-    let whole = borer_engine::cancel::Cancel::whole(built)?;
-    save_in(dir, whole, cap).map(|(index, path)| (Arc::new(index), path, true))
-}
-
 /// Reads the cache before asking a one-shot command for an analysis.
 ///
 /// # Arguments
@@ -140,6 +113,9 @@ pub fn load_or_analyze(
 }
 
 /// Reads or builds an index in a particular directory.
+///
+/// The one-shot command can release discovery results and memoized work
+/// before allocating any posting lists.
 ///
 /// # Arguments
 ///
@@ -169,7 +145,9 @@ fn load_or_analyze_in(
     if !std::ptr::eq(packs, analysis.packs.as_ref()) {
         return Err("cannot index an analysis made with different packs".to_owned());
     }
-    build_and_save(dir, program, &analysis, key, CACHE_MAX)
+    let functions = render_functions(program, &analysis, &Overlay::default());
+    drop(analysis);
+    save_in(dir, CodeIndex::new(key, functions), CACHE_MAX)
 }
 
 /// Reads the index for `program` from `dir`, or builds and stores it there
@@ -200,7 +178,8 @@ pub(super) fn load_or_build_in(
     if let Some((index, path)) = held(dir, program, analysis) {
         return Ok((index, path, false));
     }
-    build_and_save(dir, program, analysis, key(program, analysis), cap)
+    let built = build(program, analysis, &Overlay::default());
+    save_in(dir, built, cap)
 }
 
 #[cfg(test)]
@@ -208,11 +187,44 @@ mod tests {
     use std::sync::Arc;
 
     use borer_engine::analysis::{Analysis, Overlay};
+    use borer_engine::cancel::Cancel;
     use borer_engine::program::{Arch, Program, Section, checked_metadata};
 
     use super::{held, load_or_analyze_in};
     use crate::index::tests::scratch;
     use crate::index::{IndexedFunction, build, save_to};
+
+    /// The one-shot analysis goes away before the final cancellation check.
+    ///
+    /// # Panics
+    ///
+    /// When the cache is written while the analysis is still live.
+    #[test]
+    fn one_shot_analysis_is_released_before_saving() {
+        /// Signals when the analysis releases its memoized results.
+        struct OnRelease(Cancel);
+
+        impl Drop for OnRelease {
+            /// Cancels the request as the memo is freed.
+            fn drop(&mut self) {
+                self.0.raise();
+            }
+        }
+
+        let dir = scratch("index_release");
+        let program = Program::raw(Vec::new(), Arch::X86_64, 0, None, Vec::new());
+        let analysis = Analysis::default();
+        let packs = Arc::clone(&analysis.packs);
+        let cancel = Cancel::new();
+        analysis
+            .derived
+            .get_or_build("release", (), || OnRelease(cancel.clone()));
+        let cut = cancel.within(|| load_or_analyze_in(&dir, &program, &packs, || analysis));
+        assert!(cut.is_err() && cancel.is_raised());
+        let target = dir.join(super::index_key(&program, &packs).file_name());
+        assert!(matches!(checked_metadata(&target), Ok(None)));
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
 
     /// Only a complete index under the requested key avoids analysis.
     ///
@@ -228,7 +240,7 @@ mod tests {
         let program = Program::raw(vec![0xc3], Arch::X86_64, 0, Some(0x1000), vec![text]);
         let packs = Arc::default();
         let analyze = || Analysis::compute_with(&program, Arc::clone(&packs));
-        let cancel = borer_engine::cancel::Cancel::new();
+        let cancel = Cancel::new();
         cancel.raise();
         let cut = cancel.within(|| load_or_analyze_in(&dir, &program, &packs, analyze));
         assert!(cut.is_err());
@@ -239,6 +251,8 @@ mod tests {
         let (first, path, built) = load();
         assert_eq!(path, target);
         assert!(built && !first.functions.is_empty());
+        assert_eq!(first.functions.capacity(), first.functions.len());
+        assert_eq!(*first, build(&program, &analyze(), &Overlay::default()));
         let hit = load_or_analyze_in(&dir, &program, &packs, || panic!("analyzed a cache hit"));
         assert_eq!(
             hit.expect("reads"),
