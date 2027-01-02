@@ -1522,7 +1522,8 @@ fn decompile_in<L: Lifter>(
     settle_slots(&mut ctx, &mut live, &mut first.recorded, &succs, &plan)?;
     let edges = block_assumptions::<L>(&ctx, &code, &preds, &first.recorded);
     let earlier = Some((first, lifts));
-    let (round, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges, earlier);
+    let (mut round, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges, earlier);
+    drop(edges);
     lap.end(crate::timing::Step::Lift);
     (!crate::cancel::Cancel::raised()).then_some(())?;
 
@@ -1530,14 +1531,13 @@ fn decompile_in<L: Lifter>(
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
             round.recorded[test].branch_const.is_none() && unread_elsewhere(&round.recorded, save)
         });
-    live_edges(
-        analysis,
-        blocks,
-        &round.recorded,
-        (&mut succs, &mut preds),
-        at,
-        vector_saves,
-    );
+    let cfg = (&mut succs[..], &mut preds[..]);
+    live_edges(analysis, blocks, &round.recorded, cfg, at, vector_saves);
+    drop(idx);
+    let recorded = std::mem::take(&mut round.recorded);
+    let slots = kept
+        .has(Kept::WITNESS)
+        .then(|| recorded.into_iter().map(|r| (r.escapes, r.stores)).unzip());
     let starts = blocks
         .iter()
         .enumerate()
@@ -1641,8 +1641,8 @@ fn decompile_in<L: Lifter>(
     ctx.memo.drop_refused();
     let skip = overlay.passes;
     let ends = st.ends(&ctx, cleanup, skip);
-    drop((st, work, named, idx, edges));
-    let lifted = kept.has(Kept::WITNESS).then_some((code, round, live));
+    drop((st, work, named));
+    let lifted = slots.map(|slots| (code, round, live, slots));
     let body = Traced::seeded(body, ctx.spelled.as_ref());
     let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
     let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref(), tails));
@@ -2019,7 +2019,7 @@ fn decompile_in<L: Lifter>(
     cir::print_decls(&globals, &mut out);
     out.push('\n');
     let (text, origins) = Traced::under(out, body).into_parts();
-    let witness = lifted.map(|(code, round, live)| {
+    let witness = lifted.map(|(code, round, live, (escapes, defs))| {
         let emitted = blocks
             .iter()
             .map(|b| ctx.effects.contains_key(&b.start))
@@ -2043,8 +2043,8 @@ fn decompile_in<L: Lifter>(
                 .into_iter()
                 .chain(std::mem::take(&mut ctx.dispatches))
                 .collect(),
-            escapes: round.recorded.iter().map(|r| r.escapes).collect(),
-            defs: round.recorded.into_iter().map(|r| r.stores).collect(),
+            escapes,
+            defs,
             seh_frame: ctx.seh_frame,
             slot_bits: ctx
                 .slot_types

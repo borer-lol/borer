@@ -12,6 +12,32 @@ use crate::program64_with_imports;
 use crate::raw;
 use crate::values::overlaps::{holds_lines, lifted, lifted_words, ordered};
 
+/// The entry stores a local, only one arm hands out its address, and the
+/// join reads it. Replay needs each block's own stores and escapes.
+#[test]
+fn replay_keeps_a_local_that_escapes_on_one_arm() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x89, 0x4c, 0x24, 0x20, // ASM: mov [rsp+0x20],ecx
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x0a, // ASM: je 0x140001016
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x14000101f
+        0x8b, 0x44, 0x24, 0x20, // ASM: mov eax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+        0xc7, 0x01, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rcx],7
+        0xc3, // ASM: ret
+    ]);
+    let entry = 0x1_4000_1000;
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), entry).expect("text");
+    assert!(text.contains("&local_"), "{text}");
+    let r = replay(&p, &a, &[entry], 1);
+    assert_eq!((r.checked, r.blocks), (3, 3), "{}", replay_tsv(&r));
+    assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
+}
+
 /// A callee handed what a slot holds knows nothing of the slot, so a value
 /// read from it needs no line of its own.
 #[test]
