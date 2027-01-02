@@ -1488,13 +1488,16 @@ pub(super) fn pick_path<'a>(
 ///
 /// * `text` - A decompilation, types and enumerator names already applied.
 pub(super) fn spell_nullptr(text: &str) -> String {
-    let names = pointer_names(text);
+    let names = std::cell::LazyCell::new(|| pointer_names(text));
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        if line.trim_start().starts_with("//") {
-            out.push_str(line);
-        } else {
+        if line.contains('0')
+            && !line.trim_start().starts_with("//")
+            && (line.contains("==") || line.contains("!="))
+        {
             rewrite_nullptr(&mut out, line, &names);
+        } else {
+            out.push_str(line);
         }
         out.push('\n');
     }
