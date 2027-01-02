@@ -451,8 +451,11 @@ impl Lifter for X86 {
         succs: &[Vec<usize>],
         entry: usize,
     ) -> std::sync::Arc<Shape> {
-        callee_shape(ctx, f.entry)
-            .unwrap_or_else(|| std::sync::Arc::new(shape_of(ctx, f, code, succs, entry)))
+        let Some(body) = callee_body(ctx, f.entry) else {
+            return std::sync::Arc::new(shape_of(ctx, f, code, succs, entry));
+        };
+        let decoded = std::ptr::eq(body, f).then_some(code);
+        abi::function::callee_with(ctx, body, decoded)
     }
 
     fn entry_env(ctx: &Ctx<'_>) -> Env {
@@ -872,5 +875,70 @@ impl Lifter for Rv {
 
     fn result_keys(_bitness: u32) -> [Key; 2] {
         [Key::Rv(rv::Reg::X(10)), Key::Rv(rv::Reg::X(11))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::decompile::verify_testing::{AT, on_a_worker};
+
+    /// A cold decompile decodes once and prints the same text as one
+    /// whose shape was built independently before lifting.
+    ///
+    /// # Panics
+    ///
+    /// When the routine is missing, a decode is repeated or the text differs.
+    #[test]
+    fn x86_reuses_the_lifts_decode_for_its_own_shape() {
+        let p = Program::raw_x64(&[
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0x74, 0x03, // ASM: je zero
+            0x89, 0xd0, // ASM: mov eax, edx
+            0xc3, // ASM: ret
+            0x31, 0xc0, // ASM: zero: xor eax, eax
+            0xc3, // ASM: ret
+        ]);
+        let overlay = Overlay::default();
+        let run = |prime: bool| {
+            let a = Analysis::compute(&p);
+            on_a_worker(|| {
+                let f = a.function(AT).expect("the entry is a function");
+                DECODES.set(0);
+                if prime {
+                    let shape = abi::own_shape(&p, &a, &overlay, f);
+                    assert_eq!(shape.params, [Register::RCX, Register::RDX]);
+                }
+                let d = decompile_plain_full(&p, &a, &overlay, AT).expect("decompiles");
+                (DECODES.get(), d.text)
+            })
+        };
+        let (cold, text) = run(false);
+        let (primed, reference) = run(true);
+        assert_eq!(cold, 1);
+        assert_eq!(primed, 2);
+        assert_eq!(text, reference);
+    }
+
+    /// A different block list at the same entry cannot supply the shared shape.
+    ///
+    /// # Panics
+    ///
+    /// When the entry is missing or the shape did not read the discovered blocks.
+    #[test]
+    fn x86_rejects_a_different_body_at_the_same_entry() {
+        let p = Program::raw_x64(&[
+            0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+            0xc3, // ASM: ret
+        ]);
+        let a = Analysis::compute(&p);
+        let overlay = Overlay::default();
+        let mut other = a.function(AT).expect("the entry is a function").clone();
+        other.blocks.clear();
+        let mut ctx = verify::function_ctx(&p, &a, &overlay, &other);
+        DECODES.set(0);
+        let shape = X86::shape(&mut ctx, &other, &[], &[], 0);
+        assert_eq!(DECODES.get(), 1);
+        assert_eq!(shape.params, [Register::RCX]);
     }
 }

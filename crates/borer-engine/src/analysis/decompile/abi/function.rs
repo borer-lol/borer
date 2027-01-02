@@ -17,7 +17,8 @@ use super::conv::{
     AAPCS32, AAPCS64, CDECL_X86, Conv, FASTCALL_X86, GO_X64, MS_X64, SYSV_X64, THISCALL_X86,
 };
 use crate::analysis::{Analysis, Function, Overlay};
-use crate::isa::{Isa, a32, a64, rv, x86::Register};
+use crate::isa::x86::{Instruction, Register};
+use crate::isa::{Isa, a32, a64, rv};
 use crate::num::from_usize;
 use crate::program::{BinaryFormat, Program};
 
@@ -257,6 +258,7 @@ pub(in crate::analysis::decompile) fn saved(conv: &Conv, key: Key, bits: u8) -> 
 ///   every name the overlay holds.
 /// * `f` - The function.
 /// * `bitness` - Decoder bitness, `32` or `64`.
+/// * `code` - The x86 lift's decode of `f`, when already available.
 pub(in crate::analysis::decompile) fn shape(
     program: &Program,
     analysis: &Analysis,
@@ -264,6 +266,7 @@ pub(in crate::analysis::decompile) fn shape(
     key: u64,
     f: &Function,
     bitness: u32,
+    code: Option<&[Vec<Instruction>]>,
 ) -> Arc<Shape> {
     analysis.derived.get_or_build_item(
         "shape",
@@ -273,7 +276,9 @@ pub(in crate::analysis::decompile) fn shape(
             Some(Isa::A64) => lift_a64::built_shape(program, analysis, overlay, f),
             Some(Isa::A32) => lift_a32::built_shape(program, analysis, overlay, f),
             Some(Isa::Rv(_)) => lift_rv::built_shape(program, analysis, overlay, f),
-            Some(Isa::X86 { .. }) | None => shape_built(program, analysis, overlay, f, bitness),
+            Some(Isa::X86 { .. }) | None => {
+                shape_built(program, analysis, overlay, f, bitness, code)
+            }
         },
         |shape| shape.params.capacity() * size_of::<Register>(),
     )
@@ -292,6 +297,21 @@ pub(in crate::analysis::decompile) fn shape(
 /// * `ctx` - The calling function's context.
 /// * `f` - The callee.
 pub(in crate::analysis::decompile) fn callee(ctx: &Ctx<'_>, f: &Function) -> Arc<Shape> {
+    callee_with(ctx, f, None)
+}
+
+/// Reads the same memoized shape for a lift that may already have decoded the callee.
+///
+/// # Arguments
+///
+/// * `ctx` - The lift's context.
+/// * `f` - The callee.
+/// * `code` - The unchanged x86 instructions decoded for `f` by this lift.
+pub(in crate::analysis::decompile) fn callee_with(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: Option<&[Vec<Instruction>]>,
+) -> Arc<Shape> {
     if let Some(known) = ctx.memo.shapes.borrow().get(&f.entry) {
         return Arc::clone(known);
     }
@@ -302,6 +322,7 @@ pub(in crate::analysis::decompile) fn callee(ctx: &Ctx<'_>, f: &Function) -> Arc
         ctx.overlay_key,
         f,
         ctx.bitness,
+        code,
     );
     ctx.memo
         .shapes
@@ -327,7 +348,7 @@ pub(in crate::analysis::decompile) fn own_shape(
 ) -> Arc<Shape> {
     let bitness = program.arch.bitness().unwrap_or(64);
     let key = overlay.fingerprint();
-    shape(program, analysis, overlay, key, f, bitness)
+    shape(program, analysis, overlay, key, f, bitness, None)
 }
 
 /// Returns the ABI facts of the function at `entry`: its parameters, its

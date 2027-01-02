@@ -839,7 +839,7 @@ pub(in crate::analysis) fn returns_address(
         && match result_at(program) {
             ResultAt::BeforeObject => {
                 let bitness = program.arch.bitness().unwrap_or(64);
-                let shape = shape(program, analysis, overlay, key, f, bitness);
+                let shape = shape(program, analysis, overlay, key, f, bitness, None);
                 shape.placement.lists_result()
             }
             ResultAt::AfterObject | ResultAt::OwnRegister | ResultAt::OwnRegisterOrPlace => true,
@@ -953,7 +953,7 @@ impl<'a> Passed<'a> {
     ) -> Option<Self> {
         let bitness = program.arch.bitness().unwrap_or(64);
         let read = f.signature.is_some() && f.thunk.is_none() && f.instr_count > 1;
-        let shape = read.then(|| shape(program, analysis, overlay, key, f, bitness));
+        let shape = read.then(|| shape(program, analysis, overlay, key, f, bitness, None));
         Self::of(program, overlay, f, shape.as_deref(), count)
     }
 
