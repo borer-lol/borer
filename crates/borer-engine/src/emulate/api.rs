@@ -390,14 +390,10 @@ impl Emulator<'_> {
         });
         let ret = self.pop(self.word)?;
         if self.bitness == 32 {
-            use crate::analysis::prototypes::{arity, is_c_runtime, msvc_prototype_for};
+            use crate::analysis::prototypes::{arity, is_c_runtime, msvc_call};
             let dll = full.split_once('!').map_or("", |(d, _)| d);
-            let popped = msvc_prototype_for(api, self.program.arch)
-                .map(|p| match p.pops {
-                    crate::analysis::prototypes::Pops::Callee => p.params,
-                    crate::analysis::prototypes::Pops::Caller
-                    | crate::analysis::prototypes::Pops::Unstated => 0,
-                })
+            let popped = msvc_call(api, self.program.arch)
+                .map(|(_, words)| words)
                 .or_else(|| arity(api).filter(|_| !is_c_runtime(dll)))
                 .unwrap_or(0);
             let sp = self

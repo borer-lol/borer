@@ -294,11 +294,12 @@ pub(super) fn prototype_source<'a>(
     bitness: u32,
     reached: u64,
 ) -> (Option<crate::analysis::prototypes::Prototype>, bool) {
-    use crate::analysis::prototypes::{declared, msvc_prototype_for};
+    use crate::analysis::prototypes::{declared, msvc_call};
     let format = program.format;
     let raw = import_raw(analysis, names, reached);
     let base = raw.map(crate::analysis::bare_name).and_then(|name| {
-        msvc_prototype_for(name, program.arch)
+        msvc_call(name, program.arch)
+            .map(|(p, _)| p)
             .or_else(|| declared(name, bitness))
             .or_else(|| {
                 crate::analysis::typelib::declared(name, format)

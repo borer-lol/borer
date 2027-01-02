@@ -5,7 +5,7 @@
 use super::*;
 use borer_engine::emulate::{Emulator, Stop};
 
-/// Checks the stack after the method returns and decompiles the wrapper.
+/// Builds the call to an ordinary `__thiscall` method returning `void`.
 ///
 /// # Arguments
 ///
@@ -18,20 +18,24 @@ fn meter_call(method: &str, pushes: &[u8], tag: u8) -> String {
         0x6a, 0x07, // ASM: push 7
     ];
     code.extend_from_slice(pushes);
+    let offset = 4 * tag;
     code.extend([
-        0xff,
-        0x15,
-        0x00,
-        0x20,
-        0x40,
-        0x00, // ASM: call dword [0x402000]
-        0x8b,
-        0x44,
-        0x24,
-        4 * tag, // ASM: mov eax,[esp+4*tag]
-        0xc3,    // ASM: ret
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call dword [0x402000]
+        0x8b, 0x44, 0x24, offset, // ASM: mov eax,[esp+offset]
+        0xc3,   // ASM: ret
     ]);
-    let mut p = image(&code);
+    check_wrapper(&code, method, tag)
+}
+
+/// Checks that both the decompiled text and the emulator read back the tag.
+///
+/// # Arguments
+///
+/// * `code` - The wrapper calling the import at `0x402000`.
+/// * `method` - The imported method's decorated name.
+/// * `tag` - The wrapper parameter to read back, numbered from one.
+fn check_wrapper(code: &[u8], method: &str, tag: u8) -> String {
+    let mut p = image(code);
     p.symbols.push(Symbol {
         name: format!("meter.dll!{method}"),
         addr: 0x402000,
@@ -39,11 +43,16 @@ fn meter_call(method: &str, pushes: &[u8], tag: u8) -> String {
     });
     let text = decompiled(&p, 0x401000);
     assert!(text.contains(&format!("return a{tag};")), "{text}");
-    let mut emu = Emulator::new(&p, 16).expect("x86 emulates");
-    emu.install_imports();
-    emu.set_arg(usize::from(tag - 1), 93);
-    assert_eq!(emu.run(0x401000).stop, Stop::Returned, "{method}");
-    assert_eq!(emu.register("rax"), Some(93), "{method}");
+    let returned = Emulator::new(&p, 16).map(|mut emu| {
+        emu.install_imports();
+        emu.set_arg(0, 0x402010);
+        if tag == 3 {
+            emu.set_arg(1, 0x402018);
+        }
+        emu.set_arg(usize::from(tag - 1), 93);
+        (emu.run(0x401000).stop, emu.register("rax"))
+    });
+    assert_eq!(returned, Some((Stop::Returned, Some(93))), "{method}");
     text
 }
 
@@ -88,4 +97,42 @@ fn a_double_takes_two_words_and_a_float_one() {
         single.contains("Meter::record(a1, 0x40000000, 7)"),
         "{single}"
     );
+}
+
+/// Returning `struct Totals { int lo, mid, hi; }` by value adds a pointer
+/// to the caller's storage before the two words for the value and the 7.
+#[test]
+fn a_member_pops_the_result_pointer_and_the_wide_value() {
+    let code = [
+        0x83, 0xec, 0x0c, // ASM: sub esp,12
+        0x8b, 0x4c, 0x24, 0x10, // ASM: mov ecx,[esp+16]
+        0x89, 0xe0, // ASM: mov eax,esp
+        0x6a, 0x07, // ASM: push 7
+        0x6a, 0x02, // ASM: push 2
+        0x6a, 0x01, // ASM: push 1
+        0x50, // ASM: push eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call dword [0x402000]
+        0x8b, 0x44, 0x24, 0x14, // ASM: mov eax,[esp+20]
+        0x83, 0xc4, 0x0c, // ASM: add esp,12
+        0xc3, // ASM: ret
+    ];
+    let text = check_wrapper(&code, "?make@Meter@@QAE?AUTotals@@_JH@Z", 2);
+    assert!(text.contains("Meter::make(a1, &local_"), "{text}");
+    assert!(text.contains(", 1, 2, 7)"), "{text}");
+}
+
+/// An explicit `__stdcall` member receives `this` on the stack too.
+#[test]
+fn a_stdcall_member_pops_the_receiver_and_the_wide_value() {
+    let code = [
+        0x6a, 0x07, // ASM: push 7
+        0x6a, 0x02, // ASM: push 2
+        0x6a, 0x01, // ASM: push 1
+        0xff, 0x74, 0x24, 0x10, // ASM: push dword [esp+16]
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call dword [0x402000]
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[esp+8]
+        0xc3, // ASM: ret
+    ];
+    let text = check_wrapper(&code, "?record@Meter@@QAGX_JH@Z", 2);
+    assert!(text.contains("Meter::record(a1, 1, 2, 7)"), "{text}");
 }
