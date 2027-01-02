@@ -99,7 +99,7 @@ impl Prototype {
 ///
 /// The prototype, or `None` when the name is not an MSVC-mangled function.
 pub fn msvc_prototype(name: &str) -> Option<Prototype> {
-    msvc_call(name, Arch::Unknown).map(|(p, _)| p)
+    msvc_call(name, Arch::Unknown)
 }
 
 /// Reads an MSVC import, counting words for x86 stack arguments.
@@ -115,11 +115,11 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
 ///
 /// # Returns
 ///
-/// The prototype and the words an x86 import stub pops, or `None` for
-/// a name that declares no function. A member returning a class takes a
-/// hidden pointer even for a small class. A free function can return it
-/// in registers, so its name alone cannot justify popping that extra word.
-pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<(Prototype, u8)> {
+/// The prototype, or `None` for a name that declares no function. An x86
+/// nonstatic member returning a class takes a hidden pointer even for a
+/// small class. Free and static functions may return it in registers,
+/// so their names alone cannot justify counting an extra stack word.
+pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<Prototype> {
     if !name.starts_with('?') {
         return None;
     }
@@ -133,7 +133,8 @@ pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<(Prototype, u8)> {
         Type::NonMemberFunction(conv, params, _, ret) => (conv, params, ret, false, false),
         _ => return None,
     };
-    let hidden_return = matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
+    let hidden_return = (arch != Arch::X86 || member)
+        && matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
     let fixed: Vec<_> = params
         .types
         .iter()
@@ -170,14 +171,7 @@ pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<(Prototype, u8)> {
     if stack && member && !this {
         p.params = p.params.saturating_add(1);
     }
-    let popped = if arch != Arch::X86 || pops != Pops::Callee {
-        0
-    } else if stack && member {
-        p.stack_params()
-    } else {
-        p.params
-    };
-    Some((p, popped))
+    Some(p)
 }
 
 /// Counts what a call passes for parameters that pass so.
@@ -488,13 +482,13 @@ mod tests {
     #[test]
     fn wide_arguments_expand_only_on_the_x86_stack() {
         use super::{Arch, msvc_call};
-        let count = |name, arch| msvc_call(name, arch).map(|(p, _)| p.params);
+        let count = |name, arch| msvc_call(name, arch).map(|p| p.params);
         assert_eq!(count("?record@@YAX_JH@Z", Arch::X86), Some(3));
         assert_eq!(count("?record@@YGX_JH@Z", Arch::X86), Some(3));
         assert_eq!(count("?record@@YIX_JH@Z", Arch::X86), Some(2));
         assert_eq!(count("?record@@YAX_JH@Z", Arch::X86_64), Some(2));
         assert_eq!(
-            msvc_call("?get_small@@YG?AUSmall@@_JH@Z", Arch::X86).map(|(_, n)| n),
+            msvc_call("?get_small@@YG?AUSmall@@_JH@Z", Arch::X86).map(|p| p.stack_params()),
             Some(3)
         );
     }

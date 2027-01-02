@@ -1,5 +1,5 @@
 //! C++ method calls from Clang for `i686-pc-windows-msvc` at `-O2`.
-//! Each wrapper takes a `Meter &` first and returns its last parameter,
+//! Each wrapper returns its last parameter,
 //! a `volatile int tag` read from the stack after the call.
 
 use super::*;
@@ -45,7 +45,9 @@ fn check_wrapper(code: &[u8], method: &str, tag: u8) -> String {
     assert!(text.contains(&format!("return a{tag};")), "{text}");
     let returned = Emulator::new(&p, 16).map(|mut emu| {
         emu.install_imports();
-        emu.set_arg(0, 0x402010);
+        if tag > 1 {
+            emu.set_arg(0, 0x402010);
+        }
         if tag == 3 {
             emu.set_arg(1, 0x402018);
         }
@@ -135,4 +137,25 @@ fn a_stdcall_member_pops_the_receiver_and_the_wide_value() {
     ];
     let text = check_wrapper(&code, "?record@Meter@@QAGX_JH@Z", 2);
     assert!(text.contains("Meter::record(a1, 1, 2, 7)"), "{text}");
+}
+
+/// A free or static `__stdcall` function returning `struct Small { int val; }`
+/// uses `eax`. The caller pushes just the wide argument and the trailing 7.
+#[test]
+fn a_small_free_or_static_result_takes_no_stack_word() {
+    let code = [
+        0x6a, 0x07, // ASM: push 7
+        0x6a, 0x02, // ASM: push 2
+        0x6a, 0x01, // ASM: push 1
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call dword [0x402000]
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    for symbol in [
+        "?get_small@@YG?AUSmall@@_JH@Z",
+        "?get_small@Meter@@SG?AUSmall@@_JH@Z",
+    ] {
+        let text = check_wrapper(&code, symbol, 1);
+        assert!(text.contains("get_small(1, 2, 7)"), "{text}");
+    }
 }
