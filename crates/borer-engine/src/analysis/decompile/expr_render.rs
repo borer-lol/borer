@@ -91,11 +91,12 @@ pub(super) fn data_name(raw: &str) -> String {
 
 /// Returns a symbol's name as the text spells it.
 ///
-/// Each `.`, `$` and `@` becomes `_`, unless the name is a qualified C++
-/// name (`ns::Class::member`) or holds a parenthesis, which keep their
-/// spelling. Either way a name that opens with a control word takes `_`
-/// after it ([`super::unreserved`]), so no name reads as a line the lifter
-/// writes.
+/// Each `.`, `$` and `@` becomes `_`. A Go path, receiver or type argument
+/// (`pkg/sub.(*Box[go.shape.int]).Get`) needs a whole identifier instead.
+/// The hash of the original spelling distinguishes names whose punctuation
+/// or Unicode letters disappear, such as `pkg.T.Get` and `pkg.(*T).Get`.
+/// Qualified C++ names and other parenthesized names keep their spelling.
+/// A control word takes `_` after it ([`super::unreserved`]).
 ///
 /// # Arguments
 ///
@@ -105,11 +106,32 @@ pub(super) fn data_name(raw: &str) -> String {
 ///
 /// The name, borrowed where nothing in it changes.
 fn c_spelling(name: &str) -> std::borrow::Cow<'_, str> {
-    let kept = name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']);
+    use std::borrow::Cow;
+
+    use crate::analysis::{modsdk::ident, reads::FactKey};
+
+    let dotted = name.contains('.');
+    let typed = dotted
+        && (name.contains(".(")
+            || name
+                .split_once('[')
+                .is_some_and(|(base, _)| base.contains('.') && !base.contains('(')));
+    let kept = name.contains("::") || name.contains('(') && !typed;
     super::unreserved(if kept {
-        std::borrow::Cow::Borrowed(name)
+        Cow::Borrowed(name)
+    } else if typed
+        || name.starts_with("go:")
+        || dotted
+            && (!name.is_ascii()
+                || name.contains(['/', '-', '%'])
+                || name.starts_with("type:")
+                || name.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        Cow::Owned(format!("{}_{:x}", ident(name), name.fact()))
+    } else if dotted || name.contains(['$', '@']) {
+        Cow::Owned(name.replace(['.', '$', '@'], "_"))
     } else {
-        std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
+        Cow::Borrowed(name)
     })
 }
 
@@ -2309,6 +2331,20 @@ pub(super) fn compact_literal(quoted: &str, own_name: &str) -> String {
 #[cfg(test)]
 mod data_name_tests {
     use super::data_name;
+
+    /// C++ names and clone suffixes keep their established spellings.
+    ///
+    /// # Panics
+    ///
+    /// When a symbol changes beyond the usual C spelling.
+    #[test]
+    fn dotted_clones_and_cpp_names_keep_their_spelling() {
+        assert_eq!(super::bare("helper.isra.0"), "helper_isra_0");
+        assert_eq!(super::bare("lib!f@GLIBC_2.2"), "f_GLIBC_2_2");
+        for name in ["f(int) [clone .isra.0]", "ns::Foo::operator[]"] {
+            assert_eq!(super::bare(name), name);
+        }
+    }
 
     /// A static local's compiler name is a C identifier in the text, and a
     /// qualified C++ name keeps its spelling.

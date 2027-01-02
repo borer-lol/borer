@@ -474,6 +474,48 @@ fn an_export_of_one_entry_declares_its_tail_callee() {
     assert_eq!(ways, [format!("{head};")], "its own signature: {file}");
 }
 
+/// A Go symbol keeps its display name in the comment and has one C
+/// identifier for its definition, prototype and call. A path, pointer
+/// receiver or type argument must not alias an ordinary dotted name.
+#[test]
+fn go_symbols_have_distinct_c_identifiers() {
+    let mut p = named_image();
+    let only = std::collections::BTreeSet::from([TEXT, TEXT + 0x20]);
+    let mut seen = std::collections::BTreeSet::new();
+    for name in [
+        "main.Box.Scale",
+        "main.(*Box).Scale",
+        "main/Box.Scale",
+        "main.(*Box[go.shape.int]).Scale",
+        "main.minOf[go.shape.int]",
+        "main.minOf[go.shape.struct { X int; Y func() }]",
+        "demo.dev/a-b.(*Counter).Bump-fm",
+        "main.שלום",
+        "main.世界",
+        "type:.eq.[2]int",
+        "go:marker",
+    ] {
+        p.symbols[1].name = name.to_owned();
+        let file = exported_file(&p, &Analysis::compute(&p), &Overlay::default(), Some(&only));
+        let comment = format!("// {name} @ {:#x}:", TEXT + 0x20);
+        let head = file
+            .split_once(&comment)
+            .and_then(|(_, tail)| tail.lines().nth(1))
+            .expect("definition after the original name");
+        let (prefix, _) = head.split_once('(').expect("parameter list");
+        let id = prefix.split_whitespace().next_back().expect("callee");
+        assert!(id.starts_with(|c: char| c.is_ascii_alphabetic()), "{file}");
+        assert!(
+            id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "{file}"
+        );
+        assert!(seen.insert(id.to_owned()), "{name} also spells {id}");
+        assert!(file.contains(&format!("{head};")), "{file}");
+        assert!(file.contains(&format!("{id}(7)")), "{file}");
+    }
+    assert!(seen.contains("main_Box_Scale"));
+}
+
 /// A function the C implementation's names reserve (`__twice`, as
 /// MinGW's `__main`) gets no declaration from its own signature when the
 /// text names it undeclared.
