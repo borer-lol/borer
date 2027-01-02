@@ -704,14 +704,14 @@ const NESTING_MAX: usize = 4;
 /// The file part and the offset (`0x` hex or decimal), or `None` when the
 /// path names a file of its own or has no such suffix.
 fn child_path(path: &Path) -> Option<(PathBuf, u64)> {
-    if checked_metadata(path).ok().flatten().is_some() {
-        return None;
-    }
     let (file, off) = path.to_str()?.rsplit_once('@')?;
     let off = match off.strip_prefix("0x").or_else(|| off.strip_prefix("0X")) {
         Some(hex) => u64::from_str_radix(hex, 16).ok()?,
         None => off.parse().ok()?,
     };
+    if checked_metadata(path).ok().flatten().is_some() {
+        return None;
+    }
     Some((PathBuf::from(file), off))
 }
 
