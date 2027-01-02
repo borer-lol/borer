@@ -1530,11 +1530,11 @@ fn decompile_in<L: Lifter>(
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
             round.recorded[test].branch_const.is_none() && unread_elsewhere(&round.recorded, save)
         });
-    let (succs_live, preds_live) = live_edges(
+    live_edges(
         analysis,
         blocks,
         &round.recorded,
-        (&succs, &preds),
+        (&mut succs, &mut preds),
         at,
         vector_saves,
     );
@@ -1548,15 +1548,15 @@ fn decompile_in<L: Lifter>(
         blocks,
         starts,
         code: &code,
-        cycles: vec![Cycles::of(&succs_live)],
-        succs: succs_live,
-        preds: preds_live,
+        cycles: vec![Cycles::of(&succs)],
+        succs,
+        preds,
         in_envs: &round.ins,
         live: &live,
         processed: &round.processed,
         assumes: &round.assumes,
         emitted: vec![false; n],
-        dead: vec![false; n],
+        dead: vec![true; n],
         twins,
         vector_test: vector_saves.map(|(test, _)| test),
         bound: n,
@@ -1574,28 +1574,26 @@ fn decompile_in<L: Lifter>(
         guards: BTreeMap::new(),
         varying: BTreeSet::new(),
     };
-    let mut reached = vec![false; n];
     let mut work: Vec<usize> = std::iter::once(entry_block)
         .chain(plan.root_blocks())
         .collect();
     while let Some(b) = work.pop() {
-        if b >= n || std::mem::replace(&mut reached[b], true) {
+        if b >= n || !std::mem::replace(&mut st.dead[b], false) {
             continue;
         }
         work.extend(st.succs[b].iter().copied());
     }
     let mut unreachable = 0;
-    for (b, r) in reached.iter().enumerate() {
-        if !r {
+    for (b, &dead) in st.dead.iter().enumerate() {
+        if dead {
             let folded = vector_saves.is_some_and(|(_, save)| save == b);
             unreachable += usize::from(!st.twins.contains_key(&b) && !folded);
             st.emitted[b] = true;
-            st.dead[b] = true;
             st.succs[b].clear();
         }
     }
     for preds in &mut st.preds {
-        preds.retain(|p| reached[*p]);
+        preds.retain(|p| !st.dead[*p]);
     }
     st.varying = varying_exits(&ctx, &st);
     st.guards = guard_checks(&ctx, &st);
@@ -1643,6 +1641,8 @@ fn decompile_in<L: Lifter>(
     ctx.memo.drop_refused();
     let skip = overlay.passes;
     let ends = st.ends(&ctx, cleanup, skip);
+    drop((st, work, named, idx, edges));
+    let lifted = kept.has(Kept::WITNESS).then_some((code, round, live));
     let body = Traced::seeded(body, ctx.spelled.as_ref());
     let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
     let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref(), tails));
@@ -2019,16 +2019,11 @@ fn decompile_in<L: Lifter>(
     cir::print_decls(&globals, &mut out);
     out.push('\n');
     let (text, origins) = Traced::under(out, body).into_parts();
-    let emitted = blocks
-        .iter()
-        .map(|b| ctx.effects.contains_key(&b.start))
-        .collect();
-    let effects = lift::Packed::new(
-        blocks
+    let witness = lifted.map(|(code, round, live)| {
+        let emitted = blocks
             .iter()
-            .map(|b| ctx.effects.remove(&b.start).unwrap_or_default()),
-    );
-    let witness = kept.has(Kept::WITNESS).then(|| {
+            .map(|b| ctx.effects.contains_key(&b.start))
+            .collect();
         Box::new(replay::Witness {
             code: L::witness(code),
             ins: round.ins,
@@ -2059,6 +2054,11 @@ fn decompile_in<L: Lifter>(
             reg_ty: ctx.replay_floats(&params),
         })
     });
+    let effects = lift::Packed::new(
+        blocks
+            .iter()
+            .map(|b| ctx.effects.remove(&b.start).unwrap_or_default()),
+    );
     lap.end(crate::timing::Step::Header);
     Some(Decompiled {
         text,

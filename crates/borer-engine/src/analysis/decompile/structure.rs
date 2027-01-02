@@ -2316,8 +2316,7 @@ pub(super) fn jump_to<L: Lifter>(st: &Emit<'_, L>, va: u64) -> String {
     }
 }
 
-/// Returns each block's successors and predecessors in the graph the
-/// text is structured from.
+/// Prunes the dataflow graph in place for structuring.
 ///
 /// It drops the edges no run of the text takes: the dead side of a branch
 /// the dataflow folded, every target but one of a jump table whose
@@ -2338,11 +2337,11 @@ pub(super) fn live_edges(
     analysis: &Analysis,
     blocks: &[BasicBlock],
     recorded: &[SlotRec],
-    cfg: (&[Vec<usize>], &[Vec<usize>]),
+    cfg: (&mut [Vec<usize>], &mut [Vec<usize>]),
     at: impl Fn(&u64) -> Option<usize>,
     vector_saves: Option<(usize, usize)>,
-) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
-    let (mut succs, mut preds) = (cfg.0.to_vec(), cfg.1.to_vec());
+) {
+    let (succs, preds) = cfg;
     for (b, rec) in recorded.iter().enumerate() {
         let Some((taken, target, fall)) = rec.branch_const else {
             continue;
@@ -2374,7 +2373,6 @@ pub(super) fn live_edges(
         succs[test].retain(|s| *s != save);
         preds[save].retain(|p| *p != test);
     }
-    (succs, preds)
 }
 
 /// Deepest expression [`fold_static`] evaluates.
