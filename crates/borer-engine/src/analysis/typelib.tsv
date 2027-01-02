@@ -203,6 +203,7 @@ __snprintf_chk	posix	int	-	char *s|size_t maxlen|int flag|size_t slen|const char
 __sprintf_chk	posix	int	-	char *s|int flag|size_t slen|const char *format|...	-
 __syslog_chk	posix	void	-	int priority|int flag|const char *format|...	-
 _exit	posix	void	-	int status	-
+_setjmp	c	int	-	void *env	-
 abort	c	void	-	-	-
 accept	posix	int	-	int sockfd|struct sockaddr *addr|socklen_t *addrlen	-
 access	posix	int	-	const char *pathname|int mode	-|access_mode

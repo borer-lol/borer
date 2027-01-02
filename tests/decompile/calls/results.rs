@@ -849,6 +849,75 @@ fn a_result_every_exit_writes_as_32_bits_is_32_bits_wide() {
     );
 }
 
+/// A zero test of `eax` ignores the upper half of an undeclared import's
+/// result. Adding one to `0xffffffff` sets only bit 32, which the second
+/// call's shift reads.
+#[test]
+fn a_zero_test_of_an_undeclared_import_keeps_the_dword_cast() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xb9, 0xff, 0xff, 0xff, 0xff, // ASM: mov ecx,0xffffffff
+        0xff, 0x15, 0xf1, 0x0f, 0, 0, // ASM: call [plus_one]
+        0x85, 0xc0, 0x75, 0x14, // ASM: test eax,eax; jne nonzero
+        0xb9, 0xff, 0xff, 0xff, 0xff, // ASM: mov ecx,0xffffffff
+        0xff, 0x15, 0xe2, 0x0f, 0, 0, // ASM: call [plus_one]
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,32
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+        0x31, 0xc0, // ASM: nonzero: xor eax,eax
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+    ];
+    let p = program64_with_imports(&code, &[0; 8], &[(0x1_4000_2000, "math.dll!plus_one")]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("if ((uint32_t)plus_one("), "{text}");
+    assert!(text.contains(" >> 32"), "{text}");
+}
+
+/// The same dword test narrows a wide result. A project prototype
+/// overrides the built-in width and can reveal a forwarded argument
+/// when the caller never writes the argument register.
+#[test]
+fn a_zero_test_uses_the_stated_import_result_width() {
+    use borer_engine::analysis::protos::Proto;
+    let code = [
+        0xff, 0x15, 0xfa, 0x0f, 0, 0, // ASM: call [slot]
+        0x85, 0xc0, 0x75, 0x06, // ASM: test eax,eax; jne nonzero
+        0xb8, 1, 0, 0, 0, 0xc3, // ASM: mov eax,1; ret
+        0xb8, 2, 0, 0, 0, 0xc3, // ASM: nonzero: mov eax,2; ret
+    ];
+    for (module, name, default) in [
+        ("KERNEL32", "GetTickCount", Some(32)),
+        ("KERNEL32", "GetTickCount64", Some(64)),
+        ("math", "plus_one", None),
+    ] {
+        let import = format!("{module}.dll!{name}");
+        let p = program64_with_imports(&code, &[0; 8], &[(0x1_4000_2000, &import)]);
+        let a = Analysis::compute(&p);
+        for (width, param, arg) in [
+            (None, "", ""),
+            (Some(64), "uint64_t x", "a1"),
+            (Some(32), "void", ""),
+            (Some(64), "void", ""),
+            (None, "", ""),
+        ] {
+            let Some(bits) = width.or(default) else {
+                continue;
+            };
+            let mut overlay = Overlay::default();
+            if width.is_some() {
+                let proto =
+                    Proto::parse(&format!("uint{bits}_t {name}({param})")).expect("prototype");
+                overlay.prototypes.insert(0x1_4000_2000, proto);
+            }
+            let text = decompile(&p, &a, &overlay, 0x1_4000_1000).expect("decompiles");
+            let cast = if bits > 32 { "(uint32_t)" } else { "" };
+            assert!(
+                text.contains(&format!("if ({cast}{name}({arg}) != 0)")),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// A `_setjmp` call returns a result: the comparison against zero is a
 /// plain condition, and nothing treats the call as noreturn.
 ///

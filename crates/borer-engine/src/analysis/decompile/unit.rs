@@ -163,7 +163,7 @@ pub(super) struct Index {
     pub(super) data: BTreeMap<String, u64>,
     /// The imports' names, as the text spells them, each to its address
     /// table slot; `None` when several imports share the name.
-    imports: BTreeMap<String, Option<u64>>,
+    pub(super) imports: BTreeMap<String, Option<u64>>,
     /// The C names ([`c_name`]) the file shows never return
     /// ([`noreturn_names`]).
     noreturn: BTreeSet<String>,

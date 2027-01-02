@@ -33,21 +33,38 @@ const TYPES_WEIGHT: usize = 256;
 ///
 /// A caller can read just the low dword of a 64-bit sum. The width
 /// inferred from callers alone cannot establish that the high bits are
-/// zero. Use the small callee's own header, before polishing its calls.
+/// zero. Use a small callee's own header or an import's declaration.
+/// When more than one target shares the name, keep the cast.
 ///
 /// # Arguments
 ///
 /// * `scope` - The caller and its image, analysis and names.
 pub(super) fn result_fits(scope: Subject<'_>) -> impl FnMut(&str, u8) -> bool {
     let (program, analysis, overlay, caller) = scope;
+    let imports = lift::LiftImports::default();
     let mut remaining = CALLEES_MAX;
     move |name, bits| {
-        let Some(entry) = unit::function_named(program, analysis, overlay, name) else {
-            let word = word_width(bitness(program));
-            return typelib::declared(name, program.format).is_none_or(|decl| {
-                matches!(typelib::pass_of(decl.ret, word, program.format),
-                    Some(typelib::Pass::Int { bits: width, .. }) if width <= bits)
-            });
+        let ix = unit::index(program, analysis, overlay);
+        crate::analysis::reads::note_name(name);
+        if ix.shared.contains(name) {
+            return false;
+        }
+        let entry = ix.functions.get(name).copied();
+        let thunk = entry.and_then(|e| analysis.function(e)?.thunk);
+        let slot = match ix.imports.get(name) {
+            Some(Some(slot)) if entry.is_none() || thunk == Some(*slot) => Some(*slot),
+            Some(_) => return false,
+            None => thunk,
+        };
+        if let Some(slot) = slot {
+            let (names, memo) = &imports;
+            let names = names.get_or_init(|| lift::import_tables(program, analysis));
+            let pass = lift::declared_at(program, analysis, overlay, names, memo, slot)
+                .and_then(|d| d.ret_pass(overlay, word_width(bitness(program)), program.format));
+            return matches!(pass, Some(typelib::Pass::Int { bits: width, .. }) if width <= bits);
+        }
+        let Some(entry) = entry else {
+            return false;
         };
         if entry == caller || remaining == 0 || !fits(analysis, entry, unit::BODY_INSTRUCTIONS_MAX)
         {

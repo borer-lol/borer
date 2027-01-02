@@ -2584,6 +2584,7 @@ C: list[tuple[str, str, str | None, list[Param]]] = [
     ),
     ("exit", "void", None, [("int", "status", None)]),
     ("abort", "void", None, []),
+    ("_setjmp", "int", None, [("void *", "env", None)]),
     ("rand", "int", None, []),
     ("srand", "void", None, [("unsigned int", "seed", None)]),
     ("time", "time_t", None, [("time_t *", "tloc", None)]),
