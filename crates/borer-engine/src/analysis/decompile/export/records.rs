@@ -521,6 +521,18 @@ mod tests {
         .0
     }
 
+    /// The null statement on the last label leaves its original address in place.
+    ///
+    /// # Panics
+    ///
+    /// When the label loses its block or moves to another line.
+    #[test]
+    fn a_final_label_keeps_its_origin() {
+        let text = "// f @ 0x1000\n// signature: void f(void)\n\nL_1000:\n";
+        let r = added(text.to_owned(), &Spelled::default());
+        assert_eq!(r.lines, [(DefLine(3), 0x1000)].into());
+    }
+
     /// Checks that splitting the locals preserves the known lines of a body
     /// too long for the edit script, leaving ambiguous statements unknown.
     ///

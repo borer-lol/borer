@@ -350,6 +350,24 @@ fn x86_a_return_of_a_call_two_blocks_spell_stands_for_none() {
     assert!(r.lines.is_empty() && r.blocks.is_empty(), "{text}\n{r:?}");
 }
 
+/// A label closing a block or the function gets a null statement on the
+/// same line. A following label or statement suffices, even across comments.
+#[test]
+fn only_the_last_label_before_a_closing_brace_gets_a_null_statement() {
+    use borer_engine::analysis::decompile::export::Hoisted;
+    let text = concat!(
+        "if (1) {\n  L_10:\n  L_20:\n\n  // exit\n} else {\n",
+        "  L_30:\n  /* note\n  L_40:\n  }\n  */\n  return;\n}\nL_50:\n",
+    );
+    let mut out = String::new();
+    Hoisted::default().add("f", 0, Some(text), &mut out);
+    let expected = concat!(
+        "void f(void)\n{\n  if (1) {\n    L_10:\n    L_20: ;\n\n    // exit\n  } else {\n",
+        "    L_30:\n    /* note\n    L_40:\n    }\n    */\n    return;\n  }\n  L_50: ;\n}\n\n",
+    );
+    assert_eq!(out, expected);
+}
+
 /// A conflicting global type stays visible in the affected definition.
 #[test]
 fn a_conflicting_global_is_noted_where_it_is_used() {

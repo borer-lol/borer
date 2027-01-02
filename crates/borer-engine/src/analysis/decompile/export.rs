@@ -423,8 +423,9 @@ impl Hoisted {
         let body = lines.get(decls_end..).unwrap_or_default();
         let blank = body.iter().take_while(|l| l.is_empty()).count();
         let skip = if locals { 0 } else { blank };
+        let mut labels = trailing_labels(body).into_iter().peekable();
         let mut head_run = true;
-        for line in body.get(skip..).unwrap_or_default() {
+        for (i, line) in body.iter().enumerate().skip(skip) {
             head_run &= !line.is_empty();
             if line.is_empty() {
                 out.push('\n');
@@ -437,6 +438,8 @@ impl Hoisted {
                 } else {
                     let _ = writeln!(out, "  // omitted conflicting declaration {line}");
                 }
+            } else if labels.next_if_eq(&i).is_some() {
+                let _ = writeln!(out, "  {line} ;");
             } else {
                 let _ = writeln!(out, "  {line}");
             }
@@ -518,6 +521,31 @@ impl Hoisted {
     }
 }
 
+/// Returns the line numbers of labels that need a null statement before
+/// their closing brace in C before C23.
+///
+/// # Arguments
+///
+/// * `body` - The lines inside the function, without its outer braces.
+fn trailing_labels(body: &[&str]) -> Vec<usize> {
+    let mut labels = Vec::new();
+    if !body.iter().any(|line| super::is_label(line)) {
+        return labels;
+    }
+    let mut pending = None;
+    let mut comment = false;
+    for (i, line) in body.iter().enumerate() {
+        if let Some(at) = super::step_block_comment(line, &mut comment) {
+            if super::closes_scope(&line[at..]) {
+                labels.extend(pending);
+            }
+            pending = super::is_label(line).then_some(i);
+        }
+    }
+    labels.extend(pending);
+    labels
+}
+
 /// One function's finished text as [`Hoisted::add`] splits it.
 struct Split<'t> {
     /// Its lines.
@@ -572,7 +600,10 @@ impl<'t> Split<'t> {
         if let (Some((_, "")), Some((_, "}"))) = (output.next(), output.next()) {
             let body = self.lines.iter().enumerate().skip(self.decls_end).rev();
             for ((slot, line), (i, &old)) in output.zip(body) {
-                if !old.is_empty() && line.strip_prefix("  ") == Some(old) {
+                if !old.is_empty()
+                    && let Some(new) = line.strip_prefix("  ")
+                    && (new == old || super::is_label(old) && new.strip_suffix(" ;") == Some(old))
+                {
                     *slot = Some(i);
                 }
             }
