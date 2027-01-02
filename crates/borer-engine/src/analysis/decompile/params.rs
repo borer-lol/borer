@@ -124,7 +124,7 @@ pub(super) fn param_types(
         let mut sp = *depth;
         let mut copies = Vec::new();
         for instr in instrs {
-            let moved = sp_move(ctx, &mut factory, instr);
+            let moved = sp_move(ctx, &mut factory, instr, sp);
             if instr.mnemonic() == Mnemonic::Nop {
                 continue;
             }
@@ -1242,7 +1242,7 @@ pub(super) fn block_depths(
             _ => None,
         };
         for i in code.get(b).into_iter().flatten() {
-            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
+            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i, Some(sp))?));
         }
         for &s in succs.get(b).into_iter().flatten() {
             let Some(d) = depth.get_mut(s) else { continue };
@@ -1301,10 +1301,9 @@ fn frame_pointer(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> Opti
     let mut factory = InstructionInfoFactory::new();
     let block = code.get(entry)?;
     let at = block.iter().position(|i| i.ip() == copy.ip())?;
-    block
-        .iter()
-        .take(at)
-        .try_fold(0, |sp, i| Some(sp + sp_move(ctx, &mut factory, i)?))
+    block.iter().take(at).try_fold(0, |sp, i| {
+        Some(sp + sp_move(ctx, &mut factory, i, Some(sp))?)
+    })
 }
 
 /// Counts the stack-passed arguments the body reads through the stack
@@ -1376,7 +1375,7 @@ pub(super) fn stack_params_read(
                     _ => {}
                 }
             }
-            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
+            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i, Some(sp))?));
         }
     }
     most
@@ -1395,22 +1394,40 @@ pub(super) fn stack_params_read(
 /// * `ctx` - The function's context, for the callees.
 /// * `factory` - Reused instruction-info factory.
 /// * `i` - The instruction.
+/// * `sp` - The stack offset before the instruction, when known.
 ///
 /// # Returns
 ///
 /// The bytes added to the stack pointer, or `None` when nothing says.
-fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<i64> {
-    /// Largest constant an `add` or `sub` is believed to move it by.
-    const ADJUST_MAX: i64 = 0x10_0000;
+fn sp_move(
+    ctx: &Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+    sp: Option<i64>,
+) -> Option<i64> {
     match i.flow_control() {
         FlowControl::Call | FlowControl::IndirectCall => {
-            let target = lift::near_target(i);
-            let reached = target.or_else(|| lift::static_target(i));
-            return lift::stated_pop(ctx, target, reached).map(i64::from);
+            lift::stated_pop(ctx, i, sp).map(i64::from)
         }
-        FlowControl::Return => return Some(0),
-        _ => {}
+        FlowControl::Return => Some(0),
+        _ => stack_step(ctx.bitness, factory, i),
     }
+}
+
+/// Returns the stack adjustment of a non-call instruction in bytes, if known.
+///
+/// # Arguments
+///
+/// * `bitness` - The decoder width.
+/// * `factory` - Reused instruction-info factory.
+/// * `i` - The instruction.
+pub(super) fn stack_step(
+    bitness: u32,
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+) -> Option<i64> {
+    /// Largest constant an `add` or `sub` is believed to move it by.
+    const ADJUST_MAX: i64 = 0x10_0000;
     if matches!(i.mnemonic(), Mnemonic::Enter | Mnemonic::Leave) {
         return None;
     }
@@ -1443,7 +1460,7 @@ fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction)
             if i.memory_base().full_register() == Register::RSP
                 && i.memory_index() == Register::None =>
         {
-            Some(crate::disasm::displacement(i, ctx.bitness))
+            Some(crate::disasm::displacement(i, bitness))
         }
         _ => None,
     }

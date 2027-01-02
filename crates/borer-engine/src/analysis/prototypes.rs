@@ -133,8 +133,8 @@ pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<Prototype> {
         Type::NonMemberFunction(conv, params, _, ret) => (conv, params, ret, false, false),
         _ => return None,
     };
-    let hidden_return = (arch != Arch::X86 || member)
-        && matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
+    let aggregate = matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
+    let hidden_return = (arch != Arch::X86 || member) && aggregate;
     let fixed: Vec<_> = params
         .types
         .iter()
@@ -149,7 +149,9 @@ pub(crate) fn msvc_call(name: &str, arch: Arch) -> Option<Prototype> {
             _ => None,
         })
         .collect();
-    let pops = if matches!(
+    let pops = if arch == Arch::X86 && !member && aggregate && conv == CallingConv::Stdcall {
+        Pops::Unstated
+    } else if matches!(
         conv,
         CallingConv::Thiscall | CallingConv::Stdcall | CallingConv::Fastcall | CallingConv::Pascal
     ) {

@@ -395,7 +395,8 @@ impl Emulator<'_> {
             let popped = msvc_call(api, self.program.arch)
                 .map(|p| match p.pops {
                     Pops::Callee => p.stack_params(),
-                    Pops::Caller | Pops::Unstated => 0,
+                    Pops::Unstated => self.aggregate_pop(ret, p.stack_params()),
+                    Pops::Caller => 0,
                 })
                 .or_else(|| arity(api).filter(|_| !is_c_runtime(dll)))
                 .unwrap_or(0);
@@ -405,6 +406,30 @@ impl Emulator<'_> {
             self.set_reg(Register::RSP, sp);
         }
         Ok(ret)
+    }
+
+    /// Counts a possible Win32 result pointer only when it points into the
+    /// caller's frame and its return path balances with the extra word.
+    ///
+    /// # Arguments
+    ///
+    /// * `ret` - The return address just popped.
+    /// * `fixed` - Words taken by the declared parameters.
+    fn aggregate_pop(&self, ret: u64, fixed: u8) -> u8 {
+        use crate::analysis::decompile::lift::stated::result_pop;
+        let sp = self.reg(Register::RSP);
+        let bytes = u32::from(fixed) * 4;
+        let frame = sp.saturating_add(u64::from(bytes) + 4);
+        if self
+            .load(sp, 4)
+            .is_ok_and(|a| (frame..self.stack_base).contains(&a))
+            && let Some(offset) = sp.cast_signed().checked_sub(self.stack_base.cast_signed())
+            && result_pop(self.program, ret, offset, bytes).is_some()
+        {
+            fixed.saturating_add(1)
+        } else {
+            fixed
+        }
     }
 
     /// Answers `GetProcAddress`: the stub of the export asked for, named

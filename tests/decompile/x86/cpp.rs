@@ -159,3 +159,23 @@ fn a_small_free_or_static_result_takes_no_stack_word() {
         assert!(text.contains("get_small(1, 2, 7)"), "{text}");
     }
 }
+
+/// A twelve-byte `Totals` needs a buffer even for a free function. The
+/// caller releases twelve bytes, leaving the callee to pop the address.
+#[test]
+fn a_free_function_pops_the_large_result_pointer_when_the_stack_shows_it() {
+    let prefix = [
+        0x83, 0xec, 0x0c, // ASM: sub esp,12
+        0x54, // ASM: push esp
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call dword [0x402000]
+        0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[esp+16]
+    ];
+    for suffix in [
+        &[0x83, 0xc4, 0x0c, 0xc3][..],   // ASM: add esp,12; ret
+        &[0x8d, 0x64, 0x24, 0x0c, 0xc3], // ASM: lea esp,[esp+12]; ret
+    ] {
+        let code = [prefix.as_slice(), suffix].concat();
+        let text = check_wrapper(&code, "?make@@YG?AUTotals@@XZ", 1);
+        assert!(text.contains("make(&local_"), "{text}");
+    }
+}
