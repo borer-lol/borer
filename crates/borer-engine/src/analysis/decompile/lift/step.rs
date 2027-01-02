@@ -1609,6 +1609,11 @@ impl Exec<'_, '_> {
 
     /// Tells what rdx holds ahead of a `div` or `idiv` of `bits`.
     ///
+    /// A constant dividend folds the sign shift to zero or all ones.
+    /// All ones must match a known negative low half. Zero above a set
+    /// sign bit gives a positive dividend too wide for signed 64-bit
+    /// division when the low half itself is 64 bits.
+    ///
     /// # Arguments
     ///
     /// * `mn` - `Div` or `Idiv`.
@@ -1621,13 +1626,18 @@ impl Exec<'_, '_> {
     /// anything else: a real high half, which a 64-bit expression cannot
     /// carry.
     fn dividend_high(&self, mn: Mnemonic, bits: u8) -> Option<bool> {
-        let lane = u64::MAX >> (64 - u32::from(bits));
+        let lane = mask_bits(bits);
         let hi = match self.reg_read(sized_register(self.rdx(), bits)) {
             Expr::Bin(Op::And, x, m) if matches!(*m, Expr::Const(c) if c & lane == lane) => *x,
             other => other,
         };
+        let negative = || {
+            let low = self.reg_read(sized_register(self.rax(), bits));
+            matches!(low, Expr::Const(c) if c & (1u64 << (bits - 1)) != 0)
+        };
         match hi {
-            Expr::Const(0) => Some(false),
+            Expr::Const(0) if mn == Mnemonic::Div || bits < 64 || !negative() => Some(false),
+            Expr::Const(c) if mn == Mnemonic::Idiv && c & lane == lane && negative() => Some(true),
             Expr::Bin(Op::Sar, _, k)
                 if mn == Mnemonic::Idiv && *k == Expr::Const(u64::from(bits) - 1) =>
             {
