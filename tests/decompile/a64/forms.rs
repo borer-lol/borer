@@ -518,6 +518,86 @@ fn a_halfword_and_a_word_table_are_switches() {
     }
 }
 
+/// A two-bit index into four absolute pointers, with no comparison.
+const FIELD_DISPATCH: [u32; 14] = [
+    0xd503_201f, // ASM: nop
+    0xd341_0800, // ASM: ubfx x0, x0, #1, #2
+    0xb000_0009, // ASM: adrp x9, 0x402000
+    0x9100_0129, // ASM: add x9, x9, #0
+    0xf860_793b, // ASM: ldr x27, [x9, x0, lsl #3]
+    0xd61f_0360, // ASM: br x27
+    0x5280_00a0, // ASM: mov w0, #5
+    RET,
+    0x5280_01a0, // ASM: mov w0, #13
+    RET,
+    0x5280_00e0, // ASM: mov w0, #7
+    RET,
+    0x5280_0220, // ASM: mov w0, #17
+    RET,
+];
+
+/// The destinations of [`FIELD_DISPATCH`] in table order.
+const FIELD_TARGETS: [u64; 4] = [0x40_1018, 0x40_1020, 0x40_1028, 0x40_1030];
+
+/// Places a dispatch and its full pointer table one page apart.
+///
+/// # Arguments
+///
+/// * `words` - The instructions starting at the entry.
+/// * `targets` - The four addresses indexed by the field.
+fn field_image(words: [u32; 14], targets: [u64; 4]) -> Program {
+    let code = words.map(u32::to_le_bytes).concat();
+    let data = targets.map(u64::to_le_bytes).concat();
+    raw::image(Arch::Arm64, &code, &data)
+}
+
+/// Unsigned fields extracted into either register width bound a switch.
+#[test]
+fn an_unsigned_field_bounds_an_absolute_table() {
+    let mut shared = FIELD_TARGETS;
+    shared[2] = shared[0];
+    for (extraction, targets) in [
+        (FIELD_DISPATCH[1], FIELD_TARGETS),
+        (0x5301_0800, shared), // ASM: ubfx w0, w0, #1, #2
+    ] {
+        let mut words = FIELD_DISPATCH;
+        words[1] = extraction;
+        let p = field_image(words, targets);
+        let a = Analysis::compute(&p);
+        assert_eq!(a.jump_tables[&0x40_1014], targets);
+        let text = decompile(&p, &a, &Overlay::default(), 0x40_1000).unwrap_or_default();
+        assert!(
+            text.contains("switch (") && !text.contains("goto *"),
+            "{text}"
+        );
+        image_agrees(&p, &a, &text);
+    }
+}
+
+/// A stale or unsuitable field and a table with a hole leave the jump indirect.
+#[test]
+fn an_unsigned_field_requires_a_proven_index_and_complete_table() {
+    for (slot, word) in [
+        (0, 0xb400_0041), // ASM: cbz x1, 0x401008
+        (1, 0x9341_0800), // ASM: sbfx x0, x0, #1, #2
+        (1, 0xd37f_0400), // ASM: ubfiz x0, x0, #1, #2
+        (1, 0xd341_0802), // ASM: ubfx x2, x0, #1, #2
+        (3, 0x1100_0400), // ASM: add w0, w0, #1
+        (4, 0xf860_693b), // ASM: ldr x27, [x9, x0]
+    ] {
+        let mut words = FIELD_DISPATCH;
+        words[slot] = word;
+        let a = Analysis::compute(&field_image(words, FIELD_TARGETS));
+        assert!(!a.jump_tables.contains_key(&0x40_1014), "{word:#x}");
+    }
+    for bad in [0, 0x40_1021, 0x40_1040, 0x40_1008] {
+        let mut targets = FIELD_TARGETS;
+        targets[1] = bad;
+        let a = Analysis::compute(&field_image(FIELD_DISPATCH, targets));
+        assert!(!a.jump_tables.contains_key(&0x40_1014), "{bad:#x}");
+    }
+}
+
 /// A move between the register files keeps the bits, so the text converts
 /// nothing.
 #[test]

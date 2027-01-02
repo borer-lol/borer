@@ -145,7 +145,7 @@ impl<'a> Tracker<'a> {
         }
     }
 
-    /// Returns the constants the registers hold right before `va`.
+    /// Returns the block containing `va` and the constants held right before it.
     ///
     /// # Arguments
     ///
@@ -153,8 +153,8 @@ impl<'a> Tracker<'a> {
     ///
     /// # Returns
     ///
-    /// The registers, or `None` when no block holds `va`.
-    pub(super) fn before(&self, va: u64) -> Option<Regs> {
+    /// The block and registers, or `None` when no block holds `va`.
+    pub(super) fn before(&self, va: u64) -> Option<(&BasicBlock, Regs)> {
         let k = self
             .blocks
             .partition_point(|b| b.start <= va)
@@ -164,7 +164,7 @@ impl<'a> Tracker<'a> {
         for i in block_insns(self.insns, b).iter().take_while(|i| i.va < va) {
             step(&mut regs, i, &mut |_, _| {});
         }
-        Some(regs)
+        Some((b, regs))
     }
 
     /// Calls `found` with every reference the function's instructions make

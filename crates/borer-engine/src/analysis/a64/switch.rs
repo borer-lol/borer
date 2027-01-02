@@ -59,6 +59,8 @@ pub(super) struct Shape {
     signed: bool,
     /// How many entries the bound allows.
     entries: u64,
+    /// Address of the unsigned field extraction when it alone bounds the index.
+    field: Option<u64>,
     /// The `add` of the entry to a base: its address, the base's register,
     /// how it extends the entry and how far it shifts it. `None` when the
     /// entry is the target itself.
@@ -69,9 +71,9 @@ pub(super) struct Shape {
 ///
 /// The `br`'s register must come from an `add` of a loaded entry to a
 /// base register (or from a 64-bit load, an entry that is the target);
-/// the entry from a load indexed by a register; and that index must be
-/// bounded by `cmp` with an immediate and `b.hi` or `b.hs` before the
-/// load, nothing between them changing it but a copy.
+/// the entry from a load indexed by a register. A check before the load
+/// bounds that index, or the index is itself an unsigned bit field
+/// selecting an absolute pointer.
 ///
 /// # Arguments
 ///
@@ -157,7 +159,17 @@ pub(super) fn shape(text: &Text<'_>, br: &Insn) -> Option<Shape> {
     if add.is_none() && size != 8 {
         return None;
     }
-    let entries = bound(slice.get(j + 1..)?, gpr(index)?)?;
+    let index = gpr(index)?;
+    let (entries, field) = if let Some(n) = bound(slice.get(j + 1..)?, index) {
+        (n, None)
+    } else {
+        if add.is_some() || j != 0 || m.shift != 3 || !matches!(m.extend, Shift::Lsl | Shift::Uxtx)
+        {
+            return None;
+        }
+        let (p, i) = def(j + 1, index)?;
+        (field_entries(i, slice.get(j + 1..p)?)?, Some(i.va))
+    };
     Some(Shape {
         site: br.va,
         load: load.va,
@@ -165,8 +177,39 @@ pub(super) fn shape(text: &Text<'_>, br: &Insn) -> Option<Shape> {
         size,
         signed,
         entries,
+        field,
         add,
     })
+}
+
+/// Counts all possible values of an unsigned field extracted by `ubfm`.
+///
+/// Only address setup may separate it from the load, so implicit writes
+/// in unmodeled instructions cannot leave a stale bound.
+///
+/// # Arguments
+///
+/// * `insn` - The last instruction to write the index before the load.
+/// * `between` - The instructions separating that write from the load.
+///
+/// # Returns
+///
+/// The count, or `None` for an unproven field, a wrapping field that
+/// inserts above bit zero, or a count that does not fit.
+fn field_entries(insn: &Insn, between: &[Insn]) -> Option<u64> {
+    let [Opnd::Reg { bits, .. }, _, Opnd::Imm(low), Opnd::Imm(high)] = insn.operands else {
+        return None;
+    };
+    if insn.mnemonic != Mnemonic::Ubfm
+        || high >= u64::from(bits)
+        || !between
+            .iter()
+            .all(|i| matches!(i.op, Op::Adr | Op::Adrp | Op::Nop) || i.mnemonic == Mnemonic::Add)
+    {
+        return None;
+    }
+    let width = high.checked_sub(low)?.checked_add(1)?;
+    1u64.checked_shl(u32::try_from(width).ok()?)
 }
 
 /// Reads how many entries the check before a table's load allows.
@@ -476,7 +519,8 @@ fn copied_from(insn: &Insn) -> Option<usize> {
 /// The table, or `None` when the table's address or the base is not a
 /// known address, the bound allows more than [`TABLE_ENTRIES_MAX`]
 /// entries, the image does not hold them, too many of them land outside the
-/// code ([`accept_table`]), or `left` is spent.
+/// code ([`accept_table`]), or `left` is spent. A field bound requires
+/// the extraction and dispatch in one block and every target valid.
 pub(super) fn resolve(
     program: &Program,
     text: &Text<'_>,
@@ -484,9 +528,17 @@ pub(super) fn resolve(
     s: &Shape,
     left: &mut u64,
 ) -> Option<Table> {
-    let addr = |va: u64, reg: usize| match tracker.before(va)?.get(reg).copied().flatten()? {
-        Val::Addr(a) => Some(a),
-        Val::Loaded(_) => None,
+    let addr = |va: u64, reg: usize| {
+        let (block, regs) = tracker.before(va)?;
+        if s.field
+            .is_some_and(|f| f < block.start || s.site >= block.end)
+        {
+            return None;
+        }
+        match regs.get(reg).copied().flatten()? {
+            Val::Addr(a) => Some(a),
+            Val::Loaded(_) => None,
+        }
     };
     let at = addr(s.load, s.table)?;
     if s.entries == 0 || s.entries > TABLE_ENTRIES_MAX {
@@ -530,6 +582,12 @@ pub(super) fn resolve(
                 .is_some_and(|w| w != 0 && a64::decode(w, t).op != Op::Invalid)
         })
         .collect();
+    if let Some(field) = s.field
+        && (from_usize(targets.len()) != s.entries
+            || targets.iter().any(|&t| field < t && t <= s.site))
+    {
+        return None;
+    }
     (!targets.is_empty()).then_some(Table {
         site: s.site,
         at,
