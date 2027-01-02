@@ -9,6 +9,7 @@
 )]
 
 use borer_engine::analysis::decompile::{Site, checked_header, decompile_named, unset_reads};
+use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::{
     Budget, Evidence, Repair, Verdict, answered, answered_flagged, blame_tsv, check_generated,
     check_generated_iso, repair_iso,
@@ -775,26 +776,46 @@ fn values_that_double_each_round_are_checked_in_bounded_time() {
     assert!(header.contains("checked vs binary"), "{header}");
 }
 
-/// The repair search masks a signed quotient returned in `rax` to its lane.
-///
-/// The text spells the value as C converts it, which widens it by its sign where the machine's `idiv`
-/// cleared the upper half; the ISO check finds the difference and the
-/// repair search keeps the rendering that masks the value to its lane.
-/// A function the check agrees with is answered as it was.
+/// A signed quotient in `eax` has the right high half before any repair.
 #[test]
-fn the_repair_search_masks_a_signed_quotient_to_its_lane() {
-    let mut code = vec![
+fn a_signed_quotient_agrees_with_the_emulator_before_repair() {
+    let code = [
         0x89, 0xc8, // ASM: mov eax,ecx
         0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,0xfffffffb
         0x99, // ASM: cdq
         0xf7, 0xf9, // ASM: idiv ecx
         0xc3, // ASM: ret
     ];
+    let p = program(&code, &[]);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let rows = check_generated_iso(&p, &a, &o, TEXT, 64, 1, 20_000).expect("the text reads");
+    assert_eq!(rows.len(), 64);
+    assert!(rows.iter().all(|(_, v)| *v == Verdict::Agrees), "{rows:?}");
+    let (same, note) = answered(&p, &a, &o, TEXT);
+    assert!(note.is_none());
+    assert_eq!(same.fingerprint(), o.fingerprint());
+}
+
+/// The repair search masks a signed shift to its lane.
+///
+/// Give a logical shift a deliberately signed parameter. The ISO check
+/// sees the sign bits above the high word, and the repair must clear them.
+/// A function the check agrees with is answered as it was.
+#[test]
+fn the_repair_search_masks_a_signed_shift_to_its_lane() {
+    let mut code = vec![
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,32
+        0xc3, // ASM: ret
+    ];
     code.resize(0x40, 0xcc);
     code.extend([0x48, 0x89, 0xc8, 0xc3]); // ASM: mov rax,rcx; ret
     let p = program(&code, &[]);
     let a = Analysis::compute(&p);
-    let o = Overlay::default();
+    let mut o = Overlay::default();
+    let proto = Proto::parse("uint64_t high(int64_t x)").expect("a prototype");
+    o.prototypes.insert(TEXT, proto);
     let plain = decompile_named(&p, &a, &o, TEXT).unwrap_or_default();
     let rows = check_generated_iso(&p, &a, &o, TEXT, 8, 1, 20_000).expect("the text reads");
     assert!(
