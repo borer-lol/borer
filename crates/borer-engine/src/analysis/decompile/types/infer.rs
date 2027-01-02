@@ -847,7 +847,7 @@ fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
     Some((ty.trim(), std::iter::once(first).chain(names)))
 }
 
-/// Returns the widths of declared integers that can lose bits in a zero test.
+/// Returns the declared widths of integers used by the zero test pass.
 ///
 /// # Arguments
 ///
@@ -856,7 +856,7 @@ pub(super) fn integer_widths(text: &str) -> BTreeMap<&str, u8> {
     let mut out = BTreeMap::new();
     let width = |ty: &str| match ty {
         "uint64_t" | "int64_t" => Some(64),
-        _ => integer_bits(ty).filter(|&bits| bits > 8),
+        _ => integer_bits(ty),
     };
     for line in text.lines() {
         let trimmed = line.trim();

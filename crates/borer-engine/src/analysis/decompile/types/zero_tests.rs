@@ -1,5 +1,39 @@
 use super::quiet_zero_tests;
 
+/// Removing the last cast in a sum can turn zero into 256 when x is 128.
+/// A cast in a quoted diagnostic is part of the message.
+#[test]
+fn zero_tests_require_a_whole_operand() {
+    let text = concat!(
+        "// signature: int f(uint8_t x)\n",
+        "return (uint16_t)x + (int8_t)x == 0;\n",
+        "return 1 + (int8_t)x == 0;\n",
+        "return (int8_t)x == 0 - 1;\n",
+        "return use(\"if ((int8_t)x == 0)\");\n",
+    );
+    assert_eq!(quiet_zero_tests(text), text);
+}
+
+/// Only the narrowest field decides whether an integer is zero. Keep the
+/// original sequence when any other part of the comparison can use the sign.
+#[test]
+fn zero_tests_keep_one_cast_at_the_smallest_width() {
+    let text = concat!(
+        "// signature: int f(uint32_t x)\n",
+        "return (uint32_t)(int64_t)(int8_t)x != 0 && (int8_t)(uint16_t)x == 0;\n",
+        "return (uint16_t)(int8_t)x == 0xff;\n",
+        "return (uint32_t)(int64_t)(int8_t)x + 1 == 0;\n",
+        "return (uint32_t)(int64_t)(int8_t)g() == 0;\n",
+    );
+    let expected = text.replacen(
+        "(uint32_t)(int64_t)(int8_t)x != 0 && (int8_t)(uint16_t)x",
+        "(int8_t)x != 0 && (int8_t)x",
+        1,
+    );
+    assert_eq!(quiet_zero_tests(text), expected);
+    assert_eq!(quiet_zero_tests(&expected), expected);
+}
+
 /// A narrowing byte or word guard is still needed on a dword. An equal
 /// width cast may go on zero alone, never on a longer hexadecimal literal.
 #[test]
@@ -15,6 +49,7 @@ fn zero_tests_compare_the_field_with_the_declaration() {
     assert_eq!(
         quiet_zero_tests(text),
         text.replace("(uint16_t)a2 == 0 ||", "a2 == 0 ||")
+            .replace("(uint32_t)(int64_t)(int8_t)y", "(int8_t)y")
     );
 }
 

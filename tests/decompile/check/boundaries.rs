@@ -276,7 +276,43 @@ fn a_divisor_guard_reads_only_the_signed_field() {
                 .cast_unsigned()
         })
         .expect("narrow divisor guard");
+        let text = crate::decompiled(&program64(&code), 0x1_4000_1000);
+        let field = if extension == 0xbe {
+            "int8_t"
+        } else {
+            "int16_t"
+        };
+        assert!(text.contains(&format!("if (({field})")), "{text}");
     }
+}
+
+/// The byte controls the branch even when the fallback reads a word.
+/// A comparison with 0xffffffff tests for a signed byte of -1.
+#[test]
+fn a_byte_test_selects_a_wider_result() {
+    let read = [
+        0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],ecx
+        0x0f, 0xbe, 0x44, 0x24, 0x08, // ASM: movsx eax,byte [rsp+8]
+    ];
+    let zero = [
+        0x85, 0xc0, 0x75, 0x06, // ASM: test eax,eax; jnz other
+        0x0f, 0xb7, 0x44, 0x24, 0x08, 0xc3, // ASM: movzx eax,word [rsp+8]; ret
+        0x89, 0xd0, 0xc3, // ASM: other: mov eax,edx; ret
+    ];
+    let minus_one = [
+        0x83, 0xf8, 0xff, 0x75, 0x03, // ASM: cmp eax,-1; jne empty
+        0x89, 0xd0, 0xc3, // ASM: mov eax,edx; ret
+        0x31, 0xc0, 0xc3, // ASM: empty: xor eax,eax; ret
+    ];
+    let edges = [0, 1, 0x80, 0xff, 0x100, 0xffff, 0x1_ff00, 0xffff_ffff];
+    compare(&[&read[..], &zero].concat(), &edges, |x, y| {
+        if lo8(x) == 0 { u64::from(lo16(x)) } else { y }
+    })
+    .expect("byte selects the low word");
+    compare(&[&read[..], &minus_one].concat(), &edges, |x, y| {
+        if lo8(x) == 0xff { y } else { 0 }
+    })
+    .expect("signed byte sentinel");
 }
 
 /// A byte at offset one and an unaligned word at offset three each

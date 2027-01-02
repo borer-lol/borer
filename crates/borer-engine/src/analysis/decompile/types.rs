@@ -13,6 +13,7 @@ mod infer;
 mod regions;
 mod steps;
 mod strips;
+mod zero;
 
 pub(super) use super::signature::{signature_params, signature_places};
 pub(super) use infer::{Casts, inferred_type_on, scalar_width, signature_result, type_parameters};
@@ -1967,12 +1968,10 @@ pub(super) fn quiet_zero_tests(text: &str) -> String {
     let widths = LazyCell::new(|| infer::integer_widths(text));
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        if line.starts_with("//") || !line.contains("= 0") {
+        if line.starts_with("//") || !line.contains("= 0") || line.contains('"') {
             out.push_str(line);
         } else {
-            strip_zero_casts(&mut out, line, |name, bits| {
-                widths.get(name).is_some_and(|&width| width > bits)
-            });
+            zero::strip_zero_casts(&mut out, line, |name| widths.get(name).copied());
         }
         out.push('\n');
     }
@@ -1988,99 +1987,6 @@ fn tests_zero(tail: &str) -> bool {
     ["== 0", "!= 0"]
         .iter()
         .any(|op| tail.strip_prefix(op).is_some_and(boundary_after))
-}
-
-/// Appends one line with redundant width casts on zero tests removed.
-///
-/// # Arguments
-///
-/// * `out` - The text so far.
-/// * `rest` - One line.
-/// * `wide` - Whether a name is declared wider than the cast.
-fn strip_zero_casts(out: &mut String, mut rest: &str, wide: impl Fn(&str, u8) -> bool) {
-    const CASTS: [(&str, u8); 6] = [
-        ("(uint32_t)", 32),
-        ("(int32_t)", 32),
-        ("(uint16_t)", 16),
-        ("(int16_t)", 16),
-        ("(uint8_t)", 8),
-        ("(int8_t)", 8),
-    ];
-    while let Some((at, (cast, bits))) = rest.match_indices('(').find_map(|(at, _)| {
-        let tail = rest.get(at..)?;
-        Some((at, CASTS.into_iter().find(|&(c, _)| tail.starts_with(c))?))
-    }) {
-        let after = rest.get(at + cast.len()..).unwrap_or("");
-        let Some(end) = operand_end(after) else {
-            out.push_str(rest.get(..at + 1).unwrap_or(rest));
-            rest = rest.get(at + 1..).unwrap_or("");
-            continue;
-        };
-        let operand = after.get(..end).unwrap_or("");
-        let following = after.get(end..).unwrap_or("").trim_start();
-        let call = operand.contains('(') && !operand.starts_with('(');
-        let drop_cast =
-            tests_zero(following) && (call || (is_ident(operand) && !wide(operand, bits)));
-        out.push_str(rest.get(..at).unwrap_or(""));
-        if !drop_cast {
-            out.push_str(cast);
-        }
-        out.push_str(operand);
-        rest = after.get(end..).unwrap_or("");
-    }
-    out.push_str(rest);
-}
-
-/// The end of a name, a call, or a parenthesized expression at the start of
-/// `text`.
-///
-/// # Arguments
-///
-/// * `text` - The text after a cast.
-fn operand_end(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.first() == Some(&b'(') {
-        return balanced_end(text);
-    }
-    let mut i = 0;
-    if bytes
-        .first()
-        .is_none_or(|c| !c.is_ascii_alphabetic() && *c != b'_')
-    {
-        return None;
-    }
-    while bytes
-        .get(i)
-        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b':')
-    {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'(') {
-        i += balanced_end(text.get(i..)?)?;
-    }
-    Some(i)
-}
-
-/// The index just past the `)` that closes a `(` at the start of `text`.
-///
-/// # Arguments
-///
-/// * `text` - An expression starting with `(`.
-fn balanced_end(text: &str) -> Option<usize> {
-    let mut depth = 0i32;
-    for (i, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + c.len_utf8());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The casts and mask a declared parameter type makes redundant.
