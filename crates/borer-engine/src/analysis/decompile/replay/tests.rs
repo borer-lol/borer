@@ -1340,6 +1340,23 @@ fn an_answer_says_what_of_it_was_checked() {
     assert!(d.take_witness().is_none(), "the check took the witness");
 }
 
+/// A sweep retains the branch check and the complete rendering after
+/// releasing the graph and effects used to replay the three blocks.
+///
+/// # Panics
+///
+/// When the sweep misses a block or differs from the checked answer.
+#[test]
+fn the_index_keeps_the_branch_check_after_replay() {
+    use crate::analysis::decompile::{Detail, answer, decompile_shown_all};
+    let p = Program::raw_x64(&THREE_BLOCKS);
+    let (a, o) = (Analysis::compute(&p), Overlay::default());
+    let indexed = decompile_shown_all(&p, &a, &o, &[0x1000]);
+    let full = answer(&p, &a, &o, 0x1000, Detail::Full).expect("a checked answer");
+    assert!(full.contains("3/3 blocks: 3 proved"), "{full}");
+    assert_eq!(indexed, [Some(full)]);
+}
+
 /// A block whose compare reaches a condition the text writes over
 /// unknown flags is not counted as agreeing: the compare has no
 /// statement, so nothing of it was checked.

@@ -417,6 +417,9 @@ pub fn decompile_shown_all(
 /// Returns one function's index form ([`decompile_shown_all`]), checked
 /// from the decompilation its text is made from.
 ///
+/// Once replay ends, the worker can release the graph, packed effects and
+/// choice sites before the text passes allocate their scratch space.
+///
 /// With no repair search, a function the check flags gets no note and
 /// keeps the text the decompiler wrote ([`render::answered_flagged`]).
 ///
@@ -440,16 +443,20 @@ fn decompile_shown_afresh(
     entry: u64,
     turn: &Turn<'_>,
 ) -> Option<String> {
-    let (d, begun) = sweep::raw(turn, Kept::WITNESS)?;
+    let (mut d, begun) = sweep::raw(turn, Kept::WITNESS)?;
     unless_cut(entry, || {
         let check = d.take_witness().and_then(|w| {
             crate::timing::timed(crate::timing::Step::Replay, || {
                 replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
             })
         });
+        d.live = super::traces::LiveCfg::default();
+        d.effects = super::lift::Packed::default();
+        d.sites = Vec::new();
         let out = name_fields(program, analysis, overlay, entry, &d.text)?;
         let scope = (program, analysis, overlay, entry);
         let text = finished_swept(Traced::new(out, None), (&d, begun), scope).into_text();
+        drop(d);
         let from = HeaderFrom::Held {
             check: check.as_ref(),
             text: &text,
