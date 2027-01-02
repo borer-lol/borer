@@ -1605,13 +1605,17 @@ fn strays(addr: &Expr, at: u64, sp0: u64, width: u8) -> bool {
 
 /// The text's state: its variables and memory, as the replay leaves them.
 struct Text<'t, M> {
-    /// Variables held outside memory: registers' and temporaries'.
+    /// Overrides of the reproducible draw for a register or temporary.
     vars: FxHashMap<Key, u64>,
     /// Variables last assigned a value the replay cannot evaluate.
     unknown: FxHashSet<Key>,
-    /// Whole 128-bit lanes of the vector registers, and of any variable a
-    /// packed statement parked one in: what a whole-vector expression reads.
-    vecs: FxHashMap<Key, u128>,
+    /// Whole lanes assigned since seeding. An explicit `None` hides the
+    /// original lane after a scalar XMM write or an unreadable vector write.
+    vecs: FxHashMap<Key, Option<u128>>,
+    /// Registers with a drawn vector value, empty until vectors are seeded.
+    vectors: &'t [Key],
+    /// Whether a vector draw also fills its upper half.
+    whole_lanes: bool,
     /// Memory the text wrote.
     mem: FxHashMap<u64, u8>,
     /// Bytes last written with a value the replay cannot evaluate.
@@ -1698,6 +1702,17 @@ impl<M: Bench> Text<'_, M> {
             _ => h,
         };
         v & low(self.width)
+    }
+
+    /// Returns the initial vector value shared by the machine and the text.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The vector register.
+    fn drawn_vector(&self, k: Key) -> u128 {
+        let lo = self.drawn(k);
+        let hi = if self.whole_lanes { mix(lo) } else { 0 };
+        u128::from(lo) | (u128::from(hi) << 64)
     }
 
     /// A byte as the text holds it, `None` when unknown.
@@ -2080,7 +2095,10 @@ impl<M: Bench> Text<'_, M> {
             Key::Global(a, 128) if a < TLS_BASE => self.read_vec(a),
             Key::Reg(r) if !r.is_gpr() && !r.is_xmm() => None,
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
-                self.vecs.get(&k).copied()
+                match self.vecs.get(&k) {
+                    Some(v) => *v,
+                    None => self.vectors.contains(&k).then(|| self.drawn_vector(k)),
+                }
             }
             Key::Slot(_) | Key::Global(..) => None,
         }
@@ -2414,22 +2432,9 @@ impl<M: Bench> Text<'_, M> {
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
                 self.result_ty.remove(&k);
                 if bits > 64 {
-                    match value {
-                        Some(w) => {
-                            self.vecs.insert(k, w);
-                            self.vars.insert(k, low64(w));
-                            self.unknown.remove(&k);
-                        }
-                        None => {
-                            self.vecs.remove(&k);
-                            self.unknown.insert(k);
-                        }
-                    }
-                    self.writers.insert(key_spot(k), self.at);
-                    return;
-                }
-                if matches!(k, Key::Reg(r) if r.is_xmm()) {
-                    self.vecs.remove(&k);
+                    self.vecs.insert(k, value);
+                } else if matches!(k, Key::Reg(r) if r.is_xmm()) {
+                    self.vecs.insert(k, None);
                 }
                 match value.map(low64) {
                     Some(v) => {
@@ -3086,6 +3091,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             vars: FxHashMap::default(),
             unknown: FxHashSet::default(),
             vecs: FxHashMap::default(),
+            vectors: &[],
+            whole_lanes: scan.whole_lanes,
             mem: FxHashMap::default(),
             lost: FxHashSet::default(),
             lost_all: false,
@@ -3108,26 +3115,22 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             result_ty: self.entry_result_ty(b),
             flag_setters: (&scan.flags.0, &scan.flags.1),
         };
-        text.vars.reserve(self.regs.len() + self.vectors.len());
-        for &(_, k) in &self.regs {
-            let mut v = text.drawn(k);
-            if !inn.vals.contains_key(&k)
-                && let Some(nb) = inn.narrow.get(&k)
-            {
-                v &= low(*nb);
+        if !inn.narrow.is_empty() {
+            for &(_, k) in &self.regs {
+                if let Some(nb) = inn.narrow.get(&k)
+                    && !inn.vals.contains_key(&k)
+                {
+                    text.vars.insert(k, text.drawn(k) & low(*nb));
+                }
             }
-            text.vars.insert(k, v);
-        }
-        for (k, e) in &inn.vals {
-            if let (
-                Expr::Var(
-                    src @ (Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Tmp(_) | Key::Param(_)),
-                ),
-                Some(nb),
-            ) = (e, inn.narrow.get(k))
-                && let Some(v) = text.var(*src)
-            {
-                text.vars.insert(*src, v & low(*nb));
+            for (k, e) in &inn.vals {
+                if let Expr::Var(src) = e
+                    && edge::in_register(*src)
+                    && let Some(nb) = inn.narrow.get(k)
+                    && let Some(v) = text.var(*src)
+                {
+                    text.vars.insert(*src, v & low(*nb));
+                }
             }
         }
         if let Some((k, c, n)) = own.filter(|f| edge::in_register(f.0)) {
@@ -3151,21 +3154,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             };
             emu.set_register(name, v & mask);
         }
-        text.vecs.reserve(self.vectors.len());
+        text.vectors = &self.vectors;
         for (n, &k) in self.vectors.iter().enumerate() {
-            let lo = text.drawn(k);
-            let mut v = u128::from(lo);
-            if scan.whole_lanes {
-                v |= u128::from(mix(lo)) << 64;
-            }
-            text.vars.insert(k, lo);
-            text.vecs.insert(k, v);
-            emu.set_vector(n, v);
+            text.vars.remove(&k);
+            emu.set_vector(n, text.drawn_vector(k));
         }
-        for (n, &k) in self.vectors.iter().enumerate() {
-            let Some(e) = inn.vals.get(&k) else { continue };
-            if let Some(v) = text.vec(e).or_else(|| text.eval(e).map(u128::from)) {
-                emu.set_vector(n, v);
+        if !inn.vals.is_empty() {
+            for (n, &k) in self.vectors.iter().enumerate() {
+                let Some(e) = inn.vals.get(&k) else { continue };
+                if let Some(v) = text.vec(e).or_else(|| text.eval(e).map(u128::from)) {
+                    emu.set_vector(n, v);
+                }
             }
         }
         let mut pending = FxHashSet::default();

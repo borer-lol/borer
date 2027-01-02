@@ -12,6 +12,8 @@ use crate::analysis::{Analysis, Overlay};
 use crate::emulate::Emulator;
 use crate::program::{Arch, Program};
 
+mod draws;
+
 /// The claims the disagreements are about, in order, but for those
 /// of a lane only.
 pub(super) fn claims(r: &Replayed) -> Vec<Claim> {
