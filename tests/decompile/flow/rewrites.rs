@@ -103,6 +103,47 @@ fn a_returned_flag_chain_still_loses_its_zero_tests() {
     }
 }
 
+/// A nonzero value is evaluated again when chosen. An increment, an
+/// assignment, an indirect call or a volatile read must run again too.
+#[test]
+fn a_fallback_keeps_the_second_evaluation_of_an_effect() {
+    let packs = borer_engine::pack::Packs::default();
+    for value in [
+        "i++",
+        "items[--i]",
+        "(n += 2)",
+        "callbacks[i]()",
+        "*(volatile uint32_t*)p",
+    ] {
+        let raw = format!("return ({value} != 0 ? {value} : 8);\n");
+        assert_eq!(polish(&raw, 64, &packs), raw);
+    }
+}
+
+/// Equality binds tighter than bitwise AND. Only the grouped value is
+/// the operand tested against zero.
+#[test]
+fn a_fallback_tests_the_whole_repeated_value() {
+    let packs = borer_engine::pack::Packs::default();
+    let raw = "return (n & mask != 0 ? n & mask : 8);\n";
+    assert_eq!(polish(raw, 64, &packs), raw);
+    let grouped = "return ((n & mask) != 0 ? (n & mask) : (x != 0 ? x : 8));\n";
+    assert_eq!(
+        polish(grouped, 64, &packs),
+        "return ((n & mask) ?: (x ?: 8));\n"
+    );
+}
+
+/// Quoted text and comments keep the spelling of a choice beside real code.
+#[test]
+fn a_fallback_leaves_literals_and_comments_alone() {
+    let raw = "log(\"(x != 0 ? x : y)\", (p->field != 0 ? p->field : y)); // (a != 0 ? a : b)\n";
+    assert_eq!(
+        polish(raw, 64, &borer_engine::pack::Packs::default()),
+        "log(\"(x != 0 ? x : y)\", (p->field ?: y)); // (a != 0 ? a : b)\n"
+    );
+}
+
 /// Every wide integer load can feed a copy on either word size.
 #[test]
 fn wide_pointer_reads_still_make_a_copy() {

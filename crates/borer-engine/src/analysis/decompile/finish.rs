@@ -1036,56 +1036,79 @@ fn primary(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Reads a condition or arm of a choice as a C expression.
+///
+/// # Arguments
+///
+/// * `value` - The expression's text.
+///
+/// # Returns
+///
+/// The expression, or `None` when the text does not read as one.
+fn read_choice(value: &str) -> Option<ctext::Ast> {
+    use super::ctext::{expression, named_type, tokens};
+    expression(&tokens(value).ok()?, &|n| named_type(n, 64).is_none(), 64).ok()
+}
+
 /// Shortens a value used when set and a fallback otherwise to `x ?: y`.
 ///
 /// `heapBuffer ? heapBuffer : localBuffer` is one load and one test in the
-/// code, and spelling it twice doubles what a reader has to compare. Only a
-/// value that calls nothing is shortened, so reading it once is reading it
-/// twice.
+/// code. Shortening drops one evaluation of the value. The comparison
+/// must test the whole value and evaluating it must have no side effects.
+/// The line's tokens keep literals and comments out of the match.
 ///
 /// # Arguments
 ///
 /// * `line` - One line of pseudo-C.
 pub(super) fn elvis(line: &str) -> Cow<'_, str> {
+    use super::ctext::{Ast, Bin};
+
     /// What joins the tested value to the value used when it is set.
     const TEST: &str = " != 0 ? ";
     if !line.contains(TEST) {
         return Cow::Borrowed(line);
     }
-    let mut out = line.to_owned();
-    let mut from = 0;
-    while let Some(i) = out.get(from..).and_then(|t| t.find(TEST)).map(|i| from + i) {
-        from = i + TEST.len();
-        let head = out.get(..i).unwrap_or("");
-        let mut depth = 0i32;
-        let open = head.char_indices().rev().find_map(|(k, c)| {
-            match c {
-                ')' => depth += 1,
-                '(' if depth == 0 => return Some(k),
-                '(' => depth -= 1,
+    let parsed = lexer::Line::of(line);
+    let mut out = String::new();
+    let mut copied = 0;
+    for (i, _) in line.match_indices(TEST) {
+        let Some(test) = parsed.token_at(i + 1) else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let open = (0..test).rev().find_map(|k| {
+            match parsed.punct(k) {
+                ")" => depth += 1,
+                "(" if depth == 0 => return Some(parsed.toks[k].end),
+                "(" => depth -= 1,
                 _ => {}
             }
             None
         });
-        let Some(open) = open else {
+        let Some(start) = open.filter(|&start| start >= copied) else {
             continue;
         };
-        let value = head.get(open + 1..).unwrap_or("");
-        let calls = value
-            .char_indices()
-            .any(|(k, c)| c == '(' && value.get(..k).is_some_and(|h| h.ends_with(is_ident_char)));
-        let tail = out.get(from..).unwrap_or("");
+        let value = line.get(start..i).unwrap_or("");
+        let tail = line.get(i + TEST.len()..).unwrap_or("");
         let Some(rest) = tail.strip_prefix(value).and_then(|r| r.strip_prefix(" : ")) else {
             continue;
         };
-        if value.is_empty() || calls {
+        let Some(Ast::Bin(Bin::Ne, left, _)) =
+            line.get(start..i + " != 0".len()).and_then(read_choice)
+        else {
+            continue;
+        };
+        if !interp::pure(&left) || mentions_ident(value, "volatile") {
             continue;
         }
-        let replacement = format!("({value} ?: ");
-        let end = out.len() - rest.len();
-        out.replace_range(open..end, &replacement);
-        from = open + replacement.len();
+        out.push_str(&line[copied..i]);
+        out.push_str(" ?: ");
+        copied = line.len() - rest.len();
     }
+    if copied == 0 {
+        return Cow::Borrowed(line);
+    }
+    out.push_str(&line[copied..]);
     Cow::Owned(out)
 }
 
