@@ -14,6 +14,12 @@ fn an_indexed_integer_table_keeps_its_address_and_displacement() {
     let data = [32u64, 15, 18].map(u64::to_le_bytes).concat();
     for (read, want) in [
         (&[0x48, 0x8b, 4, 0xca][..], "0xf"), // ASM: mov rax,[rdx+rcx*8]
+        (&[0x83, 0xe1, 1, 0x48, 0x8b, 4, 0xca], "0xf"), // ASM: and ecx,1; mov rax,[rdx+rcx*8]
+        (&[0xff, 0xc1, 0x48, 0x8b, 4, 0xca], "0x12"), // ASM: inc ecx; mov rax,[rdx+rcx*8]
+        (
+            &[0x49, 0x89, 0xd0, 0x83, 0xe1, 1, 0x48, 0x8b, 4, 0xca],
+            "0xf",
+        ), // ASM: mov r8,rdx; and ecx,1; mov rax,[rdx+rcx*8]
         (&[0x48, 0x8b, 0x44, 0xca, 0xf8], "0x20"), // ASM: mov rax,[rdx+rcx*8-8]
         (&[0x8b, 0x44, 0x8a, 4], "0xf"),     // ASM: mov eax,[rdx+rcx*4+4]
     ] {
@@ -88,6 +94,21 @@ fn character_width_reads_keep_their_literals() {
     let p = crate::program64_with_data(&wide, b"A\0B\0C\0D\0\0\0");
     let text = crate::decompiled(&p, 0x1_4000_1000);
     assert!(text.contains("L\"ABCD\""), "{text}");
+}
+
+/// A copied string pointer overwritten through a smaller register is no
+/// longer evidence that the original address was an integer table.
+#[test]
+fn a_partial_write_invalidates_the_copied_table_base() {
+    let code = [
+        0x48, 0x8d, 5, 0xf9, 0x0f, 0, 0, // ASM: lea rax,[rip+0xff9]
+        0x48, 0x89, 0xc2, // ASM: mov rdx,rax
+        0xb2, 8, // ASM: mov dl,8
+        0x48, 0x8b, 0x0c, 0xca, 0xc3, // ASM: mov rcx,[rdx+rcx*8]; ret
+    ];
+    let p = crate::program64_with_data(&code, b"example\0");
+    let text = crate::decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("\"example\""), "{text}");
 }
 
 /// Where [`holding`] places its text.
