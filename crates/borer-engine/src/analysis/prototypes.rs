@@ -29,6 +29,9 @@ use std::sync::LazyLock;
 
 use msvc_demangler::{CallingConv, FuncClass, StorageClass, Type};
 
+use crate::analysis::typelib::{self, Pass};
+use crate::program::Arch;
+
 /// Who pops a call's stack arguments on return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pops {
@@ -45,7 +48,7 @@ pub enum Pops {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prototype {
     /// Declared parameters, `this` excluded; a variadic tail is not counted.
-    /// From the table on a 32-bit target, the stack words they take: a
+    /// For an x86 call, the stack words they take: a
     /// `double` or a `LARGE_INTEGER` passed by value takes two.
     pub params: u8,
     /// The callee takes `this` first: in `ecx` on a 32-bit `__thiscall`, in
@@ -86,7 +89,7 @@ impl Prototype {
     }
 }
 
-/// Reads an import's prototype from its MSVC-mangled name.
+/// Reads the declared parameters of an MSVC-mangled name before ABI lowering.
 ///
 /// # Arguments
 ///
@@ -96,6 +99,20 @@ impl Prototype {
 ///
 /// The prototype, or `None` when the name is not an MSVC-mangled function.
 pub fn msvc_prototype(name: &str) -> Option<Prototype> {
+    msvc_prototype_for(name, Arch::Unknown)
+}
+
+/// Reads an MSVC import as the caller passes it, counting stack words on x86.
+///
+/// # Arguments
+///
+/// * `name` - The bare import name.
+/// * `arch` - The caller's architecture, or `Unknown` for the declared count.
+///
+/// # Returns
+///
+/// The prototype, or `None` for a name that declares no function.
+pub(crate) fn msvc_prototype_for(name: &str, arch: Arch) -> Option<Prototype> {
     if !name.starts_with('?') {
         return None;
     }
@@ -110,38 +127,74 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
         _ => return None,
     };
     let hidden_return = matches!(*ret, Type::Class(..) | Type::Struct(..) | Type::Union(..));
-    let fixed: Vec<&Type<'_>> = params
+    let fixed: Vec<_> = params
         .types
         .iter()
         .filter(|t| !matches!(t, Type::Void(_) | Type::VarArgs | Type::EmptyParameterPack))
+        .map(|t| match t {
+            Type::Float(_) => Some(Pass::Float(32)),
+            Type::Double(_) | Type::Ldouble(_) => Some(Pass::Float(64)),
+            Type::Int64(_) | Type::Uint64(_) => Some(Pass::Int {
+                bits: 64,
+                signed: matches!(t, Type::Int64(_)),
+            }),
+            _ => None,
+        })
         .collect();
-    let mask = |of: fn(&Type<'_>) -> bool| {
+    let pops = if matches!(
+        conv,
+        CallingConv::Thiscall | CallingConv::Stdcall | CallingConv::Fastcall | CallingConv::Pascal
+    ) {
+        Pops::Callee
+    } else {
+        Pops::Caller
+    };
+    let variadic = params.types.iter().any(|t| matches!(t, Type::VarArgs));
+    Some(Prototype {
+        this,
+        hidden_return,
+        ..passed(&fixed, u32::from(arch.word_bits()), pops, variadic)
+    })
+}
+
+/// Counts what a call passes for parameters that pass so.
+///
+/// On a 64-bit target a parameter is one position, a float one in a vector
+/// register; on a 32-bit target it is the stack words it takes (two for a
+/// 64-bit integer or a `double`).
+///
+/// # Arguments
+///
+/// * `passes` - How each fixed parameter passes.
+/// * `bitness` - 32 or 64.
+/// * `pops` - Who pops the stack arguments.
+/// * `variadic` - A variable argument list follows.
+pub(crate) fn passed(
+    passes: &[Option<Pass>],
+    bitness: u32,
+    pops: Pops,
+    variadic: bool,
+) -> Prototype {
+    let params = if bitness == 32 {
+        passes.iter().map(|p| typelib::words32(*p)).sum()
+    } else {
+        passes.len()
+    };
+    let mask = |of: fn(Option<Pass>) -> bool| {
         (0..8)
-            .zip(&fixed)
-            .filter(|(_, t)| of(t))
+            .zip(passes)
+            .filter(|(_, p)| of(**p))
             .fold(0u8, |m, (i, _)| m | (1 << i))
     };
-    let singles = mask(|t| matches!(t, Type::Float(_)));
-    let floats = singles | mask(|t| matches!(t, Type::Double(_) | Type::Ldouble(_)));
-    Some(Prototype {
-        params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
-        this,
-        pops: if matches!(
-            conv,
-            CallingConv::Thiscall
-                | CallingConv::Stdcall
-                | CallingConv::Fastcall
-                | CallingConv::Pascal
-        ) {
-            Pops::Callee
-        } else {
-            Pops::Caller
-        },
-        hidden_return,
-        variadic: params.types.iter().any(|t| matches!(t, Type::VarArgs)),
-        floats,
-        singles,
-    })
+    Prototype {
+        params: u8::try_from(params).unwrap_or(u8::MAX),
+        this: false,
+        pops,
+        hidden_return: false,
+        variadic,
+        floats: mask(|p| matches!(p, Some(Pass::Float(_)))),
+        singles: mask(|p| matches!(p, Some(Pass::Float(32)))),
+    }
 }
 
 /// Tells whether a library is a C runtime, whose exports are `__cdecl`.

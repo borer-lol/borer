@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::protos::{CallConv, Proto};
-use crate::analysis::prototypes::{Pops, Prototype};
+use crate::analysis::prototypes::{Pops, Prototype, passed};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
 use crate::analysis::utypes::UserType;
@@ -677,41 +677,6 @@ pub(in crate::analysis::decompile) fn stated_prototype(
         Pops::Callee | Pops::Caller | Pops::Unstated => pops,
     };
     Some(passed(&passes, bitness, pops, stated.variadic))
-}
-
-/// Counts what a call passes for parameters that pass so.
-///
-/// On a 64-bit target a parameter is one position, a float one in a vector
-/// register; on a 32-bit target it is the stack words it takes (two for a
-/// 64-bit integer or a `double`).
-///
-/// # Arguments
-///
-/// * `passes` - How each fixed parameter passes.
-/// * `bitness` - 32 or 64.
-/// * `pops` - Who pops the stack arguments.
-/// * `variadic` - A variable argument list follows.
-fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> Prototype {
-    let params = if bitness == 32 {
-        passes.iter().map(|p| typelib::words32(*p)).sum()
-    } else {
-        passes.len()
-    };
-    let mask = |of: fn(Option<Pass>) -> bool| {
-        (0..8)
-            .zip(passes)
-            .filter(|(_, p)| of(**p))
-            .fold(0u8, |m, (i, _)| m | (1 << i))
-    };
-    Prototype {
-        params: u8::try_from(params).unwrap_or(u8::MAX),
-        this: false,
-        pops,
-        hidden_return: false,
-        variadic,
-        floats: mask(|p| matches!(p, Some(Pass::Float(_)))),
-        singles: mask(|p| matches!(p, Some(Pass::Float(32)))),
-    }
 }
 
 /// Returns what a declaration states a callee hands back: the prototype
