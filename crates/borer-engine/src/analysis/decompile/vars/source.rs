@@ -506,6 +506,25 @@ mod tests {
         assert_eq!(split_webs(&text), header);
     }
 
+    /// Every arm joins the same webs, even when the branch, join, assignment
+    /// chain and call outgrow their inline lists. An update alone keeps no web.
+    #[test]
+    fn a_wide_join_keeps_only_the_chained_values_read_after_it() {
+        let text = "uint64_t rax, rbx, rcx, rdx;\n\n\
+            switch (a1) {\n\
+            case 1: {\nrax = rdx = rbx = rcx = 1;\nbreak;\n}\n\
+            case 2: {\nrax = rdx = rbx = rcx = 2;\nbreak;\n}\n\
+            default: {\nrax = rdx = rbx = rcx = 3;\n}\n}\n\
+            rdx++;\nrax++;\nsub_1(rax, rbx, rcx);\n";
+        let want = "uint64_t var1, var2, var3;\n\n\
+            switch (a1) {\n\
+            case 1: {\nvar1 = var2 = var3 = 1;\nbreak;\n}\n\
+            case 2: {\nvar1 = var2 = var3 = 2;\nbreak;\n}\n\
+            default: {\nvar1 = var2 = var3 = 3;\n}\n}\n\
+            var1++;\nsub_1(var1, var2, var3);\n";
+        assert_eq!(split_webs(text), want);
+    }
+
     /// A declaration names the variables the pass made in the order of their
     /// numbers and then the text's own, the one that folded away left out.
     #[test]

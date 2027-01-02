@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{EXIT, Form, Node, Occs};
+use super::{EXIT, Edges, Form, Node, Occs};
 use crate::sets::Sets;
 
 /// One variable's webs: the web of each definition and read.
@@ -19,9 +19,11 @@ pub(super) struct Webs {
     sets: Sets,
     /// The node count `N`.
     n: usize,
-    /// The roots of webs something reads outside its own compound
-    /// assignments.
-    pub(super) read: BTreeSet<usize>,
+    /// Whether a web has a read outside its own compound assignments.
+    /// Its root is a live node since [`Sets`] keeps the smallest member.
+    read: Vec<bool>,
+    /// The reads to mark once every join is made.
+    readers: Vec<usize>,
     /// Whether the variable is live where each node starts.
     live: Vec<bool>,
     /// The nodes `live` holds.
@@ -42,7 +44,8 @@ impl Webs {
         Self {
             sets: Sets::new(2 * n + 2),
             n,
-            read: BTreeSet::new(),
+            read: vec![false; n],
+            readers: Vec::new(),
             live: vec![false; n],
             woken: Vec::new(),
             defs: vec![false; n],
@@ -68,6 +71,16 @@ impl Webs {
         self.sets.find(self.n + n)
     }
 
+    /// Tells whether anything reads a definition outside a compound update.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - The defining node.
+    pub(super) fn read_def(&mut self, n: usize) -> bool {
+        let root = self.def_at(n);
+        self.read.get(root) == Some(&true)
+    }
+
     /// Tells whether the variable is live where node `n` starts.
     ///
     /// # Arguments
@@ -90,9 +103,9 @@ impl Webs {
     /// Takes back the last variable's webs.
     fn clear(&mut self) {
         self.sets.reset();
-        self.read.clear();
         for i in self.woken.drain(..) {
             self.live[i] = false;
+            self.read[i] = false;
         }
         for i in self.written.drain(..) {
             self.defs[i] = false;
@@ -118,25 +131,29 @@ impl Webs {
         &mut self,
         v: usize,
         nodes: &[Node],
-        preds: &[Vec<usize>],
+        preds: &[Edges],
         occs: &[Occs],
         live_out: &BTreeSet<usize>,
         touch: &[usize],
     ) {
         self.clear();
         let n = self.n;
-        let before = |i: usize| preds.get(i).map_or(&[][..], Vec::as_slice);
-        let handed_back = |i: usize| i == EXIT && live_out.contains(&v);
+        let (entry, machine) = (2 * n, 2 * n + 1);
+        self.sets.union(n, entry);
         for &i in touch.iter().chain(std::iter::once(&EXIT)) {
-            let o = occs.get(i);
-            let reads = o.is_some_and(|o| {
-                o.reads_all
-                    || o.machine.contains(&v)
-                    || o.uses.iter().chain(&o.rmw).any(|(u, _)| *u == v)
-            }) || handed_back(i);
-            let writes = o
-                .is_some_and(|o| o.writes_all || o.defs.iter().chain(&o.rmw).any(|(d, _)| *d == v));
-            if reads && !self.live[i] {
+            let Some(o) = occs.get(i) else {
+                continue;
+            };
+            let handed_back = i == EXIT && live_out.contains(&v);
+            let implicit = o.machine.contains(&v);
+            let update = o.rmw.iter().any(|(r, _)| *r == v);
+            let reads =
+                handed_back || implicit || o.reads_all || o.uses.iter().any(|(u, _)| *u == v);
+            let writes = update || o.writes_all || o.defs.iter().any(|(d, _)| *d == v);
+            if reads {
+                self.readers.push(i);
+            }
+            if (reads || update) && !self.live[i] {
                 self.live[i] = true;
                 self.woken.push(i);
             }
@@ -144,46 +161,29 @@ impl Webs {
                 self.defs[i] = true;
                 self.written.push(i);
             }
-        }
-        let mut next = 0;
-        while let Some(&i) = self.woken.get(next) {
-            next += 1;
-            for &p in before(i) {
-                if !self.live[p] && !self.defs[p] {
-                    self.live[p] = true;
-                    self.woken.push(p);
-                }
-            }
-        }
-        let (entry, machine) = (2 * n, 2 * n + 1);
-        self.sets.union(n, entry);
-        for &i in &self.woken {
-            for &p in before(i) {
-                let from = if self.defs[p] { n + p } else { p };
-                self.sets.union(i, from);
-            }
-        }
-        for (i, o) in touch.iter().filter_map(|&i| Some((i, occs.get(i)?))) {
-            if o.rmw.iter().any(|(r, _)| *r == v) {
+            if update {
                 self.sets.union(n + i, i);
             }
-            if o.pins_all || o.machine.contains(&v) {
+            if handed_back || implicit || o.pins_all {
                 self.sets.union(i, machine);
             }
             if o.writes_all && nodes.get(i).is_some_and(|x| x.form == Form::Machine) {
                 self.sets.union(n + i, machine);
             }
         }
-        if live_out.contains(&v) {
-            self.sets.union(EXIT, machine);
-        }
-        for &i in touch.iter().chain(std::iter::once(&EXIT)) {
-            let real = occs.get(i).is_some_and(|o| {
-                o.reads_all || o.machine.contains(&v) || o.uses.iter().any(|(u, _)| *u == v)
-            }) || handed_back(i);
-            if real {
-                self.read.insert(self.sets.find(i));
+        let mut next = 0;
+        while let Some(&i) = self.woken.get(next) {
+            next += 1;
+            for &p in preds.get(i).map_or(&[][..], Edges::as_slice) {
+                if !self.live[p] && !self.defs[p] {
+                    self.live[p] = true;
+                    self.woken.push(p);
+                }
+                self.sets.union(i, if self.defs[p] { n + p } else { p });
             }
+        }
+        for i in self.readers.drain(..) {
+            self.read[self.sets.find(i)] = true;
         }
     }
 }
@@ -192,7 +192,7 @@ impl Webs {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::super::{EXIT, Form, Node, Occs, Text};
+    use super::super::{EXIT, Edges, Form, Node, Occs, Occurrences, Text};
     use super::{Sets, Webs};
     use crate::analysis::decompile::verify::Rng;
 
@@ -268,7 +268,7 @@ mod tests {
                     (_, 1) => Form::Leave,
                     _ => Form::Statement,
                 };
-                let mut succ: Vec<usize> = (0..rng.below(3)).map(|_| rng.below(n)).collect();
+                let mut succ: Edges = (0..rng.below(3)).map(|_| rng.below(n)).collect();
                 succ.sort_unstable();
                 succ.dedup();
                 let node = Node {
@@ -277,9 +277,8 @@ mod tests {
                     form,
                     succ,
                 };
-                let mut some = || -> Vec<(usize, usize)> {
-                    (0..rng.below(3)).map(|k| (rng.below(vars), k)).collect()
-                };
+                let mut some =
+                    || -> Occurrences { (0..rng.below(3)).map(|k| (rng.below(vars), k)).collect() };
                 let machine = form == Form::Machine;
                 let mut o = Occs {
                     reads_all: machine || form == Form::Leave,
@@ -309,7 +308,7 @@ mod tests {
         for _ in 0..3000 {
             let (nodes, occs) = drawn(&mut rng, VARS);
             let n = nodes.len();
-            let mut preds = vec![Vec::new(); n];
+            let mut preds = vec![Edges::new(); n];
             for (i, node) in nodes.iter().enumerate() {
                 for &s in &node.succ {
                     preds[s].push(i);
@@ -324,7 +323,8 @@ mod tests {
                 let mut found: Vec<usize> = (0..n).map(|i| webs.read_at(i)).collect();
                 found.extend((0..n).map(|i| webs.def_at(i)));
                 assert_eq!(found, roots[..2 * n], "variable {v} of {nodes:?} {occs:?}");
-                assert_eq!(webs.read, read, "variable {v} of {nodes:?} {occs:?}");
+                let reads: BTreeSet<_> = (0..n).filter(|&i| webs.read[i]).collect();
+                assert_eq!(reads, read, "variable {v} of {nodes:?} {occs:?}");
                 let alive: Vec<bool> = (0..n).map(|i| webs.live_at(i)).collect();
                 assert_eq!(alive, live, "variable {v} of {nodes:?} {occs:?}");
                 for &root in &roots {
