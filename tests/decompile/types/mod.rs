@@ -259,6 +259,21 @@ fn a_byte_test_keeps_the_cast_when_either_operand_continues() {
     }
 }
 
+/// An address or a prefix update requires an lvalue. A value cast
+/// cannot replace the dereference, even when the result tests for zero.
+#[test]
+fn address_and_prefix_updates_keep_the_typed_byte_lvalue() {
+    for expr in [
+        "&*(uint8_t*)s == 0",
+        "++*(uint8_t*)s != 0",
+        "--*(uint8_t*)(s + 1) == 0",
+    ] {
+        let text = format!("// signature: int f(signed char *s)\n\nreturn {expr};\n");
+        let out = polish(&text, 64, &Packs::default());
+        assert!(out.contains(expr), "{out}");
+    }
+}
+
 /// A copy of a parameter that is only read through holds the parameter:
 /// its constant offsets are the parameter's fields.
 #[test]

@@ -658,6 +658,7 @@ fn char_pointers(text: &str) -> BTreeMap<String, &'static str> {
 /// value the machine read. A store keeps the same low byte either way,
 /// and a direct test of the byte against zero gives the same answer.
 /// A sum tested against zero still needs the byte's sign for the addition.
+/// An address or a prefix update must keep a typed lvalue.
 /// The index is all that follows `str + ` inside the parentheses,
 /// and only sums, differences and products of terms qualify, which group
 /// the same way in both spellings.
@@ -674,11 +675,8 @@ fn char_indexes(line: &str, chars: &BTreeMap<String, &'static str>) -> String {
     let mut out = String::with_capacity(line.len());
     let mut from = 0;
     let mut search = 0;
-    while let Some(at) = line
-        .get(search..)
-        .and_then(|t| t.find("*("))
-        .map(|k| k + search)
-    {
+    while let Some(offset) = line.get(search..).and_then(|t| t.find("*(")) {
+        let at = search + offset;
         search = at + 2;
         let after = line.get(at + 2..).unwrap_or("");
         let Some(read) = ["int8_t", "uint8_t"]
@@ -687,22 +685,25 @@ fn char_indexes(line: &str, chars: &BTreeMap<String, &'static str>) -> String {
         else {
             continue;
         };
-        if in_literal(line.get(..at).unwrap_or("")) {
-            continue;
-        }
         let address = at + 2 + read.len() + 2;
         let Some((element, reads, used)) = element_of(line.get(address..).unwrap_or(""), chars)
         else {
             continue;
         };
+        let head = line.get(..at).unwrap_or("");
+        let prefix = head.trim_end();
+        let update = prefix.ends_with("++") || prefix.ends_with("--");
+        let address_of = prefix.ends_with('&') && !prefix.ends_with("&&");
+        if in_literal(head) || (reads != read && (update || address_of)) {
+            continue;
+        }
         let end = address + used;
         let tail = line.get(end..).unwrap_or("");
         let stored = [" = ", " += ", " -= ", " |= ", " &= ", " ^= "]
             .iter()
             .any(|op| tail.starts_with(op));
         let zero_test = [" != 0", " == 0"].iter().any(|op| {
-            tail.strip_prefix(op).is_some_and(boundary_after)
-                && operand_is_whole(line.get(..at).unwrap_or(""))
+            tail.strip_prefix(op).is_some_and(boundary_after) && operand_is_whole(prefix)
         });
         out.push_str(line.get(from..at).unwrap_or(""));
         if reads == read || stored || zero_test {
