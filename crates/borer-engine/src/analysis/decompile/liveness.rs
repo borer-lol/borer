@@ -517,9 +517,13 @@ fn widen_slots(recorded: &mut [SlotRec]) {
 ///
 /// The blocks are taken in the order a plain sweep takes them, the last
 /// laid out first, pass after pass, but only those due: every block in the
-/// first pass, then a block whose successor changed. The due blocks are a
-/// set, and the next one taken is the highest below the last taken, or,
-/// when there is none, the highest, which starts the next pass; a block
+/// first pass, then a block whose successor changed. The first pass needs
+/// no worklist. Each block already sees changes in higher successors.
+/// Only an edge to a changed block at or below its source leaves work
+/// for another pass, so only then are predecessor lists built.
+///
+/// The next block taken from the due set is the highest below the last
+/// taken or, when there is none, the highest, which starts the next pass. A block
 /// made due by itself or by a lower block waits for that pass, as in the
 /// sweep. Every visit is then one the plain sweep makes too, on the same
 /// states, and a skipped visit is one that would have changed nothing, so
@@ -549,22 +553,28 @@ pub(super) fn settle_backward(
     succs: &[Vec<usize>],
     mut visit: impl FnMut(usize, &[usize]) -> bool,
 ) -> Option<()> {
+    let mut check = |b: usize| (!crate::cancel::Cancel::raised()).then(|| visit(b, &succs[b]));
+    let mut changed = vec![false; succs.len()];
+    for (b, rose) in changed.iter_mut().enumerate().rev() {
+        *rose = check(b)?;
+    }
+    let mut due: BTreeSet<usize> = (0..succs.len())
+        .filter(|&b| succs[b].iter().any(|&s| s <= b && changed[s]))
+        .collect();
+    drop(changed);
+    if due.is_empty() {
+        return Some(());
+    }
     let preds = crate::analysis::predecessors(succs);
-    let mut due: BTreeSet<usize> = (0..succs.len()).collect();
     let mut below = usize::MAX;
-    loop {
-        let Some(&b) = due.range(..below).next_back().or_else(|| due.last()) else {
-            return Some(());
-        };
-        if crate::cancel::Cancel::raised() {
-            return None;
-        }
+    while let Some(&b) = due.range(..below).next_back().or_else(|| due.last()) {
         due.remove(&b);
         below = b;
-        if visit(b, &succs[b]) {
+        if check(b)? {
             due.extend(preds[b].iter().copied());
         }
     }
+    Some(())
 }
 
 /// The facts the lifter needs about block `b` before it runs it: who reads
@@ -1711,6 +1721,19 @@ mod tests {
                 return (live, visits);
             }
         }
+    }
+
+    /// Only changes on backward edges and self-loops survive the first pass.
+    #[test]
+    fn settle_backward_revisits_only_blocks_that_missed_a_change() {
+        let succs = [vec![2], vec![1], vec![0, 0], vec![2], vec![4, usize::MAX]];
+        let mut order = Vec::new();
+        settle_backward(&succs, |b, _| {
+            order.push(b);
+            order.len() <= succs.len() && b < 3
+        })
+        .unwrap();
+        assert_eq!(order, [4, 3, 2, 1, 0, 3, 2, 1]);
     }
 
     /// The worklist reaches the plain sweep's states in no more visits.
