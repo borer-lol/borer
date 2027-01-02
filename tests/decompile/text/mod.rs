@@ -5,5 +5,6 @@ mod groundtruth;
 mod origins;
 mod outline;
 mod records;
+mod rust;
 mod sigstrings;
 mod unit;
