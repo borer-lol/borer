@@ -375,8 +375,8 @@ struct Ready<'a> {
     queue: Mutex<Queue>,
     /// Woken when a turn releases its callers.
     releases: Condvar,
-    /// Per position, its rank.
-    ranks: Vec<Rank>,
+    /// Per position, the chain weight needed to rank it when queued.
+    work: Vec<u64>,
 }
 
 /// A function's rank in the ready list, highest taken first, compared
@@ -390,6 +390,26 @@ struct Rank {
     entry: Reverse<u64>,
     /// Its position in the sweep's entries, the lower first.
     at: Reverse<usize>,
+}
+
+/// Builds a rank as a function enters a heap, so the sweep keeps no
+/// second copy of every entry and position.
+///
+/// # Arguments
+///
+/// * `entries` - The sweep's function entries.
+/// * `work` - Each function's chain weight.
+/// * `at` - Its position in both lists.
+///
+/// # Returns
+///
+/// The rank, or `None` for a position outside either list.
+fn rank(entries: &[u64], work: &[u64], at: usize) -> Option<Rank> {
+    Some(Rank {
+        work: *work.get(at)?,
+        entry: Reverse(*entries.get(at)?),
+        at: Reverse(at),
+    })
 }
 
 /// The part of [`Ready`] the workers change.
@@ -468,27 +488,18 @@ impl<'a> Ready<'a> {
                 waiters[j].push(i);
             }
         }
-        let mut work = vec![0u64; entries.len()];
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_unstable_by_key(|&i| Reverse(component[i]));
+        drop(component);
+        let mut work = vec![0u64; entries.len()];
         for i in order {
             let held = waiters[i].iter().map(|&w| work[w]).max().unwrap_or(0);
             work[i] = function(i).map_or(0, Function::size).saturating_add(held);
         }
-        let ranks: Vec<Rank> = entries
-            .iter()
-            .enumerate()
-            .map(|(i, &e)| Rank {
-                work: work[i],
-                entry: Reverse(e),
-                at: Reverse(i),
-            })
-            .collect();
         let waits: Vec<usize> = awaited.iter().map(Vec::len).collect();
-        let ready = ranks
-            .iter()
-            .filter(|r| waits[r.at.0] == 0)
-            .copied()
+        let ready = (0..entries.len())
+            .filter(|&i| waits[i] == 0)
+            .filter_map(|i| rank(entries, &work, i))
             .collect();
         Self {
             program,
@@ -508,7 +519,7 @@ impl<'a> Ready<'a> {
                 filed: vec![None; entries.len()],
             }),
             releases: Condvar::new(),
-            ranks,
+            work,
         }
     }
 
@@ -537,7 +548,7 @@ impl<'a> Ready<'a> {
             *left = left.saturating_sub(1);
             if *left == 0
                 && queue.waits.get(i).is_some_and(|&w| w > 0)
-                && let Some(&rank) = self.ranks.get(i)
+                && let Some(rank) = rank(self.entries, &self.work, i)
             {
                 queue.started.push(rank);
             }
@@ -681,7 +692,7 @@ impl Turn<'_> {
             *left = left.saturating_sub(1);
             if *left == 0
                 && !queue.taken.get(i).copied().unwrap_or(true)
-                && let Some(&rank) = ready.ranks.get(i)
+                && let Some(rank) = rank(ready.entries, &ready.work, i)
             {
                 queue.ready.push(rank);
             }
@@ -847,6 +858,31 @@ mod tests {
         }
         assert_eq!(order, [2, 1, 0, 3]);
         assert_eq!(ready.lock().readers, [0; 4]);
+    }
+
+    /// Equal work goes by entry and then position in both heaps.
+    ///
+    /// The two copies of the first caller can start once their callee is
+    /// taken. They outrank an independent caller only once released.
+    ///
+    /// # Panics
+    ///
+    /// When a caller goes out of order or is taken twice.
+    #[test]
+    fn both_heaps_break_ties_by_entry_then_position() {
+        let (p, a, e) = chain(5);
+        let entries = [e[3], e[1], e[0], e[0]];
+        let names = Overlay::default();
+        for (release, want) in [(true, [2, 3, 0]), (false, [0, 2, 3])] {
+            let ready = Ready::new(&p, &a, &names, &entries);
+            let callee = ready.take();
+            assert_eq!(callee.as_ref().map(|turn| turn.at), Some(1));
+            if release {
+                drop(callee);
+            }
+            let rest = std::iter::from_fn(|| ready.take().map(|turn| turn.at));
+            assert!(rest.eq(want));
+        }
     }
 
     /// Decompiles a function in its turn, rendering it as its entry.
