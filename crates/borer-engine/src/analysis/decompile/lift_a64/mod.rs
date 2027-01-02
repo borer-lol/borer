@@ -35,6 +35,8 @@ mod shape;
 mod simd;
 mod step;
 
+use std::collections::BTreeMap;
+
 pub(in crate::analysis::decompile) use flags::{modeled_call, modeled_system};
 pub(in crate::analysis::decompile) use live::effects;
 pub(in crate::analysis::decompile) use shape::{
@@ -185,6 +187,145 @@ fn table_load(ctx: &Ctx<'_>, instrs: &[Insn]) -> Option<u64> {
 /// * `i` - The instruction.
 fn next(i: &Insn) -> u64 {
     i.va.wrapping_add(crate::num::from_usize(a64::INSN_LEN))
+}
+
+/// Recognizes Go's stack guard and the complete retry through `morestack`.
+///
+/// The entry compares `sp` or `sp - frame_delta` with `g.stackguard0`.
+/// The slow path hands the link register to the runtime in `x3`, restores
+/// the arguments it saved and jumps back to this entry. Both functions
+/// must be in the Go table, and the callee's name must come from the file.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context.
+/// * `entry` - Its entry address.
+/// * `code` - Each block's instructions.
+/// * `idx` - Block indices by start address.
+///
+/// # Returns
+///
+/// The branch and header note, or `None` if any part is missing.
+pub(in crate::analysis::decompile) fn go_check(
+    ctx: &Ctx<'_>,
+    entry: u64,
+    code: &[Vec<Insn>],
+    idx: &BTreeMap<u64, usize>,
+) -> Option<(u64, String)> {
+    /// `ldr x16, [x28, #16]` reads the goroutine's stack guard.
+    const GUARD: u32 = 0xf940_0b90;
+    /// `cmp sp, x16` checks a small frame.
+    const CMP_SP: u32 = 0xeb30_63ff;
+    /// `cmp x17, x16` checks the adjusted stack pointer.
+    const CMP_X17: u32 = 0xeb10_023f;
+    /// `mov x3, x30` passes the caller's return address.
+    const PASS_LR: u32 = 0xaa1e_03e3;
+    let go = ctx.program.go.as_ref()?;
+    if !go.version.register_abi() || !go.lists(entry) {
+        return None;
+    }
+    let [load, adjust @ .., cmp, branch] = code.get(ctx.entry_block)?.as_slice() else {
+        return None;
+    };
+    if load.word != GUARD || branch.op != a64::Op::BCond(a64::Cond::Ls) {
+        return None;
+    }
+    let delta = match (adjust, cmp.word) {
+        ([], CMP_SP) => None,
+        ([sub], CMP_X17) if sub.mnemonic == Mnemonic::Sub => {
+            let [
+                Opnd::Reg {
+                    reg: Reg::X(17),
+                    bits: 64,
+                },
+                Opnd::Reg {
+                    reg: Reg::Sp,
+                    bits: 64,
+                },
+                Opnd::Imm(n @ 1..=4095),
+                _,
+            ] = sub.operands
+            else {
+                return None;
+            };
+            Some(n)
+        }
+        _ => return None,
+    };
+    let slow = branch.target()?;
+    if slow <= next(branch) {
+        return None;
+    }
+    let [saves @ .., lr, call] = code.get(*idx.get(&slow)?)?.as_slice() else {
+        return None;
+    };
+    if lr.word != PASS_LR || call.op != a64::Op::Bl {
+        return None;
+    }
+    let target = call.target().filter(|&t| go.lists(t) && t != entry)?;
+    let name = ctx.analysis.function(target)?.name.as_deref()?;
+    if !matches!(
+        name.strip_suffix(".abi0").unwrap_or(name),
+        "runtime.morestack_noctxt" | "runtime.morestack"
+    ) {
+        return None;
+    }
+    let [restores @ .., retry] = code.get(*idx.get(&next(call))?)?.as_slice() else {
+        return None;
+    };
+    if retry.op != a64::Op::B || retry.target()? != entry || !go_spills(saves, restores) {
+        return None;
+    }
+    let check = match delta {
+        Some(n) => format!("sub x17, sp, #{n:#x}; cmp x17, x16"),
+        None => "cmp sp, x16".to_owned(),
+    };
+    Some((
+        branch.va,
+        format!("ldr x16, [x28, #0x10]; {check}; b.ls {name}"),
+    ))
+}
+
+/// Checks that a retry only saves and restores consecutive Go argument
+/// registers in their slots above the return address.
+///
+/// # Arguments
+///
+/// * `saves` - Instructions before passing the link register.
+/// * `restores` - Instructions after the call and before the retry jump.
+fn go_spills(saves: &[Insn], restores: &[Insn]) -> bool {
+    /// Go passes integer arguments in `x0` through `x15`.
+    const ARGS: u8 = 16;
+    if saves.len() != restores.len() || saves.len() > usize::from(ARGS) {
+        return false;
+    }
+    let x = |n| Opnd::Reg {
+        reg: Reg::X(n),
+        bits: 64,
+    };
+    let mut reg = 0;
+    for (save, restore) in saves.iter().zip(restores) {
+        if save.operands != restore.operands || save.operands[0] != x(reg) {
+            return false;
+        }
+        let count = match (save.mnemonic, restore.mnemonic) {
+            (Mnemonic::Str(a64::Width::Reg), Mnemonic::Ldr(a64::Width::Reg)) => 1,
+            (Mnemonic::Stp, Mnemonic::Ldp(a64::Width::Reg)) if save.operands[1] == x(reg + 1) => 2,
+            _ => return false,
+        };
+        let Opnd::Mem(m) = save.operands[usize::from(count)] else {
+            return false;
+        };
+        if m.base != Reg::Sp
+            || m.index.is_some()
+            || m.mode != a64::Mode::Offset
+            || m.disp != 8 * (i64::from(reg) + 1)
+        {
+            return false;
+        }
+        reg += count;
+    }
+    reg <= ARGS
 }
 
 /// Tells whether an instruction sets the flags, a call among them.
@@ -594,7 +735,11 @@ impl Lift<'_, '_> {
     ///   before the phis; read now when `None`.
     fn branch_cond(&self, test: Test, tested: Option<Expr>) -> Cond {
         use ConditionCode as C;
+        let checked = self.ex.ctx.go_check.as_ref();
         match test {
+            Test::Flags(c) if checked.is_some_and(|(at, _)| *at == self.ex.at) => {
+                flags::condition(&flags::answer(c, Expr::Const(0)), c)
+            }
             Test::Flags(c) => flags::condition(&self.ex.flags, c),
             Test::Zero { reg, bits, zero } => Cond {
                 cc: Cc(if zero { C::e } else { C::ne }),

@@ -563,12 +563,12 @@ impl Lifter for A64 {
     }
 
     fn go_check(
-        _ctx: &Ctx<'_>,
-        _entry: u64,
-        _code: &[Vec<a64::Insn>],
-        _idx: &BTreeMap<u64, usize>,
+        ctx: &Ctx<'_>,
+        entry: u64,
+        code: &[Vec<a64::Insn>],
+        idx: &BTreeMap<u64, usize>,
     ) -> Option<(u64, String)> {
-        None
+        lift_a64::go_check(ctx, entry, code, idx)
     }
 
     fn shape(

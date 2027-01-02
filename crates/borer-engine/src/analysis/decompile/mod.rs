@@ -235,9 +235,8 @@ struct Ctx<'a> {
     /// throws, so a store to one is written where it happens
     /// ([`lift::Exec::slot_write`]).
     handler_slots: BTreeSet<i64>,
-    /// A Go function's stack-growth check ([`go_stack_check`]): the address
-    /// of its `jbe` to the `runtime.morestack` call, which the lifter takes
-    /// as never taken, and the header's note of what was folded.
+    /// A Go function's stack-growth check ([`fold_go_check`]), the address
+    /// of the branch to the slow path and the header's note of the fold.
     go_check: Option<(u64, String)>,
     /// Parameters detected from calling-convention registers read first.
     params: Vec<Register>,
@@ -1368,6 +1367,40 @@ fn decompile_in_run(
     done
 }
 
+/// Finds the Go stack check and excludes a verified arm64 retry from
+/// dataflow so its reloads never join the incoming arguments at entry.
+/// The decoded blocks and the analysis's original edges stay intact.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context.
+/// * `f` - The function being lifted.
+/// * `code` - Each block's instructions.
+/// * `idx` - Block indices by start address.
+/// * `succs` - The decompiler's local successors, before computing predecessors.
+///
+/// # Returns
+///
+/// The branch and header note, or `None` if no check was recognized.
+fn fold_go_check<L: Lifter>(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: &[Vec<L::Insn>],
+    idx: &BTreeMap<u64, usize>,
+    succs: &mut [Vec<usize>],
+) -> Option<(u64, String)> {
+    let check = L::go_check(ctx, f.entry, code, idx)?;
+    if ctx.program.arch == crate::program::Arch::Arm64 {
+        let fall = idx.get(&f.blocks.get(ctx.entry_block)?.end)?;
+        let exits = succs.get_mut(ctx.entry_block)?;
+        if exits.len() != 2 || !exits.contains(fall) {
+            return None;
+        }
+        exits.retain(|s| s == fall);
+    }
+    Some(check)
+}
+
 /// [`decompile_with`] for one instruction set's lifter.
 ///
 /// # Arguments
@@ -1411,12 +1444,6 @@ fn decompile_in<L: Lifter>(
                 .collect()
         })
         .collect();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            preds[s].push(i);
-        }
-    }
     let mut ctx = new_ctx(
         program,
         analysis,
@@ -1428,6 +1455,13 @@ fn decompile_in<L: Lifter>(
     );
     ctx.spelled = kept.has(Kept::ORIGINS).then(Spelled::new);
     let code = L::decode_blocks(&ctx, f);
+    ctx.go_check = fold_go_check::<L>(&ctx, f, &code, &idx, &mut succs);
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(i);
+        }
+    }
     let twins = twin_tests::<L>(&code, &preds);
     for (&d, &o) in &twins {
         for p in std::mem::take(&mut preds[d]) {
@@ -1441,7 +1475,6 @@ fn decompile_in<L: Lifter>(
     }
     let at = |va: &u64| idx.get(va).map(|&i| twins.get(&i).copied().unwrap_or(i));
     ctx.seh_frame = L::seh_frame(&ctx, &code);
-    ctx.go_check = L::go_check(&ctx, f.entry, &code, &idx);
     let entry_block = ctx.entry_block;
     let shape = L::shape(&mut ctx, f, &code, &succs, entry_block);
     ctx.take_shape(&shape);
