@@ -1866,7 +1866,7 @@ fn take_paren(text: &str) -> Option<&str> {
 /// # Arguments
 ///
 /// * `after` - The text after a candidate operand.
-fn boundary_after(after: &str) -> bool {
+pub(super) fn boundary_after(after: &str) -> bool {
     let after = after.trim_start();
     after.is_empty()
         || after.starts_with([')', ']', ',', ';', '?'])
@@ -1880,7 +1880,7 @@ fn boundary_after(after: &str) -> bool {
 /// # Arguments
 ///
 /// * `text` - The line up to a candidate operand.
-fn operand_is_whole(text: &str) -> bool {
+pub(super) fn operand_is_whole(text: &str) -> bool {
     let t = text.trim_end();
     if t.is_empty() {
         return true;

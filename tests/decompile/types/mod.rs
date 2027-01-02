@@ -214,6 +214,51 @@ fn bytes_read_through_an_index_make_a_byte_pointer() {
     assert!(text.contains("uint8_t *a1"), "{text}");
 }
 
+/// Adding the zero-extended byte 0xff gives zero with -255 and 256 with
+/// one. Reading the byte as a signed `char` reverses both zero tests.
+#[test]
+fn a_sum_tested_for_zero_keeps_the_byte_unsigned() {
+    use borer_engine::analysis::protos::Proto;
+    use borer_engine::analysis::render::run_tsv;
+    let p = program64(&[
+        0x0f, 0xb6, 0x41, 0x01, // ASM: movzx eax,byte [rcx+1]
+        0x48, 0x01, 0xc2, // ASM: add rdx,rax
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ]);
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let proto = Proto::parse("uint32_t f(signed char *s, uint64_t n)").expect("a prototype");
+    o.prototypes.insert(ENTRY, proto);
+    let mut disagreements = 0;
+    for start in (0..256).step_by(32) {
+        let inputs = (start..start + 32)
+            .flat_map(|byte| [-byte, 256 - byte].map(|n| format!("hex:00{byte:02x},{n}")))
+            .collect::<Vec<_>>();
+        let spec = format!("{ENTRY:#x}/{}", inputs.join(";"));
+        let report = run_tsv(&p, &a, &o, &spec).expect("buffer runs");
+        let mut rows = report.lines().filter(|l| !l.starts_with('#'));
+        for expected in [1, 0].into_iter().cycle().take(inputs.len()) {
+            let row = rows.next().expect("a run");
+            assert!(row.contains(&format!("\t{expected}\treturned\t")), "{row}");
+            disagreements += usize::from(!row.ends_with("\tagrees"));
+        }
+        assert_eq!(rows.next(), None, "{report}");
+    }
+    assert_eq!(disagreements, 0, "unsigned byte zero tests");
+}
+
+/// A byte and a zero must each stand alone for either sign to compare alike.
+#[test]
+fn a_byte_test_keeps_the_cast_when_either_operand_continues() {
+    for test in ["~*(uint8_t*)s != 0", "*(uint8_t*)s == 0 + n"] {
+        let text = format!("// signature: int f(signed char *s, int n)\n\nreturn {test};\n");
+        let out = polish(&text, 64, &Packs::default());
+        assert!(out.contains("(uint8_t)*s"), "{out}");
+    }
+}
+
 /// A copy of a parameter that is only read through holds the parameter:
 /// its constant offsets are the parameter's fields.
 #[test]

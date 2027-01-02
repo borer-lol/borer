@@ -654,11 +654,11 @@ fn char_pointers(text: &str) -> BTreeMap<String, &'static str> {
 /// Writes a byte load through a `char` pointer as the element it reads:
 /// `*(int8_t*)(str + i)` as `str[i]` and `*(int8_t*)str` as `*str`.
 ///
-/// A read of the other sign keeps it as a cast, `(uint8_t)str[i]`, so the
-/// value is the one the machine read; a store needs none, since C
-/// converts what it stores to the element's type and keeps the same low
-/// byte, and neither does a test against zero, which either sign passes
-/// alike. The index is all that follows `str + ` inside the parentheses,
+/// A read of the other sign keeps a cast, `(uint8_t)str[i]`, to give the
+/// value the machine read. A store keeps the same low byte either way,
+/// and a direct test of the byte against zero gives the same answer.
+/// A sum tested against zero still needs the byte's sign for the addition.
+/// The index is all that follows `str + ` inside the parentheses,
 /// and only sums, differences and products of terms qualify, which group
 /// the same way in both spellings.
 ///
@@ -701,8 +701,8 @@ fn char_indexes(line: &str, chars: &BTreeMap<String, &'static str>) -> String {
             .iter()
             .any(|op| tail.starts_with(op));
         let zero_test = [" != 0", " == 0"].iter().any(|op| {
-            tail.strip_prefix(op)
-                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            tail.strip_prefix(op).is_some_and(boundary_after)
+                && operand_is_whole(line.get(..at).unwrap_or(""))
         });
         out.push_str(line.get(from..at).unwrap_or(""));
         if reads == read || stored || zero_test {
