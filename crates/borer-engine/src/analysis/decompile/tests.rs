@@ -1,3 +1,21 @@
+/// Checks line normalization for a function with no field or assertion names.
+#[test]
+fn idle_naming_keeps_the_same_line_terminators() {
+    let p = crate::program::Program::raw_x64(&[0x31, 0xc0, 0xc3]);
+    let a = crate::analysis::Analysis::compute(&p);
+    let o = crate::analysis::Overlay::default();
+    for (input, expected) in [
+        ("", "\n"),
+        ("return 0;", "return 0;\n"),
+        ("return 0;\n\n", "return 0;\n\n"),
+        ("{\r\n  return 0;\r\n}\r\n", "{\n  return 0;\n}\n"),
+        ("return \"abc\";\n", "return \"abc\";\n"),
+    ] {
+        let named = super::name_fields(&p, &a, &o, 0x1000, input);
+        assert_eq!(named.as_deref(), Some(expected));
+    }
+}
+
 /// The lifter agrees with the emulator on integer and stack arithmetic.
 ///
 /// Every register it writes, the ones it leaves alone and the stack
@@ -253,6 +271,8 @@ fn a_pointer_compared_with_zero_is_nullptr() {
     assert!(out.contains("f(\"a1 == 0\");"), "{out}");
     assert!(!out.contains("NULL"), "{out}");
 }
+
+mod ptrs;
 
 /// A byte a call returned, moved into another byte register whose upper
 /// bits nothing reads, needs no mask: it fills the lane already.

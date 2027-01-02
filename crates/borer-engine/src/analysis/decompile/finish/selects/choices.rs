@@ -2,7 +2,8 @@
 //! names in one variable ([`named_choice`]), or whose arms each only set
 //! one register temp ([`register_choice`]).
 
-use super::super::super::ctext::{Ast, Base, Bin, CTy, Un, expression, named_type, tokens};
+use super::super::super::ctext::{Ast, Base, Bin, CTy, Un};
+use super::super::read_choice as read;
 use super::*;
 
 /// Rewrites `if (c) { x = a; } else { x = b; }` at line `k`, when `a` and
@@ -296,20 +297,6 @@ fn spelled(lines: &[String], value: &str, ty: &str) -> String {
     } else {
         format!("({ty}){}", grouped(value))
     }
-}
-
-/// Reads one value of the text as an expression.
-///
-/// # Arguments
-///
-/// * `value` - The value's text.
-///
-/// # Returns
-///
-/// The expression, or `None` when the text does not read as one (a cast
-/// to a type the reader does not know, say).
-fn read(value: &str) -> Option<Ast> {
-    expression(&tokens(value).ok()?, &|n| named_type(n, 64).is_none(), 64).ok()
 }
 
 /// Returns the C type a type's text names.

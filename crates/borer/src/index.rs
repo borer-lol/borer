@@ -17,21 +17,27 @@
 use std::fmt::Write as _;
 use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use borer_engine::analysis::decompile::decompile_shown_all;
 use borer_engine::analysis::{Analysis, Overlay, name_of, render};
+use borer_engine::cancel::Cancel;
 use borer_engine::pack::Packs;
 use borer_engine::program::Program;
 use borer_engine::table::Window;
-use rayon::prelude::*;
 
+mod directory;
 mod hits;
 mod key;
+mod listing;
 mod memo;
-use hits::matching_lines;
+use directory::Directory;
 use key::require_cache_dir;
 pub use key::{cache_dir, index_key};
+pub use listing::{grep, grep_cached_tsv, grep_tsv};
+pub use memo::load_or_analyze;
+use memo::load_or_build_in;
 
 /// Magic bytes opening an index file.
 const MAGIC: &[u8; 8] = b"BORERIDX";
@@ -113,6 +119,20 @@ pub struct CodeIndex {
 }
 
 impl CodeIndex {
+    /// Builds the postings once the records own their names and texts.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key used for the cache lookup.
+    /// * `functions` - The rendered functions in entry order.
+    fn new(key: IndexKey, functions: Vec<IndexedFunction>) -> Self {
+        Self {
+            key,
+            postings: trigram_postings(&functions),
+            functions,
+        }
+    }
+
     /// Sum of the text sizes, in bytes.
     #[must_use]
     pub fn text_bytes(&self) -> usize {
@@ -133,9 +153,8 @@ impl CodeIndex {
 /// so it scans as before, in stripes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Postings {
-    /// One list per trigram in id order, each holding the ascending indices
-    /// of functions spelling it. Empty when no trigrams were indexed.
-    lists: Vec<Vec<u32>>,
+    /// Each indexed trigram's list of function indices in ascending order.
+    lists: Directory,
 }
 
 /// The symbols a trigram is spelled over: the ASCII letters case-folded,
@@ -220,16 +239,15 @@ fn trigram_ids(text: &str) -> impl Iterator<Item = usize> {
 /// The postings over their texts; an id's list holds each function
 /// index once, ascending.
 fn trigram_postings(functions: &[IndexedFunction]) -> Postings {
-    let mut lists = Vec::new();
+    let mut lists = Directory::default();
     for (i, f) in functions.iter().enumerate() {
         let Some(i) = u32::try_from(i).ok() else {
             continue;
         };
         for id in trigram_ids(&f.text) {
-            if lists.is_empty() {
-                lists.resize_with(TRIGRAMS, Vec::new);
-            }
-            let list = &mut lists[id];
+            let Some(list) = lists.entry(id) else {
+                return Postings::default();
+            };
             if list.last() != Some(&i) {
                 list.push(i);
             }
@@ -384,23 +402,40 @@ pub fn program_key(bytes: &[u8]) -> u64 {
 /// none, which [`borer_engine::cancel::Cancel::whole`] refuses to keep.
 #[must_use]
 pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeIndex {
+    let key = memo::key(program, analysis);
+    CodeIndex::new(key, render_functions(program, analysis, overlay))
+}
+
+/// Renders the records that need the analysis, in entry order.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
+/// * `overlay` - Names applied to the text.
+fn render_functions(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+) -> Vec<IndexedFunction> {
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
     let texts = decompile_shown_all(program, analysis, overlay, &entries);
-    let functions: Vec<IndexedFunction> = entries
-        .iter()
-        .zip(texts)
-        .take_while(|_| !borer_engine::cancel::Cancel::raised())
-        .map(|(&entry, text)| IndexedFunction {
-            entry,
-            name: name_of(analysis, overlay, entry),
-            text: text.unwrap_or_default(),
-        })
-        .collect();
-    CodeIndex {
-        key: memo::key(program, analysis),
-        postings: trigram_postings(&functions),
-        functions,
+    drop(entries);
+    if Cancel::raised() {
+        return Vec::new();
     }
+    let mut functions = Vec::with_capacity(texts.len());
+    for (f, text) in analysis.functions.iter().zip(texts) {
+        if Cancel::raised() {
+            break;
+        }
+        functions.push(IndexedFunction {
+            entry: f.entry,
+            name: name_of(analysis, overlay, f.entry),
+            text: text.unwrap_or_default(),
+        });
+    }
+    functions
 }
 
 /// The FNV-1a digest of an index's records, exactly as [`encode`] writes
@@ -429,18 +464,13 @@ fn digest(functions: &[IndexedFunction], postings: &Postings) -> u64 {
             fnv1a(fnv1a(h, &len.to_le_bytes()), bytes)
         })
     });
-    postings
-        .lists
-        .iter()
-        .enumerate()
-        .filter(|(_, list)| !list.is_empty())
-        .fold(h, |h, (id, list)| {
-            let id = u32::try_from(id).unwrap_or(u32::MAX);
-            let len = u32::try_from(list.len()).unwrap_or(u32::MAX);
-            let h = fnv1a(h, &id.to_le_bytes());
-            let h = fnv1a(h, &len.to_le_bytes());
-            list.iter().fold(h, |h, i| fnv1a(h, &i.to_le_bytes()))
-        })
+    postings.lists.present().fold(h, |h, (id, list)| {
+        let id = u32::try_from(id).unwrap_or(u32::MAX);
+        let len = u32::try_from(list.len()).unwrap_or(u32::MAX);
+        let h = fnv1a(h, &id.to_le_bytes());
+        let h = fnv1a(h, &len.to_le_bytes());
+        list.iter().fold(h, |h, i| fnv1a(h, &i.to_le_bytes()))
+    })
 }
 
 /// A record field as the file holds it: its length as a `u32` and as many
@@ -498,21 +528,13 @@ pub fn encode(index: &CodeIndex, out: &mut impl std::io::Write) -> std::io::Resu
             out.write_all(bytes)?;
         }
     }
-    let present: Vec<usize> = index
-        .postings
-        .lists
-        .iter()
-        .enumerate()
-        .filter(|(_, list)| !list.is_empty())
-        .map(|(id, _)| id)
-        .collect();
+    let lists = &index.postings.lists;
     out.write_all(
-        &u32::try_from(present.len())
+        &u32::try_from(lists.count())
             .unwrap_or(u32::MAX)
             .to_le_bytes(),
     )?;
-    for id in present {
-        let list = &index.postings.lists[id];
+    for (id, list) in lists.present() {
         out.write_all(&u32::try_from(id).unwrap_or(u32::MAX).to_le_bytes())?;
         out.write_all(&u32::try_from(list.len()).unwrap_or(u32::MAX).to_le_bytes())?;
         for i in list {
@@ -554,19 +576,6 @@ impl<R: Read> Reader<R> {
         self.take().map(u32::from_le_bytes)
     }
 
-    /// Reads a length-checked sequence of little-endian `u32`s.
-    ///
-    /// # Arguments
-    ///
-    /// * `len` - How many values to read.
-    fn u32s(&mut self, len: usize) -> Option<Vec<u32>> {
-        let mut out = Vec::with_capacity(len.min(1 << 16));
-        for _ in 0..len {
-            out.push(self.u32()?);
-        }
-        Some(out)
-    }
-
     /// Reads a little-endian `u64`.
     fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_le_bytes)
@@ -598,10 +607,13 @@ impl<R: Read> Reader<R> {
 /// A record count the file cannot hold [`RECORD_FLOOR`] bytes per record
 /// of is refused before anything is allocated for it, and the record
 /// vector starts small however large a count claims, so a header alone
-/// cannot ask for memory the file never paid for. A posting list that
-/// does not name functions in strict ascending order is refused as well:
-/// this format never writes one, and the binary search a grep intersects
-/// with trusts its order.
+/// cannot ask for memory the file never paid for.
+///
+/// The writer emits nonempty lists in trigram order and function indices
+/// in ascending order. Each list needs at least 12 bytes for its ID, length
+/// and first index. An empty list would make an index without postings
+/// look searchable by trigram and skip the full scan it needs. Reject
+/// that shape, repeated IDs and any bytes past the posting lists.
 ///
 /// # Arguments
 ///
@@ -622,44 +634,44 @@ fn read(input: impl Read, len: u64) -> Option<CodeIndex> {
         program: r.u64()?,
         engine: r.u64()?,
     };
-    let count = usize::try_from(r.u32()?).ok()?;
-    if u64::try_from(count).ok()? > len / RECORD_FLOOR {
+    let count = r.u32()?;
+    if u64::from(count) > len / RECORD_FLOOR {
         return None;
     }
     let stored = r.u64()?;
-    let mut functions = Vec::with_capacity(count.min(1 << 12));
+    let mut functions = Vec::with_capacity(usize::try_from(count.min(1 << 12)).ok()?);
     for _ in 0..count {
         let entry = r.u64()?;
         let name = r.string()?;
         let text = r.string()?;
         functions.push(IndexedFunction { entry, name, text });
     }
-    let present = usize::try_from(r.u32()?).ok()?;
-    if present > TRIGRAMS {
+    let present = r.u32()?;
+    let capacity = usize::try_from(present).ok()?;
+    if capacity > TRIGRAMS || u64::from(present) > r.left / 12 {
         return None;
     }
-    let mut lists = Vec::new();
-    if present > 0 {
-        lists.resize_with(TRIGRAMS, Vec::new);
-    }
+    let mut lists = Directory::with_capacity(capacity);
+    let mut next = 0;
     for _ in 0..present {
         let id = usize::try_from(r.u32()?).ok()?;
-        let len = usize::try_from(r.u32()?).ok()?;
-        if id >= TRIGRAMS || u64::try_from(len).ok()? > r.left {
+        let len = r.u32()?;
+        if id < next || len == 0 || len > count || u64::from(len) > r.left / 4 {
             return None;
         }
-        let list = r.u32s(len)?;
-        let lawful = list.windows(2).all(|w| w[0] < w[1])
-            && list
-                .iter()
-                .all(|&i| usize::try_from(i).is_ok_and(|at| at < functions.len()));
-        if !lawful {
-            return None;
+        let list = lists.entry(id)?;
+        next = id + 1;
+        list.reserve_exact(usize::try_from(len.min(1 << 16)).ok()?);
+        for _ in 0..len {
+            let at = r.u32()?;
+            if at >= count || list.last().is_some_and(|&prev| at <= prev) {
+                return None;
+            }
+            list.push(at);
         }
-        lists[id] = list;
     }
     let postings = Postings { lists };
-    (digest(&functions, &postings) == stored).then_some(CodeIndex {
+    (r.left == 0 && digest(&functions, &postings) == stored).then_some(CodeIndex {
         key,
         functions,
         postings,
@@ -733,8 +745,14 @@ pub fn load_from(path: &Path) -> Option<CodeIndex> {
 ///
 /// * `dir` - The index directory.
 /// * `key` - The key wanted.
-fn load_in(dir: &Path, key: IndexKey) -> Option<CodeIndex> {
-    load_from(&dir.join(key.file_name())).filter(|index| index.key == key)
+///
+/// # Returns
+///
+/// The index and its path, or `None` for a missing, invalid or misplaced file.
+fn load_in(dir: &Path, key: IndexKey) -> Option<(CodeIndex, PathBuf)> {
+    let path = dir.join(key.file_name());
+    let index = load_from(&path).filter(|index| index.key == key)?;
+    Some((index, path))
 }
 
 /// Reads the index cached for `program`, without building one.
@@ -750,9 +768,7 @@ fn load_in(dir: &Path, key: IndexKey) -> Option<CodeIndex> {
 /// program, engine and packs.
 #[must_use]
 pub fn load_cached(program: &Program, packs: &Packs) -> Option<(CodeIndex, PathBuf)> {
-    let dir = cache_dir().ok()??;
-    let key = index_key(program, packs);
-    load_in(&dir, key).map(|index| (index, dir.join(key.file_name())))
+    load_in(&cache_dir().ok()??, index_key(program, packs))
 }
 
 /// Writes an index into `dir` under its key's name, then removes the
@@ -767,17 +783,23 @@ pub fn load_cached(program: &Program, packs: &Packs) -> Option<(CodeIndex, PathB
 ///
 /// # Returns
 ///
-/// The index and the path it was written to.
+/// The index, the path it was written to and `true` for a fresh build.
 ///
 /// # Errors
 ///
-/// When the directory cannot be created or the file cannot be written.
-fn save_in(dir: &Path, index: CodeIndex, cap: u64) -> Result<(CodeIndex, PathBuf), String> {
+/// When the build was cut short, the directory cannot be created or the
+/// file cannot be written.
+fn save_in(
+    dir: &Path,
+    index: CodeIndex,
+    cap: u64,
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
+    let index = Cancel::whole(index)?;
     let name = index.key.file_name();
     let path = dir.join(&name);
     save_to(&index, &path)?;
     prune(dir, &name, index.key.program, cap);
-    Ok((index, path))
+    Ok((Arc::new(index), path, true))
 }
 
 /// Removes what the index directory no longer needs, keeping `kept`.
@@ -839,43 +861,11 @@ fn prune(dir: &Path, kept: &str, program: u64, cap: u64) {
     }
 }
 
-/// Reads the index for `program` from `dir`, or builds and stores it there
-/// when none holds this program, borer build and set of packs.
-///
-/// # Arguments
-///
-/// * `dir` - The index directory.
-/// * `program` - The loaded image.
-/// * `analysis` - Its analysis.
-/// * `cap` - Most bytes the directory keeps after a build.
-///
-/// # Returns
-///
-/// The index, its path, and whether it was built by this call.
-///
-/// # Errors
-///
-/// When the index had to be built and the file cannot be written, or the
-/// request's deadline passed while it was built: a partial index is never
-/// stored ([`borer_engine::cancel::Cancel::whole`]).
-fn load_or_build_in(
-    dir: &Path,
-    program: &Program,
-    analysis: &Analysis,
-    cap: u64,
-) -> Result<(std::sync::Arc<CodeIndex>, PathBuf, bool), String> {
-    if let Some((index, path)) = memo::held(dir, program, analysis) {
-        return Ok((index, path, false));
-    }
-    let built = borer_engine::cancel::Cancel::whole(build(program, analysis, &Overlay::default()))?;
-    save_in(dir, built, cap).map(|(index, path)| (std::sync::Arc::new(index), path, true))
-}
-
 /// Reads the index for `program` from the cache, or builds and stores it
 /// when none holds this program, borer build and set of packs.
 ///
-/// Decompiling a large program takes minutes and reading its index a
-/// moment, so every reader of the index comes here.
+/// Reuses a file already read by this analysis. A one-shot command that
+/// needs the analysis only for a build can use [`load_or_analyze`].
 ///
 /// # Arguments
 ///
@@ -894,91 +884,43 @@ fn load_or_build_in(
 pub fn load_or_build(
     program: &Program,
     analysis: &Analysis,
-) -> Result<(std::sync::Arc<CodeIndex>, PathBuf, bool), String> {
+) -> Result<(Arc<CodeIndex>, PathBuf, bool), String> {
     load_or_build_in(&require_cache_dir()?, program, analysis, CACHE_MAX)
 }
 
-/// Finds every pseudo-C line `matcher` accepts, in entry then line order.
-///
-/// A literal query is prefetched through the postings: the functions whose
-/// folded texts hold the sampled trigrams of the literal's runs are the only ones
-/// whose lines are scanned, and they are scanned in stripes. An
-/// expression, or a literal too short to spell a trigram, scans every
-/// function the name filter leaves.
-///
-/// A function whose statements hit loses its declaration-line hits
-/// ([`hits::function_hits`]).
-///
-/// # Arguments
-///
-/// * `index` - The index to scan.
-/// * `matcher` - The text or expression a line must hold.
-/// * `function_filter` - Case-insensitive substring of the function name;
-///   empty for every function.
-///
-/// # Returns
-///
-/// The matching lines, every one of them; callers page.
-#[must_use]
-pub fn grep(index: &CodeIndex, matcher: &Matcher, function_filter: &str) -> Vec<GrepHit> {
-    matching_lines(index, matcher, function_filter)
-        .map(|hit| GrepHit {
-            entry: hit.function.entry,
-            name: hit.function.name.clone(),
-            line_no: hit.line_no,
-            line: hit.line.to_owned(),
-        })
-        .collect()
-}
-
-/// Renders a grep as a `#`-headed table, paged, with names from the overlay.
-///
-/// The hits of one function come with the `if`/`else`/loop/`switch`/`case`
-/// headers enclosing them, read from the function's whole text in the index
-/// ([`render::scope_headers`]): each header once, in line order before the
-/// hits it encloses, its line numbered `^N` so it reads as context and not
-/// as a match. A function's rows keep their indentation relative to its
-/// least indented row, so the nesting shows. Most pseudo-C lines run only
-/// under a condition the line does not carry, and a bare hit states it as
-/// unconditional.
+/// Renders a page of matching lines with their enclosing headers.
 ///
 /// # Arguments
 ///
 /// * `index` - The index scanned.
-/// * `analysis` - For the names in force.
-/// * `overlay` - Names in force; a renamed function shows its new name.
-/// * `pattern` - The text matched, or `re:` and an expression.
-/// * `function_filter` - The function-name filter applied.
-/// * `window` - The hits shown, and the URI naming the next page.
+/// * `pattern` - The literal or regular expression.
+/// * `function_filter` - The filter on stored names.
+/// * `window` - The page to show.
+/// * `resolve` - The display name for an entry, or `None` to keep its stored name.
 ///
 /// # Errors
 ///
-/// When the pattern opens an expression that does not parse.
-pub fn grep_tsv(
+/// When the regular expression does not parse.
+fn render_grep<N: AsRef<str>>(
     index: &CodeIndex,
-    analysis: &Analysis,
-    overlay: &Overlay,
     pattern: &str,
     function_filter: &str,
     window: Window<'_>,
+    resolve: impl Fn(u64) -> Option<N>,
 ) -> Result<String, String> {
-    let Window { skip, limit, .. } = window;
+    let skip = window.skip;
     let matcher = Matcher::parse(pattern)?;
-    let hits: Vec<_> = matching_lines(index, &matcher, function_filter)
-        .map(|h| (h.function, h.line_no - 1))
-        .collect();
-    let functions = hits.chunk_by(|x, y| x.0.entry == y.0.entry).count();
-    let total = hits.len();
-    let shown = total.saturating_sub(skip).min(limit);
+    let (page, total, functions) = hits::page(index, &matcher, function_filter, window);
+    let shown = page.len();
     let mut body = String::new();
     let mut any_context = false;
-    let page: Vec<_> = hits.into_iter().skip(skip).take(limit).collect();
     for group in page.chunk_by(|x, y| std::ptr::eq(x.0, y.0)) {
         let Some(&(f, _)) = group.first() else {
             continue;
         };
         let entry = f.entry;
-        let name = name_of(analysis, overlay, entry);
+        let name = resolve(entry);
+        let name = name.as_ref().map_or(f.name.as_str(), AsRef::as_ref);
         let lines: Vec<&str> = f.text.lines().collect();
         let picked: Vec<usize> = group.iter().map(|&(_, i)| i).collect();
         let context = render::scope_headers(&lines, &picked);
@@ -1009,6 +951,8 @@ pub fn grep_tsv(
 #[cfg(test)]
 #[expect(clippy::disallowed_methods, reason = "the tests read their own files")]
 mod tests {
+    use rayon::iter::ParallelIterator;
+
     use super::hits::{function_hits, literal_scope};
     use super::*;
 
@@ -1128,7 +1072,7 @@ mod tests {
             f.text = "x = aaaaaa + AAA;\naaaaa;".to_owned();
         }
         index.postings = trigram_postings(&index.functions);
-        assert_eq!(index.postings.lists[trigram(0, 0, 0)], [0, 1]);
+        assert_eq!(index.postings.lists.get(trigram(0, 0, 0)), [0, 1]);
         let query = Matcher::Literal("aaaaa".to_owned());
         let expected = brute_hits(&index, &query, "");
         assert_eq!(expected.len(), 4);
@@ -1225,7 +1169,7 @@ mod tests {
     /// # Panics
     ///
     /// When the directory cannot be cleared or created.
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("borer_{name}_{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).expect("clears the last run");
@@ -1983,7 +1927,7 @@ mod tests {
             functions: Vec::new(),
             postings: trigram_postings(&[]),
         };
-        assert_eq!(index.postings.lists.capacity(), 0);
+        assert_eq!(index.postings.lists.count(), 0);
         let mut bytes = Vec::new();
         encode(&index, &mut bytes).expect("encodes");
         assert_eq!(decode(&bytes), Some(index.clone()));
@@ -2040,9 +1984,10 @@ mod tests {
         }
     }
 
-    /// A flipped byte in each named field - the magic, the format word,
-    /// the record count, the digest, a name, a text, and every field of
-    /// the postings tail the one-edit test never reaches - is refused.
+    /// Rejects a flipped byte in each field, including the postings.
+    ///
+    /// Reordering or duplicating a complete list also fails, even though
+    /// either edit would produce the original table after decoding.
     ///
     /// # Panics
     ///
@@ -2092,9 +2037,17 @@ mod tests {
             edited[at] ^= 0xff;
             assert_eq!(decode(&edited), None, "{what} is refused");
         }
+        let start = records_end + 4;
+        let width = 8 + 4 * usize::try_from(u32_at(start + 4)).expect("length");
+        bytes[start..].rotate_left(width);
+        assert!(decode(&bytes).is_none(), "out-of-order lists");
+        bytes[start..].rotate_right(width);
+        bytes.splice(start..start, bytes[start..start + width].to_vec());
+        bytes[records_end..start].copy_from_slice(&(present + 1).to_le_bytes());
+        assert!(decode(&bytes).is_none(), "a duplicate list");
     }
 
-    /// Postings that claim more than the file holds are refused.
+    /// The file must contain exactly the nonempty posting lists it names.
     ///
     /// A present count past the alphabet, a trigram id out of range, a
     /// list longer than the bytes left, a list the file cuts short
@@ -2112,16 +2065,15 @@ mod tests {
         let words =
             |parts: &[u32]| -> Vec<u8> { parts.iter().flat_map(|p| p.to_le_bytes()).collect() };
         let trigrams = u32::try_from(TRIGRAMS).expect("the alphabet fits a u32");
-        let mut cut_short = words(&[1, 0, 1]);
+        let mut cut_short = words(&[1, 0, 2, 0]);
         cut_short.extend_from_slice(&[0xAB, 0xCD]);
         for (tail, why) in [
             (words(&[u32::MAX]), "a present count past the alphabet"),
             (words(&[trigrams]), "more lists than the file holds"),
-            (words(&[1, trigrams]), "a trigram id past the alphabet"),
-            (
-                words(&[1, 0, u32::MAX]),
-                "a list longer than the bytes left",
-            ),
+            (words(&[0, 1]), "bytes past the postings"),
+            (words(&[1, 0, 0]), "a present but empty list"),
+            (words(&[1, trigrams, 1, 0]), "an out-of-range ID"),
+            (words(&[1, 0, u32::MAX, 0]), "an oversized list"),
             (cut_short, "a list the file cuts short mid-entry"),
             (words(&[1, 0, 1, 0]), "a list the digest never covered"),
         ] {
@@ -2205,11 +2157,9 @@ mod tests {
             trigram(3, 4, 5),
         );
         let made = |lists: Vec<(usize, Vec<u32>)>| {
-            let mut postings = Postings {
-                lists: vec![Vec::new(); TRIGRAMS],
-            };
+            let mut postings = Postings::default();
             for (id, list) in lists {
-                postings.lists[id] = list;
+                *postings.lists.entry(id).expect("a trigram") = list;
             }
             CodeIndex {
                 key: IndexKey {

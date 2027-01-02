@@ -31,6 +31,9 @@ struct Filed {
     /// The pointer to a named type its own text gives each parameter
     /// ([`Begun::pointer_types`]).
     types: Vec<Option<String>>,
+    /// Width of a narrow integer in the unpolished header. A caller
+    /// reading a narrow register does not prove the function returns one.
+    result: Option<u8>,
     /// Its own text, for a callee small enough for a unit to define
     /// ([`BODY_INSTRUCTIONS_MAX`]): the only other thing a caller reads.
     body: Option<Mutex<Arc<Body>>>,
@@ -111,7 +114,8 @@ impl Body {
 /// even with one core, so neither starts a thread of its own; work a
 /// render fans out further (a class's methods, voted on in stripes) may
 /// still. What no worker took is rendered on this thread: all of it when
-/// no thread is to be had.
+/// no thread is to be had. The scheduling tables are freed before the
+/// ordered result takes a slot per entry alongside the workers' results.
 ///
 /// A sweep outlives one bad function: a render that panics leaves that
 /// function without a text, as one that does not decompile does, and
@@ -174,6 +178,7 @@ pub(super) fn render_all<T: Send + Clone>(
     stripes.push(take());
     let held = ready.take_filed(&mut ready.lock(), 0..entries.len());
     ready.give_up(held);
+    drop(ready);
     let mut out: Vec<Option<T>> = vec![None; entries.len()];
     for (i, text) in stripes.into_iter().flatten() {
         if let Some(slot) = out.get_mut(i) {
@@ -295,6 +300,35 @@ pub(super) fn filed_types(callee: Subject<'_>) -> Option<Vec<Option<String>>> {
     Some(filed.types.clone())
 }
 
+/// Returns the narrow result width from the raw header. A sweep that
+/// already built the callee supplies it without another decompilation.
+///
+/// # Arguments
+///
+/// * `callee` - The small callee and the image and names in force.
+pub(super) fn result_width(callee: Subject<'_>) -> Option<u8> {
+    let (program, analysis, overlay, entry) = callee;
+    let names = overlay.fingerprint();
+    if let Some(filed) = FILINGS.peek(&analysis.derived, names, entry) {
+        return filed.result;
+    }
+    let d = decompiled_cached(program, analysis, overlay, names, entry);
+    narrow_result(d.as_ref().as_ref()?)
+}
+
+/// Reads the integer width a zero test may safely use in full.
+///
+/// # Arguments
+///
+/// * `d` - The callee before its callers' types are considered.
+fn narrow_result(d: &Decompiled) -> Option<u8> {
+    let sig = d
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("// signature: "))?;
+    super::integer_bits(crate::analysis::schema::result_type(sig)?)
+}
+
 /// Returns the direct calls between the functions of a sweep.
 ///
 /// # Arguments
@@ -373,10 +407,6 @@ struct Ready<'a> {
     queue: Mutex<Queue>,
     /// Woken when a turn releases its callers.
     releases: Condvar,
-    /// Per position, the positions of the callers waiting for it.
-    waiters: Vec<Vec<usize>>,
-    /// Per position, the positions of the callees it waits for.
-    awaited: Vec<Vec<usize>>,
     /// Per position, its rank.
     ranks: Vec<Rank>,
 }
@@ -408,6 +438,10 @@ struct Queue {
     untaken: Vec<usize>,
     /// Per position, the callers whose turns have not ended reading its filing.
     readers: Vec<usize>,
+    /// Callers waiting for each function, moved to its [`Turn`] when taken.
+    waiters: Vec<Vec<usize>>,
+    /// Callees each function waits for, moved to its [`Turn`] when taken.
+    awaited: Vec<Vec<usize>>,
     /// Per position, whether a worker took it.
     taken: Vec<bool>,
     /// Per position, what it filed for its callers and has not let go of;
@@ -417,15 +451,19 @@ struct Queue {
 
 /// One function's turn in a sweep, which a worker took from [`Ready`].
 ///
-/// Dropping it releases the function's callers when nothing did before,
-/// and lets go of what its callees filed for it, on return and on unwind
-/// alike.
+/// Each turn owns its two rows of the call graph. Dropping it frees them,
+/// releases the function's callers when nothing did before and lets go of
+/// what its callees filed for it, on return and on unwind alike.
 #[derive(Debug)]
 pub(super) struct Turn<'a> {
     /// The list it came from.
     ready: &'a Ready<'a>,
     /// Its position in the sweep's entries.
     at: usize,
+    /// Positions of the callers waiting for it.
+    waiters: Vec<usize>,
+    /// Positions of the callees it waits for.
+    awaited: Vec<usize>,
     /// Whether its callers were released.
     released: Cell<bool>,
 }
@@ -446,26 +484,24 @@ impl<'a> Ready<'a> {
         overlay: &'a Overlay,
         entries: &'a [u64],
     ) -> Self {
-        let calls = calls(analysis, entries);
-        let component = components(&calls);
+        let mut awaited = calls(analysis, entries);
+        let component = components(&awaited);
         let function = |i: usize| entries.get(i).and_then(|&e| analysis.function(e));
         let read = |j: usize| {
             entries
                 .get(j)
                 .is_some_and(|&e| fits(analysis, e, CALLEE_INSTRUCTIONS_MAX))
         };
-        let (mut waiters, mut awaited) =
-            (vec![Vec::new(); calls.len()], vec![Vec::new(); calls.len()]);
-        for (i, callees) in calls.iter().enumerate() {
-            for &j in callees {
-                if component[j] != component[i] && read(j) {
-                    waiters[j].push(i);
-                    awaited[i].push(j);
-                }
+        let mut waiters = vec![Vec::new(); entries.len()];
+        for (i, callees) in awaited.iter_mut().enumerate() {
+            callees.retain(|&j| component[j] != component[i] && read(j));
+            callees.shrink_to_fit();
+            for &j in &*callees {
+                waiters[j].push(i);
             }
         }
-        let mut work = vec![0u64; calls.len()];
-        let mut order: Vec<usize> = (0..calls.len()).collect();
+        let mut work = vec![0u64; entries.len()];
+        let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_unstable_by_key(|&i| Reverse(component[i]));
         for i in order {
             let held = waiters[i].iter().map(|&w| work[w]).max().unwrap_or(0);
@@ -498,12 +534,12 @@ impl<'a> Ready<'a> {
                 untaken: waits.clone(),
                 waits,
                 readers: waiters.iter().map(Vec::len).collect(),
+                waiters,
+                awaited,
                 taken: vec![false; entries.len()],
                 filed: vec![None; entries.len()],
             }),
             releases: Condvar::new(),
-            waiters,
-            awaited,
             ranks,
         }
     }
@@ -525,7 +561,8 @@ impl<'a> Ready<'a> {
         let at = untaken(&mut queue.ready, &queue.taken)
             .or_else(|| untaken(&mut queue.started, &queue.taken))?;
         queue.taken[at] = true;
-        for &i in self.waiters.get(at).into_iter().flatten() {
+        let waiters = std::mem::take(&mut queue.waiters[at]);
+        for &i in &waiters {
             let Some(left) = queue.untaken.get_mut(i) else {
                 continue;
             };
@@ -540,6 +577,8 @@ impl<'a> Ready<'a> {
         Some(Turn {
             ready: self,
             at,
+            waiters,
+            awaited: std::mem::take(&mut queue.awaited[at]),
             released: Cell::new(false),
         })
     }
@@ -643,14 +682,6 @@ impl Turn<'_> {
         ready.give_up(before.map(|held| (ready.entries[self.at], held)));
     }
 
-    /// Returns whether a caller in the sweep waits for this function.
-    fn waited_for(&self) -> bool {
-        self.ready
-            .waiters
-            .get(self.at)
-            .is_some_and(|w| !w.is_empty())
-    }
-
     /// Waits until every callee this function waits for released it.
     ///
     /// Each is taken already ([`Ready`]), so the wait ends.
@@ -675,7 +706,7 @@ impl Turn<'_> {
         let ready = self.ready;
         let mut guard = ready.lock();
         let queue = &mut *guard;
-        for &i in ready.waiters.get(self.at).into_iter().flatten() {
+        for &i in &self.waiters {
             let Some(left) = queue.waits.get_mut(i) else {
                 continue;
             };
@@ -701,16 +732,13 @@ impl Drop for Turn<'_> {
         let ready = self.ready;
         let held = {
             let mut queue = ready.lock();
-            let mut done = Vec::new();
-            for &j in ready.awaited.get(self.at).into_iter().flatten() {
-                if let Some(left) = queue.readers.get_mut(j) {
+            self.awaited.retain(|&j| {
+                queue.readers.get_mut(j).is_some_and(|left| {
                     *left = left.saturating_sub(1);
-                    if *left == 0 {
-                        done.push(j);
-                    }
-                }
-            }
-            ready.take_filed(&mut queue, done)
+                    *left == 0
+                })
+            });
+            ready.take_filed(&mut queue, self.awaited.iter().copied())
         };
         ready.give_up(held);
     }
@@ -753,7 +781,9 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
     let (program, analysis, overlay, entry) = subject;
     let decompile = || decompile_with(program, analysis, overlay, entry, true, &[], kept);
     let mut begun = None;
-    let d = if turn.waited_for() {
+    let d = if turn.waiters.is_empty() {
+        decompile()
+    } else {
         let (d, read) = reads::recording(decompile);
         reads::absorb(&read);
         if let Some(d) = &d
@@ -765,6 +795,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
                 reads::absorb(&read);
                 Filed {
                     types: own.pointer_types(),
+                    result: narrow_result(d),
                     body: fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
                         .then(|| Mutex::new(Arc::new(Body::Raw(d.text.clone(), d.shown.clone())))),
                     holders: AtomicUsize::new(0),
@@ -782,8 +813,6 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
             begun = Some(own);
         }
         d
-    } else {
-        decompile()
     };
     turn.wait();
     turn.release();
@@ -794,7 +823,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
 mod tests {
     use super::super::finish::POLISHES;
     use super::super::{finished_swept, finished_traced};
-    use super::{FILINGS, Kept, Traced, Turn, polished_callee, raw, render_all};
+    use super::{FILINGS, Kept, Ready, Traced, Turn, polished_callee, raw, render_all};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
@@ -823,6 +852,59 @@ mod tests {
         let a = Analysis::compute(&p);
         let entries = (0..links).map(|i| 0x1000 + 0x10 * crate::num::from_usize(i));
         (p, a, entries.collect())
+    }
+
+    /// Each turn takes its rows out of the queue, even when two turns of
+    /// the same caller both need the same callee.
+    ///
+    /// # Panics
+    ///
+    /// When a row stays allocated in the queue or a turn loses a caller
+    /// or callee.
+    #[test]
+    fn a_turn_owns_its_call_graph_rows() {
+        let (p, a, mut entries) = chain(3);
+        entries.push(entries[0]);
+        let names = Overlay::default();
+        let ready = Ready::new(&p, &a, &names, &entries);
+        let mut order = Vec::new();
+        while let Some(turn) = ready.take() {
+            order.push(turn.at);
+            if turn.at == 1 {
+                assert_eq!(turn.waiters, [0, 3]);
+                assert_eq!(turn.awaited, [2]);
+            }
+            let queue = ready.lock();
+            assert_eq!(queue.waiters[turn.at].capacity(), 0);
+            assert_eq!(queue.awaited[turn.at].capacity(), 0);
+        }
+        assert_eq!(order, [2, 1, 0, 3]);
+        assert_eq!(ready.lock().readers, [0; 4]);
+    }
+
+    /// Equal work goes by entry and then position in both heaps.
+    ///
+    /// The two copies of the first caller can start once their callee is
+    /// taken. They outrank an independent caller only once released.
+    ///
+    /// # Panics
+    ///
+    /// When a caller goes out of order or is taken twice.
+    #[test]
+    fn both_heaps_break_ties_by_entry_then_position() {
+        let (p, a, e) = chain(5);
+        let entries = [e[3], e[1], e[0], e[0]];
+        let names = Overlay::default();
+        for (release, want) in [(true, [2, 3, 0]), (false, [0, 2, 3])] {
+            let ready = Ready::new(&p, &a, &names, &entries);
+            let callee = ready.take();
+            assert_eq!(callee.as_ref().map(|turn| turn.at), Some(1));
+            if release {
+                drop(callee);
+            }
+            let rest = std::iter::from_fn(|| ready.take().map(|turn| turn.at));
+            assert!(rest.eq(want));
+        }
     }
 
     /// Decompiles a function in its turn, rendering it as its entry.

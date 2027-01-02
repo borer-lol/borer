@@ -101,6 +101,20 @@ fn home<'r>(r: &'r Record, name: &str) -> Option<&'r Home> {
     r.variables.iter().find(|v| v.name == name).map(|v| &v.home)
 }
 
+/// The indexed read in `IX` keeps its block when the pointer type lets
+/// the printer drop the cast in `return ((uint32_t*)a1)[a2];`.
+#[test]
+fn an_indexed_return_keeps_its_instructions() {
+    let code = [
+        0x8b, 0x04, 0x91, // ASM: mov eax, [rcx+rdx*4]
+        0xc3, // ASM: ret
+    ];
+    let (text, r) = recorded(Arch::X86_64, &code);
+    assert!(text.contains("return a1[a2];"), "{text}");
+    assert_eq!(r.lines, each_on(3, 3, 0x401000), "{text}");
+    assert_eq!(r.blocks, whole(0x401000, &[0x401000, 0x401003]));
+}
+
 /// x86-64: a slot past `and rsp, -32` has no home, one through `rbp` has.
 ///
 /// `[rsp+8]` is no place the lift knows (`local_38` has no home), while

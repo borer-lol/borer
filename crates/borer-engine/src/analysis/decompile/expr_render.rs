@@ -813,6 +813,26 @@ fn wild_float(bits: u64, ty: Ty) -> Option<String> {
     Some(format!("{sign}0x{lead}{dot}{fraction}p{power}"))
 }
 
+/// Renders a signed decimal whose positive digits fit a signed C type.
+///
+/// The minus sign is an operator, so the magnitude of `i64::MIN` needs
+/// two terms. MSVC can take even decimal digits above `INT_MAX` through
+/// `UINT_MAX` as unsigned. Give those magnitudes a signed suffix before
+/// applying the sign, including when a negative divisor follows.
+///
+/// # Arguments
+///
+/// * `value` - The signed operand or table entry.
+pub(super) fn signed_decimal(value: i64) -> String {
+    if value == i64::MIN {
+        format!("(-{} - 1)", i64::MAX)
+    } else if (0x8000_0000..=0xffff_ffff).contains(&value.unsigned_abs()) {
+        format!("{value}LL")
+    } else {
+        value.to_string()
+    }
+}
+
 /// Renders a constant: small values as decimal, small negatives as `-N`, the rest as hex.
 ///
 /// # Arguments
@@ -1120,6 +1140,9 @@ impl Expr {
                 }
                 let indexes = |v: u64| matches!(op, Op::Add | Op::Sub) && n.starts_string(v);
                 let operand = |e: &Expr| match e {
+                    Expr::Const(v) if matches!(op, Op::SDiv | Op::SRem) => {
+                        (signed_decimal(v.cast_signed()), ATOM)
+                    }
                     Expr::Const(v) if op.hex_operands() => {
                         let mask = operand_mask(*v, [l, r], n);
                         (render_const_in(mask, true, n.word), ATOM)
@@ -1173,10 +1196,6 @@ impl Expr {
                             } else {
                                 format!("(int64_t){text}")
                             }
-                        };
-                        let rs = match *r {
-                            Expr::Const(c) => c.cast_signed().to_string(),
-                            _ => rs,
                         };
                         (
                             format!("{} {} {}", signed(l, ls), op.sym(), signed(r, rs)),

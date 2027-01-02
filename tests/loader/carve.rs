@@ -265,6 +265,18 @@ fn nested_carves_stay_within_their_parent() {
     assert!(why.contains("offset 0x600 is past the end"), "{why}");
 }
 
+/// A literal filename wins even when its suffix names an embedded program.
+#[test]
+fn a_file_named_with_an_offset_opens_directly() {
+    let base = written(&blob(), "literal");
+    let path = PathBuf::from(format!("{}@0x400", base.display()));
+    std::fs::write(&path, tiny_pe()).expect("literal file");
+    let loaded = Program::load(&path);
+    drop(std::fs::remove_file(&path));
+    drop(std::fs::remove_file(&base));
+    assert!(loaded.expect("the literal PE loads").parent.is_none());
+}
+
 /// `<file>@<offset>` opens the embedded PE as a program with its parent
 /// recorded and said by the summary; an offset holding a container, or
 /// nothing, is refused with what is there.

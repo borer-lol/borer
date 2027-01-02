@@ -12,6 +12,8 @@ use crate::analysis::{Analysis, Overlay};
 use crate::emulate::Emulator;
 use crate::program::{Arch, Program};
 
+mod draws;
+
 /// The claims the disagreements are about, in order, but for those
 /// of a lane only.
 pub(super) fn claims(r: &Replayed) -> Vec<Claim> {
@@ -1287,6 +1289,28 @@ const THREE_BLOCKS: [u8; 15] = [
     0xc3, // ASM: ret
 ];
 
+/// Checks that a recheck compares the branch in each requested state.
+///
+/// # Panics
+///
+/// When the replay misses a comparison, disagrees or leaves the branch unproved.
+#[test]
+fn a_recheck_compares_the_branch_in_every_state() {
+    let p = Program::raw_x64(&THREE_BLOCKS);
+    let a = Analysis::compute(&p);
+    for trials in [3, 7, 32] {
+        let only = Sampling::Recheck {
+            block: 0x1000,
+            trials,
+        };
+        let r = replayed_sampled(&p, &a, 0x1000, (7, only), |_| {}, |_| {});
+        let states = usize::try_from(trials).expect("small state count");
+        assert_eq!((r.trials, r.proved), (states, 1));
+        assert_eq!(r.compared.get(&Claim::Branch), Some(&states));
+        assert!(r.disagreements.is_empty(), "{}", replay_tsv(&r));
+    }
+}
+
 /// An answer says what of it was checked against the binary, on its
 /// second line, and the text every other reader parses says nothing.
 ///
@@ -1314,6 +1338,23 @@ fn an_answer_says_what_of_it_was_checked() {
     let memo = crate::analysis::decompiled_cached(&p, &a, &o, o.fingerprint(), 0x1000);
     let d = memo.as_ref().as_ref().expect("memoized");
     assert!(d.take_witness().is_none(), "the check took the witness");
+}
+
+/// A sweep retains the branch check and the complete rendering after
+/// releasing the graph and effects used to replay the three blocks.
+///
+/// # Panics
+///
+/// When the sweep misses a block or differs from the checked answer.
+#[test]
+fn the_index_keeps_the_branch_check_after_replay() {
+    use crate::analysis::decompile::{Detail, answer, decompile_shown_all};
+    let p = Program::raw_x64(&THREE_BLOCKS);
+    let (a, o) = (Analysis::compute(&p), Overlay::default());
+    let indexed = decompile_shown_all(&p, &a, &o, &[0x1000]);
+    let full = answer(&p, &a, &o, 0x1000, Detail::Full).expect("a checked answer");
+    assert!(full.contains("3/3 blocks: 3 proved"), "{full}");
+    assert_eq!(indexed, [Some(full)]);
 }
 
 /// A block whose compare reaches a condition the text writes over

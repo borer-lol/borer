@@ -840,7 +840,8 @@ impl BorerServer {
 /// The host launches the binary with no arguments, which is the relay
 /// ([`relay::run`]); the relay starts this same binary again as the worker
 /// ([`relay::WORKER`]), which serves the session ([`serve`]). With
-/// arguments it runs a CLI command.
+/// arguments it runs a CLI command. Its sweeps respect a processor
+/// limit inherited from the launcher ([`borer_live::process_worker_limit`]).
 ///
 /// Every one of them runs below normal priority
 /// ([`borer_live::run_below_normal`]): an analysis takes every core it is
@@ -887,7 +888,10 @@ fn main() -> anyhow::Result<()> {
     let notice = (args.first().map(String::as_str) != Some("update"))
         .then(update::check)
         .flatten();
-    let result = cli::cli(&args);
+    let run = || cli::cli(&args);
+    let result = borer_live::process_worker_limit().map_or_else(run, |limit| {
+        borer_engine::progress::Workers(limit).within(run)
+    });
     let _ = term::flush();
     result?;
     if let Some(line) = notice {

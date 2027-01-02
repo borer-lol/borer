@@ -11,7 +11,8 @@
 //! ([`crate::analysis::packimports`]); thunks that disagree state nothing.
 //! Two resolvers read it, both keyed by the address the call reaches:
 //! [`declared_at`], which the lifter's result, argument naming and GUID
-//! spelling, the call sites read back from a text (`sites`) and the
+//! spelling, the width of zero tests (`finish::callee`), the call sites
+//! read back from a text (`sites`) and the
 //! unit's `extern` line ask, and
 //! [`prototype_at`], which the lifters of every target (x86, ARM32,
 //! ARM64, RISC-V), the signature discovery (`params`) and the
@@ -22,8 +23,8 @@
 //! Other readers still read an import's declaration by its bare name from
 //! the built-in library, and so see neither a project's nor a pack's
 //! prototype: the types inferred from a callee's parameters
-//! (`types::infer`), field names (`fields`), the callee rewrites of the
-//! finishing passes (`finish::callee`), the evidence lines (`evidence`),
+//! (`types::infer`), field names (`fields`), the callee parameter notes
+//! (`finish::callee`), the evidence lines (`evidence`),
 //! the view's hover (`view::peek`) and the emulator's import stubs.
 //!
 //! A call's shape is otherwise read from the code: the registers set before

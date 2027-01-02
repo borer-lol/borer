@@ -1057,6 +1057,10 @@ fn decompile_named_afresh(
 /// name: the work of [`decompile_named`] after the plain text and before
 /// [`finished`].
 ///
+/// Without objects, singleton accesses, class results or a quoted assertion, naming
+/// only normalizes line endings. A newline-terminated body already in that form needs
+/// no per-line copies. Keep reading the callee types so edits can invalidate the text.
+///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
@@ -1078,24 +1082,20 @@ fn name_fields(
 ) -> Option<String> {
     let mut lap = crate::timing::Lap::new();
     let f = analysis.function(entry)?;
-    let own = crate::analysis::stated::object_class(analysis, overlay, f);
-    let has_this = own
-        .as_ref()
-        .is_some_and(|c| text.contains(&format!("{c} *this")));
-    let mut objects: Vec<(String, String)> = Vec::new();
-    if let (true, Some(c)) = (has_this, own) {
-        objects.push(("this".to_owned(), c));
+    let objects = named_objects(program, analysis, overlay, f, text);
+    let singleton = format!("::{}", analysis.packs.name_for("singleton"));
+    let returns = std::cell::LazyCell::new(|| result_classes(program, analysis, overlay, f));
+    if objects.is_empty()
+        && text.ends_with('\n')
+        && !text.contains('\r')
+        && !text.contains('"')
+        && !text.contains(&singleton)
+        && returns.is_empty()
+    {
+        let out = text.to_owned();
+        lap.end(crate::timing::Step::NameFields);
+        return Some(out);
     }
-    objects.extend(header::declared_objects(
-        program, analysis, overlay, f, has_this,
-    ));
-    for (i, c) in &f.param_hints {
-        let var = format!("a{}", u32::from(*i) + 1);
-        if !objects.iter().any(|(v, _)| *v == var) {
-            objects.push((var, c.clone()));
-        }
-    }
-    objects.truncate(NAMED_OBJECTS_MAX);
     let mut cache: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for (var, class) in &objects {
@@ -1104,7 +1104,6 @@ fn name_fields(
             .or_insert_with(|| classes::field_names(program, analysis, overlay, class));
         name_object(&mut lines, var, names);
     }
-    let singleton = format!("::{}", analysis.packs.name_for("singleton"));
     let singletons = singleton_classes(&lines, &singleton);
     for class in singletons.iter().take(SINGLETONS_MAX) {
         let names = cache
@@ -1113,7 +1112,6 @@ fn name_fields(
         let var = format!("{class}{singleton}");
         name_object(&mut lines, &var, names);
     }
-    let returns = result_classes(program, analysis, overlay, f);
     if !returns.is_empty() || !singletons.is_empty() {
         let bindings = result_bindings(&lines, |rhs| {
             callee_of(rhs)
@@ -1532,11 +1530,11 @@ fn decompile_in<L: Lifter>(
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
             round.recorded[test].branch_const.is_none() && unread_elsewhere(&round.recorded, save)
         });
-    let (succs_live, preds_live) = live_edges(
+    live_edges(
         analysis,
         blocks,
         &round.recorded,
-        (&succs, &preds),
+        (&mut succs, &mut preds),
         at,
         vector_saves,
     );
@@ -1550,15 +1548,15 @@ fn decompile_in<L: Lifter>(
         blocks,
         starts,
         code: &code,
-        cycles: vec![Cycles::of(&succs_live)],
-        succs: succs_live,
-        preds: preds_live,
+        cycles: vec![Cycles::of(&succs)],
+        succs,
+        preds,
         in_envs: &round.ins,
         live: &live,
         processed: &round.processed,
         assumes: &round.assumes,
         emitted: vec![false; n],
-        dead: vec![false; n],
+        dead: vec![true; n],
         twins,
         vector_test: vector_saves.map(|(test, _)| test),
         bound: n,
@@ -1576,28 +1574,26 @@ fn decompile_in<L: Lifter>(
         guards: BTreeMap::new(),
         varying: BTreeSet::new(),
     };
-    let mut reached = vec![false; n];
     let mut work: Vec<usize> = std::iter::once(entry_block)
         .chain(plan.root_blocks())
         .collect();
     while let Some(b) = work.pop() {
-        if b >= n || std::mem::replace(&mut reached[b], true) {
+        if b >= n || !std::mem::replace(&mut st.dead[b], false) {
             continue;
         }
         work.extend(st.succs[b].iter().copied());
     }
     let mut unreachable = 0;
-    for (b, r) in reached.iter().enumerate() {
-        if !r {
+    for (b, &dead) in st.dead.iter().enumerate() {
+        if dead {
             let folded = vector_saves.is_some_and(|(_, save)| save == b);
             unreachable += usize::from(!st.twins.contains_key(&b) && !folded);
             st.emitted[b] = true;
-            st.dead[b] = true;
             st.succs[b].clear();
         }
     }
     for preds in &mut st.preds {
-        preds.retain(|p| reached[*p]);
+        preds.retain(|p| !st.dead[*p]);
     }
     st.varying = varying_exits(&ctx, &st);
     st.guards = guard_checks(&ctx, &st);
@@ -1645,6 +1641,8 @@ fn decompile_in<L: Lifter>(
     ctx.memo.drop_refused();
     let skip = overlay.passes;
     let ends = st.ends(&ctx, cleanup, skip);
+    drop((st, work, named, idx, edges));
+    let lifted = kept.has(Kept::WITNESS).then_some((code, round, live));
     let body = Traced::seeded(body, ctx.spelled.as_ref());
     let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
     let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref(), tails));
@@ -2021,16 +2019,11 @@ fn decompile_in<L: Lifter>(
     cir::print_decls(&globals, &mut out);
     out.push('\n');
     let (text, origins) = Traced::under(out, body).into_parts();
-    let emitted = blocks
-        .iter()
-        .map(|b| ctx.effects.contains_key(&b.start))
-        .collect();
-    let effects = lift::Packed::new(
-        blocks
+    let witness = lifted.map(|(code, round, live)| {
+        let emitted = blocks
             .iter()
-            .map(|b| ctx.effects.remove(&b.start).unwrap_or_default()),
-    );
-    let witness = kept.has(Kept::WITNESS).then(|| {
+            .map(|b| ctx.effects.contains_key(&b.start))
+            .collect();
         Box::new(replay::Witness {
             code: L::witness(code),
             ins: round.ins,
@@ -2061,6 +2054,11 @@ fn decompile_in<L: Lifter>(
             reg_ty: ctx.replay_floats(&params),
         })
     });
+    let effects = lift::Packed::new(
+        blocks
+            .iter()
+            .map(|b| ctx.effects.remove(&b.start).unwrap_or_default()),
+    );
     lap.end(crate::timing::Step::Header);
     Some(Decompiled {
         text,

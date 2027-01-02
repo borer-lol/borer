@@ -25,6 +25,8 @@
 //! in the registers, so a register it reads before setting keeps its name,
 //! and no value moves into or out of the region.
 
+use smallvec::{SmallVec, smallvec};
+
 use super::lexer::{Lex, Line, Tok};
 use super::traces::{Handler, Stmt, statements};
 use super::*;
@@ -76,6 +78,9 @@ enum Form {
     Leave,
 }
 
+/// A node's predecessors or successors, usually one or two.
+type Edges = SmallVec<[usize; 2]>;
+
 /// One point of the text's control flow.
 #[derive(Debug)]
 struct Node {
@@ -86,7 +91,7 @@ struct Node {
     /// What it does.
     form: Form,
     /// The nodes that can run next.
-    succ: Vec<usize>,
+    succ: Edges,
 }
 
 /// The control flow of a body, as its statements nest.
@@ -116,7 +121,7 @@ impl Graph {
             line,
             span,
             form,
-            succ: Vec::new(),
+            succ: Edges::new(),
         });
         self.nodes.len() - 1
     }
@@ -179,11 +184,11 @@ impl Graph {
     fn run(
         &mut self,
         stmts: &[Stmt],
-        ins: Vec<usize>,
+        ins: Edges,
         brk: Option<usize>,
         cont: Option<usize>,
         lines: &[Line<'_>],
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Edges> {
         let mut cur = ins;
         for s in stmts {
             cur = self.stmt(s, &cur, brk, cont, lines)?;
@@ -212,14 +217,14 @@ impl Graph {
         brk: Option<usize>,
         cont: Option<usize>,
         lines: &[Line<'_>],
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Edges> {
         let line_of = |n: usize| n.checked_sub(1);
         let get = |n: usize| line_of(n).and_then(|i| lines.get(i));
         Some(match s {
             Stmt::Label(addr, _) => {
                 let n = self.follow(ins, None, (0, 0), Form::Join);
                 self.labels.insert(*addr, n);
-                vec![n]
+                smallvec![n]
             }
             Stmt::Plain(at) => {
                 let l = get(*at)?;
@@ -228,43 +233,43 @@ impl Graph {
                 } else {
                     Form::Statement
                 };
-                vec![self.follow(ins, line_of(*at), l.statement(), form)]
+                smallvec![self.follow(ins, line_of(*at), l.statement(), form)]
             }
             Stmt::If(at, then, other) => {
                 let c = self.follow(ins, line_of(*at), get(*at)?.parenthesized()?, Form::Expr);
-                let mut outs = self.run(then, vec![c], brk, cont, lines)?;
+                let mut outs = self.run(then, smallvec![c], brk, cont, lines)?;
                 if other.is_empty() {
                     outs.push(c);
                 } else {
-                    outs.extend(self.run(other, vec![c], brk, cont, lines)?);
+                    outs.extend(self.run(other, smallvec![c], brk, cont, lines)?);
                 }
                 outs
             }
             Stmt::Loop(body) => {
                 let head = self.follow(ins, None, (0, 0), Form::Join);
                 let after = self.join();
-                let outs = self.run(body, vec![head], Some(after), Some(head), lines)?;
+                let outs = self.run(body, smallvec![head], Some(after), Some(head), lines)?;
                 self.link(&outs, head);
-                vec![after]
+                smallvec![after]
             }
             Stmt::While(at, body) => {
                 let c = self.follow(ins, line_of(*at), get(*at)?.parenthesized()?, Form::Expr);
                 let after = self.join();
-                let outs = self.run(body, vec![c], Some(after), Some(c), lines)?;
+                let outs = self.run(body, smallvec![c], Some(after), Some(c), lines)?;
                 self.link(&outs, c);
                 self.link(&[c], after);
-                vec![after]
+                smallvec![after]
             }
             Stmt::For(at, body) => self.for_loop(get(*at)?, line_of(*at), body, ins, lines)?,
             Stmt::Do(body, at) => {
                 let head = self.follow(ins, None, (0, 0), Form::Join);
                 let test = self.add(line_of(*at), get(*at)?.parenthesized()?, Form::Expr);
                 let after = self.join();
-                let outs = self.run(body, vec![head], Some(after), Some(test), lines)?;
+                let outs = self.run(body, smallvec![head], Some(after), Some(test), lines)?;
                 self.link(&outs, test);
                 self.link(&[test], head);
                 self.link(&[test], after);
-                vec![after]
+                smallvec![after]
             }
             Stmt::Switch(at, arms) => {
                 let v = self.follow(ins, line_of(*at), get(*at)?.parenthesized()?, Form::Expr);
@@ -274,20 +279,20 @@ impl Graph {
                 for &n in ins {
                     self.gotos.push((n, *addr));
                 }
-                Vec::new()
+                Edges::new()
             }
             Stmt::Break => {
                 self.link(ins, brk?);
-                Vec::new()
+                Edges::new()
             }
             Stmt::Continue => {
                 self.link(ins, cont?);
-                Vec::new()
+                Edges::new()
             }
             Stmt::Return(at) => {
                 let n = self.follow(ins, line_of(*at), get(*at)?.after("return")?, Form::Expr);
                 self.link(&[n], EXIT);
-                Vec::new()
+                Edges::new()
             }
             Stmt::Halt(at) => {
                 let l = get(*at)?;
@@ -296,7 +301,7 @@ impl Graph {
                     None => self.add(line_of(*at), (0, l.toks.len()), Form::Expr),
                 };
                 self.link(ins, n);
-                Vec::new()
+                Edges::new()
             }
             Stmt::Try(_, body, handlers) => self.guarded(body, handlers, ins, brk, cont, lines)?,
         })
@@ -323,7 +328,7 @@ impl Graph {
         body: &[Stmt],
         ins: &[usize],
         lines: &[Line<'_>],
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Edges> {
         let (open, close) = l.parenthesized()?;
         let first = l.find(open, ";").filter(|k| *k < close)?;
         let second = l.find(first + 1, ";").filter(|k| *k < close)?;
@@ -331,11 +336,11 @@ impl Graph {
         let test = self.follow(&[init], line, (first + 1, second), Form::Expr);
         let step = self.add(line, (second + 1, close), Form::Statement);
         let after = self.join();
-        let outs = self.run(body, vec![test], Some(after), Some(step), lines)?;
+        let outs = self.run(body, smallvec![test], Some(after), Some(step), lines)?;
         self.link(&outs, step);
         self.link(&[step], test);
         self.link(&[test], after);
-        Some(vec![after])
+        Some(smallvec![after])
     }
 
     /// Adds the arms of a `switch`, each entered from its value and from
@@ -358,21 +363,21 @@ impl Graph {
         arms: &[(bool, usize, Vec<Stmt>)],
         cont: Option<usize>,
         lines: &[Line<'_>],
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Edges> {
         let after = self.join();
-        let mut fall: Vec<usize> = Vec::new();
+        let mut fall = Edges::new();
         let mut default = false;
         for (is_default, _, body) in arms {
             let head = self.follow(&[v], None, (0, 0), Form::Join);
             self.link(&fall, head);
-            fall = self.run(body, vec![head], Some(after), cont, lines)?;
+            fall = self.run(body, smallvec![head], Some(after), cont, lines)?;
             default |= *is_default;
         }
         self.link(&fall, after);
         if !default {
             self.link(&[v], after);
         }
-        Some(vec![after])
+        Some(smallvec![after])
     }
 
     /// Adds a guarded region: its body, fenced off, and its handlers, each
@@ -399,9 +404,9 @@ impl Graph {
         brk: Option<usize>,
         cont: Option<usize>,
         lines: &[Line<'_>],
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Edges> {
         let enter = self.follow(ins, None, (0, 0), Form::Fence);
-        let mut outs = self.run(body, vec![enter], brk, cont, lines)?;
+        let mut outs = self.run(body, smallvec![enter], brk, cont, lines)?;
         for (head, at, arm) in handlers {
             let thrown = self.add(None, (0, 0), Form::Machine);
             let h = match head {
@@ -413,7 +418,7 @@ impl Graph {
                 Handler::Catch | Handler::Finally => self.join(),
             };
             self.link(&[thrown], h);
-            let ends = self.run(arm, vec![h], brk, cont, lines)?;
+            let ends = self.run(arm, smallvec![h], brk, cont, lines)?;
             if *head == Handler::Finally {
                 self.link(&outs, h);
                 self.link(&ends, EXIT);
@@ -424,20 +429,22 @@ impl Graph {
         }
         let after = self.add(None, (0, 0), Form::Fence);
         self.link(&outs, after);
-        Some(vec![after])
+        Some(smallvec![after])
     }
 }
 
-/// What one node reads and writes of the tracked variables: each a
-/// variable and the token naming it.
+/// A node's occurrences of a kind, each a variable and the token naming it.
+type Occurrences = SmallVec<[(usize, usize); 1]>;
+
+/// What one node reads and writes of the tracked variables.
 #[derive(Debug, Default, Clone)]
 struct Occs {
     /// Plain assignments: `v = ...`, the targets of a chain.
-    defs: Vec<(usize, usize)>,
+    defs: Occurrences,
     /// Compound assignments and increments, which read the old value.
-    rmw: Vec<(usize, usize)>,
+    rmw: Occurrences,
     /// Reads.
-    uses: Vec<(usize, usize)>,
+    uses: Occurrences,
     /// Whether it reads every variable.
     reads_all: bool,
     /// Whether it writes every variable.
@@ -455,7 +462,7 @@ struct Occs {
 #[derive(Debug, Default, Clone)]
 struct Assign {
     /// Each target's first token and its `=` token.
-    targets: Vec<(usize, usize)>,
+    targets: SmallVec<[(usize, usize); 1]>,
     /// The right side's span, without the `;`.
     rhs: (usize, usize),
 }
@@ -508,7 +515,7 @@ impl Vars<'_> {
         &self,
         l: &Line<'_>,
         span: (usize, usize),
-        uses: &mut Vec<(usize, usize)>,
+        uses: &mut Occurrences,
         bad: &mut BTreeSet<usize>,
     ) {
         for k in span.0..span.1 {
@@ -573,12 +580,7 @@ fn occs(
     let Some(l) = l else {
         return (o, None);
     };
-    let (start, end) = node.span;
-    let end = if l.is(end.saturating_sub(1), ";") && end > start {
-        end - 1
-    } else {
-        end
-    };
+    let (start, end) = trimmed(l, node.span);
     match node.form {
         Form::Leave => {
             o.reads_all = true;
@@ -592,7 +594,7 @@ fn occs(
         Form::Join | Form::Fence | Form::Exit | Form::Entry | Form::Machine | Form::Statement => {}
     }
     let mut depth = 0usize;
-    let mut eqs: Vec<usize> = Vec::new();
+    let mut eqs = SmallVec::<[usize; 1]>::new();
     let mut compound: Option<usize> = None;
     for k in start..end {
         match l.punct(k) {
@@ -605,7 +607,7 @@ fn occs(
     }
     if let (Some(&last), None) = (eqs.last(), compound) {
         let mut assign = Assign {
-            targets: Vec::new(),
+            targets: SmallVec::new(),
             rhs: (last + 1, end),
         };
         let mut from = start;
@@ -979,13 +981,11 @@ fn folds(source: &Source<'_>) -> Option<Rewrite> {
     let mut out = Rewrite::default();
     let mut touched: BTreeSet<usize> = BTreeSet::new();
     for plan in plans {
-        let lines: BTreeSet<usize> = std::iter::once(plan.line)
-            .chain(plan.uses.iter().map(|(line, ..)| *line))
-            .collect();
-        if !touched.is_disjoint(&lines) {
+        let lines = std::iter::once(plan.line).chain(plan.uses.iter().map(|(line, ..)| *line));
+        if lines.clone().any(|i| touched.contains(&i)) {
             continue;
         }
-        touched.extend(&lines);
+        touched.extend(lines);
         if let Some((at, end)) = plan.cut {
             let cuts = out.edits.entry(plan.line).or_default();
             cuts.push((at, end, String::new()));
@@ -1076,7 +1076,7 @@ struct Text<'t> {
     /// The control flow.
     graph: Graph,
     /// Each node's predecessors.
-    preds: Vec<Vec<usize>>,
+    preds: Vec<Edges>,
     /// The tracked variables.
     vars: Vars<'t>,
     /// The variables split, the unsafe ones left out.
@@ -1143,7 +1143,7 @@ impl<'t> Text<'t> {
         let mut graph = Graph::default();
         graph.add(None, (0, 0), Form::Entry);
         graph.add(None, (0, 0), Form::Exit);
-        let outs = graph.run(&stmts, vec![0], None, None, lines)?;
+        let outs = graph.run(&stmts, smallvec![0], None, None, lines)?;
         graph.link(&outs, EXIT);
         for (from, addr) in std::mem::take(&mut graph.gotos) {
             let to = *graph.labels.get(&addr)?;
@@ -1158,17 +1158,18 @@ impl<'t> Text<'t> {
             unsafe_vars: BTreeSet::new(),
         };
         let mut bad = BTreeSet::new();
-        let read: Vec<(Occs, Option<Assign>)> = graph
+        let (mut occs_of, assigns): (Vec<Occs>, Vec<Option<Assign>>) = graph
             .nodes
             .iter()
             .map(|n| occs(&vars, n, n.line.and_then(|i| lines.get(i)), &mut bad))
-            .collect();
+            .unzip();
         vars.unsafe_vars = bad;
-        let (mut occs_of, assigns): (Vec<Occs>, Vec<Option<Assign>>) = read.into_iter().unzip();
-        for o in &mut occs_of {
-            o.defs.retain(|(v, _)| !vars.unsafe_vars.contains(v));
-            o.rmw.retain(|(v, _)| !vars.unsafe_vars.contains(v));
-            o.uses.retain(|(v, _)| !vars.unsafe_vars.contains(v));
+        if !vars.unsafe_vars.is_empty() {
+            for o in &mut occs_of {
+                o.defs.retain(|(v, _)| !vars.unsafe_vars.contains(v));
+                o.rmw.retain(|(v, _)| !vars.unsafe_vars.contains(v));
+                o.uses.retain(|(v, _)| !vars.unsafe_vars.contains(v));
+            }
         }
         let live_out: BTreeSet<usize> = head
             .iter()
@@ -1195,7 +1196,7 @@ impl<'t> Text<'t> {
                 }
             }
         }
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
+        let mut preds = vec![Edges::new(); graph.nodes.len()];
         for (i, n) in graph.nodes.iter().enumerate() {
             for &s in &n.succ {
                 if let Some(ps) = preds.get_mut(s) {
@@ -1330,14 +1331,15 @@ impl<'t> Text<'t> {
                     continue;
                 };
                 let whole = node.span.0 == 0;
-                let r = w.def_at(i);
-                let dead = !w.read.contains(&r);
-                let dead_defs: Vec<usize> = o
+                if w.read_def(i) {
+                    continue;
+                }
+                let dead_defs: SmallVec<[usize; 1]> = o
                     .defs
                     .iter()
-                    .filter_map(|&(d, k)| (dead && d == v).then_some(k))
+                    .filter_map(|&(d, k)| (d == v).then_some(k))
                     .collect();
-                let dead_rmw = dead && o.rmw.iter().any(|(d, _)| *d == v);
+                let dead_rmw = o.rmw.iter().any(|(d, _)| *d == v);
                 let mut drop_line = false;
                 if !dead_defs.is_empty()
                     && let Some(a) = self.assigns.get(i).and_then(Option::as_ref)
@@ -1358,9 +1360,7 @@ impl<'t> Text<'t> {
                         drop_line = true;
                     } else if !all || (!pure && lone_call(rhs)) {
                         self.gone.extend(dead_defs.iter().map(|k| (i, *k)));
-                        self.occs[i]
-                            .defs
-                            .retain(|(d, k)| !(*d == v && dead_defs.contains(k)));
+                        self.occs[i].defs.retain(|(d, _)| *d != v);
                         last_change[i] = round;
                         changed = true;
                     }
@@ -1404,7 +1404,7 @@ impl<'t> Text<'t> {
                     .chain(&o.uses)
                     .filter(|(x, _)| *x == v)
                     .map(|(_, k)| (*k, false));
-                for (tok, def) in defs.chain(reads).collect::<Vec<_>>() {
+                for (tok, def) in defs.chain(reads) {
                     let root = if def { w.def_at(i) } else { w.read_at(i) };
                     let pinned = w.pinned(root);
                     seen.push(Seen {
@@ -1513,7 +1513,7 @@ impl<'t> Text<'t> {
         #[derive(Debug, Default)]
         struct Web {
             /// The nodes defining it.
-            defs: Vec<usize>,
+            defs: SmallVec<[usize; 1]>,
             /// Its reads: node and token.
             uses: Vec<(usize, usize)>,
             /// Whether a compound assignment writes it.
@@ -1805,7 +1805,7 @@ impl<'t> Text<'t> {
             let Some(b) = self
                 .vars
                 .at(l, a.rhs.0)
-                .filter(|b| self.tracked.contains(b))
+                .filter(|b| !self.vars.unsafe_vars.contains(b))
             else {
                 continue;
             };

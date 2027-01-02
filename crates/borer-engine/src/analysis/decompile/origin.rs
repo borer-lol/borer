@@ -15,7 +15,9 @@
 //! runs, and the cleanup rounds through [`Lines`]) carries the origins over
 //! the rewrite. A pass that reports which old line each of its lines was
 //! written from ([`LineMap`], [`Traced::map_lines`]) is carried through that
-//! map, a line it added standing for none; the other passes are diffed.
+//! map, a line it added standing for none. A pass that respells each line
+//! independently keeps its origins ([`Traced::respell`]). The other passes
+//! are diffed.
 //! The lines both texts begin and end with keep theirs; the
 //! lines between are matched by the shortest edit script
 //! ([`crate::text::edit_script`]), indentation aside. A line the script
@@ -382,9 +384,7 @@ impl Origins {
         if !self.known() || Cancel::raised() {
             return Self::unknown(new.lines().count());
         }
-        let old: Vec<&str> = old.lines().collect();
-        let new: Vec<&str> = new.lines().collect();
-        self.stepped(&old, &new)
+        self.stepped(old.lines(), new.lines())
     }
 
     /// Returns the origins of the lines of a text a rewrite made of the
@@ -430,9 +430,13 @@ impl Origins {
     /// # Returns
     ///
     /// One origin per line of `new`.
-    fn stepped<A: AsRef<str>, B: AsRef<str>>(&self, old: &[A], new: &[B]) -> Self {
-        let old: Vec<&str> = old.iter().map(|l| l.as_ref().trim()).collect();
-        let new: Vec<&str> = new.iter().map(|l| l.as_ref().trim()).collect();
+    fn stepped<'l>(
+        &self,
+        old: impl Iterator<Item = &'l str>,
+        new: impl Iterator<Item = &'l str>,
+    ) -> Self {
+        let old: Vec<&str> = old.map(str::trim).collect();
+        let new: Vec<&str> = new.map(str::trim).collect();
         let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
         let tail = old
             .iter()
@@ -574,8 +578,8 @@ impl Traced {
     /// The traced text; every line is unknown when `origins` are not of as
     /// many lines as `text` has, which is a bug a debug build stops on.
     pub(super) fn new(text: String, origins: Option<Origins>) -> Self {
-        let lines = text.lines().count();
         let origins = origins.map(|o| {
+            let lines = text.lines().count();
             debug_assert_eq!(o.len(), lines, "the origins of another text");
             if o.len() == lines {
                 o
@@ -611,6 +615,31 @@ impl Traced {
     #[must_use]
     pub(super) fn map(self, rewrite: impl FnOnce(&str) -> String) -> Self {
         self.map_with(|text| (rewrite(text), ())).0
+    }
+
+    /// Returns the same statements spelled differently, keeping their origins.
+    ///
+    /// # Arguments
+    ///
+    /// * `rewrite` - A pass that writes one line per input line in order,
+    ///   changing only that line's spelling. A pass that moves or combines
+    ///   statements must use [`Self::map`] or [`Self::map_lines`].
+    ///
+    /// # Returns
+    ///
+    /// All lines are unknown on cancellation or a change in line count.
+    #[must_use]
+    pub(super) fn respell(self, rewrite: impl FnOnce(&str) -> String) -> Self {
+        let text = rewrite(&self.text);
+        let origins = self.origins.map(|o| {
+            let n = text.lines().count();
+            if o.len() == n && !Cancel::raised() {
+                o
+            } else {
+                Origins::unknown(n)
+            }
+        });
+        Self { text, origins }
     }
 
     /// Returns [`Traced::map`]'s text when `run` holds, else this text.
@@ -889,7 +918,9 @@ impl Lines for Shadowed {
         if !self.origins.known() || Cancel::raised() {
             self.origins = Origins::unknown(self.lines.len());
         } else if self.kept != self.lines {
-            self.origins = self.origins.stepped(&self.kept, &self.lines);
+            let old = self.kept.iter().map(String::as_str);
+            let new = self.lines.iter().map(String::as_str);
+            self.origins = self.origins.stepped(old, new);
             self.kept.clone_from(&self.lines);
         }
     }
@@ -1022,6 +1053,21 @@ mod tests {
             super::shape("return a1 == 0x1337abcd;")
         );
         assert_ne!(super::shape("f(a1)(x);"), super::shape("f(x);"));
+    }
+
+    /// A spelling change keeps an unknown line unknown.
+    ///
+    /// # Panics
+    ///
+    /// When a line gains an origin or a change in line count keeps one.
+    #[test]
+    fn respelling_never_fills_in_an_unknown_origin() {
+        let start = Some(super::Origins(vec![Some(0x10), None]));
+        let t = Traced::new("x = x + 1;\ny = y + 2;\n".into(), start);
+        let short = t.respell(|_| "x += 1;\ny += 2;\n".into());
+        assert_eq!(origins(&short), [Some(0x10), None]);
+        let lost = short.respell(|_| "x += 1;\n".into());
+        assert_eq!(origins(&lost), [None]);
     }
 
     /// A jump rewritten in place into a return is another statement: its

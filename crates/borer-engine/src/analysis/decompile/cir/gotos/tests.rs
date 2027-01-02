@@ -401,6 +401,49 @@ fn a_chain_of_switches_is_read_once_per_structure() {
     }
 }
 
+/// Once the last jump goes, common statements still move out of the
+/// arms, but the loop is never surveyed for jumps over a run.
+#[test]
+fn a_loop_without_jumps_still_hoists_common_statements() {
+    super::TAKES.with(|n| n.set(0));
+    let got = folded(
+        "goto L_10;\nL_10:\nwhile (1) {\n  if (a1) {\n    f();\n    h();\n  } else {\n    g();\n    h();\n  }\n  if (a2) break;\n}\nreturn 0;\n",
+    );
+    assert_eq!(
+        got,
+        "while (1) {\n  if (a1) {\n    f();\n  } else {\n    g();\n  }\n  h();\n  if (a2) break;\n}\nreturn 0;\n"
+    );
+    assert_eq!(super::TAKES.with(Cell::get), 0);
+}
+
+/// A nested arm loses its unused label and keeps a statement besides its comment.
+#[test]
+fn nested_arms_keep_one_statement_besides_comments() {
+    let got = folded(concat!(
+        "if (a1) {\n  if (a2) {\n    L_20:\n    f();\n    h();\n    // left\n",
+        "  } else {\n    f();\n    // right\n    h();\n  }\n}\n",
+    ));
+    assert_eq!(
+        got,
+        concat!(
+            "if (a1) {\n  if (a2) {\n    f();\n    // left\n",
+            "  } else {\n    f();\n    // right\n  }\n  h();\n}\n",
+        )
+    );
+}
+
+/// A guarded jump changed to a `continue` in one round flips in a later one.
+#[test]
+fn a_new_continue_flips_across_a_comment() {
+    let got = folded(
+        "L_10:\nwhile (1) {\n  f();\n  if (a1 != 0) goto L_10;\n  // exit\n  break;\n}\nreturn 0;\n",
+    );
+    assert_eq!(
+        got,
+        "while (1) {\n  f();\n  if (a1 == 0) break;\n  // exit\n}\nreturn 0;\n"
+    );
+}
+
 /// A cancelled request folds no jump.
 #[test]
 fn a_cancelled_fold_leaves_the_jumps() {

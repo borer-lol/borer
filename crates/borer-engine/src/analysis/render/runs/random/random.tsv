@@ -5,7 +5,6 @@ x64	24	wrong result
 x64	30	wrong upper half
 x64	159	overlapping slots read unset
 x64	177	overlapping slots read unset
-x64	186	wrong result
 x64	219	return type too narrow
 x64	228	lift unchecked, text unchecked
 x64	257	text unchecked
@@ -60,7 +59,6 @@ x64	1700	overlapping slots read unset
 x64	1713	overlapping slots read unset
 x64	1756	wrong upper half
 x64	1775	text unchecked
-x64	1777	wrong result
 x64	1783	overlapping slots read unset
 x64	1797	overlapping slots read unset
 x64	1802	wrong memory
@@ -444,7 +442,6 @@ x86	737	return type too narrow
 x86	773	overlapping slots read unset
 x86	795	overlapping slots read unset
 x86	840	overlapping slots read unset
-x86	878	wrong result
 x86	883	text unchecked
 x86	892	text unchecked
 x86	926	text unchecked
@@ -532,7 +529,6 @@ x86	3079	overlapping slots read unset
 x86	3145	overlapping slots read unset
 x86	3155	wrong result
 x86	3161	text unchecked
-x86	3163	wrong result
 x86	3180	text unchecked
 x86	3190	wrong result
 x86	3197	overlapping slots read unset
@@ -544,7 +540,6 @@ x86	3333	overlapping slots read unset
 x86	3348	wrong result
 x86	3352	text unchecked
 x86	3372	overlapping slots read unset
-x86	3381	wrong result
 x86	3482	wrong result
 x86	3484	text unchecked
 x86	3573	other unset read
@@ -681,7 +676,6 @@ x86	7146	wrong result
 x86	7152	overlapping slots read unset
 x86	7185	wrong result
 x86	7231	wrong result
-x86	7235	wrong result
 x86	7258	overlapping slots read unset
 x86	7259	overlapping slots read unset
 x86	7285	overlapping slots read unset
@@ -723,7 +717,6 @@ x86	8358	wrong result
 x86	8362	other unset read
 x86	8392	text unchecked
 x86	8400	text unchecked
-x86	8410	wrong result
 x86	8417	text unchecked
 x86	8428	overlapping slots read unset
 x86	8435	overlapping slots read unset
@@ -780,7 +773,6 @@ x86	9526	return type too narrow
 x86	9527	text unchecked
 x86	9567	overlapping slots read unset
 x86	9580	wrong result
-x86	9609	wrong result
 x86	9679	other unset read
 x86	9681	overlapping slots read unset
 x86	9697	return type too narrow

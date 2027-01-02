@@ -9,6 +9,7 @@
 )]
 
 use borer_engine::analysis::decompile::{Site, checked_header, decompile_named, unset_reads};
+use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::{
     Budget, Evidence, Repair, Verdict, answered, answered_flagged, blame_tsv, check_generated,
     check_generated_iso, repair_iso,
@@ -775,26 +776,25 @@ fn values_that_double_each_round_are_checked_in_bounded_time() {
     assert!(header.contains("checked vs binary"), "{header}");
 }
 
-/// The repair search masks a signed quotient returned in `rax` to its lane.
+/// The repair search masks a signed shift to its lane.
 ///
-/// The text spells the value as C converts it, which widens it by its sign where the machine's `idiv`
-/// cleared the upper half; the ISO check finds the difference and the
-/// repair search keeps the rendering that masks the value to its lane.
+/// Give a logical shift a deliberately signed parameter. The ISO check
+/// sees the sign bits above the high word, and the repair must clear them.
 /// A function the check agrees with is answered as it was.
 #[test]
-fn the_repair_search_masks_a_signed_quotient_to_its_lane() {
+fn the_repair_search_masks_a_signed_shift_to_its_lane() {
     let mut code = vec![
-        0x89, 0xc8, // ASM: mov eax,ecx
-        0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,0xfffffffb
-        0x99, // ASM: cdq
-        0xf7, 0xf9, // ASM: idiv ecx
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,32
         0xc3, // ASM: ret
     ];
     code.resize(0x40, 0xcc);
     code.extend([0x48, 0x89, 0xc8, 0xc3]); // ASM: mov rax,rcx; ret
     let p = program(&code, &[]);
     let a = Analysis::compute(&p);
-    let o = Overlay::default();
+    let mut o = Overlay::default();
+    let proto = Proto::parse("uint64_t high(int64_t x)").expect("a prototype");
+    o.prototypes.insert(TEXT, proto);
     let plain = decompile_named(&p, &a, &o, TEXT).unwrap_or_default();
     let rows = check_generated_iso(&p, &a, &o, TEXT, 8, 1, 20_000).expect("the text reads");
     assert!(
@@ -848,22 +848,25 @@ fn blame_says_unchecked_when_no_input_was_checked() {
 /// Blame lays a text that differs to a pass, or to what the passes were
 /// handed, and blames nothing in a text that agrees.
 ///
+/// Both functions return the full 64-bit argument. Forcing the return
+/// mask on the first one deliberately discards its upper half. The
+/// prototype keeps those bits in the inputs drawn from the masked text.
+///
 /// A spec it cannot read, or a target that is no function, is refused
 /// with the reason.
 #[test]
 fn blame_names_what_breaks_the_text_or_says_nothing_does() {
-    let mut code = vec![
-        0x89, 0xc8, // ASM: mov eax,ecx
-        0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,0xfffffffb
-        0x99, // ASM: cdq
-        0xf7, 0xf9, // ASM: idiv ecx
-        0xc3, // ASM: ret
-    ];
+    let identity = [0x48, 0x89, 0xc8, 0xc3]; // ASM: mov rax,rcx; ret
+    let mut code = identity.to_vec();
     code.resize(0x40, 0xcc);
-    code.extend([0x48, 0x89, 0xc8, 0xc3]); // ASM: mov rax,rcx; ret
+    code.extend(identity);
     let p = program(&code, &[]);
     let a = Analysis::compute(&p);
-    let o = Overlay::default();
+    let mut o = Overlay::default();
+    o.prototypes.insert(
+        TEXT,
+        Proto::parse("uint64_t echo(uint64_t value)").expect("a prototype"),
+    );
     let agrees = blame_tsv(&p, &a, &o, "0x1040,count=8").expect("blames");
     assert!(agrees.starts_with("# blame for "), "{agrees}");
     assert!(
@@ -873,6 +876,7 @@ agrees	"
         ),
         "{agrees}"
     );
+    let o = Site::Return.moved(&o);
     let broke = blame_tsv(&p, &a, &o, "0x1000").expect("blames");
     assert!(
         broke.contains(

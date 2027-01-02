@@ -852,9 +852,10 @@ impl<'l> Text<'l> {
 /// or floats by `==` and `!=`, which flip exactly. A guard chain negates
 /// operand by operand
 /// ([`de_morgan`]) where each operand does; anything else (a template
-/// name's angle brackets, a bare value) is negated as a whole, and so is a
-/// condition with a choice (`a ? b : c`), an assignment or a comma outside
-/// every bracket and literal, whose comparisons are no operands of it.
+/// name's angle brackets, a bare value) is negated as a whole. A choice,
+/// assignment, comma or binary bitwise operator outside every bracket
+/// and literal binds more loosely than a comparison, so `a & b == 0`
+/// needs `!(a & b == 0)` while `(a & b) == 0` can flip to `(a & b) != 0`.
 ///
 /// # Arguments
 ///
@@ -893,6 +894,7 @@ pub(super) fn invert_condition(cond: &str) -> String {
                 let tok = cond[i + 1..].split(' ').next().unwrap_or("");
                 match tok {
                     "&&" | "||" => logical = true,
+                    "&" | "|" | "^" => whole = true,
                     "==" | "!=" | "<" | ">" | "<=" | ">=" => {
                         count += 1;
                         found = Some((i + 1, tok.len()));

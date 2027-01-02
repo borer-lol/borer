@@ -381,9 +381,11 @@ impl Helper {
             return Some(Helper::RoundToInt(round));
         }
         let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-        let w = name
-            .get(stem.len()..)
-            .and_then(|d| WIDTHS.into_iter().find(|w| w.to_string() == d))?;
+        let digits = name.get(stem.len()..)?;
+        if digits.starts_with('0') {
+            return None;
+        }
+        let w = digits.parse().ok().filter(|w| WIDTHS.contains(w))?;
         let make: fn(u8) -> Helper = match stem {
             "rotl" => Helper::Rotl,
             "rotr" => Helper::Rotr,
@@ -1502,6 +1504,18 @@ mod tests {
         assert_eq!(Helper::parse("add_sat64"), None);
         assert_eq!(Helper::parse("rotl12"), None);
         assert_eq!(Helper::parse("paddd"), None);
+    }
+
+    /// A width suffix must be the exact decimal spelling the helper prints.
+    ///
+    /// # Panics
+    ///
+    /// When a padded, signed, missing or overflowing width reads as a helper.
+    #[test]
+    fn a_sized_helper_requires_an_exact_width() {
+        for name in ["rotl08", "rotl032", "rotl+8", "rotl", "rotl264"] {
+            assert_eq!(Helper::parse(name), None, "{name}");
+        }
     }
 
     /// Every helper C's library does not name has a definition.

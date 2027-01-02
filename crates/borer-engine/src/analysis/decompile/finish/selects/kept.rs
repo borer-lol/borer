@@ -5,7 +5,7 @@ use super::*;
 
 /// The extremum helpers: each name, the compare under which it takes its
 /// other operand over the kept one, and whether it compares unsigned.
-pub(super) const SPELLED: [(&str, &str, bool); 4] = [
+const SPELLED: [(&str, &str, bool); 4] = [
     ("umax", "<", true),
     ("umin", ">", true),
     ("max", "<", false),
@@ -60,33 +60,40 @@ pub(super) fn unspell(
         .get(k)
         .filter(|l| !l.trim_start().starts_with("//"))?
         .clone();
-    if !SPELLED.iter().any(|(name, ..)| line.contains(name)) {
-        return None;
-    }
-    let declared: Vec<String> = lines
-        .iter()
-        .filter(|l| l.trim_start().starts_with("// signature:") || declares(l))
-        .cloned()
-        .collect();
+    let mut declared: Option<Vec<String>> = None;
     for (name, op, unsigned) in SPELLED {
-        let real = lines.iter().any(|l| {
-            let t = l.trim_start();
-            t.starts_with("extern ")
-                && (t.contains(&format!(" {name}(")) || t.contains(&format!("*{name}(")))
-        });
-        if real || taken.contains(&name) {
+        if taken.contains(&name) {
             continue;
         }
-        for at in word_positions(&line, name) {
-            if in_literal(line.get(..at).unwrap_or("")) {
-                continue;
-            }
+        let mut calls = word_positions(&line, name)
+            .into_iter()
+            .filter(|&at| {
+                line.as_bytes().get(at + name.len()) == Some(&b'(')
+                    && !in_literal(line.get(..at).unwrap_or(""))
+            })
+            .peekable();
+        if calls.peek().is_none() {
+            continue;
+        }
+        let plain = format!(" {name}(");
+        let pointer = format!("*{name}(");
+        let real = lines.iter().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("extern ") && (t.contains(&plain) || t.contains(&pointer))
+        });
+        if real {
+            continue;
+        }
+        let declared = declared.get_or_insert_with(|| {
+            lines
+                .iter()
+                .filter(|l| l.trim_start().starts_with("// signature:") || declares(l))
+                .cloned()
+                .collect()
+        });
+        for at in calls {
             let open = at + name.len();
-            let Some(close) = line
-                .get(open..)
-                .filter(|t| t.starts_with('('))
-                .and_then(|_| matching_paren(&line, open))
-            else {
+            let Some(close) = matching_paren(&line, open) else {
                 continue;
             };
             let args = split_arguments(line.get(open + 1..close).unwrap_or(""));
@@ -94,7 +101,7 @@ pub(super) fn unspell(
                 continue;
             };
             for (v, other) in [(a.trim(), b.trim()), (b.trim(), a.trim())] {
-                let ty = decl_type(&declared, v);
+                let ty = decl_type(declared, v);
                 let typed = parse_const(other)
                     .is_some_and(|bound| ty.as_deref().is_some_and(|t| fits(t, bound, unsigned)));
                 let bits = ty
@@ -116,22 +123,24 @@ pub(super) fn unspell(
                     lines.splice(k..=k, rewritten);
                     return Some(n);
                 }
-                let taken = lines
-                    .iter()
-                    .filter(|l| !l.trim_start().starts_with("//"))
-                    .any(|l| l.contains(&format!("&{v}")));
-                let own = private(lines, v) || (is_param_name(v) && !taken);
-                if bits != width(word) || !unsigned || !own {
+                if bits != width(word) || !unsigned {
                     continue;
                 }
-                let mut scratch = lines.clone();
-                if let Some(slot) = scratch.get_mut(k) {
-                    *slot = candidate;
+                if !private(lines, v) {
+                    let address = format!("&{v}");
+                    if !is_param_name(v)
+                        || lines
+                            .iter()
+                            .any(|l| !l.trim_start().starts_with("//") && l.contains(&address))
+                    {
+                        continue;
+                    }
                 }
-                if clamp_hoist(&mut scratch, k) {
-                    *lines = scratch;
+                let original = std::mem::replace(&mut lines[k], candidate);
+                if clamp_hoist(lines, k) {
                     return Some(3);
                 }
+                lines[k] = original;
             }
         }
     }
@@ -186,6 +195,40 @@ fn width(ty: &str) -> Option<u32> {
 )]
 mod tests {
     use super::super::select_statements;
+
+    /// A later use prevents hoisting and leaves the original call intact.
+    #[test]
+    fn a_rejected_clamp_restores_the_original_line() {
+        let text = "// signature: uint64_t f(uint64_t a1)\nvar1 = umax(a1, 2) << 1;\nreturn a1;\n";
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        assert_eq!(super::unspell(&mut lines, 1, "uint64_t", &[]), None);
+        assert!(lines.iter().map(String::as_str).eq(text.lines()));
+        lines.truncate(2);
+        assert_eq!(super::unspell(&mut lines, 1, "uint64_t", &[]), Some(3));
+    }
+
+    /// Each helper needs a whole name and an unambiguous declaration,
+    /// including one that lists several variables.
+    #[test]
+    fn all_helper_calls_use_the_exact_name_and_type() {
+        for (name, op, unsigned) in super::SPELLED {
+            let ty = if unsigned { "uint64_t" } else { "int64_t" };
+            let head = format!("{ty} var1, var2;\n");
+            let call = format!("var2 = {name}(var2, 7);\n");
+            let text = format!("{head}{call}");
+            assert_eq!(
+                select_statements(&text, "uint64_t", &[]),
+                format!("{head}if (var2 {op} 7) {{\n  var2 = 7;\n}}\n")
+            );
+            for other in [
+                format!("{head}var2 = my_{name}(var2, 7);\n"),
+                format!("{head}var2 = {name} (var2, 7);\n"),
+                format!("{head}uint32_t var2;\n{call}"),
+            ] {
+                assert_eq!(select_statements(&other, "uint64_t", &[]), other);
+            }
+        }
+    }
 
     /// A clamp spelled as `umax` or `max` reads as the `if` it was.
     ///

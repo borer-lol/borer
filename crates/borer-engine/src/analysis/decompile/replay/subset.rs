@@ -1,8 +1,43 @@
-//! The x86 instructions the replay can check: general registers, scalar
-//! and packed integer and float lanes, and the flags a block sets.
+//! Instruction properties shared by the trials of one block and the
+//! subset of x86 instructions the replay can check.
 
 use super::*;
 use crate::isa::x86::OpAccess;
+
+/// Holds the instruction scans shared by all states tried for one block.
+///
+/// A proof can request further states after the sampled ones. The same
+/// instructions govern both, but each trial gets its own execution budget.
+pub(super) struct Scan {
+    /// Steps allowed on the emulator per trial.
+    pub(super) budget: usize,
+    /// Flag setters with their float kind, and flag readers, in program order.
+    pub(super) flags: (Vec<(u64, bool)>, Vec<u64>),
+    /// Whether a bit scan may need its incoming branch enforced.
+    pub(super) has_bit_scan: bool,
+    /// Whether the block reads full vector lanes.
+    pub(super) whole_lanes: bool,
+}
+
+impl Scan {
+    /// Scans one admitted block for state-independent properties.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The block's instructions in execution order.
+    ///
+    /// # Returns
+    ///
+    /// The replay inputs that depend only on those instructions.
+    pub(super) fn of<L: Replay>(code: &[L::Insn]) -> Self {
+        Self {
+            budget: L::budget(code),
+            flags: L::flag_setters(code),
+            has_bit_scan: L::scans(code),
+            whole_lanes: L::whole_lanes(code),
+        }
+    }
+}
 
 /// Tells whether the replay can check an instruction.
 ///

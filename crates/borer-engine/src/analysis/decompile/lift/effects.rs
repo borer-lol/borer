@@ -2287,8 +2287,8 @@ mod tests {
             .collect()
     }
 
-    /// The worklist liveness over block summaries agrees with the plain
-    /// sweep over drawn graphs and partial reads and writes.
+    /// Register liveness agrees with a plain sweep on drawn graphs and
+    /// on their forward edges alone, including partial reads and writes.
     #[test]
     fn live_from_agrees_with_the_plain_sweep() {
         let mut draw = Rng(0x2545_f491_4f6c_dd1d);
@@ -2304,10 +2304,14 @@ mod tests {
             let succs: Vec<Vec<usize>> = (0..n)
                 .map(|_| (0..draw.below(3)).map(|_| draw.below(n)).collect())
                 .collect();
-            assert_eq!(
-                live_from(&effects, &succs),
-                Some(reference(&effects, &succs))
-            );
+            let forward: Vec<Vec<usize>> = succs
+                .iter()
+                .enumerate()
+                .map(|(b, next)| next.iter().copied().filter(|&s| s > b).collect())
+                .collect();
+            for graph in [&succs, &forward] {
+                assert_eq!(live_from(&effects, graph), Some(reference(&effects, graph)));
+            }
         }
     }
 }

@@ -260,6 +260,7 @@ fn unsigned_cast(e: &Expr, was: Typed) -> CTy {
 fn signed_quotient(op: Bin, l: &Expr, r: &Expr, word: u8) -> Typed {
     let side = |e: &Expr| match e {
         Expr::Sext(_, bits @ (8 | 16 | 32)) => Typed::whole(CTy::int(*bits, true)),
+        Expr::Const(v) if v.cast_signed() == i64::MIN => Typed::whole(INT64),
         Expr::Const(v) if v.cast_signed() < 0 => below_zero(v.wrapping_neg()),
         Expr::Const(v) => Typed::literal(*v, literal_type(*v, false, "")),
         _ => Typed::whole(INT64),

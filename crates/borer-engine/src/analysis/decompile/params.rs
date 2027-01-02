@@ -1,6 +1,7 @@
 //! Parameters and the frame: which registers and stack slots a function reads
 //! as arguments, and its prologue.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::*;
@@ -1465,15 +1466,23 @@ fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction)
 /// body is one instruction that says nothing of what its callers pass
 /// ([`lift::body_reads`]): a bare `ret`, a `jmp $`.
 pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<Shape>> {
-    let f = ctx
-        .analysis
-        .function(target)
-        .filter(|f| f.thunk.is_none() && lift::body_reads(ctx, f))?;
-    Some(abi::callee(ctx, f))
+    callee_body(ctx, target).map(|f| abi::callee(ctx, f))
 }
 
-/// Reads a function's [`Shape`] afresh: its blocks decoded, its context
-/// built as its own decompilation builds it.
+/// Returns the discovered body eligible for a shared [`callee_shape`].
+///
+/// # Arguments
+///
+/// * `ctx` - The lift's context.
+/// * `target` - The callee's entry.
+pub(super) fn callee_body<'a>(ctx: &Ctx<'a>, target: u64) -> Option<&'a Function> {
+    ctx.analysis
+        .function(target)
+        .filter(|f| f.thunk.is_none() && lift::body_reads(ctx, f))
+}
+
+/// Reads a function's [`Shape`] under a fresh context and the original
+/// block edges, even when the lift has already merged twin tests.
 ///
 /// # Arguments
 ///
@@ -1482,45 +1491,30 @@ pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<
 /// * `overlay` - User names.
 /// * `f` - The function.
 /// * `bitness` - Decoder bitness.
+/// * `code` - The lift's decode of these exact blocks, if available.
 pub(super) fn shape_built(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     f: &Function,
     bitness: u32,
+    code: Option<&[Vec<Instruction>]>,
 ) -> Shape {
-    let idx: BTreeMap<u64, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect();
-    let succs: Vec<Vec<usize>> = f
-        .blocks
-        .iter()
-        .map(|b| {
-            b.successors
-                .iter()
-                .filter_map(|s| idx.get(s).copied())
-                .collect()
-        })
-        .collect();
-    let mut ctx = new_ctx(
-        program,
-        analysis,
-        overlay,
-        f,
-        bitness,
-        idx.keys().copied().collect(),
-        &[],
-    );
-    let code = decode_blocks(&ctx, f);
-    let entry = idx.get(&f.entry).copied().unwrap_or(0);
+    let (succs, entry) = lift::edges(f);
+    let starts = f.blocks.iter().map(|b| b.start).collect();
+    let mut ctx = new_ctx(program, analysis, overlay, f, bitness, starts, &[]);
+    let code = code.map_or_else(|| Cow::Owned(decode_blocks(&ctx, f)), Cow::Borrowed);
     ctx.entry_block = entry;
     let mut shape = shape_of(&mut ctx, f, &code, &succs, entry);
     shape.low_only = low_reads::low_only(&ctx, f, &code, &succs);
     header::note_call_types(&mut ctx, f, &mut shape, &code, &succs);
     shape
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Full x86 block decodes on this thread, including any repeated for a shape.
+    pub(super) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Decodes every block of a function, in block order.
@@ -1538,6 +1532,8 @@ pub(super) fn shape_built(
 /// * `ctx` - The function's context, for the image and decoder bitness.
 /// * `f` - The function.
 pub(super) fn decode_blocks(ctx: &Ctx<'_>, f: &Function) -> Vec<Vec<Instruction>> {
+    #[cfg(test)]
+    DECODES.set(DECODES.get() + 1);
     f.blocks
         .iter()
         .map(|b| {
@@ -2305,7 +2301,7 @@ mod tests {
         p.format = BinaryFormat::Elf;
         let a = Analysis::compute(&p);
         let f = a.function(0x1000).expect("the entry is a function");
-        let params = || shape_built(&p, &a, &Overlay::default(), f, 64).params;
+        let params = || shape_built(&p, &a, &Overlay::default(), f, 64, None).params;
         assert_eq!(params(), [Register::RDI]);
         let cut = Cancel::new();
         cut.raise();

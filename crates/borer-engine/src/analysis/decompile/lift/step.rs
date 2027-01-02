@@ -148,7 +148,8 @@ impl Exec<'_, '_> {
     /// 64-bit return type by its sign, where a machine that wrote `eax`
     /// cleared the upper half. Its literal rung masks the value to its
     /// 32-bit lane, which C computes as `unsigned int` and so widens with
-    /// zeros.
+    /// zeros. A signed quotient or remainder left in `eax` always needs
+    /// that zero extension, so its ordinary rendering casts to `uint32_t`.
     ///
     /// # Arguments
     ///
@@ -168,6 +169,10 @@ impl Exec<'_, '_> {
         self.ctx.sites.insert(Site::Return);
         if self.ctx.overlay.choices.literal(Site::Return) {
             Expr::Bin(Op::And, Box::new(v), Box::new(Expr::Const(0xffff_ffff)))
+        } else if matches!(v, Expr::Bin(Op::SDiv | Op::SRem, ..))
+            && self.env.narrow.get(&Key::Reg(Register::RAX)) == Some(&32)
+        {
+            IntCast::Trunc.cast(v, Ty::U32)
         } else {
             v
         }
@@ -845,13 +850,7 @@ impl Exec<'_, '_> {
                 let b = self.val(instr, 0);
                 let signed = mn == Mnemonic::Idiv;
                 let (a, b) = (widen(a, 16, signed), widen(b, 8, signed));
-                let (q, r) = if mn == Mnemonic::Div {
-                    (Op::Div, Op::Rem)
-                } else {
-                    (Op::SDiv, Op::SRem)
-                };
-                let quot = fold(q, a.clone(), b.clone(), 16);
-                let rem = fold(r, a, b, 16);
+                let (quot, rem) = division(mn, a, b, 16);
                 self.flags = Flags::Unknown;
                 self.reg_write_all(vec![
                     (Register::AH, rem),
@@ -869,13 +868,7 @@ impl Exec<'_, '_> {
                     spread,
                 );
                 let b = widen(self.val(instr, 0), bits, mn == Mnemonic::Idiv);
-                let (q, r) = if mn == Mnemonic::Div {
-                    (Op::Div, Op::Rem)
-                } else {
-                    (Op::SDiv, Op::SRem)
-                };
-                let quot = fold(q, a.clone(), b.clone(), bits);
-                let rem = fold(r, a, b, bits);
+                let (quot, rem) = division(mn, a, b, bits);
                 self.flags = Flags::Unknown;
                 self.reg_write_all(vec![
                     (sized_register(self.rdx(), bits), rem),
@@ -1609,6 +1602,11 @@ impl Exec<'_, '_> {
 
     /// Tells what rdx holds ahead of a `div` or `idiv` of `bits`.
     ///
+    /// A constant dividend folds the sign shift to zero or all ones.
+    /// All ones must match a known negative low half. Zero above a set
+    /// sign bit gives a positive dividend too wide for signed 64-bit
+    /// division when the low half itself is 64 bits.
+    ///
     /// # Arguments
     ///
     /// * `mn` - `Div` or `Idiv`.
@@ -1621,13 +1619,18 @@ impl Exec<'_, '_> {
     /// anything else: a real high half, which a 64-bit expression cannot
     /// carry.
     fn dividend_high(&self, mn: Mnemonic, bits: u8) -> Option<bool> {
-        let lane = u64::MAX >> (64 - u32::from(bits));
+        let lane = mask_bits(bits);
         let hi = match self.reg_read(sized_register(self.rdx(), bits)) {
             Expr::Bin(Op::And, x, m) if matches!(*m, Expr::Const(c) if c & lane == lane) => *x,
             other => other,
         };
+        let negative = || {
+            let low = self.reg_read(sized_register(self.rax(), bits));
+            matches!(low, Expr::Const(c) if c & (1u64 << (bits - 1)) != 0)
+        };
         match hi {
-            Expr::Const(0) => Some(false),
+            Expr::Const(0) if mn == Mnemonic::Div || bits < 64 || !negative() => Some(false),
+            Expr::Const(c) if mn == Mnemonic::Idiv && c & lane == lane && negative() => Some(true),
             Expr::Bin(Op::Sar, _, k)
                 if mn == Mnemonic::Idiv && *k == Expr::Const(u64::from(bits) - 1) =>
             {
@@ -1737,6 +1740,36 @@ impl Exec<'_, '_> {
         self.flags = shift_flags(mn, dst, &cnt, &v, bits, &self.flags, self.flags_needed);
         self.write_op0(instr, v);
     }
+}
+
+/// Forms the quotient and remainder at the instruction's width.
+///
+/// Two sign-extended fields can print as C `int` operands. Keep the wide
+/// dividend explicit where the quotient of `INT32_MIN` and -1 can be 2^31.
+/// Even `%` requires that quotient to fit. A dword `idiv` cannot return it.
+///
+/// # Arguments
+///
+/// * `mn` - The signed or unsigned divide instruction.
+/// * `a` - The dividend with its high half accounted for.
+/// * `b` - The divisor at its signed or unsigned width.
+/// * `bits` - The dividend width in bits.
+fn division(mn: Mnemonic, a: Expr, b: Expr, bits: u8) -> (Expr, Expr) {
+    let (q, r) = if mn == Mnemonic::Div {
+        (Op::Div, Op::Rem)
+    } else {
+        (Op::SDiv, Op::SRem)
+    };
+    let a = if mn == Mnemonic::Idiv
+        && bits == 64
+        && matches!(a, Expr::Sext(_, 32))
+        && matches!(b, Expr::Sext(_, 8 | 16 | 32) | Expr::Const(u64::MAX))
+    {
+        Expr::Sext(Box::new(a), 64)
+    } else {
+        a
+    };
+    (fold(q, a.clone(), b.clone(), bits), fold(r, a, b, bits))
 }
 
 /// Returns `e` taken at its width: sign-extended from `bits` when `signed`,

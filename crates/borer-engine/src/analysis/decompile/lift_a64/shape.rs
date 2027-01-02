@@ -937,3 +937,34 @@ pub(in crate::analysis::decompile) fn param_types(
     }
     typed
 }
+
+/// A copy in place keeps the last pointer until a load replaces it.
+///
+/// # Panics
+///
+/// If the load through that copy or the separate float parameter is lost.
+#[cfg(test)]
+#[test]
+fn parameter_types_survive_the_last_pointer_being_overwritten() {
+    use crate::analysis::decompile::verify::function_ctx;
+    use crate::analysis::decompile::verify_testing::{AT, image};
+    use crate::program::Arch;
+
+    let words = [
+        0x9100_0000, // ASM: add x0, x0, #0
+        0xb940_0000, // ASM: ldr w0, [x0]
+        0xf940_0001, // ASM: ldr x1, [x0]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let p = image(Arch::Arm64, &words);
+    let a = Analysis::compute(&p);
+    let f = a.function(AT).unwrap();
+    let overlay = Overlay::default();
+    let mut ctx = function_ctx(&p, &a, &overlay, f);
+    ctx.arg_count = 2;
+    ctx.arg_floats = 2;
+    ctx.reg_ty.insert(Key::A64(Reg::V(0)), Ty::F64);
+    let types = param_types(&ctx, &decode_blocks(&p, f), 0);
+    assert_eq!(types[&0], "uint32_t *");
+    assert_eq!(types[&1], "double");
+}

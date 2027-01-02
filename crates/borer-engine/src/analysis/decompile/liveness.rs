@@ -1163,13 +1163,13 @@ pub(super) fn dataflow<L: Lifter>(
     earlier: Option<(Round, Lifts)>,
 ) -> (Round, Lifts) {
     let n = code.len();
+    let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut ins: Vec<Env> = vec![Env::unknown(); n];
     let mut outs: Vec<Env> = vec![Env::unknown(); n];
     let mut processed = vec![false; n];
     let mut recorded: Vec<SlotRec> = vec![SlotRec::default(); n];
     let mut ran: Vec<Option<Ran>> = vec![None; n];
     let mut assumes = vec![None; n];
-    let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut passes = 0usize;
     let mut escapes_seen = ctx.escape_floor;
     let mut clock = 0u64;
@@ -1713,6 +1713,19 @@ mod tests {
                 return (live, visits);
             }
         }
+    }
+
+    /// Only changes on backward edges and self-loops survive the first pass.
+    #[test]
+    fn settle_backward_revisits_only_blocks_that_missed_a_change() {
+        let succs = [vec![2], vec![1], vec![0, 0], vec![2], vec![4, usize::MAX]];
+        let mut order = Vec::new();
+        settle_backward(&succs, |b, _| {
+            order.push(b);
+            order.len() <= succs.len() && b < 3
+        })
+        .unwrap();
+        assert_eq!(order, [4, 3, 2, 1, 0, 3, 2, 1]);
     }
 
     /// The worklist reaches the plain sweep's states in no more visits.

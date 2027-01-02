@@ -535,13 +535,28 @@ pub(super) fn parse_const(t: &str) -> Option<u64> {
         .map(|(v, _)| v)
 }
 
-/// Returns the indentation width of a line in spaces.
+/// Returns the byte length of a line's leading whitespace.
+///
+/// Deeply nested blocks repeatedly scan the same space prefixes. Skip
+/// eight spaces at a time, keeping Unicode trimming for mixed whitespace.
 ///
 /// # Arguments
 ///
 /// * `line` - One emitted line.
 pub(super) fn indent_of(line: &str) -> usize {
-    line.len() - line.trim_start().len()
+    let mut body = line;
+    while let Some(tail) = body.strip_prefix("        ") {
+        body = tail;
+    }
+    let mut bytes = body.as_bytes();
+    while let [b' ', tail @ ..] = bytes {
+        bytes = tail;
+    }
+    if matches!(bytes.first(), None | Some(b'!'..=b'~')) {
+        line.len() - bytes.len()
+    } else {
+        line.len() - body.trim_start().len()
+    }
 }
 
 /// Returns the indentation of a line, to write another line at its depth.
@@ -1343,6 +1358,33 @@ mod tests {
         tokens, word_positions, words_among,
     };
     use std::collections::BTreeSet;
+
+    /// Indentation is a byte offset even when a partial group of spaces
+    /// runs into a tab or a multibyte character.
+    ///
+    /// # Panics
+    ///
+    /// When the offset or the prefix differs from Unicode whitespace trimming.
+    #[test]
+    fn indentation_matches_unicode_trimming_at_every_alignment() {
+        for spaces in 0..=96 {
+            for tail in [
+                "",
+                "}",
+                "  if (a) {",
+                "\t \u{2002}é",
+                "  \t",
+                "\r\n",
+                "π",
+                "🙂",
+            ] {
+                let line = format!("{}{tail}", " ".repeat(spaces));
+                let n = line.len() - line.trim_start().len();
+                assert_eq!(super::indent_of(&line), n, "{line:?}");
+                assert_eq!(super::pad_of(&line), &line[..n]);
+            }
+        }
+    }
 
     /// Rejoining borrowed lines preserves blank lines and the final newline.
     ///

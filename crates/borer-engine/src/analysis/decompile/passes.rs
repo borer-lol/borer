@@ -122,7 +122,7 @@ pub enum Pass {
     CompoundAssign,
     /// Writes `x != 0 ? x : y` as `x ?: y`.
     Elvis,
-    /// Writes pointer arithmetic as indexing.
+    /// Writes pointer arithmetic as indexing, one line at a time.
     SpellIndex,
     /// Spells the function's own enum constants.
     SpellOwnEnum,
@@ -305,14 +305,30 @@ impl Pass {
     ///
     /// [`Passes::apply`] hands a text that holds none of them back unread,
     /// and in a debug build runs the pass there to check that it agrees.
+    ///
+    /// A select rule starts at an `if`, a choice or a min/max helper,
+    /// and its flag cleanup needs a short-circuit chain. Constant stores
+    /// write either a frame slot or a typed dereference. A copy reads
+    /// through a pointer to a signed or unsigned 64-bit integer or an
+    /// unsigned 128-bit integer, even when it writes a frame slot.
+    /// Both fills and indexed accesses need a slot's address to make an array.
     const fn needs(self) -> &'static [&'static str] {
         match self {
+            Self::SplitReturns => &["if ("],
             Self::NameOwnFields => &["this->"],
             Self::SourceFile => &["\"", "// at "],
             Self::WireFormat => &[">::operator ->("],
             Self::DecidedLoops | Self::GuardedLoops => &["do {"],
+            Self::LaneLocals => &["uint64_t "],
             Self::NormalizeTemps => &["tmp_"],
+            Self::GuardedCompares => &["(uint32_t)"],
+            Self::SelectStatements => &["if (", "?", " && ", " || ", "min(", "max("],
             Self::SpellIndex => &[")[", "int8_t*)"],
+            Self::SpellOwnEnum => &["// enum values of "],
+            Self::StoreStrings => &["*(", "local_"],
+            Self::CopyRuns => &["int64_t*)", "uint128_t*)"],
+            Self::StackArrays => &["&local_"],
+            Self::FloatBitCopies => &["float", "double"],
             Self::InlineTables => &["; // @ 0x", "*)0x"],
             Self::FloatParamBits
             | Self::FoldJumps
@@ -342,11 +358,9 @@ impl Pass {
             | Self::RenameTyped
             | Self::UserEnums
             | Self::NameFields
-            | Self::SplitReturns
             | Self::SplitWebs
             | Self::ApplyLayouts
             | Self::FloatLanes
-            | Self::LaneLocals
             | Self::CalleeTypes
             | Self::TypeParameters
             | Self::TypeLocals
@@ -354,18 +368,11 @@ impl Pass {
             | Self::ByteArithmetic
             | Self::NameVars
             | Self::QuietZeroTests
-            | Self::GuardedCompares
             | Self::DropRepeatedAssignments
-            | Self::SelectStatements
             | Self::CompoundAssign
             | Self::Elvis
-            | Self::SpellOwnEnum
             | Self::SpellNullptr
-            | Self::StoreStrings
-            | Self::CopyRuns
-            | Self::StackArrays
             | Self::CallablePointers
-            | Self::FloatBitCopies
             | Self::RefoldJumps
             | Self::SpellFloatRelations
             | Self::UnitClosure
@@ -449,7 +456,8 @@ impl Passes {
 
     /// Runs a rewrite of a text when its pass is not left out and the text
     /// holds a phrase the pass needs ([`Pass::needs`]), carrying the origins
-    /// of its lines over the rewrite ([`Traced::map`]).
+    /// of its lines over the rewrite. [`Pass::SpellIndex`] respells each
+    /// line independently, even when dropping a cast changes its shape.
     ///
     /// # Arguments
     ///
@@ -479,6 +487,9 @@ impl Passes {
         super::retyped::enter(pass, &text);
         let needs = pass.needs();
         if needs.is_empty() || needs.iter().any(|phrase| text.contains(phrase)) {
+            if pass == Pass::SpellIndex {
+                return text.respell(rewrite);
+            }
             return text.map(rewrite);
         }
         debug_assert!(
@@ -492,6 +503,7 @@ impl Passes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Spelled, copy_runs, filled_regions, stack_arrays};
     use super::{Pass, Passes};
 
     /// Every pass is listed once in [`Pass::ALL`] and fits a set's bits.
@@ -510,6 +522,55 @@ mod tests {
         assert!(Pass::ALL.len() <= 128);
         assert_eq!(Passes::after(0), seen);
         assert!(Passes::after(Pass::ALL.len()).is_empty());
+    }
+
+    /// Straight-line arithmetic needs none of these rewrites.
+    ///
+    /// # Panics
+    ///
+    /// When a pass replaces the input buffer even though its phrases are absent.
+    #[test]
+    fn straight_line_arithmetic_keeps_its_buffer() {
+        let raw = "// signature: int sum(int x, int y)\r\n\r\nreturn x + y;";
+        for pass in [
+            Pass::SplitReturns,
+            Pass::LaneLocals,
+            Pass::GuardedCompares,
+            Pass::SelectStatements,
+            Pass::SpellOwnEnum,
+            Pass::StoreStrings,
+            Pass::CopyRuns,
+            Pass::FloatBitCopies,
+        ] {
+            let text = super::Traced::new(raw.to_owned(), None);
+            let buffer = text.as_ptr();
+            let out = Passes::NONE.apply(pass, text, str::to_owned);
+            assert_eq!(out.as_ptr(), buffer, "{}", pass.name());
+            assert_eq!(&*out, raw);
+        }
+    }
+
+    /// A narrow load into a slot needs neither a wide copy nor an array.
+    ///
+    /// # Panics
+    ///
+    /// When either pass replaces the buffer or loses an origin.
+    #[test]
+    fn a_narrow_load_keeps_its_buffer_and_origins() {
+        let raw = "uint32_t local_8;\r\n\r\nL_10:\r\nlocal_8 = *(uint32_t*)p;";
+        let spelled = Spelled::default();
+        for trace in [None, Some(&spelled)] {
+            let text = super::Traced::seeded(raw.into(), trace);
+            let buffer = text.as_ptr();
+            let text = Passes::NONE.apply(Pass::CopyRuns, text, copy_runs);
+            assert_eq!(text.as_ptr(), buffer);
+            let text = Passes::NONE.apply(Pass::StackArrays, text, |t| {
+                stack_arrays(&filled_regions(t, "uint32_t"))
+            });
+            assert_eq!(text.as_ptr(), buffer);
+            assert_eq!(&*text, raw);
+            assert_eq!(text.origins().and_then(|o| o.line(2)), trace.map(|_| 0x10));
+        }
     }
 
     /// A debug build names the pass whose rewrite changes a text that holds

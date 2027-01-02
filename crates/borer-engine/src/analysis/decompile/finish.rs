@@ -237,6 +237,9 @@ thread_local! {
 
 /// Runs the passes of [`polish_skipping`] before the parameter types.
 ///
+/// [`field_accesses`] needs a `*(` before it can name a layout. A traced
+/// text still needs the line map even when only labels regain origins.
+///
 /// # Arguments
 ///
 /// * `text` - The decompiled function, and the origins of its lines.
@@ -266,11 +269,41 @@ fn before_types(
     let text = skip.apply(Pass::GuardedLoops, text, |t| {
         loops::guarded_loops(t.to_owned(), word_bits, &shown.seen)
     });
-    let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
+    let run = skip.runs(Pass::ApplyLayouts) && (text.origins().is_some() || text.contains("*("));
+    let text = text.map_lines(run, apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
     skip.apply(Pass::LaneLocals, text, |t| {
         lane_locals(t, word_bits, &shown.seen)
     })
+}
+
+/// Plain text without a dereference needs no layout or line map.
+///
+/// # Panics
+///
+/// If the buffer is replaced, a field is missed or cancelled origins survive.
+#[cfg(test)]
+#[test]
+fn only_plain_text_without_field_accesses_skips_the_layout_map() {
+    let skip = Pass::ALL
+        .into_iter()
+        .filter(|&p| p != Pass::ApplyLayouts)
+        .fold(Passes::NONE, Passes::without);
+    let packs = crate::pack::Packs::default();
+    let run = |t| before_types(t, 64, &packs, skip, &Shown::default());
+    let raw = "L_10:\r\nreturn a1->x + a1->y;";
+    let plain = Traced::new(raw.into(), None);
+    let buffer = plain.as_ptr();
+    let kept = run(plain);
+    assert_eq!(kept.as_ptr(), buffer);
+    assert_eq!(&*kept, raw);
+    let access = Traced::new(format!("v = *(uint32_t*)a1;\n{raw}"), None);
+    assert!(run(access).contains("// layout a1:"));
+    let traced = Traced::seeded(raw.into(), Some(&Spelled::default()));
+    let cut = crate::cancel::Cancel::new();
+    cut.raise();
+    let stopped = cut.within(|| run(traced));
+    assert!(stopped.origins().is_some_and(|o| !o.known()));
 }
 
 /// Types the parameters of a text, the notes on its callees written first
@@ -335,18 +368,20 @@ fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject
         )
     });
     let text = skip.apply(Pass::NormalizeTemps, text, normalize_temps);
-    let text = skip.apply(Pass::QuietZeroTests, text, quiet_zero_tests);
+    let text = skip.apply(Pass::QuietZeroTests, text, |t| match callers {
+        Some(scope) => quiet_zero_tests_with(t, callee::result_fits(scope)),
+        None => quiet_zero_tests(t),
+    });
     let text = skip.apply(Pass::GuardedCompares, text, signs::guarded_compares);
     let text = skip.apply(
         Pass::DropRepeatedAssignments,
         text,
         drop_repeated_assignments,
     );
-    let taken = helper_names_taken(callers);
     let text = skip.apply(Pass::SelectStatements, text, |t| {
-        selects::select_statements(t, word, &taken)
+        selects::select_statements(t, word, &helper_names_taken(callers))
     });
-    let text = text.map(|text| {
+    let text = text.respell(|text| {
         let mut out = String::with_capacity(text.len() + 1);
         for (i, line) in text.lines().enumerate() {
             if i > 0 {
@@ -1004,56 +1039,79 @@ fn primary(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Reads a condition or arm of a choice as a C expression.
+///
+/// # Arguments
+///
+/// * `value` - The expression's text.
+///
+/// # Returns
+///
+/// The expression, or `None` when the text does not read as one.
+fn read_choice(value: &str) -> Option<ctext::Ast> {
+    use super::ctext::{expression, named_type, tokens};
+    expression(&tokens(value).ok()?, &|n| named_type(n, 64).is_none(), 64).ok()
+}
+
 /// Shortens a value used when set and a fallback otherwise to `x ?: y`.
 ///
 /// `heapBuffer ? heapBuffer : localBuffer` is one load and one test in the
-/// code, and spelling it twice doubles what a reader has to compare. Only a
-/// value that calls nothing is shortened, so reading it once is reading it
-/// twice.
+/// code. Shortening drops one evaluation of the value. The comparison
+/// must test the whole value and evaluating it must have no side effects.
+/// The line's tokens keep literals and comments out of the match.
 ///
 /// # Arguments
 ///
 /// * `line` - One line of pseudo-C.
 pub(super) fn elvis(line: &str) -> Cow<'_, str> {
+    use super::ctext::{Ast, Bin};
+
     /// What joins the tested value to the value used when it is set.
     const TEST: &str = " != 0 ? ";
     if !line.contains(TEST) {
         return Cow::Borrowed(line);
     }
-    let mut out = line.to_owned();
-    let mut from = 0;
-    while let Some(i) = out.get(from..).and_then(|t| t.find(TEST)).map(|i| from + i) {
-        from = i + TEST.len();
-        let head = out.get(..i).unwrap_or("");
-        let mut depth = 0i32;
-        let open = head.char_indices().rev().find_map(|(k, c)| {
-            match c {
-                ')' => depth += 1,
-                '(' if depth == 0 => return Some(k),
-                '(' => depth -= 1,
+    let parsed = lexer::Line::of(line);
+    let mut out = String::new();
+    let mut copied = 0;
+    for (i, _) in line.match_indices(TEST) {
+        let Some(test) = parsed.token_at(i + 1) else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let open = (0..test).rev().find_map(|k| {
+            match parsed.punct(k) {
+                ")" => depth += 1,
+                "(" if depth == 0 => return Some(parsed.toks[k].end),
+                "(" => depth -= 1,
                 _ => {}
             }
             None
         });
-        let Some(open) = open else {
+        let Some(start) = open.filter(|&start| start >= copied) else {
             continue;
         };
-        let value = head.get(open + 1..).unwrap_or("");
-        let calls = value
-            .char_indices()
-            .any(|(k, c)| c == '(' && value.get(..k).is_some_and(|h| h.ends_with(is_ident_char)));
-        let tail = out.get(from..).unwrap_or("");
+        let value = line.get(start..i).unwrap_or("");
+        let tail = line.get(i + TEST.len()..).unwrap_or("");
         let Some(rest) = tail.strip_prefix(value).and_then(|r| r.strip_prefix(" : ")) else {
             continue;
         };
-        if value.is_empty() || calls {
+        let Some(Ast::Bin(Bin::Ne, left, _)) =
+            line.get(start..i + " != 0".len()).and_then(read_choice)
+        else {
+            continue;
+        };
+        if !interp::pure(&left) || mentions_ident(value, "volatile") {
             continue;
         }
-        let replacement = format!("({value} ?: ");
-        let end = out.len() - rest.len();
-        out.replace_range(open..end, &replacement);
-        from = open + replacement.len();
+        out.push_str(&line[copied..i]);
+        out.push_str(" ?: ");
+        copied = line.len() - rest.len();
     }
+    if copied == 0 {
+        return Cow::Borrowed(line);
+    }
+    out.push_str(&line[copied..]);
     Cow::Owned(out)
 }
 
@@ -1456,13 +1514,16 @@ pub(super) fn pick_path<'a>(
 ///
 /// * `text` - A decompilation, types and enumerator names already applied.
 pub(super) fn spell_nullptr(text: &str) -> String {
-    let names = pointer_names(text);
+    let names = std::cell::LazyCell::new(|| pointer_names(text));
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        if line.trim_start().starts_with("//") {
-            out.push_str(line);
-        } else {
+        if line.contains('0')
+            && !line.trim_start().starts_with("//")
+            && (line.contains("==") || line.contains("!="))
+        {
             rewrite_nullptr(&mut out, line, &names);
+        } else {
+            out.push_str(line);
         }
         out.push('\n');
     }
@@ -1808,7 +1869,7 @@ fn take_paren(text: &str) -> Option<&str> {
 /// # Arguments
 ///
 /// * `after` - The text after a candidate operand.
-fn boundary_after(after: &str) -> bool {
+pub(super) fn boundary_after(after: &str) -> bool {
     let after = after.trim_start();
     after.is_empty()
         || after.starts_with([')', ']', ',', ';', '?'])
@@ -1822,7 +1883,7 @@ fn boundary_after(after: &str) -> bool {
 /// # Arguments
 ///
 /// * `text` - The line up to a candidate operand.
-fn operand_is_whole(text: &str) -> bool {
+pub(super) fn operand_is_whole(text: &str) -> bool {
     let t = text.trim_end();
     if t.is_empty() {
         return true;

@@ -91,6 +91,112 @@ fn polishing_checks_for_do_loops_before_the_loop_passes() {
     assert!(!out.contains("do {") && out.contains("while ("), "{out}");
 }
 
+/// A short-circuit expression alone needs select cleanup even without a
+/// branch, a conditional assignment or a helper call.
+#[test]
+fn a_returned_flag_chain_still_loses_its_zero_tests() {
+    let packs = borer_engine::pack::Packs::default();
+    for op in ["&&", "||"] {
+        let raw = format!("return (g8_10 == 0 {op} g8_20 != 0);");
+        let out = polish(&raw, 64, &packs);
+        assert_eq!(out, format!("return (!g8_10 {op} g8_20);\n"));
+    }
+}
+
+/// A comparison inside a bitwise expression cannot invert the entire
+/// condition. A grouped mask or a pointer operand can still be compared.
+#[test]
+fn a_bitwise_condition_inverts_as_a_whole() {
+    let packs = borer_engine::pack::Packs::default();
+    let check = |cond: &str, inverse: &str| {
+        let raw = format!("x = {cond} ? x : y;\n");
+        assert_eq!(
+            polish(&raw, 64, &packs),
+            format!("if ({inverse}) {{\n  x = y;\n}}\n"),
+            "{cond}"
+        );
+    };
+    for op in ["&", "|", "^"] {
+        for cond in [format!("n {op} mask == 0"), format!("n < limit {op} mask")] {
+            check(&cond, &format!("!({cond})"));
+        }
+        check(
+            &format!("(n {op} mask) == 0"),
+            &format!("(n {op} mask) != 0"),
+        );
+    }
+    check("n & mask == 0 || *p > 3", "!(n & mask == 0 || *p > 3)");
+    check("(n & mask) == 0 && *p != 0", "(n & mask) != 0 || *p == 0");
+    check("p == &item || *p > 3", "p != &item && *p <= 3");
+}
+
+/// A nonzero value is evaluated again when chosen. An increment, an
+/// assignment, an indirect call or a volatile read must run again too.
+#[test]
+fn a_fallback_keeps_the_second_evaluation_of_an_effect() {
+    let packs = borer_engine::pack::Packs::default();
+    for value in [
+        "i++",
+        "items[--i]",
+        "(n += 2)",
+        "callbacks[i]()",
+        "*(volatile uint32_t*)p",
+    ] {
+        let raw = format!("return ({value} != 0 ? {value} : 8);\n");
+        assert_eq!(polish(&raw, 64, &packs), raw);
+    }
+}
+
+/// Equality binds tighter than bitwise AND. Only the grouped value is
+/// the operand tested against zero.
+#[test]
+fn a_fallback_tests_the_whole_repeated_value() {
+    let packs = borer_engine::pack::Packs::default();
+    let raw = "return (n & mask != 0 ? n & mask : 8);\n";
+    assert_eq!(polish(raw, 64, &packs), raw);
+    let grouped = "return ((n & mask) != 0 ? (n & mask) : (x != 0 ? x : 8));\n";
+    assert_eq!(
+        polish(grouped, 64, &packs),
+        "return ((n & mask) ?: (x ?: 8));\n"
+    );
+}
+
+/// Quoted text and comments keep the spelling of a choice beside real code.
+#[test]
+fn a_fallback_leaves_literals_and_comments_alone() {
+    let raw = "log(\"(x != 0 ? x : y)\", (p->field != 0 ? p->field : y)); // (a != 0 ? a : b)\n";
+    assert_eq!(
+        polish(raw, 64, &borer_engine::pack::Packs::default()),
+        "log(\"(x != 0 ? x : y)\", (p->field ?: y)); // (a != 0 ? a : b)\n"
+    );
+}
+
+/// Every wide integer load can feed a copy on either word size.
+#[test]
+fn wide_pointer_reads_still_make_a_copy() {
+    let packs = borer_engine::pack::Packs::default();
+    for (ty, step) in [("int64_t", 8), ("uint64_t", 8), ("uint128_t", 16)] {
+        let raw = format!(
+            "// signature: void f(void *dst, void *src)\n\n\
+             *({ty}*)dst = *({ty}*)src;\n\
+             *({ty}*)(dst + {step}) = *({ty}*)(src + {step});\n"
+        );
+        let want = format!("memcpy(dst, src, {:#x});\n", 2 * step);
+        for bits in [32, 64] {
+            let out = polish(&raw, bits, &packs);
+            assert!(out.ends_with(&want), "{out}");
+        }
+    }
+}
+
+/// A fill through a slot's address still declares the full array.
+#[test]
+fn a_fill_past_one_slot_still_makes_an_array() {
+    let raw = "uint32_t local_20;\n\nmemset(&local_20, 0, 16);\n";
+    let out = polish(raw, 32, &borer_engine::pack::Packs::default());
+    assert_eq!(out, "uint8_t local_20[16];\n\nmemset(local_20, 0, 16);\n");
+}
+
 /// Names and strings outside ASCII stay byte for byte, on the line whose
 /// pointer test becomes `nullptr` and on a line without one.
 #[test]

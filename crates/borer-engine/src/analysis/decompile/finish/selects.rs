@@ -62,18 +62,13 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
             Some(Step::Next) | None => k + 1,
         };
     }
-    let flags = if lines.iter().any(|l| joins_conditions(l)) {
-        byte_names(&lines)
-    } else {
-        BTreeSet::new()
-    };
-    for line in lines
-        .iter_mut()
-        .filter(|l| !l.trim_start().starts_with("//"))
-    {
-        if let Some(quiet) = quiet_flags(line, &flags) {
-            *line = quiet;
-            changed = true;
+    if let Some(first) = lines.iter().position(|l| tests_flag(l)) {
+        let flags = byte_names(&lines);
+        for line in lines[first..].iter_mut().filter(|l| tests_flag(l)) {
+            if let Some(quiet) = quiet_flags(line, &flags) {
+                *line = quiet;
+                changed = true;
+            }
         }
     }
     if !changed {
@@ -103,7 +98,7 @@ enum Start {
     OpensNext,
     /// Line `k` holds a `?`.
     Choice,
-    /// Line `k` holds a helper's name ([`kept::SPELLED`]).
+    /// Line `k` may call a helper ([`kept::unspell`]).
     Helper,
 }
 
@@ -169,7 +164,7 @@ struct Facts {
     opens_next: bool,
     /// The line holds a `?`.
     choice: bool,
-    /// The line holds a helper's name ([`kept::SPELLED`]).
+    /// The line holds `min(` or `max(`, including `umin(` and `umax(`.
     helper: bool,
 }
 
@@ -192,7 +187,7 @@ impl Facts {
             closer: Closer::of(lines, k),
             opens_next: opens(k + 1),
             choice: line.contains('?'),
-            helper: kept::SPELLED.iter().any(|(name, ..)| line.contains(name)),
+            helper: line.contains("min(") || line.contains("max("),
         }
     }
 }
@@ -309,8 +304,10 @@ const RULES: [Rule; 15] = [
     },
 ];
 
-/// The names the function declares a byte wide: `uint8_t` and `bool`
-/// locals and parameters, and the `g8_` globals.
+/// Returns the `uint8_t` and `bool` locals and parameters.
+///
+/// A `g8_` global names its width at each use, so [`quiet_flags`] can
+/// recognize it there without tokenizing every line of the function.
 ///
 /// # Arguments
 ///
@@ -338,23 +335,22 @@ fn byte_names(lines: &[String]) -> BTreeSet<String> {
                 }
             }
         }
-        out.extend(
-            tokens(t)
-                .filter(|w| w.starts_with("g8_"))
-                .map(str::to_owned),
-        );
     }
     out
 }
 
-/// Tells whether a line joins conditions with `&&` or `||`, the only lines
-/// [`quiet_flags`] rewrites.
+/// Tells whether a line could contain a flag test in a chain.
+///
+/// Both zero tests [`quiet_flags`] rewrites end in `= 0`.
 ///
 /// # Arguments
 ///
 /// * `line` - One line.
-fn joins_conditions(line: &str) -> bool {
-    line.contains(" && ") || line.contains(" || ")
+fn tests_flag(line: &str) -> bool {
+    line.contains("= 0")
+        && (line.contains(" && ") || line.contains(" || "))
+        && !line.trim_start().starts_with("//")
+        && !line.contains(['"', '\''])
 }
 
 /// Writes the zero tests on byte-wide truth values that stand as operands
@@ -368,19 +364,21 @@ fn joins_conditions(line: &str) -> bool {
 ///
 /// # Arguments
 ///
-/// * `line` - One line.
+/// * `line` - One candidate line ([`tests_flag`]).
 /// * `flags` - The byte-wide names ([`byte_names`]).
 ///
 /// # Returns
 ///
 /// The line rewritten, or `None` when no such test is in it.
 fn quiet_flags(line: &str, flags: &BTreeSet<String>) -> Option<String> {
-    if !joins_conditions(line) || line.contains(['"', '\'']) {
+    let named: BTreeSet<&str> = tokens(line)
+        .filter(|w| w.starts_with("g8_") || flags.contains(*w))
+        .collect();
+    if named.is_empty() {
         return None;
     }
     let mut out = line.to_owned();
     let mut changed = false;
-    let named: BTreeSet<&str> = tokens(line).filter(|w| flags.contains(*w)).collect();
     for name in named {
         for (test, neg) in [(" != 0", ""), (" == 0", "!")] {
             let pat = format!("{name}{test}");
@@ -483,7 +481,8 @@ const FRAME: [&str; 3] = ["local_", "arg_", "home_"];
 ///
 /// # Returns
 ///
-/// Whether the statement was rewritten.
+/// Whether the statement was rewritten. A failed match leaves all lines
+/// untouched so [`kept::unspell`] can try a candidate in place.
 fn clamp_hoist(lines: &mut Vec<String>, k: usize) -> bool {
     let Some(line) = lines.get(k).filter(|l| l.trim().ends_with(';')) else {
         return false;
@@ -738,7 +737,7 @@ fn truth_diamond(lines: &mut Vec<String>, k: usize) -> bool {
 fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     let Some((pad, a)) = lines
         .get(k)
-        .and_then(|l| Some((indent_of(l), if_opener(l.trim())?.to_owned())))
+        .and_then(|l| Some((indent_of(l), if_opener(l.trim())?)))
     else {
         return false;
     };
@@ -747,6 +746,9 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     else {
         return false;
     };
+    if close < k + 4 {
+        return false;
+    }
     let Some(m) = (k + 1..close).find(|&j| {
         lines
             .get(j)
@@ -791,7 +793,7 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     }
     let only_here = temps.iter().all(|(v, _)| {
         mentions_ident(&b, v)
-            && !mentions_ident(&a, v)
+            && !mentions_ident(a, v)
             && temps.iter().all(|(_, r)| !mentions_ident(r, v))
             && lines
                 .iter()
@@ -810,11 +812,11 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
         rename_word(&b, v, &if simple { r.clone() } else { format!("({r})") })
     });
     let pad_s = " ".repeat(pad);
-    let [ta, tb] = [&a, &b].map(|c| {
+    let [ta, tb] = [a, b.as_str()].map(|c| {
         if c.contains(" || ") || c.contains(" ? ") {
             format!("({c})")
         } else {
-            c.clone()
+            c.to_owned()
         }
     });
     let head = format!("{pad_s}if ({ta} && {tb}) {{");
@@ -843,24 +845,24 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
 ///
 /// Whether the copy was hoisted.
 fn hoist_break_copy(lines: &mut Vec<String>, k: usize) -> bool {
+    let Some(stop) = lines.get(k + 2).filter(|l| l.trim() == "break;") else {
+        return false;
+    };
     let Some(open) = lines.get(k) else {
         return false;
     };
     let pad = indent_of(open);
-    let Some(cond) = if_opener(open.trim()).map(str::to_owned) else {
+    let Some(cond) = if_opener(open.trim()) else {
         return false;
     };
     let Some((lhs, rhs)) = lines
         .get(k + 1)
         .filter(|l| indent_of(l) == pad + 2)
         .and_then(|l| plain_assignment(l))
-        .map(|(a, b)| (a.to_owned(), b.to_owned()))
     else {
         return false;
     };
-    let matches_tail = lines
-        .get(k + 2)
-        .is_some_and(|l| indent_of(l) == pad + 2 && l.trim() == "break;")
+    let matches_tail = indent_of(stop) == pad + 2
         && lines
             .get(k + 3)
             .is_some_and(|l| indent_of(l) == pad && l.trim() == "}")
@@ -868,12 +870,11 @@ fn hoist_break_copy(lines: &mut Vec<String>, k: usize) -> bool {
             .get(k + 4)
             .is_some_and(|l| indent_of(l) == pad && l.trim() == format!("{lhs} = {rhs};"));
     if !matches_tail
-        || !is_ident(&lhs)
-        || !is_ident(&rhs)
+        || !is_ident(rhs)
         || lhs == rhs
-        || !private(lines, &lhs)
-        || changes_state(&cond)
-        || mentions_ident(&cond, &lhs)
+        || !private(lines, lhs)
+        || changes_state(cond)
+        || mentions_ident(cond, lhs)
     {
         return false;
     }
@@ -1396,7 +1397,7 @@ fn only_assign(
 /// The type text, or `None` when no single declaration names it.
 pub(in crate::analysis::decompile) fn decl_type(lines: &[String], name: &str) -> Option<String> {
     let mut found = None;
-    for line in lines {
+    for line in lines.iter().filter(|l| l.contains(name)) {
         let trimmed = line.trim();
         let raw = trimmed.strip_prefix("// signature:").map_or_else(
             || trimmed.split("//").next().unwrap_or("").trim(),

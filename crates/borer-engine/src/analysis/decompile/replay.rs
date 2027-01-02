@@ -1605,13 +1605,17 @@ fn strays(addr: &Expr, at: u64, sp0: u64, width: u8) -> bool {
 
 /// The text's state: its variables and memory, as the replay leaves them.
 struct Text<'t, M> {
-    /// Variables held outside memory: registers' and temporaries'.
+    /// Overrides of the reproducible draw for a register or temporary.
     vars: FxHashMap<Key, u64>,
     /// Variables last assigned a value the replay cannot evaluate.
     unknown: FxHashSet<Key>,
-    /// Whole 128-bit lanes of the vector registers, and of any variable a
-    /// packed statement parked one in: what a whole-vector expression reads.
-    vecs: FxHashMap<Key, u128>,
+    /// Whole lanes assigned since seeding. An explicit `None` hides the
+    /// original lane after a scalar XMM write or an unreadable vector write.
+    vecs: FxHashMap<Key, Option<u128>>,
+    /// Registers with a drawn vector value, empty until vectors are seeded.
+    vectors: &'t [Key],
+    /// Whether a vector draw also fills its upper half.
+    whole_lanes: bool,
     /// Memory the text wrote.
     mem: FxHashMap<u64, u8>,
     /// Bytes last written with a value the replay cannot evaluate.
@@ -1676,7 +1680,7 @@ struct Text<'t, M> {
     /// compare's `Cmp` no differently from an integer one. Empty once the
     /// block's statements are replayed, so a condition carried into a
     /// successor claims no instruction.
-    flag_setters: (Vec<(u64, bool)>, Vec<u64>),
+    flag_setters: (&'t [(u64, bool)], &'t [u64]),
 }
 
 impl<M: Bench> Text<'_, M> {
@@ -1698,6 +1702,17 @@ impl<M: Bench> Text<'_, M> {
             _ => h,
         };
         v & low(self.width)
+    }
+
+    /// Returns the initial vector value shared by the machine and the text.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The vector register.
+    fn drawn_vector(&self, k: Key) -> u128 {
+        let lo = self.drawn(k);
+        let hi = if self.whole_lanes { mix(lo) } else { 0 };
+        u128::from(lo) | (u128::from(hi) << 64)
     }
 
     /// A byte as the text holds it, `None` when unknown.
@@ -2080,7 +2095,10 @@ impl<M: Bench> Text<'_, M> {
             Key::Global(a, 128) if a < TLS_BASE => self.read_vec(a),
             Key::Reg(r) if !r.is_gpr() && !r.is_xmm() => None,
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
-                self.vecs.get(&k).copied()
+                match self.vecs.get(&k) {
+                    Some(v) => *v,
+                    None => self.vectors.contains(&k).then(|| self.drawn_vector(k)),
+                }
             }
             Key::Slot(_) | Key::Global(..) => None,
         }
@@ -2339,7 +2357,7 @@ impl<M: Bench> Text<'_, M> {
     fn cond_at(&self, c: &Cond, d: u8) -> Option<bool> {
         if let Flags::Cmp(a, b, w) = &c.flags {
             let from_float = || {
-                let (setters, readers) = &self.flag_setters;
+                let (setters, readers) = self.flag_setters;
                 readers
                     .iter()
                     .rev()
@@ -2414,22 +2432,9 @@ impl<M: Bench> Text<'_, M> {
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
                 self.result_ty.remove(&k);
                 if bits > 64 {
-                    match value {
-                        Some(w) => {
-                            self.vecs.insert(k, w);
-                            self.vars.insert(k, low64(w));
-                            self.unknown.remove(&k);
-                        }
-                        None => {
-                            self.vecs.remove(&k);
-                            self.unknown.insert(k);
-                        }
-                    }
-                    self.writers.insert(key_spot(k), self.at);
-                    return;
-                }
-                if matches!(k, Key::Reg(r) if r.is_xmm()) {
-                    self.vecs.remove(&k);
+                    self.vecs.insert(k, value);
+                } else if matches!(k, Key::Reg(r) if r.is_xmm()) {
+                    self.vecs.insert(k, None);
                 }
                 match value.map(low64) {
                     Some(v) => {
@@ -2709,6 +2714,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let end = End::of::<L>(code)?;
         *room = room.checked_sub(1).ok_or(OVER_BUDGET)?;
         self.borne(b, out).then_some(()).ok_or(edge::ASSUMED)?;
+        let scan = &LazyCell::new(|| subset::Scan::of::<L>(code));
         let pool = LazyCell::new(|| L::comparands(code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
@@ -2721,7 +2727,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 break;
             }
             let pool: &[u64] = if trial == 0 { &[] } else { &pool };
-            match self.trial(b, block, code, sp, end, pool, trial, &none, &mut seen, out) {
+            match self.trial(b, block, scan, sp, end, pool, trial, &none, &mut seen, out) {
                 Ok((w, _)) => {
                     compared += 1;
                     if wrote.is_none() && self.sampling == Sampling::UntilProved && seen.is_empty()
@@ -2751,11 +2757,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         Ok(match (wrote, early) {
             (Some(_), Some((proof, _))) if seen.is_empty() => {
-                self.settle(b, block, code, sp, end, proof, out)
+                self.settle(b, block, scan, sp, end, proof, out)
             }
             (Some(wrote), None) if seen.is_empty() => {
-                let proof = prove(&wrote);
-                self.settle(b, block, code, sp, end, proof, out)
+                self.settle(b, block, scan, sp, end, prove(&wrote), out)
             }
             (_, Some((_, (lifting, nodes)))) => {
                 *self.lifting.borrow_mut() = lifting;
@@ -2831,7 +2836,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
-    /// * `code` - Its instructions.
+    /// * `scan` - The block's instruction properties shared by its trials.
     /// * `sp` - The stack pointer at its start, from the function's entry.
     /// * `end` - How it ends.
     /// * `proof` - The block's proof from the bytes a run from the first
@@ -2849,7 +2854,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
-        code: &[L::Insn],
+        scan: &subset::Scan,
         sp: i64,
         end: End<L::Insn>,
         proof: prove::Proof,
@@ -2873,7 +2878,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             let ran = self.trial(
                 b,
                 block,
-                code,
+                scan,
                 sp,
                 end,
                 &[],
@@ -3029,7 +3034,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
-    /// * `code` - Its instructions.
+    /// * `scan` - The block's instruction properties shared by its trials.
     /// * `sp` - The stack pointer at its start, from the function's entry.
     /// * `end` - How it ends.
     /// * `pool` - The values the state's variables are drawn from.
@@ -3054,7 +3059,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
-        code: &[L::Insn],
+        scan: &subset::Scan,
         sp: i64,
         end: End<L::Insn>,
         pool: &[u64],
@@ -3070,7 +3075,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let _ = rng.next();
         let fill = rng.next();
         let mut emu = self.template.clone();
-        emu.set_budget(L::budget(code));
+        emu.set_budget(scan.budget);
         emu.set_permissive();
         emu.set_fill(Some(fill));
         let rsp = emu
@@ -3086,6 +3091,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             vars: FxHashMap::default(),
             unknown: FxHashSet::default(),
             vecs: FxHashMap::default(),
+            vectors: &[],
+            whole_lanes: scan.whole_lanes,
             mem: FxHashMap::default(),
             lost: FxHashSet::default(),
             lost_all: false,
@@ -3106,35 +3113,31 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             slot_bits: &w.slot_bits,
             reg_ty: &w.reg_ty,
             result_ty: self.entry_result_ty(b),
-            flag_setters: L::flag_setters(code),
+            flag_setters: (&scan.flags.0, &scan.flags.1),
         };
-        text.vars.reserve(self.regs.len() + self.vectors.len());
-        for &(_, k) in &self.regs {
-            let mut v = text.drawn(k);
-            if !inn.vals.contains_key(&k)
-                && let Some(nb) = inn.narrow.get(&k)
-            {
-                v &= low(*nb);
+        if !inn.narrow.is_empty() {
+            for &(_, k) in &self.regs {
+                if let Some(nb) = inn.narrow.get(&k)
+                    && !inn.vals.contains_key(&k)
+                {
+                    text.vars.insert(k, text.drawn(k) & low(*nb));
+                }
             }
-            text.vars.insert(k, v);
-        }
-        for (k, e) in &inn.vals {
-            if let (
-                Expr::Var(
-                    src @ (Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Tmp(_) | Key::Param(_)),
-                ),
-                Some(nb),
-            ) = (e, inn.narrow.get(k))
-                && let Some(v) = text.var(*src)
-            {
-                text.vars.insert(*src, v & low(*nb));
+            for (k, e) in &inn.vals {
+                if let Expr::Var(src) = e
+                    && edge::in_register(*src)
+                    && let Some(nb) = inn.narrow.get(k)
+                    && let Some(v) = text.var(*src)
+                {
+                    text.vars.insert(*src, v & low(*nb));
+                }
             }
         }
         if let Some((k, c, n)) = own.filter(|f| edge::in_register(f.0)) {
             let v = text.var(k).unwrap_or(0);
             text.vars.insert(k, edge::under(v, c, n) & mask);
         }
-        if L::scans(code)
+        if scan.has_bit_scan
             && let Some((c, taken)) = self.guard(b)
             && text.cond(c) == Some(!taken)
             && !text.steer(c, taken, inn)
@@ -3151,22 +3154,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             };
             emu.set_register(name, v & mask);
         }
-        let whole = L::whole_lanes(code);
-        text.vecs.reserve(self.vectors.len());
+        text.vectors = &self.vectors;
         for (n, &k) in self.vectors.iter().enumerate() {
-            let lo = text.drawn(k);
-            let mut v = u128::from(lo);
-            if whole {
-                v |= u128::from(mix(lo)) << 64;
-            }
-            text.vars.insert(k, lo);
-            text.vecs.insert(k, v);
-            emu.set_vector(n, v);
+            text.vars.remove(&k);
+            emu.set_vector(n, text.drawn_vector(k));
         }
-        for (n, &k) in self.vectors.iter().enumerate() {
-            let Some(e) = inn.vals.get(&k) else { continue };
-            if let Some(v) = text.vec(e).or_else(|| text.eval(e).map(u128::from)) {
-                emu.set_vector(n, v);
+        if !inn.vals.is_empty() {
+            for (n, &k) in self.vectors.iter().enumerate() {
+                let Some(e) = inn.vals.get(&k) else { continue };
+                if let Some(v) = text.vec(e).or_else(|| text.eval(e).map(u128::from)) {
+                    emu.set_vector(n, v);
+                }
             }
         }
         let mut pending = FxHashSet::default();
@@ -3198,9 +3196,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 }
             }
         }
-        emu.stop_at(Some(end.stop::<L>()));
+        let stop = end.stop::<L>();
+        emu.stop_at(Some(stop));
         let run = emu.run(block.start);
-        ran_to(&run, end.stop::<L>(), block.start..block.end)?;
+        ran_to(&run, stop, block.start..block.end)?;
         let written: FxHashSet<u64> = run.history.iter().map(|x| x.addr).collect();
         text.rsp = emu.register(<L::Rig<'p> as Bench>::SP);
         let frame = (sp0, rsp, mask);
@@ -3223,7 +3222,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         for e in &self.effects[b] {
             self.replay_effect(&mut t, start, end, block, e, out);
         }
-        t.text.flag_setters = (Vec::new(), Vec::new());
+        t.text.flag_setters = (&[], &[]);
         let last = end.last();
         t.called |= last.is_some_and(|i| L::transfer(&i) == Transfer::Call);
         let last = last.as_ref().map_or(start, L::start);

@@ -387,7 +387,11 @@ impl RelocSites {
     /// * `program` - The loaded image.
     /// * `words` - Its relocated words.
     pub(super) fn new(program: &Program, words: RelocWords) -> Self {
-        let mut bits = Bits::new(program);
+        let mut bits = if words.is_empty() {
+            Bits::default()
+        } else {
+            Bits::new(program)
+        };
         for &va in words.as_slice() {
             bits.put(va, true);
         }
@@ -685,7 +689,7 @@ fn set_range(bits: &mut [u64], lo: u64, hi: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddrSet, Bits, Covered, Span};
+    use super::{AddrSet, Bits, Covered, RelocSites, RelocWords, Span};
     use crate::analysis::{BasicBlock, BlockTerm};
     use crate::program::{Arch, Program, Section};
 
@@ -861,6 +865,19 @@ mod tests {
             Section::mapped(".b", 0x2000_1000, 0x1000, 0x1000, false, true),
         ];
         Program::raw(vec![0xcc; 0x2000], Arch::X86_64, 0, Some(0x1000), sections)
+    }
+
+    /// An image without relocations needs no bits even for mapped code.
+    ///
+    /// # Panics
+    ///
+    /// When a bitmap is allocated or a site is reported.
+    #[test]
+    fn an_empty_relocation_list_uses_no_bitmap() {
+        let sites = RelocSites::new(&wide(), RelocWords::new(Vec::new()));
+        assert_eq!(sites.bits.words.capacity(), 0);
+        assert!(!sites.contains(0x1000));
+        assert!(!sites.contains(0x3000));
     }
 
     /// Checks the strict successor across a hole and at the final address.

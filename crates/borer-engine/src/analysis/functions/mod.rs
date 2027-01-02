@@ -643,11 +643,11 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     incomplete |= st.run_guesses(ptr_seeds, Seed::Pointer);
     phases.mark("discover pointer seeds");
     let covered = st.take_covered();
-    let spans = Covered::ranges(program, &st.functions);
-    let mut reloc: Vec<u64> = reloc_seeds(program, reloc_sites.words(), &covered)
-        .into_iter()
-        .filter(|&p| !spans.contains(p) && st.fresh(p))
-        .collect();
+    let mut reloc = reloc_seeds(program, reloc_sites.words(), &covered);
+    if !reloc.is_empty() {
+        let spans = Covered::ranges(program, &st.functions);
+        reloc.retain(|&p| !spans.contains(p) && st.fresh(p));
+    }
     st.covered = Some(covered);
     dedup_sorted(&mut reloc);
     incomplete |= st.run_guesses(reloc, Seed::Reloc);

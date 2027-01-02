@@ -2,9 +2,12 @@
 //! per command.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
+use borer::index::CodeIndex;
 use borer_engine::analysis::project::skipped_classes;
 use borer_engine::analysis::{
     Analysis, Analyzed, Overlay, ResolveError, decompile, hex_address, render, resolve_suggesting,
@@ -59,10 +62,9 @@ pub(super) fn open(args: &[String], load: &Loading) -> anyhow::Result<(Arc<Packs
         .with_context(|| needs_a_binary(args.first().map_or("", String::as_str)))?;
     let file = std::path::Path::new(path);
     let max_file = crate::tools::load::configured_max_file();
-    crate::term::busy(
-        &format!("loading {}", file_name(file)),
-        &head_bytes(file, max_file),
-    );
+    crate::term::busy(&format!("loading {}", file_name(file)), || {
+        head_bytes(file, max_file)
+    });
     let (program, note) = crate::tools::load::load_program(file, apply_pdb, layout, max_file)
         .with_context(|| format!("loading {}", short_path(path)))?;
     if let Some(note) = note {
@@ -321,17 +323,53 @@ impl Session {
     /// When the engine does not do `feature` with the architecture
     /// ([`Program::refuses`]).
     pub(super) fn analysis(&self, feature: Feature) -> anyhow::Result<Analysis> {
-        if let Some(why) = self.program.refuses(feature) {
-            bail!("{why}");
-        }
+        self.require(feature)?;
+        Ok(self.compute())
+    }
+
+    /// Takes the project's analysis or computes one after the command
+    /// has checked that its feature is available.
+    fn compute(&self) -> Analysis {
         if let Some(ready) = self.ready.take() {
-            return Ok(ready);
+            return ready;
         }
-        crate::term::busy(&format!("analyzing {}", file_name(&self.program.path)), &[]);
-        Ok(Analysis::compute_with(
-            &self.program,
-            Arc::clone(&self.packs),
-        ))
+        crate::term::busy(
+            &format!("analyzing {}", file_name(&self.program.path)),
+            Vec::new,
+        );
+        Analysis::compute_with(&self.program, Arc::clone(&self.packs))
+    }
+
+    /// Reads the index, analyzing only on a miss. The reported indexing
+    /// time includes the cache lookup and excludes the analysis.
+    ///
+    /// # Returns
+    ///
+    /// The index, its path, and the indexing time, or `None` for that
+    /// time when the index was read from the cache.
+    ///
+    /// # Errors
+    ///
+    /// When decompilation is unavailable or the index cannot be built
+    /// and stored.
+    pub(super) fn index(&self) -> anyhow::Result<(Arc<CodeIndex>, PathBuf, Option<Duration>)> {
+        self.require(Feature::Decompile)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the CLI tells the user how long indexing took"
+        )]
+        let start = std::time::Instant::now();
+        let mut analysis_time = Duration::ZERO;
+        let (index, path, built) =
+            borer::index::load_or_analyze(&self.program, &self.packs, || {
+                let before = start.elapsed();
+                let analysis = self.compute();
+                analysis_time = start.elapsed().saturating_sub(before);
+                analysis
+            })
+            .map_err(anyhow::Error::msg)?;
+        let elapsed = built.then(|| start.elapsed().saturating_sub(analysis_time));
+        Ok((index, path, elapsed))
     }
 
     /// Returns the analysis the project was held to the code with
@@ -387,15 +425,17 @@ impl Session {
         Ok(render::symbol_rows(&self.program, &known, None, filter, offset, limit).spell())
     }
 
-    /// Says why the engine cannot discover the program's functions, for a
-    /// command that read managed code through an empty analysis
-    /// ([`Self::analysis_or_empty`]) and found none to answer from.
+    /// Checks the architecture before a command reads code or its index.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - The stage the command reads, as in [`Self::analysis`].
     ///
     /// # Errors
     ///
-    /// When the engine does not disassemble the architecture.
-    fn discovers(&self) -> anyhow::Result<()> {
-        match self.program.refuses(Feature::Discover) {
+    /// When the architecture does not support that stage.
+    fn require(&self, feature: Feature) -> anyhow::Result<()> {
+        match self.program.refuses(feature) {
             Some(why) => bail!("{why}"),
             None => Ok(()),
         }
@@ -475,7 +515,7 @@ impl Session {
         if let Some(token) = managed::il_method_named(&self.program, text, va) {
             return il(&a, token).map_err(anyhow::Error::msg);
         }
-        self.discovers()?;
+        self.require(Feature::Discover)?;
         let entry = entry_at(&self.program, &a, self.resolve(&a, text)?)?;
         native(&a, entry).context("no function at address")
     }
@@ -544,7 +584,7 @@ impl Session {
             )
             .map_err(anyhow::Error::msg);
         }
-        self.discovers()?;
+        self.require(Feature::Discover)?;
         let va = self.resolve(&a, text)?;
         Ok(render::xrefs_tsv(
             &self.program,

@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Checks that indexing a plain C addition preserves the checked answer byte for byte.
+///
+/// The function loads its first stack argument into `eax`, adds the second and returns.
+#[test]
+fn plain_c_index_text_matches_the_checked_answer() {
+    use borer_engine::analysis::decompile::{Detail, answer, decompile_shown_all};
+
+    let p = image(&[0x8b, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0xc3]);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let indexed = decompile_shown_all(&p, &a, &o, &[0x401000]);
+    let checked = answer(&p, &a, &o, 0x401000, Detail::Full);
+    assert!(checked.as_ref().is_some_and(|s| s.ends_with('\n')));
+    assert_eq!(indexed, [checked]);
+}
+
 /// A guarded assert names the variable it tests: `if (a1 == 0) {
 /// assert("reader.isvalid()", "x.cc", 7); }` makes `a1` `reader` in the
 /// signature and the body.

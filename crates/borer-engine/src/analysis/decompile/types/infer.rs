@@ -497,6 +497,43 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
     ty
 }
 
+/// Marks the names read only through signed casts, dropping those read
+/// any other way. A write or a 32-bit return gives no evidence either way.
+///
+/// # Arguments
+///
+/// * `lines` - The function, including declarations and signature.
+/// * `reads` - The declared unsigned 32-bit names, initially all unread.
+pub(super) fn mark_signed_reads(lines: &[String], reads: &mut BTreeMap<&str, bool>) {
+    const WRITES: [&str; 5] = [" = ", " += ", " -= ", "++", "--"];
+    let returns32 = signature_result(lines)
+        .and_then(scalar_width)
+        .is_some_and(|w| matches!(w, "int32_t" | "uint32_t"));
+    for line in lines
+        .iter()
+        .filter(|l| !l.starts_with("//") && !declares(l))
+    {
+        for name in tokens(line) {
+            let Some(read) = reads.get_mut(name) else {
+                continue;
+            };
+            let Some(span) = line.substr_range(name) else {
+                reads.clear();
+                return;
+            };
+            let head = &line[..span.start];
+            let tail = &line[span.end..];
+            let returned = returns32 && head.trim() == "return" && tail.starts_with(';');
+            let written = WRITES.iter().any(|w| tail.starts_with(w)) && !head.ends_with(['*', '&']);
+            if head.ends_with("(int32_t)") {
+                *read = true;
+            } else if !returned && !written {
+                reads.remove(name);
+            }
+        }
+    }
+}
+
 /// Returns the `uint64_t` registers and variables whose uses agree on a
 /// narrower type ([`inferred_type_on`]), with that type.
 ///
@@ -512,7 +549,7 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
 ///
 /// Each such name in the order the declarations list it.
 pub(super) fn narrowed_words(lines: &mut [String]) -> Vec<(String, &'static str)> {
-    let names = uint64_names(lines);
+    let names = uint64_names(lines.iter());
     if names.is_empty() {
         return Vec::new();
     }
@@ -787,8 +824,8 @@ thread_local! {
     static DECLARATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The type and names of a declaration line with no initializer, call or
-/// pointer: `uint8_t a, b;`.
+/// Returns the type and plain names in a declaration without an initializer
+/// or call. In `uint8_t a, *p, b;` only `a` and `b` have the stated width.
 ///
 /// # Arguments
 ///
@@ -802,12 +839,52 @@ fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
         .unwrap_or(line)
         .trim()
         .strip_suffix(';')?;
-    if code.contains(['=', '(', '*']) {
+    if code.contains(['=', '(']) {
         return None;
     }
-    let mut names = code.split(", ");
-    let (ty, first) = names.next()?.rsplit_once(' ')?;
-    Some((ty.trim(), std::iter::once(first).chain(names)))
+    let mut names = code.split(',').map(str::trim);
+    let head = names.next()?;
+    let (ty, first) = match head.find('*') {
+        Some(at) => head.split_at(at),
+        None => head.rsplit_once(' ')?,
+    };
+    let plain = std::iter::once(first).chain(names).filter(|n| is_ident(n));
+    Some((ty.trim(), plain))
+}
+
+/// Returns the declared widths of integers used by the zero test pass.
+///
+/// # Arguments
+///
+/// * `text` - The function.
+pub(super) fn integer_widths(text: &str) -> BTreeMap<&str, u8> {
+    let mut out = BTreeMap::new();
+    let width = |ty: &str| match ty {
+        "uint64_t" | "int64_t" => Some(64),
+        _ => integer_bits(ty),
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((ty, names)) = declaration(trimmed)
+            && let Some(bits) = width(ty)
+        {
+            out.extend(names.map(|n| (n, bits)));
+        }
+        let Some(range) = signature::parameter_range(trimmed) else {
+            continue;
+        };
+        for param in trimmed[range].split(',') {
+            let Some((ty, name)) = param.trim().rsplit_once(' ') else {
+                continue;
+            };
+            if let Some(bits) = width(ty.trim())
+                && is_ident(name)
+            {
+                out.insert(name, bits);
+            }
+        }
+    }
+    out
 }
 
 /// The narrow integer a C type name denotes, as [`inferred_type_on`] spells it.
