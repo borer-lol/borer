@@ -98,7 +98,7 @@ enum Start {
     OpensNext,
     /// Line `k` holds a `?`.
     Choice,
-    /// Line `k` holds a helper's name ([`kept::SPELLED`]).
+    /// Line `k` may call a helper ([`kept::unspell`]).
     Helper,
 }
 
@@ -164,7 +164,7 @@ struct Facts {
     opens_next: bool,
     /// The line holds a `?`.
     choice: bool,
-    /// The line holds a helper's name ([`kept::SPELLED`]).
+    /// The line holds `min(` or `max(`, including `umin(` and `umax(`.
     helper: bool,
 }
 
@@ -187,7 +187,7 @@ impl Facts {
             closer: Closer::of(lines, k),
             opens_next: opens(k + 1),
             choice: line.contains('?'),
-            helper: kept::SPELLED.iter().any(|(name, ..)| line.contains(name)),
+            helper: line.contains("min(") || line.contains("max("),
         }
     }
 }
@@ -481,7 +481,8 @@ const FRAME: [&str; 3] = ["local_", "arg_", "home_"];
 ///
 /// # Returns
 ///
-/// Whether the statement was rewritten.
+/// Whether the statement was rewritten. A failed match leaves all lines
+/// untouched so [`kept::unspell`] can try a candidate in place.
 fn clamp_hoist(lines: &mut Vec<String>, k: usize) -> bool {
     let Some(line) = lines.get(k).filter(|l| l.trim().ends_with(';')) else {
         return false;
@@ -1394,7 +1395,7 @@ fn only_assign(
 /// The type text, or `None` when no single declaration names it.
 pub(in crate::analysis::decompile) fn decl_type(lines: &[String], name: &str) -> Option<String> {
     let mut found = None;
-    for line in lines {
+    for line in lines.iter().filter(|l| l.contains(name)) {
         let trimmed = line.trim();
         let raw = trimmed.strip_prefix("// signature:").map_or_else(
             || trimmed.split("//").next().unwrap_or("").trim(),
