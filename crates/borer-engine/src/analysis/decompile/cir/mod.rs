@@ -476,13 +476,11 @@ pub(super) enum BinOp {
     Or,
 }
 
-/// An expression with its C type and provenance.
+/// An expression with its provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Expr {
     /// What the expression is.
     pub(super) kind: ExprKind,
-    /// The type C's rules give it, `None` until a typed lowering builds it.
-    pub(super) ty: Option<CTy>,
     /// The code it came from.
     pub(super) prov: Prov,
 }
