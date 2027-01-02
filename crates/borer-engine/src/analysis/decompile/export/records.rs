@@ -462,11 +462,12 @@ fn naming_lines(definition: &str) -> BTreeMap<&str, Vec<DefLine>> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::ring;
-    use super::super::{Library, Sink, cores, export, export_with};
+    use super::super::{Hoisted, Library, Rendered, Sink, cores, export, export_with};
     use super::{
         DefLine, Home, RECORD_STARTS_MAX, Record, Role, SinkLine, block, declared, local_homes,
         naming_lines,
     };
+    use crate::analysis::decompile::origin::{Spelled, Traced};
     use crate::analysis::protos::{Var, VarKey};
     use crate::analysis::{Analysis, Overlay};
     use crate::isa::a32::{Mode, Modes};
@@ -488,6 +489,81 @@ mod tests {
         let len = u64::try_from(code.len()).expect("a small image");
         let text = Section::mapped(".text", 0x1000, 0, len, false, true);
         Program::raw(code, arch, 0, Some(0x1000), vec![text])
+    }
+
+    /// Returns the record of a synthetic rendering after [`Hoisted::add`].
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The rendering of `f`.
+    /// * `spelled` - Which statements the block spells.
+    fn added(text: String, spelled: &Spelled) -> Record {
+        let p = image(vec![0xc3], Arch::X86_64); // ASM: ret
+        let a = Analysis::compute(&p);
+        let (text, origins) = Traced::seeded(text, Some(spelled)).into_parts();
+        let rendered = Rendered {
+            text,
+            origins,
+            realigned: BTreeSet::new(),
+        };
+        let mut h = Hoisted::default();
+        let mut out = String::new();
+        h.add("f", 0x1000, Some(&rendered.text), &mut out);
+        let mut budget = super::starts_budget(&p);
+        super::super::recorded(
+            (&p, &a, &Overlay::default()),
+            0x1000,
+            "f",
+            (&rendered, &out),
+            &h.functions,
+            &mut budget,
+        )
+        .0
+    }
+
+    /// Checks that splitting the locals preserves the known lines of a body
+    /// too long for the edit script, leaving ambiguous statements unknown.
+    ///
+    /// # Panics
+    ///
+    /// When any line other than the label and return names the block, or
+    /// either loses it.
+    #[test]
+    fn a_long_body_keeps_its_origins_after_declarations_split() {
+        let calls = "consume();\n".repeat(2100);
+        let text = format!(
+            "// f @ 0x1000\n// signature: uint64_t f(void)\nuint64_t left, right;\n\nL_1000:\n{calls}return 7;\n"
+        );
+        let spelled = [
+            ("consume();".to_owned(), None),
+            ("return 7;".to_owned(), Some(0x1000)),
+        ];
+        let r = added(text, &spelled.into());
+        assert_eq!(
+            r.lines,
+            [(DefLine(6), 0x1000), (DefLine(2107), 0x1000)].into()
+        );
+    }
+
+    /// Checks that removing leading blanks and rewriting a global as
+    /// `extern` leaves only the unchanged lines placed.
+    ///
+    /// # Panics
+    ///
+    /// When the rewritten global inherits its input's origin or either
+    /// of its neighbors shifts.
+    #[test]
+    fn a_rewritten_global_has_no_origin() {
+        let global = "uint64_t counter; // @ 0x80";
+        let text = format!(
+            "// f @ 0x1000\n// signature: uint64_t f(void)\n\n\nL_1000:\n{global}\nreturn counter;\n"
+        );
+        let spelled = [
+            (global.to_owned(), Some(0x1000)),
+            ("return counter;".to_owned(), Some(0x1000)),
+        ];
+        let r = added(text, &spelled.into());
+        assert_eq!(r.lines, [(DefLine(3), 0x1000), (DefLine(5), 0x1000)].into());
     }
 
     /// Returns the definitions an export recording on `cores` workers

@@ -403,7 +403,7 @@ impl Origins {
     /// the caller's cancel flag is raised ([`Cancel`]), as
     /// [`Self::carried`] answers, and when the map is not of as many lines
     /// as `text`, which is a bug a debug build stops on.
-    fn through(&self, map: &LineMap, text: &str) -> Self {
+    pub(super) fn through(&self, map: &LineMap, text: &str) -> Self {
         let n = text.lines().count();
         debug_assert_eq!(map.0.len(), n, "the map of another text");
         if map.0.len() != n || !self.known() || Cancel::raised() {

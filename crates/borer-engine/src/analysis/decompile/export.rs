@@ -38,6 +38,7 @@
 pub mod records;
 
 use super::Origins;
+use super::origin::LineMap;
 use super::{Analysis, BTreeMap, BTreeSet, Function, Overlay, Program, name_of};
 use crate::analysis::NameSource;
 use crate::cancel::Cancel;
@@ -554,6 +555,31 @@ impl<'t> Split<'t> {
         }
     }
 
+    /// Carries the origins of the body lines [`Hoisted::add`] copied.
+    ///
+    /// After any leading blanks it skips, the writer emits one line per
+    /// body line through the end. Count back from its closing brace so
+    /// hoisted and split declarations cannot shift the match. A global
+    /// rewritten as an extern or a comment carries no origin.
+    ///
+    /// # Arguments
+    ///
+    /// * `origins` - The origins of the text before the split.
+    /// * `definition` - The definition from its head to its final blank line.
+    fn origins(&self, origins: &Origins, definition: &str) -> Origins {
+        let mut map = LineMap(vec![None; definition.lines().count()]);
+        let mut output = map.0.iter_mut().rev().zip(definition.lines().rev());
+        if let (Some((_, "")), Some((_, "}"))) = (output.next(), output.next()) {
+            let body = self.lines.iter().enumerate().skip(self.decls_end).rev();
+            for ((slot, line), (i, &old)) in output.zip(body) {
+                if !old.is_empty() && line.strip_prefix("  ") == Some(old) {
+                    *slot = Some(i);
+                }
+            }
+        }
+        origins.through(&map, definition)
+    }
+
     /// Returns the declarations the definition keeps as its locals, in
     /// order: those [`classify`] hoists none of.
     ///
@@ -846,11 +872,11 @@ fn recorded(
 ) -> (Record, usize) {
     let skip = added.lines().take_while(|l| l.starts_with("//")).count();
     let definition = added.split_inclusive('\n').skip(skip).collect::<String>();
+    let split = Split::of(name, &rendered.text);
     let origins = rendered
         .origins
         .as_ref()
-        .map_or_else(Origins::default, |o| o.carried(&rendered.text, &definition));
-    let split = Split::of(name, &rendered.text);
+        .map_or_else(Origins::default, |o| split.origins(o, &definition));
     let locals = split.locals(functions);
     let bare = super::expr_render::bare(name);
     let w = records::Written {
