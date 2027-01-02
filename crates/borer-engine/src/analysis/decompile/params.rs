@@ -872,7 +872,7 @@ pub(super) fn shape_of(
         .max()
         .map_or(0, |p| p + 1);
     let loaded = stack_params_read(ctx, code, succs, entry);
-    let (own, loaded) = go_homes::counts(ctx, f, code.get(entry).map(Vec::as_slice), loaded);
+    let (own, loaded) = go_homes::counts(ctx, f, code, succs, loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
         0

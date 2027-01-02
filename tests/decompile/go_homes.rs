@@ -3,6 +3,35 @@
 use crate::decompiled::decompiled;
 use crate::go_stack::amd64;
 
+/// Both exits save the incoming register. A partial write on either exit
+/// must leave the potential tenth argument in the signature.
+#[test]
+fn both_arms_of_a_go_guard_must_cover_the_home() {
+    let code = [
+        0x49, 0x3b, 0x66, 0x10, // ASM: cmp rsp,[r14+16]
+        0x76, 0x0a, // ASM: jbe slow
+        0x48, 0x89, 0x44, 0x24, 8, // ASM: mov [rsp+8],rax
+        0x48, 0x83, 0xc0, 3, 0xc3, // ASM: add rax,3; ret
+        0x48, 0x89, 0x44, 0x24, 8, // ASM: slow: mov [rsp+8],rax
+        0xe8, 7, 0, 0, 0, // ASM: call runtime.morestack_noctxt
+        0x48, 0x8b, 0x44, 0x24, 8, // ASM: mov rax,[rsp+8]
+        0xeb, 0xdf, // ASM: jmp entry
+        0xc3, // ASM: ret
+    ];
+    let funcs = [(0, "main.guard"), (33, "runtime.morestack_noctxt")];
+    let text = decompiled(&amd64(&code, &funcs), 0x1000);
+    assert!(
+        text.contains("main_guard(uint64_t a1)") && text.contains("+ 3"),
+        "{text}"
+    );
+    for i in [6, 16] {
+        let mut partial = code;
+        partial[i] = 0x40;
+        let text = decompiled(&amd64(&partial, &funcs), 0x1000);
+        assert!(text.contains("a10"), "{i}: {text}");
+    }
+}
+
 /// A framed leaf saves its register arguments in the caller's frame.
 /// Both its signature and its call take exactly those two registers.
 #[test]

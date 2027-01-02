@@ -163,32 +163,7 @@ pub(super) fn stack_check(
         }
         _ => (first, None),
     };
-    let [setup @ .., cmp, jbe] = guard else {
-        return None;
-    };
-    let reg = cmp.op0_register();
-    let sp = match (large, setup, reg) {
-        (None, [], Register::RSP) | (Some(_), [], Register::R12) => true,
-        (None, [lea], Register::R12) => {
-            lea.mnemonic() == Mnemonic::Lea
-                && lea.op0_register() == reg
-                && lea.memory_base() == Register::RSP
-                && lea.memory_index() == Register::None
-                && lea.memory_displacement64().cast_signed() < 0
-        }
-        _ => false,
-    };
-    if !sp
-        || cmp.mnemonic() != Mnemonic::Cmp
-        || cmp.op1_kind() != OpKind::Memory
-        || cmp.memory_base() != Register::R14
-        || cmp.memory_index() != Register::None
-        || cmp.memory_displacement64() != 0x10
-        || cmp.segment_prefix() != Register::None
-        || jbe.condition_code() != ConditionCode::be
-    {
-        return None;
-    }
+    let (reg, jbe) = guard_branch(guard, large.is_some())?;
     let slow = lift::near_target(jbe)?;
     if slow <= jbe.next_ip() {
         return None;
@@ -213,4 +188,44 @@ pub(super) fn stack_check(
         underflow: large.map(|(_, jb)| jb.ip()),
         note: format!("{note}cmp {reg}, [r14+0x10]; jbe {callee}"),
     })
+}
+
+/// Matches the complete compare block, including any stack adjustment.
+///
+/// # Arguments
+///
+/// * `guard` - The instructions ending in the guard branch.
+/// * `large` - Whether an earlier block already subtracted the frame size.
+///
+/// # Returns
+///
+/// The compared register and branch instruction, or `None` on any other code.
+pub(super) fn guard_branch(guard: &[Instruction], large: bool) -> Option<(Register, &Instruction)> {
+    let [setup @ .., cmp, jbe] = guard else {
+        return None;
+    };
+    let reg = cmp.op0_register();
+    let sp = match (large, setup, reg) {
+        (false, [], Register::RSP) | (true, [], Register::R12) => true,
+        (false, [lea], Register::R12) => {
+            lea.mnemonic() == Mnemonic::Lea
+                && lea.op0_register() == reg
+                && lea.memory_base() == Register::RSP
+                && lea.memory_index() == Register::None
+                && lea.memory_displacement64().cast_signed() < 0
+        }
+        _ => false,
+    };
+    if !sp
+        || cmp.mnemonic() != Mnemonic::Cmp
+        || cmp.op1_kind() != OpKind::Memory
+        || cmp.memory_base() != Register::R14
+        || cmp.memory_index() != Register::None
+        || cmp.memory_displacement64() != 0x10
+        || cmp.segment_prefix() != Register::None
+        || jbe.condition_code() != ConditionCode::be
+    {
+        return None;
+    }
+    Some((reg, jbe))
 }
