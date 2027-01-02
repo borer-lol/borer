@@ -1,5 +1,33 @@
 use super::quiet_zero_tests;
 
+/// A cast on a wide parameter or local stays even after another cast on
+/// the same line goes. Header comments and empty lines stay in place.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn mixed_zero_tests_keep_the_wide_casts() {
+    let text = concat!(
+        "// signature: int f(uint64_t a1)\r\n",
+        "// (uint8_t)x == 0\r\n",
+        "int64_t y, z;\r\n\r\n",
+        "if ((int8_t)g() == 0 && (uint16_t)a1 != 0 && (int32_t)z == 0) {\r\n",
+        "  return (uint32_t)(x + 1) != 0 || (uint8_t)x == 0;\r\n",
+        "}",
+    );
+    let want = concat!(
+        "// signature: int f(uint64_t a1)\n",
+        "// (uint8_t)x == 0\n",
+        "int64_t y, z;\n\n",
+        "if (g() == 0 && (uint16_t)a1 != 0 && (int32_t)z == 0) {\n",
+        "  return (uint32_t)(x + 1) != 0 || x == 0;\n",
+        "}\n",
+    );
+    assert_eq!(quiet_zero_tests(text), want);
+    assert_eq!(quiet_zero_tests(""), "");
+}
+
 /// A zero test of a call drops the register cast. A `uint64_t` the
 /// function also uses whole keeps it, and a store of a parameter at 32
 /// bits declares the parameter at that width.

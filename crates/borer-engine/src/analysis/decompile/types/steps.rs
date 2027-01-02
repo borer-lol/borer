@@ -854,6 +854,27 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
 
+    /// Pointer and address edits share one line. Byte addresses stay as
+    /// they are, and the pass terminates even an empty text.
+    #[test]
+    fn byte_arithmetic_keeps_the_line_breaks_and_the_byte_addresses() {
+        let rewrite = |text| super::super::byte_arithmetic(text, "uint64_t");
+        let text = concat!(
+            "// signature: int f(uint32_t *p)\r\n",
+            "char c;\r\nint x;\r\n\r\n",
+            "  // p + 1\r\n",
+            "return g(p + 1, &x + 2, &c + 3);",
+        );
+        let want = concat!(
+            "// signature: int f(uint32_t *p)\n",
+            "char c;\nint x;\n\n",
+            "  // p + 1\n",
+            "return g((uintptr_t)p + 1, (uintptr_t)&x + 2, &c + 3);\n",
+        );
+        assert_eq!(rewrite(text), want);
+        assert_eq!(rewrite(""), "\n");
+    }
+
     /// An integer and a pointer to a byte step bytes in both dialects, a
     /// `void *` only in GNU C, and a wider pointer, a float and an unknown
     /// type in neither.

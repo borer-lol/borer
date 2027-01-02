@@ -1,6 +1,9 @@
 //! Types read back from the text: the classes calls return, parameter and local
 //! declarations, and value widths.
 
+use std::borrow::Cow;
+use std::cell::LazyCell;
+
 use super::ctext::{CTy, named_type};
 use super::*;
 use crate::analysis::protos::local_depth;
@@ -385,6 +388,9 @@ const SCALARS: [(&[&str], &str, u64); 10] = [
 /// local is a `uint32_t`, and takes the same cast unless it is declared a
 /// byte: `(uintptr_t)&local_28 + eax`.
 ///
+/// Each line stays borrowed until its first edit. Only an address in a
+/// sum needs the function's byte declarations.
+///
 /// # Arguments
 ///
 /// * `text` - A decompiled function, header lines first.
@@ -396,20 +402,26 @@ const SCALARS: [(&[&str], &str, u64); 10] = [
 /// The text with the typed pointers' arithmetic in bytes.
 pub(super) fn byte_arithmetic(text: &str, word: &str) -> String {
     let typed = typed_pointers(text);
-    let bytes = byte_variables(text);
+    let bytes = LazyCell::new(|| byte_variables(text));
     let word = if word == "uint32_t" { 4 } else { 8 };
-    let mut out: Vec<String> = text.lines().map(str::to_owned).collect();
-    for line in out.iter_mut().filter(|l| !l.trim_start().starts_with("//")) {
-        for (var, ty) in &typed {
-            if line.contains(var.as_str()) {
-                *line = bytes_of(line, var, ty, word);
+    let mut out = String::with_capacity(text.len() + 1);
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut line = Cow::Borrowed(line);
+        if !line.trim_start().starts_with("//") {
+            for (var, ty) in &typed {
+                if line.contains(var.as_str()) {
+                    bytes_of(&mut line, var, ty, word);
+                }
             }
+            addresses_in(&mut line, |name| bytes.contains(name));
         }
-        if line.contains('&') {
-            *line = addresses_in(line, &bytes);
-        }
+        out.push_str(&line);
     }
-    out.join("\n") + "\n"
+    out.push('\n');
+    out
 }
 
 /// The parameters the signature declares as pointers whose GNU C sums do
@@ -446,12 +458,11 @@ fn summed(head: &str, tail: &str) -> bool {
 ///
 /// # Arguments
 ///
-/// * `line` - One emitted line, not a comment.
-/// * `bytes` - The variables declared as bytes.
-fn addresses_in(line: &str, bytes: &BTreeSet<&str>) -> String {
+/// * `s` - One emitted line, copied only on its first edit.
+/// * `byte` - Whether a variable is declared as a byte.
+fn addresses_in(s: &mut Cow<'_, str>, byte: impl Fn(&str) -> bool) {
     /// The cast that reads an address as a number.
     const CAST: &str = "(uintptr_t)";
-    let mut s = line.to_owned();
     let mut from = 0;
     while let Some(at) = s.get(from..).and_then(|t| t.find('&')).map(|i| from + i) {
         from = at + 1;
@@ -459,18 +470,17 @@ fn addresses_in(line: &str, bytes: &BTreeSet<&str>) -> String {
         let name = &rest[..rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len())];
         let (head, tail) = (&s[..at], &rest[name.len()..]);
         if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            || bytes.contains(name)
             || head.ends_with([')', '&'])
             || tail.starts_with(['-', '.', '['])
-            || in_literal(head)
             || !summed(head, tail)
+            || byte(name)
+            || in_literal(head)
         {
             continue;
         }
         from = at + CAST.len() + 1 + name.len();
-        s.insert_str(at, CAST);
+        s.to_mut().insert_str(at, CAST);
     }
-    s
 }
 
 /// Rewrites one typed pointer's byte arithmetic in one line
@@ -478,11 +488,11 @@ fn addresses_in(line: &str, bytes: &BTreeSet<&str>) -> String {
 ///
 /// # Arguments
 ///
-/// * `line` - One emitted line, not a comment.
+/// * `s` - One emitted line, copied only on its first edit.
 /// * `var` - The pointer.
 /// * `ty` - Its declared type, `T *`.
 /// * `word` - Size in bytes of a pointer.
-fn bytes_of(line: &str, var: &str, ty: &str, word: u64) -> String {
+fn bytes_of(s: &mut Cow<'_, str>, var: &str, ty: &str, word: u64) {
     let pointee = pointee_of(ty).unwrap_or(ty);
     let element = if pointee.ends_with('*') {
         Some((word, None))
@@ -492,8 +502,8 @@ fn bytes_of(line: &str, var: &str, ty: &str, word: u64) -> String {
             .find(|(names, _, _)| names.contains(&pointee))
             .map(|(_, cast, size)| (*size, Some(*cast)))
     };
-    let (mut s, mut from) = (line.to_owned(), 0);
-    while let Some(at) = word_positions(&s, var).into_iter().find(|&p| p >= from) {
+    let mut from = 0;
+    while let Some(at) = word_positions(s, var).into_iter().find(|&p| p >= from) {
         from = at + var.len();
         let (head, tail) = (&s[..at], &s[at + var.len()..]);
         if in_literal(head)
@@ -513,7 +523,7 @@ fn bytes_of(line: &str, var: &str, ty: &str, word: u64) -> String {
                 || format!("{var} = ({ty})((uintptr_t){var} {} {step});", &op[..1]),
                 |n| format!("{var} {op} {n};"),
             );
-            s.replace_range(at.., &new);
+            s.to_mut().replace_range(at.., &new);
             break;
         }
         if let Some((size, Some(cast))) = element
@@ -527,17 +537,16 @@ fn bytes_of(line: &str, var: &str, ty: &str, word: u64) -> String {
         {
             let element = format!("{var}[{sign}{n}]");
             let end = s.len() - rest.len() + close + 1;
-            s.replace_range(start..end, &element);
+            s.to_mut().replace_range(start..end, &element);
             from = start + element.len();
             continue;
         }
         if summed(head, tail) {
             let address = format!("(uintptr_t){var}");
-            s.replace_range(at..at + var.len(), &address);
+            s.to_mut().replace_range(at..at + var.len(), &address);
             from = at + address.len();
         }
     }
-    s
 }
 
 /// The count of `size`-byte elements a byte step spells, when it spells a
@@ -1967,17 +1976,20 @@ pub(super) fn unwrap_parens(line: &str, name: &str) -> String {
 /// keeps the cast, because its high half can be set where the low half is
 /// zero.
 ///
+/// The first zero test of a cast name reads the wide declarations for
+/// the whole pass. Tests of calls need no declarations.
+///
 /// # Arguments
 ///
 /// * `text` - A decompiled function, types already applied.
 pub(super) fn quiet_zero_tests(text: &str) -> String {
-    let wide = wide_names(text);
+    let wide = LazyCell::new(|| wide_names(text));
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        if line.starts_with("//") {
+        if line.starts_with("//") || !line.contains("= 0") {
             out.push_str(line);
         } else {
-            out.push_str(&strip_zero_casts(line, &wide));
+            strip_zero_casts(&mut out, line, |name| wide.contains(name));
         }
         out.push('\n');
     }
@@ -1989,7 +2001,7 @@ pub(super) fn quiet_zero_tests(text: &str) -> String {
 /// # Arguments
 ///
 /// * `text` - The function.
-fn wide_names(text: &str) -> BTreeSet<String> {
+fn wide_names(text: &str) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1998,18 +2010,11 @@ fn wide_names(text: &str) -> BTreeSet<String> {
             .or_else(|| trimmed.strip_prefix("int64_t "))
             .and_then(|r| r.strip_suffix(';'))
         {
-            for name in rest.split(", ") {
-                let name = name.trim();
-                if is_ident(name) {
-                    out.insert(name.to_owned());
-                }
-            }
+            out.extend(rest.split(", ").map(str::trim).filter(|n| is_ident(n)));
         }
-        let Some(sig) = trimmed.strip_prefix("// signature: ") else {
-            continue;
-        };
-        let Some(params) = sig
-            .rsplit_once('(')
+        let Some(params) = trimmed
+            .strip_prefix("// signature: ")
+            .and_then(|sig| sig.rsplit_once('('))
             .and_then(|(_, rest)| rest.rsplit_once(')').map(|(inner, _)| inner))
         else {
             continue;
@@ -2019,20 +2024,21 @@ fn wide_names(text: &str) -> BTreeSet<String> {
                 continue;
             };
             if matches!(ty.trim(), "uint64_t" | "int64_t") && is_ident(name.trim()) {
-                out.insert(name.trim().to_owned());
+                out.insert(name.trim());
             }
         }
     }
     out
 }
 
-/// Removes width casts on zero tests from one line.
+/// Appends one line with redundant width casts on zero tests removed.
 ///
 /// # Arguments
 ///
-/// * `line` - One line.
-/// * `wide` - Names still declared as a 64-bit integer.
-fn strip_zero_casts(line: &str, wide: &BTreeSet<String>) -> String {
+/// * `out` - The text so far.
+/// * `rest` - One line.
+/// * `wide` - Whether a name is still declared as a 64-bit integer.
+fn strip_zero_casts(out: &mut String, mut rest: &str, wide: impl Fn(&str) -> bool) {
     const CASTS: [&str; 6] = [
         "(uint32_t)",
         "(int32_t)",
@@ -2041,16 +2047,10 @@ fn strip_zero_casts(line: &str, wide: &BTreeSet<String>) -> String {
         "(uint8_t)",
         "(int8_t)",
     ];
-    if !line.contains("= 0") {
-        return line.to_owned();
-    }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some((at, cast)) = CASTS
-        .iter()
-        .filter_map(|cast| rest.find(cast).map(|at| (at, *cast)))
-        .min_by_key(|(at, _)| *at)
-    {
+    while let Some((at, cast)) = rest.match_indices('(').find_map(|(at, _)| {
+        let tail = rest.get(at..)?;
+        Some((at, CASTS.into_iter().find(|&c| tail.starts_with(c))?))
+    }) {
         let after = rest.get(at + cast.len()..).unwrap_or("");
         let Some(end) = operand_end(after) else {
             out.push_str(rest.get(..at + 1).unwrap_or(rest));
@@ -2061,8 +2061,7 @@ fn strip_zero_casts(line: &str, wide: &BTreeSet<String>) -> String {
         let following = after.get(end..).unwrap_or("").trim_start();
         let zero = following.starts_with("== 0") || following.starts_with("!= 0");
         let call = operand.contains('(') && !operand.starts_with('(');
-        let bare = is_ident(operand);
-        let drop_cast = zero && (call || (bare && !wide.contains(operand)));
+        let drop_cast = zero && (call || (is_ident(operand) && !wide(operand)));
         out.push_str(rest.get(..at).unwrap_or(""));
         if !drop_cast {
             out.push_str(cast);
@@ -2071,7 +2070,6 @@ fn strip_zero_casts(line: &str, wide: &BTreeSet<String>) -> String {
         rest = after.get(end..).unwrap_or("");
     }
     out.push_str(rest);
-    out
 }
 
 /// The end of a name, a call, or a parenthesized expression at the start of
