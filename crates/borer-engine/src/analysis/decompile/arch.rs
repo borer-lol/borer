@@ -247,7 +247,7 @@ pub(super) trait Lifter {
         entry: u64,
         code: &[Vec<Self::Insn>],
         idx: &BTreeMap<u64, usize>,
-    ) -> Option<(u64, String)>;
+    ) -> Option<GoCheck>;
 
     /// Reads what the function takes, once per function and overlay where
     /// the memo has it.
@@ -440,8 +440,8 @@ impl Lifter for X86 {
         entry: u64,
         code: &[Vec<Instruction>],
         idx: &BTreeMap<u64, usize>,
-    ) -> Option<(u64, String)> {
-        go_stack_check(ctx, entry, code, idx)
+    ) -> Option<GoCheck> {
+        go::stack_check(ctx, entry, code, idx)
     }
 
     fn shape(
@@ -567,7 +567,7 @@ impl Lifter for A64 {
         entry: u64,
         code: &[Vec<a64::Insn>],
         idx: &BTreeMap<u64, usize>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<GoCheck> {
         lift_a64::go_check(ctx, entry, code, idx)
     }
 
@@ -693,7 +693,7 @@ impl Lifter for A32 {
         _entry: u64,
         _code: &[Vec<a32::Insn>],
         _idx: &BTreeMap<u64, usize>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<GoCheck> {
         None
     }
 
@@ -820,7 +820,7 @@ impl Lifter for Rv {
         _entry: u64,
         _code: &[Vec<rv::Insn>],
         _idx: &BTreeMap<u64, usize>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<GoCheck> {
         None
     }
 

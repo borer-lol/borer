@@ -51,6 +51,7 @@ pub(crate) mod floats;
 mod format;
 mod frame;
 mod globals;
+mod go;
 mod guarded;
 mod header;
 mod helper;
@@ -120,6 +121,7 @@ use emit::*;
 pub use enums::*;
 use fields::*;
 pub use finish::*;
+use go::GoCheck;
 use kept::{Cut, Declared, LINE_MAX, Operand, fates};
 use line::*;
 pub(crate) use literal::empty_literal_at;
@@ -237,7 +239,7 @@ struct Ctx<'a> {
     handler_slots: BTreeSet<i64>,
     /// A Go function's stack-growth check ([`fold_go_check`]), the address
     /// of the branch to the slow path and the header's note of the fold.
-    go_check: Option<(u64, String)>,
+    go_check: Option<GoCheck>,
     /// Parameters detected from calling-convention registers read first.
     params: Vec<Register>,
     /// Text variables assigned somewhere in the body, with their type.
@@ -1388,7 +1390,7 @@ fn fold_go_check<L: Lifter>(
     code: &[Vec<L::Insn>],
     idx: &BTreeMap<u64, usize>,
     succs: &mut [Vec<usize>],
-) -> Option<(u64, String)> {
+) -> Option<GoCheck> {
     let check = L::go_check(ctx, f.entry, code, idx)?;
     if ctx.program.arch == crate::program::Arch::Arm64 {
         let fall = idx.get(&f.blocks.get(ctx.entry_block)?.end)?;
@@ -1789,7 +1791,7 @@ fn decompile_in<L: Lifter>(
     if let Some((file, line)) = &ctx.debug_source {
         let _ = writeln!(out, "// source: {file}:{line}");
     }
-    if let Some((_, folded)) = &ctx.go_check {
+    if let Some(GoCheck { note: folded, .. }) = &ctx.go_check {
         let _ = writeln!(out, "// go stack check folded: {folded}");
     }
     if let Some(folded) = &canary {

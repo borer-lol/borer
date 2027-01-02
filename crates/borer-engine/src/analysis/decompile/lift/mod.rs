@@ -1271,7 +1271,9 @@ pub(super) fn exec_block(
             FlowControl::ConditionalBranch => {
                 jcc = ex.branch(instr);
                 let checked = ex.ctx.go_check.as_ref();
-                go_folded = jcc.is_some() && checked.is_some_and(|(at, _)| *at == instr.ip());
+                go_folded = jcc.is_some()
+                    && checked
+                        .is_some_and(|g| g.branch == instr.ip() || g.underflow == Some(instr.ip()));
             }
             FlowControl::UnconditionalBranch => match near_target(instr) {
                 Some(t) if ex.ctx.block_starts.contains(&t) => out.goto = Some(t),

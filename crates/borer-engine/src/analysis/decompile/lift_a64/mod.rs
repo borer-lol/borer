@@ -211,7 +211,7 @@ pub(in crate::analysis::decompile) fn go_check(
     entry: u64,
     code: &[Vec<Insn>],
     idx: &BTreeMap<u64, usize>,
-) -> Option<(u64, String)> {
+) -> Option<super::GoCheck> {
     /// `ldr x16, [x28, #16]` reads the goroutine's stack guard.
     const GUARD: u32 = 0xf940_0b90;
     /// `cmp sp, x16` checks a small frame.
@@ -262,14 +262,7 @@ pub(in crate::analysis::decompile) fn go_check(
     if lr.word != PASS_LR || call.op != a64::Op::Bl {
         return None;
     }
-    let target = call.target().filter(|&t| go.lists(t) && t != entry)?;
-    let name = ctx.analysis.function(target)?.name.as_deref()?;
-    if !matches!(
-        name.strip_suffix(".abi0").unwrap_or(name),
-        "runtime.morestack_noctxt" | "runtime.morestack"
-    ) {
-        return None;
-    }
+    let name = super::go::morestack(ctx, entry, call.target()?)?;
     let [restores @ .., retry] = code.get(*idx.get(&next(call))?)?.as_slice() else {
         return None;
     };
@@ -280,10 +273,11 @@ pub(in crate::analysis::decompile) fn go_check(
         Some(n) => format!("sub x17, sp, #{n:#x}; cmp x17, x16"),
         None => "cmp sp, x16".to_owned(),
     };
-    Some((
-        branch.va,
-        format!("ldr x16, [x28, #0x10]; {check}; b.ls {name}"),
-    ))
+    Some(super::GoCheck {
+        branch: branch.va,
+        underflow: None,
+        note: format!("ldr x16, [x28, #0x10]; {check}; b.ls {name}"),
+    })
 }
 
 /// Checks that a retry only saves and restores consecutive Go argument
@@ -737,7 +731,7 @@ impl Lift<'_, '_> {
         use ConditionCode as C;
         let checked = self.ex.ctx.go_check.as_ref();
         match test {
-            Test::Flags(c) if checked.is_some_and(|(at, _)| *at == self.ex.at) => {
+            Test::Flags(c) if checked.is_some_and(|g| g.branch == self.ex.at) => {
                 flags::condition(&flags::answer(c, Expr::Const(0)), c)
             }
             Test::Flags(c) => flags::condition(&self.ex.flags, c),
