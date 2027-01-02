@@ -490,6 +490,8 @@ fn go_symbols_have_distinct_c_identifiers() {
         "main.minOf[go.shape.int]",
         "main.minOf[go.shape.struct { X int; Y func() }]",
         "demo.dev/a-b.(*Counter).Bump-fm",
+        "other.dev/a-b.(*Counter).Bump-fm",
+        "pkg.Box[demo.dev/a-b.T].Scale",
         "main.שלום",
         "main.世界",
         "type:.eq.[2]int",
@@ -510,6 +512,12 @@ fn go_symbols_have_distinct_c_identifiers() {
             "{file}"
         );
         assert!(seen.insert(id.to_owned()), "{name} also spells {id}");
+        if name.contains("Counter") {
+            assert!(id.starts_with("a_b_Counter_Bump_fm_"), "{id}");
+        }
+        if name.starts_with("pkg.Box") {
+            assert!(id.starts_with("pkg_Box_"), "{id}");
+        }
         assert!(file.contains(&format!("{head};")), "{file}");
         assert!(file.contains(&format!("{id}(7)")), "{file}");
     }

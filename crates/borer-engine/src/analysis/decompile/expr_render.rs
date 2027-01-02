@@ -127,7 +127,9 @@ fn c_spelling(name: &str) -> std::borrow::Cow<'_, str> {
                 || name.starts_with("type:")
                 || name.starts_with(|c: char| c.is_ascii_digit()))
     {
-        Cow::Owned(format!("{}_{:x}", ident(name), name.fact()))
+        let package = name.split(['[', '(']).next().unwrap_or(name);
+        let stem = package.rfind('/').map_or(name, |p| &name[p + 1..]);
+        Cow::Owned(format!("{}_{:x}", ident(stem), name.fact()))
     } else if dotted || name.contains(['$', '@']) {
         Cow::Owned(name.replace(['.', '$', '@'], "_"))
     } else {
