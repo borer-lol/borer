@@ -416,6 +416,34 @@ fn a_loop_without_jumps_still_hoists_common_statements() {
     assert_eq!(super::TAKES.with(Cell::get), 0);
 }
 
+/// A nested arm loses its unused label and keeps a statement besides its comment.
+#[test]
+fn nested_arms_keep_one_statement_besides_comments() {
+    let got = folded(concat!(
+        "if (a1) {\n  if (a2) {\n    L_20:\n    f();\n    h();\n    // left\n",
+        "  } else {\n    f();\n    // right\n    h();\n  }\n}\n",
+    ));
+    assert_eq!(
+        got,
+        concat!(
+            "if (a1) {\n  if (a2) {\n    f();\n    // left\n",
+            "  } else {\n    f();\n    // right\n  }\n  h();\n}\n",
+        )
+    );
+}
+
+/// A guarded jump changed to a `continue` in one round flips in a later one.
+#[test]
+fn a_new_continue_flips_across_a_comment() {
+    let got = folded(
+        "L_10:\nwhile (1) {\n  f();\n  if (a1 != 0) goto L_10;\n  // exit\n  break;\n}\nreturn 0;\n",
+    );
+    assert_eq!(
+        got,
+        "while (1) {\n  f();\n  if (a1 == 0) break;\n  // exit\n}\nreturn 0;\n"
+    );
+}
+
 /// A cancelled request folds no jump.
 #[test]
 fn a_cancelled_fold_leaves_the_jumps() {

@@ -259,9 +259,21 @@ fn fold_rounds(
         }
         let mut refs = BTreeMap::new();
         let mut handlers = BTreeSet::new();
+        let mut has_labels = false;
+        let mut has_else = false;
+        let mut has_continue = false;
         for s in &body.stmts {
             each(s, &mut |x| {
                 jumps(x, &mut refs);
+                has_labels |= matches!(x.kind, StmtKind::Label(_));
+                has_continue |= matches!(x.kind, StmtKind::Continue);
+                has_else |= matches!(
+                    x.kind,
+                    StmtKind::If {
+                        other: Some(Else::Block(_)),
+                        ..
+                    }
+                );
                 if let StmtKind::Comment(text) = &x.kind
                     && let Some(comment) = text.strip_prefix(' ')
                 {
@@ -283,7 +295,7 @@ fn fold_rounds(
         let stmts = &mut body.stmts;
         let named = !facts.refs.is_empty();
         let mut changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
-            || each_list(stmts, &mut |list| drop_labels(list, &facts.refs));
+            || has_labels && each_list(stmts, &mut |list| drop_labels(list, &facts.refs));
         if !changed && named {
             let mut surveyed = None;
             let mut copies_wait = false;
@@ -311,9 +323,9 @@ fn fold_rounds(
                 || each_list(stmts, &mut |list| leaves(list));
         }
         let changed = changed
-            || each_list(stmts, &mut hoists)
-            || named && each_list(stmts, &mut |list| loops(list, &facts))
-            || walk(stmts, &mut |list, cx| flips(list, cx));
+            || has_else && each_list(stmts, &mut hoists)
+            || named && has_labels && each_list(stmts, &mut |list| loops(list, &facts))
+            || has_continue && walk(stmts, &mut |list, cx| flips(list, cx));
         if copied_at.is_none() && matches!(valued, Valued::Copied(..)) {
             copied_at = Some(left);
         }
@@ -572,6 +584,21 @@ fn idle(s: &Stmt) -> bool {
 /// holds only blank lines and comments.
 fn closing(list: &[Stmt]) -> Option<&Stmt> {
     list.iter().rfind(|x| !idle(x))
+}
+
+/// Returns the indices of the last two statements that run something.
+///
+/// # Arguments
+///
+/// * `list` - The statements.
+///
+/// # Returns
+///
+/// The indices in source order, or `None` if fewer than two remain.
+fn last_two(list: &[Stmt]) -> Option<(usize, usize)> {
+    let mut code = (0..list.len()).rev().filter(|&k| !idle(&list[k]));
+    let last = code.next()?;
+    Some((code.next()?, last))
 }
 
 /// Returns where control goes from position `k` of a list before running
@@ -1120,30 +1147,21 @@ fn hoists(list: &mut Vec<Stmt>) -> bool {
     let mut changed = false;
     let mut k = 0;
     while k < list.len() {
-        let mut moved = None;
         if let StmtKind::If {
             then,
             other: Some(Else::Block(other)),
             ..
         } = &mut list[k].kind
+            && let (Some((_, a)), Some((_, b))) = (last_two(then), last_two(other))
+            && (word(&then[a]).is_some() || matches!(then[a].kind, StmtKind::Expr(_)))
+            && same(
+                std::slice::from_ref(&then[a]),
+                std::slice::from_ref(&other[b]),
+            )
         {
-            let last = |arm: &[Stmt]| {
-                let code: Vec<usize> = (0..arm.len()).filter(|&i| !idle(&arm[i])).collect();
-                (code.len() > 1).then(|| code[code.len() - 1])
-            };
-            if let (Some(a), Some(b)) = (last(then), last(other))
-                && (word(&then[a]).is_some() || matches!(then[a].kind, StmtKind::Expr(_)))
-                && same(
-                    std::slice::from_ref(&then[a]),
-                    std::slice::from_ref(&other[b]),
-                )
-            {
-                other.remove(b);
-                moved = Some(then.remove(a));
-            }
-        }
-        if let Some(s) = moved {
-            list.insert(k + 1, s);
+            other.remove(b);
+            let moved = then.remove(a);
+            list.insert(k + 1, moved);
             changed = true;
         }
         k += 1;
@@ -2303,8 +2321,7 @@ fn continues(list: &mut [Stmt], l: Label) {
 ///
 /// Whether the jumps were rewritten.
 fn flips(list: &mut Vec<Stmt>, cx: &Cx) -> bool {
-    let mut code = (0..list.len()).rev().filter(|&k| !idle(&list[k]));
-    let (Some(b), Some(a)) = (code.next(), code.next()) else {
+    let Some((a, b)) = last_two(list) else {
         return false;
     };
     let StmtKind::Guard { cond, then } = &list[a].kind else {
