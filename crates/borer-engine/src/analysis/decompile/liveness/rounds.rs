@@ -354,10 +354,12 @@ impl Ran {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use super::super::{block_assumptions, dataflow, flag_readers, settle_slots};
+    use super::super::{
+        Escapes, SlotRec, block_assumptions, dataflow, flag_readers, settle_slots, widen_slots,
+    };
     use super::{Ctx, LIFTED, Lifter, Lifts, Live, PLAIN, Ran, Round, lift};
     use crate::analysis::decompile::arch::{A32, X86};
     use crate::analysis::decompile::expr::{Expr, Key, Ty};
@@ -410,6 +412,24 @@ mod tests {
                 replayed: replay_function(&p, &a, AT, 1),
             }
         })
+    }
+
+    /// Only widening builds the slot sets. A read keeps its own offset
+    /// even where its end saturates, and a partial store defines no whole
+    /// slot at its own offset.
+    #[test]
+    fn slot_sets_are_built_only_when_widened() {
+        let p = Program::raw_x64(&[]);
+        let out = lift::BlockOut {
+            slot_use: BTreeMap::from([(0, 64), (i64::MAX, 8)]),
+            slot_def: BTreeMap::from([(0, 2), (4, 4)]),
+            ..lift::BlockOut::default()
+        };
+        let mut recorded = [SlotRec::of(&p, out, Escapes::default())];
+        assert!(recorded[0].uses.is_empty() && recorded[0].defs.is_empty());
+        widen_slots(&mut recorded);
+        assert_eq!(recorded[0].uses, BTreeSet::from([0, 4, i64::MAX]));
+        assert_eq!(recorded[0].defs, BTreeSet::from([4]));
     }
 
     /// Builds a program of a routine at [`AT`] out of its bytes.

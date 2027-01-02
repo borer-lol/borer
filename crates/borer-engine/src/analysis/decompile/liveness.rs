@@ -1897,24 +1897,6 @@ mod tests {
         r
     }
 
-    /// Only widening builds the slot sets. A read keeps its own offset
-    /// even where its end saturates, and a partial store defines no whole
-    /// slot at its own offset.
-    #[test]
-    fn slot_sets_are_built_only_when_widened() {
-        let p = crate::program::Program::raw_x64(&[]);
-        let out = lift::BlockOut {
-            slot_use: BTreeMap::from([(0, 64), (i64::MAX, 8)]),
-            slot_def: BTreeMap::from([(0, 2), (4, 4)]),
-            ..lift::BlockOut::default()
-        };
-        let mut recorded = [SlotRec::of(&p, out, super::Escapes::default())];
-        assert!(recorded[0].uses.is_empty() && recorded[0].defs.is_empty());
-        widen_slots(&mut recorded);
-        assert_eq!(recorded[0].uses, BTreeSet::from([0, 4, i64::MAX]));
-        assert_eq!(recorded[0].defs, BTreeSet::from([4]));
-    }
-
     /// Widening by stores counted agrees with widening by the bytes read.
     ///
     /// The liveness over it agrees with the plain fixpoint too. The blocks
