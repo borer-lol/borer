@@ -10,7 +10,8 @@
     reason = "assertions are the point of a test"
 )]
 
-use borer_engine::analysis::decompile::decompile_named;
+use borer_engine::analysis::decompile::{Site, decompile_named};
+use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::{
     Verdict, blame_tsv, check_generated_iso, next_steps, triage_tsv,
 };
@@ -170,29 +171,14 @@ fn a_local_a_modeled_call_fills_in_part_still_differs() {
 /// float code, and `unchecked` where the code beside it is a vector store
 /// the check does not compute.
 ///
-/// `mov eax,ecx; mov ecx,-5; cdq; idiv ecx; ret` returns a quotient the
-/// text states at 64 bits where the machine cleared the upper half. After
-/// `movsd xmm0,[rdx]; addsd xmm0,xmm0; movsd [rdx],xmm0` the check runs the
-/// float lines and reports that difference. After `movdqu xmm0,[rdx]; paddd
-/// xmm0,xmm0; movdqu [rdx],xmm0` every run stops at the vector store, so
-/// the quotient is never compared: the answer is `unchecked` with that
-/// reason and the count, not `agrees`.
-///
-/// The difference is a defect of the decompiler this test borrows, not
-/// one it is about: the text declares `uint64_t f(int32_t a1)` and returns
-/// `a1 / -5`, an `int` that C sign-extends to the return type, where the
-/// `idiv` left the quotient in `eax` and `rax` zero above it. When that is
-/// fixed the first assertion fails, since nothing differs any more: give
-/// the test another text whose integer result differs, do not drop it.
+/// The machine returns the full first argument. The prototype keeps
+/// its inputs 64 bits wide while the forced return mask deliberately
+/// discards the upper half in the text. The check runs the float lines
+/// and reports that difference. Every run of the vector case stops at
+/// the store before comparing the result.
 #[test]
 fn blame_reads_an_integer_result_beside_float_code() {
-    const QUOTIENT: [u8; 11] = [
-        0x89, 0xc8, // ASM: mov eax,ecx
-        0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,0xfffffffb
-        0x99, // ASM: cdq
-        0xf7, 0xf9, // ASM: idiv ecx
-        0xc3, // ASM: ret
-    ];
+    let identity = [0x48, 0x89, 0xc8, 0xc3]; // ASM: mov rax,rcx; ret
     let float: [u8; 12] = [
         0xf2, 0x0f, 0x10, 0x02, // ASM: movsd xmm0,[rdx]
         0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
@@ -203,17 +189,20 @@ fn blame_reads_an_integer_result_beside_float_code() {
         0x66, 0x0f, 0xfe, 0xc0, // ASM: paddd xmm0,xmm0
         0xf3, 0x0f, 0x7f, 0x02, // ASM: movdqu [rdx],xmm0
     ];
-    let blamed = |beside: &[u8]| {
-        let p = image(Arch::X86_64, &[beside, &QUOTIENT[..]].concat(), &[]);
+    let blamed = |beside: &[u8], signature: &str| {
+        let p = image(Arch::X86_64, &[beside, &identity[..]].concat(), &[]);
         let a = Analysis::compute(&p);
-        blame_tsv(&p, &a, &Overlay::default(), "0x401000,count=16").expect("blames")
+        let mut o = Site::Return.moved(&Overlay::default());
+        o.prototypes
+            .insert(BASE, Proto::parse(signature).expect("a prototype"));
+        blame_tsv(&p, &a, &o, "0x401000,count=16").expect("blames")
     };
-    let out = blamed(&float);
+    let out = blamed(&float, "uint64_t echo(uint64_t value, double *p)");
     assert!(
         out.contains("\ndiffers\t") && out.contains("the low 32 bits agree"),
         "{out}"
     );
-    let out = blamed(&vector);
+    let out = blamed(&vector, "uint64_t echo(uint64_t value, uint8_t *p)");
     assert!(
         out.contains("\nunchecked\t16\ta 128-bit value this does not compute\n"),
         "{out}"
