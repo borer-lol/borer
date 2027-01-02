@@ -55,9 +55,6 @@ struct Region<'s> {
 ///
 /// The text with those regions declared.
 pub(in crate::analysis::decompile) fn filled_regions(text: &str, word: &str) -> String {
-    if !text.contains("&local_") {
-        return text.to_owned();
-    }
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let slots = slots(&lines, word);
     let indexed = indexed_through(&lines);

@@ -308,8 +308,10 @@ impl Pass {
     ///
     /// A select rule starts at an `if`, a choice or a min/max helper,
     /// and its flag cleanup needs a short-circuit chain. Constant stores
-    /// write either a frame slot or a typed dereference. A copy must
-    /// read through a pointer even when it writes a frame slot.
+    /// write either a frame slot or a typed dereference. A copy reads
+    /// through a pointer to a signed or unsigned 64-bit integer or an
+    /// unsigned 128-bit integer, even when it writes a frame slot.
+    /// Both fills and indexed accesses need a slot's address to make an array.
     const fn needs(self) -> &'static [&'static str] {
         match self {
             Self::SplitReturns => &["if ("],
@@ -324,7 +326,8 @@ impl Pass {
             Self::SpellIndex => &[")[", "int8_t*)"],
             Self::SpellOwnEnum => &["// enum values of "],
             Self::StoreStrings => &["*(", "local_"],
-            Self::CopyRuns => &["*("],
+            Self::CopyRuns => &["int64_t*)", "uint128_t*)"],
+            Self::StackArrays => &["&local_"],
             Self::FloatBitCopies => &["float", "double"],
             Self::InlineTables => &["; // @ 0x", "*)0x"],
             Self::FloatParamBits
@@ -369,7 +372,6 @@ impl Pass {
             | Self::CompoundAssign
             | Self::Elvis
             | Self::SpellNullptr
-            | Self::StackArrays
             | Self::CallablePointers
             | Self::RefoldJumps
             | Self::SpellFloatRelations
@@ -501,6 +503,7 @@ impl Passes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Spelled, copy_runs, filled_regions, stack_arrays};
     use super::{Pass, Passes};
 
     /// Every pass is listed once in [`Pass::ALL`] and fits a set's bits.
@@ -544,6 +547,29 @@ mod tests {
             let out = Passes::NONE.apply(pass, text, str::to_owned);
             assert_eq!(out.as_ptr(), buffer, "{}", pass.name());
             assert_eq!(&*out, raw);
+        }
+    }
+
+    /// A narrow load into a slot needs neither a wide copy nor an array.
+    ///
+    /// # Panics
+    ///
+    /// When either pass replaces the buffer or loses an origin.
+    #[test]
+    fn a_narrow_load_keeps_its_buffer_and_origins() {
+        let raw = "uint32_t local_8;\r\n\r\nL_10:\r\nlocal_8 = *(uint32_t*)p;";
+        let spelled = Spelled::default();
+        for trace in [None, Some(&spelled)] {
+            let text = super::Traced::seeded(raw.into(), trace);
+            let buffer = text.as_ptr();
+            let text = Passes::NONE.apply(Pass::CopyRuns, text, copy_runs);
+            assert_eq!(text.as_ptr(), buffer);
+            let text = Passes::NONE.apply(Pass::StackArrays, text, |t| {
+                stack_arrays(&filled_regions(t, "uint32_t"))
+            });
+            assert_eq!(text.as_ptr(), buffer);
+            assert_eq!(&*text, raw);
+            assert_eq!(text.origins().and_then(|o| o.line(2)), trace.map(|_| 0x10));
         }
     }
 

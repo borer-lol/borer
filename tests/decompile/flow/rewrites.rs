@@ -103,6 +103,32 @@ fn a_returned_flag_chain_still_loses_its_zero_tests() {
     }
 }
 
+/// Every wide integer load can feed a copy on either word size.
+#[test]
+fn wide_pointer_reads_still_make_a_copy() {
+    let packs = borer_engine::pack::Packs::default();
+    for (ty, step) in [("int64_t", 8), ("uint64_t", 8), ("uint128_t", 16)] {
+        let raw = format!(
+            "// signature: void f(void *dst, void *src)\n\n\
+             *({ty}*)dst = *({ty}*)src;\n\
+             *({ty}*)(dst + {step}) = *({ty}*)(src + {step});\n"
+        );
+        let want = format!("memcpy(dst, src, {:#x});\n", 2 * step);
+        for bits in [32, 64] {
+            let out = polish(&raw, bits, &packs);
+            assert!(out.ends_with(&want), "{out}");
+        }
+    }
+}
+
+/// A fill through a slot's address still declares the full array.
+#[test]
+fn a_fill_past_one_slot_still_makes_an_array() {
+    let raw = "uint32_t local_20;\n\nmemset(&local_20, 0, 16);\n";
+    let out = polish(raw, 32, &borer_engine::pack::Packs::default());
+    assert_eq!(out, "uint8_t local_20[16];\n\nmemset(local_20, 0, 16);\n");
+}
+
 /// Names and strings outside ASCII stay byte for byte, on the line whose
 /// pointer test becomes `nullptr` and on a line without one.
 #[test]
