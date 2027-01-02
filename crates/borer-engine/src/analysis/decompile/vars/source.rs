@@ -75,10 +75,14 @@ pub(super) struct Source<'t> {
 /// # Arguments
 ///
 /// * `text` - The function, including header and declarations.
-pub(in crate::analysis::decompile) fn split_mapped(text: &str) -> (String, LineMap) {
+///
+/// # Returns
+///
+/// The rewritten text and surviving lines, or `None` if unchanged.
+pub(in crate::analysis::decompile) fn split_mapped(text: &str) -> Option<(String, LineMap)> {
     let mut map = LineMap(Vec::new());
-    let out = split(text, Some(&mut map));
-    (out, map)
+    let out = split(text, Some(&mut map))?;
+    Some((out, map))
 }
 
 /// Writes the split and folded body under its new declarations.
@@ -91,7 +95,11 @@ pub(in crate::analysis::decompile) fn split_mapped(text: &str) -> (String, LineM
 ///
 /// * `text` - The function, including header and declarations.
 /// * `map` - Receives the lines the body kept when tracing.
-pub(super) fn split(text: &str, map: Option<&mut LineMap>) -> String {
+///
+/// # Returns
+///
+/// The new text or `None` if the original can be reused.
+pub(super) fn split(text: &str, map: Option<&mut LineMap>) -> Option<String> {
     let changed = super::after_split(text, map.is_some(), |source| {
         super::settle(source, super::FOLDS, |folded| {
             folded.changed().then(|| {
@@ -100,12 +108,7 @@ pub(super) fn split(text: &str, map: Option<&mut LineMap>) -> String {
             })
         })
     });
-    let Some((out, body)) = changed.flatten() else {
-        if let Some(map) = map {
-            *map = LineMap::inserted(text.lines().count(), 0, 0);
-        }
-        return text.to_owned();
-    };
+    let (out, body) = changed.flatten()?;
     if let Some(map) = map {
         let n = out.lines().count();
         let header = out
@@ -116,7 +119,7 @@ pub(super) fn split(text: &str, map: Option<&mut LineMap>) -> String {
         map.0.extend(body);
         map.0.truncate(n);
     }
-    out
+    Some(out)
 }
 
 /// Removes the same body lines from the text, tokens and origin map.
@@ -483,7 +486,7 @@ mod tests {
             "sub_3(rcx, rcx);\n",
             "return rcx;\n",
         );
-        let (out, map) = super::split_mapped(text);
+        let (out, map) = super::split_mapped(text).expect("a fold");
         assert_eq!(out, split_webs(text));
         let body = "sub_2(5, a1);\nvar1 = sub_1(a1);\nsub_3(var1, var1);\nreturn var1;\n";
         assert!(out.ends_with(body), "{out}");
@@ -495,7 +498,7 @@ mod tests {
     #[test]
     fn an_empty_body_has_no_statement_in_its_map() {
         let text = "// f\n// signature: void f(void)\nuint64_t rax;\n\nrax = 1;";
-        let (out, map) = super::split_mapped(text);
+        let (out, map) = super::split_mapped(text).expect("a fold");
         assert_eq!(out, "// f\n// signature: void f(void)\n");
         assert_eq!(map.0, [None, None]);
     }
@@ -505,7 +508,7 @@ mod tests {
     #[test]
     fn a_lost_trailing_blank_never_moves_the_call_onto_the_header() {
         let text = "// signature: void f(void)\nuint64_t rax;\n\nsub_1();\n\nrax = 1;";
-        let (out, map) = super::split_mapped(text);
+        let (out, map) = super::split_mapped(text).expect("a fold");
         assert_eq!(out, "// signature: void f(void)\n\nsub_1();\n");
         assert_eq!(map.0, [None, None, Some(3)]);
     }

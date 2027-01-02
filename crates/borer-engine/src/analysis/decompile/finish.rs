@@ -260,7 +260,13 @@ fn before_types(
     let text = skip.apply(Pass::SourceFile, text, source_file);
     let text = skip.apply(Pass::WireFormat, text, |t| wire_format(t, &streams));
     let text = if text.origins().is_some() {
-        text.map_lines(skip.runs(Pass::SplitWebs), vars::split_mapped)
+        if skip.runs(Pass::SplitWebs)
+            && let Some(split) = vars::split_mapped(&text)
+        {
+            text.map_lines(true, |_| split)
+        } else {
+            text
+        }
     } else {
         skip.apply(Pass::SplitWebs, text, vars::split_webs)
     };

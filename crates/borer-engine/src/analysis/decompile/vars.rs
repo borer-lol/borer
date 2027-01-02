@@ -807,7 +807,7 @@ fn floating(ty: &str) -> bool {
 /// The text with webs as variables, or unchanged when it holds nothing to
 /// split or a shape this does not read.
 pub(super) fn split_webs(text: &str) -> String {
-    source::split(text, None)
+    source::split(text, None).unwrap_or_else(|| text.to_owned())
 }
 
 /// Most rounds of folding: a fold can leave its use a single-use
