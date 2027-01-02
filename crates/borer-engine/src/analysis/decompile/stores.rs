@@ -12,6 +12,8 @@
 //! a run that writes the stack makes the slots it fills one array, which
 //! is what the source declared.
 
+use std::cell::OnceCell;
+
 use super::ctext::{self, Tok};
 use super::vars::{declaration, parts};
 use super::*;
@@ -52,8 +54,8 @@ struct Store<'t> {
 }
 
 /// One frame array a rewrite declares: its element type, its name, the
-/// slots it replaces, and its length in bytes; a temporary whose
-/// declaration goes is one with no name.
+/// slots it replaces, and its length in bytes. An empty name drops the
+/// declarations of all the temporaries in a run.
 type Array = (&'static str, String, Vec<String>, usize);
 
 /// A rewrite of the run starting at a line: just past its last line, the
@@ -116,9 +118,10 @@ pub(super) fn store_strings(text: &str) -> String {
 ///
 /// The text with those runs rewritten.
 pub(super) fn copy_runs(text: &str) -> String {
+    let uses = OnceCell::new();
     rewrite_runs(text, |body, i, decls| {
         let (end, run) = copy_run(body, i, decls)?;
-        run.apply(body, i, end, decls)
+        run.apply(body, i, end, decls, &uses)
     })
 }
 
@@ -388,27 +391,31 @@ fn frame_slots<'t>(
 /// * `head` - The header lines, declarations included, edited in place.
 /// * `body` - The body, edited in place.
 /// * `arrays` - Each array's element type, name, the slots it replaces,
-///   and its length; one with no name only drops its slots.
+///   and its length in bytes. One with no name only drops its slots.
 fn declare_arrays(head: &mut Vec<String>, body: &mut [String], arrays: &[Array]) {
     for (elem, name, slots, len) in arrays {
         let mut last = None;
         for (k, line) in head.iter_mut().enumerate() {
-            let Some((ty, items)) = declaration(line) else {
+            let Some((ty, mut items)) = declaration(line) else {
                 continue;
             };
             last = Some(k);
-            let kept: Vec<String> = items
-                .iter()
-                .filter(|(stars, n)| !stars.is_empty() || !slots.iter().any(|s| s == n))
-                .map(|(stars, n)| format!("{stars}{n}"))
-                .collect();
-            if kept.len() != items.len() {
-                *line = if kept.is_empty() {
-                    String::new()
-                } else {
-                    format!("{ty} {};", kept.join(", "))
-                };
+            let count = items.len();
+            items.retain(|(stars, n)| !stars.is_empty() || !slots.iter().any(|s| s == n));
+            if items.len() == count {
+                continue;
             }
+            let mut kept = String::with_capacity(line.len());
+            if !items.is_empty() {
+                kept.push_str(ty);
+                for (i, (stars, n)) in items.into_iter().enumerate() {
+                    kept.push_str(if i == 0 { " " } else { ", " });
+                    kept.push_str(stars);
+                    kept.push_str(n);
+                }
+                kept.push(';');
+            }
+            *line = kept;
         }
         if !name.is_empty() {
             let at = last.map_or(head.len(), |k| k + 1);
@@ -492,6 +499,33 @@ fn string_run<'t>(
     ))
 }
 
+/// The first and last lines naming each temporary, counted from the end.
+type TempSpans = BTreeMap<String, (usize, usize)>;
+
+/// Indexes temporary names once for the copies that go through them.
+///
+/// Folding a run shortens the prefix, so lines still to visit keep their
+/// distance from the end. A folded copy keeps both pointer names and only
+/// removes temporaries confined to that run. Replacing a whole slot address
+/// by its array name leaves all temporary names intact.
+///
+/// # Arguments
+///
+/// * `body` - The lines at the first copy that checks a temporary.
+fn temp_spans(body: &[String]) -> TempSpans {
+    let mut uses = TempSpans::new();
+    for (i, line) in body.iter().rev().enumerate() {
+        for name in tokens(line).filter(|n| vars::is_var_name(n)) {
+            if let Some((_, last)) = uses.get_mut(name) {
+                *last = i;
+            } else {
+                uses.insert(name.to_owned(), (i, i));
+            }
+        }
+    }
+    uses
+}
+
 /// A run of moves read off the text: what each move writes and reads, by
 /// base and offset, and the temporaries it moves through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +546,7 @@ impl CopyRun<'_> {
     /// * `from` - The run's first line.
     /// * `to` - Just past its last line.
     /// * `decls` - The declared names and their types.
+    /// * `uses` - Where the body names each temporary, indexed on demand.
     ///
     /// # Returns
     ///
@@ -522,6 +557,7 @@ impl CopyRun<'_> {
         from: usize,
         to: usize,
         decls: &BTreeMap<&str, &str>,
+        uses: &OnceCell<TempSpans>,
     ) -> Option<Rewritten> {
         let (first_dst, first_src) = self.moves.first()?;
         let (dst_base, src_base) = (first_dst.base, first_src.base);
@@ -550,27 +586,22 @@ impl CopyRun<'_> {
         if len < COPY_BYTES {
             return None;
         }
-        let elsewhere = body
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| *k < from || *k >= to)
-            .any(|(_, line)| {
-                self.temps
-                    .iter()
-                    .any(|t| !word_positions(line, t).is_empty())
-            });
-        if elsewhere {
+        let Base::Pointer(p) = src_base else {
             return None;
-        }
-        let source = match src_base {
-            Base::Pointer(p) => at(p, lo + shift, decls, "void*"),
-            Base::Frame => return None,
         };
-        let mut arrays: Vec<Array> = self
-            .temps
-            .iter()
-            .map(|t| ("", String::new(), vec![(*t).to_owned()], 0))
-            .collect();
+        let mut arrays = Vec::new();
+        if !self.temps.is_empty() {
+            let uses = uses.get_or_init(|| temp_spans(body));
+            for &temp in &self.temps {
+                let &(first, last) = uses.get(temp)?;
+                if first < body.len() - to || last >= body.len() - from {
+                    return None;
+                }
+            }
+            let slots = self.temps.iter().map(|t| (*t).to_owned()).collect();
+            arrays.push(("", String::new(), slots, 0));
+        }
+        let source = at(p, lo + shift, decls, "void*");
         let dest = match dst_base {
             Base::Pointer(p) => at(p, lo, decls, "void*"),
             Base::Frame => {
@@ -875,6 +906,38 @@ mod tests {
         assert!(out.contains("uint8_t local_28[32];"), "{out}");
         assert!(out.contains("return use(local_28);"), "{out}");
         assert!(!out.contains("var1"), "{out}");
+    }
+
+    /// Shortening earlier runs keeps the next run's temporaries local and
+    /// the first copy's source visible to later runs.
+    #[test]
+    fn adjacent_copies_drop_only_their_own_temporaries() {
+        let text = concat!(
+            "uint64_t var1, *p, var2, var3, var10;\n",
+            "uint64_t local_20, local_18;\n\n",
+            "var1 = *(uint64_t*)var10;\n",
+            "var2 = *(uint64_t*)(var10 + 8);\n",
+            "*(uint64_t*)a1 = var1;\n",
+            "*(uint64_t*)(a1 + 8) = var2;\n",
+            "var3 = *(uint64_t*)a2;\n",
+            "local_20 = var3;\n",
+            "local_18 = *(uint64_t*)(a2 + 8);\n",
+            "use(&local_20);\n",
+            "var10 = *(uint64_t*)a3;\n",
+            "*(uint64_t*)a4 = var10;\n",
+            "*(uint64_t*)(a4 + 8) = *(uint64_t*)(a3 + 8);\n",
+        );
+        let want = concat!(
+            "uint64_t *p, var10;\n",
+            "uint8_t local_20[16];\n\n",
+            "memcpy((void*)a1, (void*)var10, 0x10);\n",
+            "memcpy(local_20, (void*)a2, 0x10);\n",
+            "use(local_20);\n",
+            "var10 = *(uint64_t*)a3;\n",
+            "*(uint64_t*)a4 = var10;\n",
+            "*(uint64_t*)(a4 + 8) = *(uint64_t*)(a3 + 8);\n",
+        );
+        assert_eq!(copy_runs(text), want);
     }
 
     /// Moves between two places of one object, moves with a gap, and moves
