@@ -304,7 +304,12 @@ pub(in crate::analysis::decompile) fn forwarded(ctx: &Ctx<'_>, target: Option<u6
         out.extend(read.difference(&shadow));
         for i in first {
             i.registers_into(&mut regs);
-            shadow.extend(regs.writes.iter().copied().filter(|r| arg_bit(*r).is_some()));
+            shadow.extend(
+                regs.writes
+                    .iter()
+                    .copied()
+                    .filter(|r| arg_bit(*r).is_some()),
+            );
         }
         let onward = first.last().and_then(|i| match i.flow {
             Flow::Call | Flow::Jump => i.target().filter(|n| !g.starts.contains(n)),
