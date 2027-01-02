@@ -582,6 +582,7 @@ fn an_unsigned_field_requires_a_proven_index_and_complete_table() {
         (1, 0x9341_0800), // ASM: sbfx x0, x0, #1, #2
         (1, 0xd37f_0400), // ASM: ubfiz x0, x0, #1, #2
         (1, 0xd341_0802), // ASM: ubfx x2, x0, #1, #2
+        (1, 0xd341_3400), // ASM: ubfx x0, x0, #1, #13
         (3, 0x1100_0400), // ASM: add w0, w0, #1
         (4, 0xf860_693b), // ASM: ldr x27, [x9, x0]
     ] {
@@ -596,6 +597,37 @@ fn an_unsigned_field_requires_a_proven_index_and_complete_table() {
         let a = Analysis::compute(&field_image(FIELD_DISPATCH, targets));
         assert!(!a.jump_tables.contains_key(&0x40_1014), "{bad:#x}");
     }
+}
+
+/// Checks that no speculative cases or edges survive in the dispatching function.
+///
+/// # Arguments
+///
+/// * `p` - A variant of [`FIELD_DISPATCH`] that cannot prove a switch.
+fn no_field_cases(p: &Program) {
+    let a = Analysis::compute(p);
+    assert!(!a.jump_tables.contains_key(&0x40_1014));
+    let f = a.function(0x40_1000).expect("dispatch");
+    assert_eq!(f.instr_count, 6);
+    assert_eq!(f.blocks.len(), 1);
+    assert!(f.blocks[0].successors.is_empty());
+}
+
+/// One pointer to a known function rules out a local field-indexed switch.
+#[test]
+fn an_unsigned_field_cannot_turn_a_callback_into_a_case() {
+    let mut p = field_image(FIELD_DISPATCH, FIELD_TARGETS);
+    p.symbols.push(local("callback", FIELD_TARGETS[2]));
+    no_field_cases(&p);
+}
+
+/// A case that bypasses the extraction invalidates the entire speculative walk.
+#[test]
+fn an_unsigned_field_must_still_bound_the_load_after_walking_cases() {
+    let mut words = FIELD_DISPATCH;
+    words[6] = 0x5280_0080; // ASM: mov w0, #4
+    words[7] = 0x17ff_fffd; // ASM: b 0x401010
+    no_field_cases(&field_image(words, FIELD_TARGETS));
 }
 
 /// A move between the register files keeps the bits, so the text converts

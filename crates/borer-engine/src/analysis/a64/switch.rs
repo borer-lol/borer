@@ -35,6 +35,8 @@ const SLICE_MAX: usize = 32;
 pub(super) struct Table {
     /// The `br` that dispatches through it.
     pub(super) site: u64,
+    /// Extraction that must still share a block with the `br` after walking its cases.
+    pub(super) field: Option<u64>,
     /// Where its entries start.
     pub(super) at: u64,
     /// The bytes its entries take.
@@ -79,11 +81,12 @@ pub(super) struct Shape {
 ///
 /// * `text` - The code.
 /// * `br` - The `br`.
+/// * `fields` - Whether an unsigned field alone may bound the index.
 ///
 /// # Returns
 ///
 /// The shape, or `None` when the words read as no bounded table.
-pub(super) fn shape(text: &Text<'_>, br: &Insn) -> Option<Shape> {
+pub(super) fn shape(text: &Text<'_>, br: &Insn, fields: bool) -> Option<Shape> {
     let target = x_reg(&br.operands[0])?;
     let mut slice: Vec<Insn> = Vec::with_capacity(SLICE_MAX);
     let mut va = br.va;
@@ -162,13 +165,15 @@ pub(super) fn shape(text: &Text<'_>, br: &Insn) -> Option<Shape> {
     let index = gpr(index)?;
     let (entries, field) = if let Some(n) = bound(slice.get(j + 1..)?, index) {
         (n, None)
-    } else {
+    } else if fields {
         if add.is_some() || j != 0 || m.shift != 3 || !matches!(m.extend, Shift::Lsl | Shift::Uxtx)
         {
             return None;
         }
         let (p, i) = def(j + 1, index)?;
         (field_entries(i, slice.get(j + 1..p)?)?, Some(i.va))
+    } else {
+        return None;
     };
     Some(Shape {
         site: br.va,
@@ -195,7 +200,7 @@ pub(super) fn shape(text: &Text<'_>, br: &Insn) -> Option<Shape> {
 /// # Returns
 ///
 /// The count, or `None` for an unproven field, a wrapping field that
-/// inserts above bit zero, or a count that does not fit.
+/// inserts above bit zero, or a count above [`TABLE_ENTRIES_MAX`].
 fn field_entries(insn: &Insn, between: &[Insn]) -> Option<u64> {
     let [Opnd::Reg { bits, .. }, _, Opnd::Imm(low), Opnd::Imm(high)] = insn.operands else {
         return None;
@@ -210,6 +215,7 @@ fn field_entries(insn: &Insn, between: &[Insn]) -> Option<u64> {
     }
     let width = high.checked_sub(low)?.checked_add(1)?;
     1u64.checked_shl(u32::try_from(width).ok()?)
+        .filter(|&n| n <= TABLE_ENTRIES_MAX)
 }
 
 /// Reads how many entries the check before a table's load allows.
@@ -590,6 +596,7 @@ pub(super) fn resolve(
     }
     (!targets.is_empty()).then_some(Table {
         site: s.site,
+        field: s.field,
         at,
         len: from_usize(bytes.len()),
         targets,

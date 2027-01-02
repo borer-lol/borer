@@ -384,6 +384,20 @@ impl Known<'_> {
                 .within_extent(entry, t)
                 .map_or_else(|| self.declared_between(entry, t), |inside| !inside)
     }
+
+    /// Rejects a field-indexed array of function pointers as a switch.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The walked function's entry.
+    /// * `table` - A candidate dispatch before following its targets.
+    fn accepts_table(&self, entry: u64, table: &Table) -> bool {
+        table.field.is_none()
+            || table
+                .targets
+                .iter()
+                .all(|&t| t == entry || !self.leaves(entry, t))
+    }
 }
 
 /// What a direct `b` is, as far as the walk can tell at the jump.
@@ -529,6 +543,39 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
     }
 }
 
+/// Checks each field bound against the blocks reached through the tables.
+///
+/// A case may branch past the extraction into the dispatch. If it does,
+/// discard the speculative walk, including any calls and references it
+/// found, and spend only the remaining fuel on a walk without field bounds.
+///
+/// # Arguments
+///
+/// * `known` - What the wave reads.
+/// * `entry` - The function's entry.
+/// * `cap` - Total instruction and table entry limit for both walks.
+/// * `guess` - Whether the entry is a guess.
+fn checked_walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
+    let first = walk(known, entry, cap, guess, true);
+    let blocks = &first.func.blocks;
+    if first.tables.iter().all(|table| {
+        table.field.is_none_or(|field| {
+            let i = blocks.partition_point(|b| b.end <= field);
+            !first.overlong
+                && blocks
+                    .get(i)
+                    .is_some_and(|b| b.start <= field && table.site < b.end)
+        })
+    }) {
+        return first;
+    }
+    let spent = first.spent;
+    drop(first);
+    let mut retry = walk(known, entry, cap.saturating_sub(spent), guess, false);
+    retry.spent = retry.spent.saturating_add(spent);
+    retry
+}
+
 /// Walks one function from its entry.
 ///
 /// # Arguments
@@ -539,7 +586,8 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
 /// * `guess` - Whether the entry is a guess, whose walk stops at code a
 ///   kept function covers ([`Walked::enters_covered`]) and after
 ///   [`GUESS_WALK_MAX`] instructions.
-fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
+/// * `fields` - Whether to try tables bounded by unsigned fields.
+fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool, fields: bool) -> Walked {
     let mut seen: FxHashSet<u64> = FxHashSet::default();
     let mut insns: Vec<Insn> = Vec::new();
     let mut pending: Vec<(u64, Via)> = vec![(entry, Via::Fall)];
@@ -627,7 +675,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                     None => {
                         terminated = true;
                         if insn.op == Op::Br {
-                            dispatches.extend(switch::shape(known.text, &insn));
+                            dispatches.extend(switch::shape(known.text, &insn, fields));
                         }
                     }
                     Some(t) if t == entry => pending.push((t, Via::Branch)),
@@ -676,8 +724,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         let tracker = Tracker::new(&insns, &graph);
         let before = tables.len();
         dispatches.retain(|d| {
-            let Some(table) = switch::resolve(known.program, known.text, &tracker, d, &mut left)
-            else {
+            let resolved = switch::resolve(known.program, known.text, &tracker, d, &mut left);
+            let Some(table) = resolved.filter(|t| known.accepts_table(entry, t)) else {
                 return true;
             };
             for &t in &table.targets {
@@ -1211,7 +1259,7 @@ impl Discovery<'_> {
         } else {
             SHARED_WALKS_MIN
         };
-        let one = |(): &(), &e: &u64| walk(&known, e, most, self.guessed.contains(&e));
+        let one = |(): &(), &e: &u64| checked_walk(&known, e, most, self.guessed.contains(&e));
         striped_with(entries, fewest, || (), one)
     }
 
