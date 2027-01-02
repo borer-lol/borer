@@ -91,18 +91,6 @@ fn a_cast_reads_its_type() {
     );
 }
 
-/// Only the cast stores its type, so each node fits its kind and provenance.
-#[test]
-fn only_the_cast_stores_its_type() {
-    let text = "(uint32_t)(a1 + 1)";
-    let e = expression(text, Prov::ENTRY);
-    assert_eq!(size_of_val(&e), size_of::<(ExprKind, Prov)>());
-    assert!(matches!(e.kind, ExprKind::Cast(..)));
-    let mut out = String::new();
-    print::expr(&e, &mut out);
-    assert_eq!(out, text);
-}
-
 /// Text the builder cannot read stays raw and prints back as written.
 #[test]
 fn text_that_is_not_c_stays_as_written() {

@@ -709,6 +709,7 @@ pub(in crate::analysis::decompile) fn expression(text: &str, prov: Prov) -> Expr
     }
     Expr {
         kind: ExprKind::Raw(text.to_owned()),
+        ty: None,
         prov,
     }
 }
@@ -810,6 +811,7 @@ impl<'t> Parser<'_, 't> {
     fn node(&self, kind: ExprKind) -> Expr {
         Expr {
             kind,
+            ty: None,
             prov: self.prov,
         }
     }

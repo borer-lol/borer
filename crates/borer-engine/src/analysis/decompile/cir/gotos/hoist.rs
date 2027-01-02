@@ -89,10 +89,12 @@ pub(super) fn lifts(
         }
         let paren = |e: &Expr| Expr {
             kind: ExprKind::Paren(Box::new(e.clone())),
+            ty: None,
             prov: e.prov,
         };
         let both = Expr {
             kind: ExprKind::Binary(BinOp::And, Box::new(paren(p)), Box::new(paren(q))),
+            ty: None,
             prov: p.prov,
         };
         let cond = negate(&both);

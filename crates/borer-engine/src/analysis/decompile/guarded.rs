@@ -283,6 +283,7 @@ pub(super) fn plan(
 fn head(analysis: &Analysis, overlay: &Overlay, kind: &ClauseKind) -> cir::Head {
     let expr = |kind| cir::Expr {
         kind,
+        ty: None,
         prov: cir::Prov::ENTRY,
     };
     match kind {

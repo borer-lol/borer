@@ -113,6 +113,7 @@ fn either(a: &Expr, b: &Expr) -> Expr {
         if loose {
             Expr {
                 kind: ExprKind::Paren(Box::new(e.clone())),
+                ty: None,
                 prov: e.prov,
             }
         } else {
@@ -121,6 +122,7 @@ fn either(a: &Expr, b: &Expr) -> Expr {
     };
     Expr {
         kind: ExprKind::Binary(BinOp::Or, Box::new(side(a)), Box::new(side(b))),
+        ty: None,
         prov: a.prov,
     }
 }
