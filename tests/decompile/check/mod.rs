@@ -2,6 +2,7 @@
 //! emulator, and graded.
 
 mod block_answer;
+mod boundaries;
 mod regression;
 mod replay_rows;
 mod replayed;
