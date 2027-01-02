@@ -9,6 +9,7 @@ use borer_engine::program::Program;
 ///
 /// * `text` - The instructions.
 /// * `funcs` - Offsets and names relative to the first instruction.
+#[expect(clippy::expect_used, reason = "a malformed fixture is a test failure")]
 pub(super) fn amd64(text: &[u8], funcs: &[(u32, &str)]) -> Program {
     use elfgen::{A, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
     let table = elfgen::pclntab(funcs, u32::try_from(text.len()).expect("tiny fixture"));
