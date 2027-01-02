@@ -283,6 +283,11 @@ pub(in crate::analysis::decompile) fn go_check(
 /// Checks that a retry only saves and restores consecutive Go argument
 /// registers in their slots above the return address.
 ///
+/// Each slot is naturally aligned to the stored width. The plain offset
+/// forms are checked by encoding since the decoded mnemonics also cover
+/// unprivileged and ordered accesses. A signed 32-bit argument can come
+/// back through `ldrsw`, still from the same slot into the same register.
+///
 /// # Arguments
 ///
 /// * `saves` - Instructions before passing the link register.
@@ -290,36 +295,54 @@ pub(in crate::analysis::decompile) fn go_check(
 fn go_spills(saves: &[Insn], restores: &[Insn]) -> bool {
     /// Go passes integer arguments in `x0` through `x15`.
     const ARGS: u8 = 16;
+    /// The addressing class and store opcode, excluding the width.
+    const CLASS: u32 = 0x3fc0_0000;
+    /// `str` with an unsigned immediate offset.
+    const SINGLE: u32 = 0x3900_0000;
+    /// `stp` with a signed immediate offset and no writeback.
+    const PAIR: u32 = 0x2900_0000;
+    /// The bit changing `str` or `stp` to its matching load.
+    const LOAD: u32 = 1 << 22;
+    /// The bit changing `str Wt` to `ldrsw Xt`.
+    const SIGNED: u32 = 1 << 23;
     if saves.len() != restores.len() || saves.len() > usize::from(ARGS) {
         return false;
     }
-    let x = |n| Opnd::Reg {
-        reg: Reg::X(n),
-        bits: 64,
-    };
-    let mut reg = 0;
+    let (mut reg, mut offset) = (0, 8u16);
     for (save, restore) in saves.iter().zip(restores) {
-        if save.operands != restore.operands || save.operands[0] != x(reg) {
+        let Opnd::Reg {
+            reg: Reg::X(n),
+            bits: bits @ (32 | 64),
+        } = save.operands[0]
+        else {
             return false;
-        }
-        let count = match (save.mnemonic, restore.mnemonic) {
-            (Mnemonic::Str(a64::Width::Reg), Mnemonic::Ldr(a64::Width::Reg)) => 1,
-            (Mnemonic::Stp, Mnemonic::Ldp(a64::Width::Reg)) if save.operands[1] == x(reg + 1) => 2,
+        };
+        let second = Opnd::Reg {
+            reg: Reg::X(reg + 1),
+            bits,
+        };
+        let (width, count) = match (save.word & CLASS, save.mnemonic) {
+            (SINGLE, Mnemonic::Str(a64::Width::Byte)) => (1, 1u8),
+            (SINGLE, Mnemonic::Str(a64::Width::Reg)) => (bits / 8, 1),
+            (PAIR, Mnemonic::Stp) if save.operands[1] == second => (bits / 8, 2),
             _ => return false,
         };
+        let changed = save.word ^ restore.word;
+        let signed = changed == SIGNED && width == 4 && count == 1;
+        if n != reg || reg + count > ARGS || changed != LOAD && !signed {
+            return false;
+        }
         let Opnd::Mem(m) = save.operands[usize::from(count)] else {
             return false;
         };
-        if m.base != Reg::Sp
-            || m.index.is_some()
-            || m.mode != a64::Mode::Offset
-            || m.disp != 8 * (i64::from(reg) + 1)
-        {
+        offset = offset.next_multiple_of(width);
+        if m.base != Reg::Sp || m.disp != i64::from(offset) {
             return false;
         }
+        offset += width * u16::from(count);
         reg += count;
     }
-    reg <= ARGS
+    true
 }
 
 /// Tells whether an instruction sets the flags, a call among them.

@@ -23,6 +23,30 @@ const SUM: [u32; 11] = [
     0xd65f_03c0, // ASM: ret (runtime function)
 ];
 
+/// A word between two full registers needs padding before the next
+/// register. The final two byte arguments occupy consecutive slots.
+const NARROW: [u32; 19] = [
+    0xf940_0b90, // ASM: ldr x16, [x28, #16]
+    0xeb30_63ff, // ASM: cmp sp, x16
+    0x5400_0069, // ASM: b.ls +12
+    0x0b01_0000, // ASM: add w0, w0, w1
+    0xd65f_03c0, // ASM: ret
+    0xf900_07e0, // ASM: str x0, [sp, #8]
+    0xb900_13e1, // ASM: str w1, [sp, #16]
+    0xf900_0fe2, // ASM: str x2, [sp, #24]
+    0x3900_83e3, // ASM: strb w3, [sp, #32]
+    0x3900_87e4, // ASM: strb w4, [sp, #33]
+    0xaa1e_03e3, // ASM: mov x3, x30
+    0x9400_0007, // ASM: bl +28
+    0xf940_07e0, // ASM: ldr x0, [sp, #8]
+    0xb940_13e1, // ASM: ldr w1, [sp, #16]
+    0xf940_0fe2, // ASM: ldr x2, [sp, #24]
+    0x3940_83e3, // ASM: ldrb w3, [sp, #32]
+    0x3940_87e4, // ASM: ldrb w4, [sp, #33]
+    0x17ff_ffef, // ASM: b -68
+    0xd65f_03c0, // ASM: ret (runtime function)
+];
+
 /// Loads a function and its one callee, the last instruction.
 ///
 /// # Arguments
@@ -46,6 +70,45 @@ fn a_go_stack_retry_folds_to_one_note() {
     assert!(text.contains("return a1 + a2;"), "{text}");
     assert_eq!(text.matches("morestack").count(), 1, "{text}");
     assert!(!text.contains("while ("), "{text}");
+}
+
+/// Go reloads a word argument unsigned or signed, and can save two
+/// consecutive words in one pair.
+#[test]
+fn a_go_retry_accepts_aligned_word_and_byte_spills() {
+    let mut signed = NARROW;
+    signed[13] = 0xb980_13e1; // ASM: ldrsw x1, [sp, #16]
+    let mut pair = SUM;
+    pair[3] = 0x0b01_0000; // ASM: add w0, w0, w1
+    pair[5] = 0x2901_07e0; // ASM: stp w0, w1, [sp, #8]
+    pair[8] = 0x2941_07e0; // ASM: ldp w0, w1, [sp, #8]
+    for words in [&NARROW[..], &signed, &pair] {
+        let text = decompiled(&image(words, MORESTACK), ENTRY);
+        assert!(text.contains("go stack check folded"), "{text}");
+        assert_eq!(text.matches("morestack").count(), 1, "{text}");
+    }
+}
+
+/// A wrong width or register, overlapping slots, writeback and
+/// unprivileged accesses leave the branch and its call intact.
+#[test]
+fn a_go_retry_rejects_mismatched_or_nonstandard_spills() {
+    for (i, save, restore) in [
+        (6, 0xb900_13e1, 0xf940_0be1), // ASM: str w1, [sp, #16]; ldr x1, [sp, #16]
+        (6, 0xb900_13e1, 0xb980_13e2), // ASM: str w1, [sp, #16]; ldrsw x2, [sp, #16]
+        (7, 0xf900_0be2, 0xf940_0be2), // ASM: str x2, [sp, #16]; ldr x2, [sp, #16]
+        (9, 0x3900_83e4, 0x3940_83e4), // ASM: strb w4, [sp, #32]; ldrb w4, [sp, #32]
+        (9, 0x3900_87e4, 0x3980_87e4), // ASM: strb w4, [sp, #33]; ldrsb x4, [sp, #33]
+        (9, 0x3802_1fe4, 0x3842_1fe4), // ASM: strb w4, [sp, #33]!; ldrb w4, [sp, #33]!
+        (9, 0x3802_1be4, 0x3842_1be4), // ASM: sttrb w4, [sp, #33]; ldtrb w4, [sp, #33]
+    ] {
+        let mut words = NARROW;
+        words[i] = save;
+        words[i + 7] = restore;
+        let text = decompiled(&image(&words, MORESTACK), ENTRY);
+        assert!(!text.contains("go stack check folded"), "{save:x}: {text}");
+        assert!(text.contains("morestack_noctxt("), "{save:x}: {text}");
+    }
 }
 
 /// A medium frame checks the adjusted stack pointer. Its body tests
