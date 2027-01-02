@@ -227,7 +227,8 @@ enum Valued {
 }
 
 /// Runs the rules of [`fold_jumps`] until none applies or the rounds are
-/// spent.
+/// spent. When no label is referenced, only the local rules, dropping
+/// labels, hoisting common statements and flipping loop tests can apply.
 ///
 /// # Arguments
 ///
@@ -278,34 +279,38 @@ fn fold_rounds(
             sets: &body.prov,
         };
         let stmts = &mut body.stmts;
-        let mut surveyed = None;
-        let mut copies_wait = false;
-        let changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
-            || each_list(stmts, &mut |list| drop_labels(list, &facts.refs))
-            || thread(stmts)
-            || relocate(stmts, &facts, None, &mut valued, &mut surveyed, copies)
-            || walk(stmts, &mut |list, cx| {
-                sinks(list, cx, &facts, &mut Sink::Whole(&mut copies_wait))
-            })
-            || relocate(
-                stmts,
-                &facts,
-                Some(tails),
-                &mut valued,
-                &mut surveyed,
-                copies,
-            )
-            || copies_wait
-                && walk(stmts, &mut |list, cx| {
-                    sinks(list, cx, &facts, &mut Sink::Copied)
+        let named = !facts.refs.is_empty();
+        let mut changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
+            || each_list(stmts, &mut |list| drop_labels(list, &facts.refs));
+        if !changed && named {
+            let mut surveyed = None;
+            let mut copies_wait = false;
+            changed = thread(stmts)
+                || relocate(stmts, &facts, None, &mut valued, &mut surveyed, copies)
+                || walk(stmts, &mut |list, cx| {
+                    sinks(list, cx, &facts, &mut Sink::Whole(&mut copies_wait))
                 })
-            || {
-                let taken = hoist::taken(stmts);
-                walk(stmts, &mut |list, cx| lifts(list, cx, &facts, &taken))
-            }
-            || each_list(stmts, &mut |list| leaves(list))
+                || relocate(
+                    stmts,
+                    &facts,
+                    Some(tails),
+                    &mut valued,
+                    &mut surveyed,
+                    copies,
+                )
+                || copies_wait
+                    && walk(stmts, &mut |list, cx| {
+                        sinks(list, cx, &facts, &mut Sink::Copied)
+                    })
+                || {
+                    let taken = hoist::taken(stmts);
+                    walk(stmts, &mut |list, cx| lifts(list, cx, &facts, &taken))
+                }
+                || each_list(stmts, &mut |list| leaves(list));
+        }
+        let changed = changed
             || each_list(stmts, &mut hoists)
-            || each_list(stmts, &mut |list| loops(list, &facts))
+            || named && each_list(stmts, &mut |list| loops(list, &facts))
             || walk(stmts, &mut |list, cx| flips(list, cx));
         if copied_at.is_none() && matches!(valued, Valued::Copied(..)) {
             copied_at = Some(left);

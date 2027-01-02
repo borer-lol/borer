@@ -401,6 +401,21 @@ fn a_chain_of_switches_is_read_once_per_structure() {
     }
 }
 
+/// Once the last jump goes, common statements still move out of the
+/// arms, but the loop is never surveyed for jumps over a run.
+#[test]
+fn a_loop_without_jumps_still_hoists_common_statements() {
+    super::TAKES.with(|n| n.set(0));
+    let got = folded(
+        "goto L_10;\nL_10:\nwhile (1) {\n  if (a1) {\n    f();\n    h();\n  } else {\n    g();\n    h();\n  }\n  if (a2) break;\n}\nreturn 0;\n",
+    );
+    assert_eq!(
+        got,
+        "while (1) {\n  if (a1) {\n    f();\n  } else {\n    g();\n  }\n  h();\n  if (a2) break;\n}\nreturn 0;\n"
+    );
+    assert_eq!(super::TAKES.with(Cell::get), 0);
+}
+
 /// A cancelled request folds no jump.
 #[test]
 fn a_cancelled_fold_leaves_the_jumps() {
