@@ -98,17 +98,12 @@ pub(super) fn handed_back(ctx: &Ctx<'_>, i: &Insn) -> impl Iterator<Item = Reg> 
 /// * `ctx` - The function's state: its block starts, what its return hands
 ///   back.
 /// * `i` - The instruction.
-/// * `regs` - Operand register lists reused across instructions.
 ///
 /// # Returns
 ///
 /// `(reads, writes)`.
-pub(in crate::analysis::decompile) fn effects(
-    ctx: &Ctx<'_>,
-    i: &Insn,
-    regs: &mut a64::Registers,
-) -> Effects {
-    i.registers_into(regs);
+pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effects {
+    let regs = i.registers();
     let mut reads: Lanes = regs
         .reads
         .iter()

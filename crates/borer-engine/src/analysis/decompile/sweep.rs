@@ -375,8 +375,8 @@ struct Ready<'a> {
     queue: Mutex<Queue>,
     /// Woken when a turn releases its callers.
     releases: Condvar,
-    /// Per position, the chain weight needed to rank it when queued.
-    work: Vec<u64>,
+    /// Per position, its rank.
+    ranks: Vec<Rank>,
 }
 
 /// A function's rank in the ready list, highest taken first, compared
@@ -390,26 +390,6 @@ struct Rank {
     entry: Reverse<u64>,
     /// Its position in the sweep's entries, the lower first.
     at: Reverse<usize>,
-}
-
-/// Builds a rank as a function enters a heap, so the sweep keeps no
-/// second copy of every entry and position.
-///
-/// # Arguments
-///
-/// * `entries` - The sweep's function entries.
-/// * `work` - Each function's chain weight.
-/// * `at` - Its position in both lists.
-///
-/// # Returns
-///
-/// The rank, or `None` for a position outside either list.
-fn rank(entries: &[u64], work: &[u64], at: usize) -> Option<Rank> {
-    Some(Rank {
-        work: *work.get(at)?,
-        entry: Reverse(*entries.get(at)?),
-        at: Reverse(at),
-    })
 }
 
 /// The part of [`Ready`] the workers change.
@@ -488,18 +468,27 @@ impl<'a> Ready<'a> {
                 waiters[j].push(i);
             }
         }
+        let mut work = vec![0u64; entries.len()];
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_unstable_by_key(|&i| Reverse(component[i]));
-        drop(component);
-        let mut work = vec![0u64; entries.len()];
         for i in order {
             let held = waiters[i].iter().map(|&w| work[w]).max().unwrap_or(0);
             work[i] = function(i).map_or(0, Function::size).saturating_add(held);
         }
+        let ranks: Vec<Rank> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| Rank {
+                work: work[i],
+                entry: Reverse(e),
+                at: Reverse(i),
+            })
+            .collect();
         let waits: Vec<usize> = awaited.iter().map(Vec::len).collect();
-        let ready = (0..entries.len())
-            .filter(|&i| waits[i] == 0)
-            .filter_map(|i| rank(entries, &work, i))
+        let ready = ranks
+            .iter()
+            .filter(|r| waits[r.at.0] == 0)
+            .copied()
             .collect();
         Self {
             program,
@@ -519,7 +508,7 @@ impl<'a> Ready<'a> {
                 filed: vec![None; entries.len()],
             }),
             releases: Condvar::new(),
-            work,
+            ranks,
         }
     }
 
@@ -548,7 +537,7 @@ impl<'a> Ready<'a> {
             *left = left.saturating_sub(1);
             if *left == 0
                 && queue.waits.get(i).is_some_and(|&w| w > 0)
-                && let Some(rank) = rank(self.entries, &self.work, i)
+                && let Some(&rank) = self.ranks.get(i)
             {
                 queue.started.push(rank);
             }
@@ -692,7 +681,7 @@ impl Turn<'_> {
             *left = left.saturating_sub(1);
             if *left == 0
                 && !queue.taken.get(i).copied().unwrap_or(true)
-                && let Some(rank) = rank(ready.entries, &ready.work, i)
+                && let Some(&rank) = ready.ranks.get(i)
             {
                 queue.ready.push(rank);
             }

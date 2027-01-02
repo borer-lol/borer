@@ -170,7 +170,6 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
     let mut found: BTreeSet<Reg> = BTreeSet::new();
     let mut seen: BTreeSet<(usize, u32)> = BTreeSet::new();
     let mut work: Vec<(usize, u32)> = vec![(g.entry, 0)];
-    let mut regs = a64::Registers::default();
     let take = |found: &mut BTreeSet<Reg>, written: u32, r: Reg| {
         if arg_bit(r).is_some_and(|bit| written & bit == 0) {
             found.insert(r);
@@ -215,13 +214,13 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
                 }
             }
             let vector = i.operands.contains(&Opnd::Other);
-            i.registers_into(&mut regs);
-            for &(r, _) in &regs.reads {
+            let regs = i.registers();
+            for (r, _) in regs.reads {
                 if !(vector && matches!(r, Reg::V(_))) {
                     take(&mut found, written, r);
                 }
             }
-            for r in regs.writes.iter().copied().chain(live::handed_back(ctx, i)) {
+            for r in regs.writes.into_iter().chain(live::handed_back(ctx, i)) {
                 if let Some(bit) = arg_bit(r) {
                     written |= bit;
                 }
@@ -280,7 +279,6 @@ pub(in crate::analysis::decompile) fn forwarded(ctx: &Ctx<'_>, target: Option<u6
     };
     let mut out: BTreeSet<Reg> = BTreeSet::new();
     let mut shadow: BTreeSet<Reg> = BTreeSet::new();
-    let mut regs = a64::Registers::default();
     let mut seen: BTreeSet<u64> = BTreeSet::from([t]);
     let mut at = t;
     while seen.len() <= FORWARD_MAX {
@@ -302,19 +300,16 @@ pub(in crate::analysis::decompile) fn forwarded(ctx: &Ctx<'_>, target: Option<u6
             read.retain(|r| matches!(r, Reg::X(n) if usize::from(*n) < fixed));
         }
         out.extend(read.difference(&shadow));
-        for i in first {
-            i.registers_into(&mut regs);
-            shadow.extend(
-                regs.writes
-                    .iter()
-                    .copied()
-                    .filter(|r| arg_bit(*r).is_some()),
-            );
-        }
+        let written: BTreeSet<Reg> = first
+            .iter()
+            .flat_map(|i| i.registers().writes)
+            .filter(|r| arg_bit(*r).is_some())
+            .collect();
         let onward = first.last().and_then(|i| match i.flow {
             Flow::Call | Flow::Jump => i.target().filter(|n| !g.starts.contains(n)),
             Flow::Next | Flow::CondJump | Flow::Return | Flow::Invalid => None,
         });
+        shadow.extend(written);
         match onward {
             Some(n) if seen.insert(n) && shadow.is_empty() => at = n,
             Some(_) | None => break,
@@ -446,13 +441,12 @@ fn variadic_fixed(entry: &[Insn]) -> Option<usize> {
     let mut stored = BTreeMap::new();
     let mut frame = None;
     let mut written: u32 = 0;
-    let mut regs = a64::Registers::default();
     for i in entry {
         if i.flow != Flow::Next {
             break;
         }
-        i.registers_into(&mut regs);
-        if regs.writes.contains(&Reg::Sp) {
+        let writes = i.registers().writes;
+        if writes.contains(&Reg::Sp) {
             frame = Some(i.va);
         }
         if matches!(i.mnemonic, Mnemonic::Str(Width::Reg) | Mnemonic::Stp)
@@ -479,7 +473,7 @@ fn variadic_fixed(entry: &[Insn]) -> Option<usize> {
                 }
             }
         }
-        for &r in &regs.writes {
+        for r in writes {
             if let Some(bit) = arg_bit(r) {
                 written |= bit;
             }
@@ -690,12 +684,10 @@ pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
 /// * `code` - Each block's instructions.
 pub(in crate::analysis::decompile) fn writes_result(ctx: &Ctx<'_>, code: &[Vec<Insn>]) -> bool {
     let back = Key::A64(if ctx.ret_float { Reg::V(0) } else { Reg::X(0) });
-    let mut regs = a64::Registers::default();
     code.iter()
         .flatten()
         .filter(|i| i.flow != Flow::Call)
-        .flat_map(|i| live::effects(ctx, i, &mut regs).1)
-        .any(|(k, _)| k == back)
+        .any(|i| live::effects(ctx, i).1.iter().any(|(k, _)| *k == back))
 }
 
 /// The width of the last write of `x0` in a block, when it has one.
@@ -860,9 +852,6 @@ fn copy_of(i: &Insn, holds: &BTreeMap<Reg, (usize, i64)>) -> Option<(Reg, (usize
 /// and stores through the register holding one, or a copy of it or an
 /// offset from it.
 ///
-/// Once no register holds a parameter, [`copy_of`] has no source left
-/// and no later access can add evidence for a pointer.
-///
 /// # Arguments
 ///
 /// * `ctx` - The function's parameters.
@@ -904,11 +893,7 @@ pub(in crate::analysis::decompile) fn param_types(
             .filter(|(b, _)| *b != entry)
             .map(|(_, c)| c),
     );
-    let mut regs = a64::Registers::default();
     for i in order.flatten() {
-        if holds.is_empty() {
-            break;
-        }
         if let Some(bytes) = access_bytes(i)
             && let Some(Opnd::Mem(m)) = i.operands.iter().find(|o| matches!(o, Opnd::Mem(_)))
             && let Some(&(p, at)) = holds.get(&m.base)
@@ -926,7 +911,7 @@ pub(in crate::analysis::decompile) fn param_types(
             s.offsets.insert(at.saturating_add(disp));
         }
         let copied = copy_of(i, &holds);
-        for (k, _) in live::effects(ctx, i, &mut regs).1 {
+        for (k, _) in live::effects(ctx, i).1 {
             if let Key::A64(r) = k {
                 holds.remove(&r);
             }

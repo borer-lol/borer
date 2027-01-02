@@ -125,19 +125,6 @@ impl Insn {
     #[must_use]
     pub fn registers(&self) -> Registers {
         let mut r = Registers::default();
-        self.registers_into(&mut r);
-        r
-    }
-
-    /// Replaces the operand reads and writes with this instruction's,
-    /// keeping the space allocated for earlier instructions.
-    ///
-    /// # Arguments
-    ///
-    /// * `r` - The register lists to refill.
-    pub(crate) fn registers_into(&self, r: &mut Registers) {
-        r.reads.clear();
-        r.writes.clear();
         let ops = &self.operands;
         match self.op {
             Op::Br | Op::Blr | Op::Ret => r.rest(ops, 0),
@@ -155,8 +142,9 @@ impl Insn {
             | Op::Sve
             | Op::Sme
             | Op::Invalid => {}
-            Op::Other => self.data(r),
+            Op::Other => self.data(&mut r),
         }
+        r
     }
 
     /// Records the roles of a data-processing, load, store or system
@@ -306,24 +294,5 @@ impl Insn {
                 }
             }
         }
-    }
-}
-
-/// Reusing register lists keeps their capacity and only the latest roles.
-///
-/// # Panics
-///
-/// If a refill changes the lists' capacity or disagrees with a fresh one.
-#[cfg(test)]
-#[test]
-fn register_lists_keep_their_space_between_instructions() {
-    let add = super::decode(0x8b02_0020, 0); // ASM: add x0, x1, x2
-    let nop = super::decode(0xd503_201f, 4); // ASM: nop
-    let mut regs = add.registers();
-    let room = (regs.reads.capacity(), regs.writes.capacity());
-    for i in [nop, add] {
-        i.registers_into(&mut regs);
-        assert_eq!(regs, i.registers());
-        assert_eq!((regs.reads.capacity(), regs.writes.capacity()), room);
     }
 }

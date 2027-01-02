@@ -538,11 +538,7 @@ impl Lifter for A64 {
     }
 
     fn effects(ctx: &Ctx<'_>, instrs: &[a64::Insn]) -> Vec<lift::Effects> {
-        let mut regs = a64::Registers::default();
-        instrs
-            .iter()
-            .map(|i| lift_a64::effects(ctx, i, &mut regs))
-            .collect()
+        instrs.iter().map(|i| lift_a64::effects(ctx, i)).collect()
     }
 
     fn after(_code: &[Vec<a64::Insn>], _s: usize) -> Option<Instruction> {

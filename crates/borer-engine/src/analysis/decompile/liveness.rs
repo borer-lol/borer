@@ -167,13 +167,13 @@ fn live_out(succs: &[usize], regs: &[FxHashMap<Key, u8>]) -> FxHashMap<Key, u8> 
 /// Slot accesses of one block as recorded by the lifter.
 #[derive(Debug, Default, Clone)]
 pub(super) struct SlotRec {
-    /// Slots read before being written, filled by [`widen_slots`].
+    /// Slot offsets read before being written in the block.
     pub(super) uses: BTreeSet<i64>,
-    /// Slots written in full, filled by [`widen_slots`].
+    /// Slot offsets written in the block.
     pub(super) defs: BTreeSet<i64>,
-    /// The widest read in bits at each offset read before being written.
+    /// The widest read in bits at each offset in `uses`.
     pub(super) reads: BTreeMap<i64, u8>,
-    /// The longest store in bytes at each offset written.
+    /// The longest store in bytes at each offset in `defs`.
     pub(super) stores: BTreeMap<i64, i64>,
     /// The block's calls and other reads of the frame, against its
     /// stores; [`widen_slots`] finds the slots those stores cover.
@@ -206,8 +206,8 @@ impl SlotRec {
     /// * `escapes` - The frame addresses that escaped by its end.
     fn of(program: &Program, out: BlockOut, escapes: Escapes) -> SlotRec {
         SlotRec {
-            uses: BTreeSet::new(),
-            defs: BTreeSet::new(),
+            uses: out.slot_use.keys().copied().collect(),
+            defs: out.slot_def.keys().copied().collect(),
             reads: out.slot_use,
             stores: out.slot_def,
             frame_reads: out.frame_reads,
@@ -453,8 +453,7 @@ fn held_fact<L: Lifter>(
 /// block's stores before it cover whole. A slot spans the widest access to
 /// it anywhere in the function.
 ///
-/// PERF: only the first round's final records need the two sets, so they
-/// are built here once per block. What the stores cover is found store by store
+/// PERF: what the stores cover is found once per block, store by store
 /// ([`lift::FrameReads::cover`]), and each call reads it by its count of stores
 /// before it, so no call holds or scans a set of the frame.
 ///
@@ -474,15 +473,16 @@ fn widen_slots(recorded: &mut [SlotRec]) {
     let reach = span.values().copied().max().unwrap_or(1);
     let near = |o: i64, n: i64| span.range(o.saturating_sub(reach - 1)..o.saturating_add(n));
     for r in recorded.iter_mut() {
-        for (&u, &b) in &r.reads {
-            r.uses.insert(u);
-            r.uses.extend(
+        let read: Vec<i64> = r
+            .reads
+            .iter()
+            .flat_map(|(&u, &b)| {
                 near(u, bytes(b))
-                    .filter(|&(&o, &len)| o != u && o.saturating_add(len) > u)
-                    .map(|(&o, _)| o),
-            );
-        }
-        r.defs = r
+                    .filter(move |&(&o, &len)| o.saturating_add(len) > u)
+                    .map(|(&o, _)| o)
+            })
+            .collect();
+        let written: Vec<i64> = r
             .stores
             .iter()
             .flat_map(|(&d, &n)| {
@@ -492,6 +492,8 @@ fn widen_slots(recorded: &mut [SlotRec]) {
                     .map(|(&o, _)| o)
             })
             .collect();
+        r.uses.extend(read);
+        r.defs = written.into_iter().collect();
         if r.frame_reads.reads().is_empty() {
             continue;
         }
@@ -517,13 +519,9 @@ fn widen_slots(recorded: &mut [SlotRec]) {
 ///
 /// The blocks are taken in the order a plain sweep takes them, the last
 /// laid out first, pass after pass, but only those due: every block in the
-/// first pass, then a block whose successor changed. The first pass needs
-/// no worklist. Each block already sees changes in higher successors.
-/// Only an edge to a changed block at or below its source leaves work
-/// for another pass, so only then are predecessor lists built.
-///
-/// The next block taken from the due set is the highest below the last
-/// taken or, when there is none, the highest, which starts the next pass. A block
+/// first pass, then a block whose successor changed. The due blocks are a
+/// set, and the next one taken is the highest below the last taken, or,
+/// when there is none, the highest, which starts the next pass; a block
 /// made due by itself or by a lower block waits for that pass, as in the
 /// sweep. Every visit is then one the plain sweep makes too, on the same
 /// states, and a skipped visit is one that would have changed nothing, so
@@ -553,28 +551,22 @@ pub(super) fn settle_backward(
     succs: &[Vec<usize>],
     mut visit: impl FnMut(usize, &[usize]) -> bool,
 ) -> Option<()> {
-    let mut check = |b: usize| (!crate::cancel::Cancel::raised()).then(|| visit(b, &succs[b]));
-    let mut changed = vec![false; succs.len()];
-    for (b, rose) in changed.iter_mut().enumerate().rev() {
-        *rose = check(b)?;
-    }
-    let mut due: BTreeSet<usize> = (0..succs.len())
-        .filter(|&b| succs[b].iter().any(|&s| s <= b && changed[s]))
-        .collect();
-    drop(changed);
-    if due.is_empty() {
-        return Some(());
-    }
     let preds = crate::analysis::predecessors(succs);
+    let mut due: BTreeSet<usize> = (0..succs.len()).collect();
     let mut below = usize::MAX;
-    while let Some(&b) = due.range(..below).next_back().or_else(|| due.last()) {
+    loop {
+        let Some(&b) = due.range(..below).next_back().or_else(|| due.last()) else {
+            return Some(());
+        };
+        if crate::cancel::Cancel::raised() {
+            return None;
+        }
         due.remove(&b);
         below = b;
-        if check(b)? {
+        if visit(b, &succs[b]) {
             due.extend(preds[b].iter().copied());
         }
     }
-    Some(())
 }
 
 /// The facts the lifter needs about block `b` before it runs it: who reads
