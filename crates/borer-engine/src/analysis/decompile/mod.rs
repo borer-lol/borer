@@ -1531,7 +1531,7 @@ fn decompile_in<L: Lifter>(
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
             round.recorded[test].branch_const.is_none() && unread_elsewhere(&round.recorded, save)
         });
-    let cfg = (&mut succs[..], &mut preds[..]);
+    let cfg = (succs.as_mut_slice(), preds.as_mut_slice());
     live_edges(analysis, blocks, &round.recorded, cfg, at, vector_saves);
     drop(idx);
     let recorded = std::mem::take(&mut round.recorded);
