@@ -854,7 +854,11 @@ pub(crate) fn result_pop(program: &Program, mut va: u64, sp: i64, fixed: u32) ->
         if i.mnemonic() == Mnemonic::Ret {
             return (depth == 0).then_some(extra);
         }
-        if i.flow_control() != FlowControl::Next || i.is_stack_instruction() {
+        let restore = i.mnemonic() == Mnemonic::Pop
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().is_gpr32()
+            && i.op0_register() != Register::ESP;
+        if i.flow_control() != FlowControl::Next || (i.is_stack_instruction() && !restore) {
             return None;
         }
         depth = depth.checked_add(super::super::params::stack_step(32, &mut info, &i)?)?;

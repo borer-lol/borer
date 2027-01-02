@@ -160,6 +160,22 @@ fn a_small_free_or_static_result_takes_no_stack_word() {
     }
 }
 
+/// The caller can restore a saved register after releasing the return buffer.
+#[test]
+fn a_saved_register_is_separate_from_a_free_result_pointer() {
+    let code = [
+        0x53, // ASM: push ebx
+        0x83, 0xec, 0x0c, // ASM: sub esp,12
+        0x54, // ASM: push esp
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call dword [0x402000]
+        0x8b, 0x44, 0x24, 0x14, // ASM: mov eax,[esp+20]
+        0x83, 0xc4, 0x0c, // ASM: add esp,12
+        0x5b, 0xc3, // ASM: pop ebx; ret
+    ];
+    let text = check_wrapper(&code, "?make@@YG?AUTotals@@XZ", 1);
+    assert!(text.contains("make(&local_"), "{text}");
+}
+
 /// A twelve-byte `Totals` needs a buffer even for a free function. The
 /// caller releases twelve bytes, leaving the callee to pop the address.
 #[test]
