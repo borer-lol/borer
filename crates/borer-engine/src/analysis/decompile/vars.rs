@@ -32,6 +32,7 @@ use super::*;
 pub(super) mod source;
 mod webs;
 
+pub(super) use source::split_mapped;
 use source::{FreshNames, Rewrite, Source};
 use webs::Webs;
 
@@ -806,12 +807,7 @@ fn floating(ty: &str) -> bool {
 /// The text with webs as variables, or unchanged when it holds nothing to
 /// split or a shape this does not read.
 pub(super) fn split_webs(text: &str) -> String {
-    let out = after_split(text, |split| {
-        settle(split, FOLDS, |folded| {
-            (folded.changed()).then(|| folded.written(&renumber(&folded, text)))
-        })
-    });
-    out.flatten().unwrap_or_else(|| text.to_owned())
+    source::split(text, None)
 }
 
 /// Most rounds of folding: a fold can leave its use a single-use
@@ -827,6 +823,7 @@ const REACH: usize = 8;
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
+/// * `trace` - Whether to carry the original body line numbers.
 /// * `then` - Takes the split text, or `text` where nothing splits, with
 ///   the names a fold tracks ([`foldable`]).
 ///
@@ -834,8 +831,11 @@ const REACH: usize = 8;
 ///
 /// What `then` returns, or `None` when the text declares no such name or
 /// holds no body.
-fn after_split<R>(text: &str, then: impl FnOnce(Source<'_>) -> R) -> Option<R> {
+fn after_split<R>(text: &str, trace: bool, then: impl FnOnce(Source<'_>) -> R) -> Option<R> {
     let mut source = Source::read(text, foldable)?;
+    if trace {
+        source.trace();
+    }
     source.track(splits);
     let Some((rewrite, fresh_of)) = renamed(&source) else {
         source.track(foldable);
@@ -858,7 +858,7 @@ fn after_split<R>(text: &str, then: impl FnOnce(Source<'_>) -> R) -> Option<R> {
 /// * `text` - A decompiled function.
 #[cfg(test)]
 fn split(text: &str) -> Option<String> {
-    after_split(text, |source| changed_text(&source)).flatten()
+    after_split(text, false, |source| changed_text(&source)).flatten()
 }
 
 /// Drops what nothing reads in a text and names its webs ([`Text::rename`]).
@@ -926,6 +926,7 @@ fn settle<R>(source: Source<'_>, rounds: usize, then: impl FnOnce(Source<'_>) ->
     };
     let respelled = source.respelled(rewrite.edits, &rewrite.gone);
     let mut next: Source<'_> = source;
+    next.forget_edits(&respelled);
     next.change(&respelled, &rewrite.gone);
     settle(next, left, then)
 }

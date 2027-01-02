@@ -259,7 +259,11 @@ fn before_types(
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
     let text = skip.apply(Pass::WireFormat, text, |t| wire_format(t, &streams));
-    let text = skip.apply(Pass::SplitWebs, text, vars::split_webs);
+    let text = if text.origins().is_some() {
+        text.map_lines(skip.runs(Pass::SplitWebs), vars::split_mapped)
+    } else {
+        skip.apply(Pass::SplitWebs, text, vars::split_webs)
+    };
     let text = skip.apply(Pass::DecidedLoops, text, |t| {
         loops::decided_loops(t.to_owned(), word_bits)
     });
