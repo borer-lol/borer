@@ -1447,6 +1447,24 @@ pub(in crate::analysis::decompile) fn declared_bits(declared: &str) -> u8 {
     }
 }
 
+/// Recognizes the two halves of a short-circuit Go boolean. The comparison
+/// writes only `al`, while the constant path sets all of `eax` to zero or one.
+///
+/// # Arguments
+///
+/// * `i` - An instruction writing the result register.
+fn boolean_write(i: &Instruction) -> bool {
+    match i.op0_register() {
+        Register::AL => i.condition_code() != ConditionCode::None && i.op_count() == 1,
+        Register::EAX => match i.mnemonic() {
+            Mnemonic::Mov => is_imm(i.op1_kind()) && i.immediate(1) <= 1,
+            Mnemonic::Xor => i.op1_register() == Register::EAX,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Width in bits of the value a function's `ret` hands back through rax.
 ///
 /// A declared `bool`, `char` or 16-bit return type fixes it. Otherwise the
@@ -1467,21 +1485,26 @@ pub(in crate::analysis::decompile) fn declared_bits(declared: &str) -> u8 {
 /// of the function hands back what the function it enters returns the same
 /// way, so a 32-bit lane holds only when that is no wider.
 ///
+/// A Go short-circuit expression can mix a byte comparison with a whole
+/// register constant. Check every write before narrowing that result. A
+/// previous write might have set high bits the final `setcc al` preserves.
+///
 /// # Arguments
 ///
 /// * `code` - Decoded instructions per block.
 /// * `succs` - Successor block indices per block.
 /// * `declared` - The signature's return type when one is known.
-/// * `analysis` - The functions a jump out of the function may enter.
+/// * `ctx` - The function's calling convention and known callees.
 pub(in crate::analysis::decompile) fn ret_lane(
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
     declared: Option<&str>,
-    analysis: &crate::analysis::Analysis,
+    ctx: &Ctx<'_>,
 ) -> u8 {
     if let Some(d) = declared {
         return declared_bits(d);
     }
+    let analysis = ctx.analysis;
     let preds = predecessors(succs);
     let handed_by = |i: &Instruction| match near_target(i)
         .and_then(|t| analysis.function(t))
@@ -1515,9 +1538,14 @@ pub(in crate::analysis::decompile) fn ret_lane(
             })
         })
         .collect();
-    let mut known = |b: usize, from: Option<usize>| match from {
-        None => written.get(b).copied().flatten(),
-        Some(_) => None,
+    let mut byte = false;
+    let mut known = |b: usize, from: Option<usize>| {
+        if from.is_some() {
+            return None;
+        }
+        let width = written.get(b).copied().flatten()?;
+        byte |= width == 8;
+        Some(width)
     };
     let mut lane = 0u8;
     let mut tail = 0u8;
@@ -1532,6 +1560,16 @@ pub(in crate::analysis::decompile) fn ret_lane(
             }
             _ => {}
         }
+    }
+    if lane == 32
+        && byte
+        && tail == 0
+        && *ctx.conv == abi::GO_X64
+        && code.iter().flatten().all(|i| {
+            last_rax_write(&mut factory, std::slice::from_ref(i)).is_none() || boolean_write(i)
+        })
+    {
+        return 8;
     }
     match lane {
         0 => 64,

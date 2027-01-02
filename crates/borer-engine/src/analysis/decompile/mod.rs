@@ -1447,8 +1447,7 @@ fn decompile_in<L: Lifter>(
             &code,
             &succs,
             f.signature.as_ref().map(|s| s.ret.as_str()),
-            analysis,
-            bitness,
+            &ctx,
         ),
     };
     ctx.ret_float = match declared_returns {

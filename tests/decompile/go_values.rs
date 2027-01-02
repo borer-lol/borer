@@ -101,3 +101,46 @@ fn go_signed_comparison_returns_only_the_result_byte() {
         ],
     );
 }
+
+/// Checks `a > 3 && b < 23 || a+b == 6`. The two arms share a return.
+/// The false result for (256, 256) must not retain bit 8 of the input.
+#[test]
+fn go_short_circuit_boolean_returns_the_same_lane_on_both_paths() {
+    let mut code = [
+        0x48, 0x83, 0xf8, 3, 0x7e, 13, // ASM: cmp rax,3; jle sum
+        0x48, 0x83, 0xfb, 23, 0x7d, 7, // ASM: cmp rbx,23; jge sum
+        0xb8, 1, 0, 0, 0, 0xeb, 11, // ASM: mov eax,1; jmp done
+        0x48, 0x8d, 0x0c, 0x18, // ASM: sum: lea rcx,[rax+rbx]
+        0x48, 0x83, 0xf9, 6, // ASM: cmp rcx,6
+        0x0f, 0x94, 0xc0, 0xc3, // ASM: sete al; done: ret
+    ];
+    let show =
+        |bytes: &[u8]| crate::decompiled::decompiled(&amd64(bytes, &[(0, "sample.Guard")]), 0x1000);
+    let text = show(&code);
+    assert!(text.contains("uint8_t sample_Guard("), "{text}");
+    answers(
+        "sample.Guard",
+        &code,
+        &[
+            ("256,256", "0"),
+            ("-1,7", "1"),
+            ("256,1", "1"),
+            ("3,4", "0"),
+            ("4,23", "0"),
+            ("4,22", "1"),
+        ],
+    );
+    code[13..15].copy_from_slice(&[0, 1]);
+    let text = show(&code);
+    assert!(text.contains("uint32_t sample_Guard("), "{text}");
+    answers("sample.Guard", &code, &[("4,1", "0x100")]);
+    code[13..15].copy_from_slice(&[1, 0]);
+    code[19..30].copy_from_slice(&[
+        0xb8, 0, 1, 0, 0, // ASM: sum: mov eax,256
+        0x48, 0x85, 0xdb, // ASM: test rbx,rbx
+        0x0f, 0x94, 0xc0, // ASM: sete al
+    ]);
+    let text = show(&code);
+    assert!(text.contains("uint32_t sample_Guard("), "{text}");
+    answers("sample.Guard", &code, &[("0,0", "0x101"), ("0,1", "0x100")]);
+}

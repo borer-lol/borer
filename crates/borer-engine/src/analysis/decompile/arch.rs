@@ -307,14 +307,12 @@ pub(super) trait Lifter {
     /// * `code` - Each block's instructions.
     /// * `succs` - Successor block indices per block.
     /// * `declared` - The signature's return type when one is known.
-    /// * `analysis` - The functions a jump out of the function may enter.
-    /// * `bitness` - The register width: 32 or 64.
+    /// * `ctx` - The target, calling convention and known callees.
     fn ret_lane(
         code: &[Vec<Self::Insn>],
         succs: &[Vec<usize>],
         declared: Option<&str>,
-        analysis: &Analysis,
-        bitness: u32,
+        ctx: &Ctx<'_>,
     ) -> u8;
 
     /// Infers the pointer and floating-point parameters from how the body
@@ -471,10 +469,9 @@ impl Lifter for X86 {
         code: &[Vec<Instruction>],
         succs: &[Vec<usize>],
         declared: Option<&str>,
-        analysis: &Analysis,
-        _bitness: u32,
+        ctx: &Ctx<'_>,
     ) -> u8 {
-        lift::ret_lane(code, succs, declared, analysis)
+        lift::ret_lane(code, succs, declared, ctx)
     }
 
     fn param_types(
@@ -598,8 +595,7 @@ impl Lifter for A64 {
         code: &[Vec<a64::Insn>],
         succs: &[Vec<usize>],
         declared: Option<&str>,
-        _analysis: &Analysis,
-        _bitness: u32,
+        _ctx: &Ctx<'_>,
     ) -> u8 {
         lift_a64::ret_lane(code, succs, declared)
     }
@@ -724,8 +720,7 @@ impl Lifter for A32 {
         code: &[Vec<a32::Insn>],
         _succs: &[Vec<usize>],
         declared: Option<&str>,
-        _analysis: &Analysis,
-        _bitness: u32,
+        _ctx: &Ctx<'_>,
     ) -> u8 {
         lift_a32::ret_lane(code, declared)
     }
@@ -851,10 +846,9 @@ impl Lifter for Rv {
         _code: &[Vec<rv::Insn>],
         _succs: &[Vec<usize>],
         declared: Option<&str>,
-        _analysis: &Analysis,
-        bitness: u32,
+        ctx: &Ctx<'_>,
     ) -> u8 {
-        lift_rv::ret_lane(declared, bitness)
+        lift_rv::ret_lane(declared, ctx.bitness)
     }
 
     fn param_types(
