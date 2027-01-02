@@ -55,6 +55,8 @@ pub(in crate::analysis::decompile) fn steps_bytes(ty: &str, dialect: Dialect) ->
 /// GNU C but not in standard C, [`steps_bytes`]) is summed through `char
 /// *`, which steps bytes as GNU C steps a `void *`:
 ///
+/// - Direct signed and unsigned byte accesses with a simple integer
+///   offset on either side of `+` use a typed subscript instead.
 /// - `p + n`, `p - n` and a chain `p + n - m` become `(void *)((char *)p +
 ///   n - m)`, still a `void *`; so does a parenthesized `void *` sum that
 ///   begins such a chain, after an operator, a delimiter or `return`,
@@ -77,7 +79,7 @@ pub(in crate::analysis::decompile) fn steps_bytes(ty: &str, dialect: Dialect) ->
 /// types, a number, a cast, a load, or a parenthesized sum of those), and
 /// then every `void *` in it is cast; a chain with an operand it cannot
 /// type, or a `void *` added to a pointer, keeps every token as written. So is a `void *` added to a number
-/// from the right (`n + p`, `x + p + 4`), a step inside a larger
+/// from the right outside those byte accesses (`n + p`, `x + p + 4`), a step inside a larger
 /// expression (`f(p++)`), `p[i]` without `&`, a global `void *` (its
 /// declaration carries an address comment, which this does not read), a
 /// `void **`, and everything in a literal or a comment. Each line stays a
@@ -330,6 +332,11 @@ impl Iso<'_> {
     /// * `code` - The code.
     /// * `k` - The token.
     fn at(&self, code: &Code<'_>, k: usize) -> Found {
+        if code.punct(k, "*")
+            && let Some(access) = self.byte_access(code, k)
+        {
+            return access;
+        }
         let named = |k: usize| code.is(k, Lex::Name) && self.voids.contains(code.word(k));
         let stepped = ["+=", "-=", "++", "--"]
             .iter()
@@ -382,6 +389,61 @@ impl Iso<'_> {
             return Found::Text(format!("(void *)((char *){p} + {})", whole(&i)), c + 1);
         }
         Found::Nothing
+    }
+
+    /// Returns a subscript for a direct byte load or store. The cast
+    /// supplies the sign and must still address one byte per step. Keep
+    /// subtraction separate since negating an unsigned offset wraps.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The tokenized line.
+    /// * `k` - The possible dereference operator.
+    fn byte_access(&self, code: &Code<'_>, k: usize) -> Option<Found> {
+        let w = |i| code.word(i);
+        let ty = w(k + 2);
+        if !matches!(ty, "int8_t" | "uint8_t")
+            || [w(k + 1), w(k + 3), w(k + 4), w(k + 5)] != ["(", "*", ")", "("]
+            || k.checked_sub(1).is_some_and(|j| {
+                !KEYWORDS.contains(&w(j))
+                    && (!code.is(j, Lex::Punct) || matches!(w(j), ")" | "]" | "++" | "--"))
+            })
+        {
+            return None;
+        }
+        let first = k + 6;
+        let base_first = self.voids.contains(w(first)) && w(first + 1) == "+";
+        let start = if base_first { first + 2 } else { first };
+        let integer = |i| self.ints.contains(w(i)) || crate::text::number(w(i)).is_some();
+        let (index, end) = if integer(start) {
+            (w(start), start + 1)
+        } else if w(start) == "("
+            && integer(start + 1)
+            && matches!(
+                w(start + 2),
+                "&" | "|" | "^" | "<<" | ">>" | "*" | "+" | "-"
+            )
+            && integer(start + 3)
+            && w(start + 4) == ")"
+        {
+            (code.span(start + 1, start + 4), start + 5)
+        } else {
+            return None;
+        };
+        let (base, close) = if base_first {
+            (w(first), end)
+        } else if w(end) == "+" && self.voids.contains(w(end + 1)) {
+            (w(end + 1), end + 2)
+        } else {
+            return None;
+        };
+        if w(close) != ")"
+            || matches!(w(close + 1), "[" | "(" | "." | "->" | "++" | "--")
+            || code.span(k, close + 1).contains("/*")
+        {
+            return None;
+        }
+        Some(Found::Text(format!("(({ty}*){base})[{index}]"), close + 1))
     }
 
     /// Returns what the rules make of the arithmetic a `void *` named at
@@ -921,6 +983,41 @@ uint8_t *u;
         );
         let out = iso_arithmetic(&text);
         out.lines().last().unwrap_or_default().to_owned()
+    }
+
+    /// Only byte casts can index by a byte count. Preserve the sign, the
+    /// store target and precedence, including compound assignments.
+    #[test]
+    fn byte_subscripts_require_a_known_base_and_integer_offset() {
+        for (line, want) in [
+            ("*(int8_t*)(a1 + 0x34) ^= 1;", "((int8_t*)a1)[0x34] ^= 1;"),
+            (
+                "return *(uint8_t*)((a2 & 3) + var1);",
+                "return ((uint8_t*)var1)[a2 & 3];",
+            ),
+            (
+                "x = *(int8_t*)(a1 + (a2 & 3));",
+                "x = ((int8_t*)a1)[a2 & 3];",
+            ),
+            ("x = *(uint8_t*)(a2 + a1);", "x = ((uint8_t*)a1)[a2];"),
+            (
+                "x = *(uint8_t*)(a1 - 4u);",
+                "x = *(uint8_t*)((void *)((char *)a1 - 4u));",
+            ),
+            (
+                "x = *(uint16_t*)(a1 + 3);",
+                "x = *(uint16_t*)((void *)((char *)a1 + 3));",
+            ),
+            ("x = *(int8_t*)(a1 + g);", "x = *(int8_t*)(a1 + g);"),
+            ("x = *(int8_t*)(a3 + 1);", "x = *(int8_t*)(a3 + 1);"),
+            (
+                "x = *(int8_t*)(a1 + 1 + 2);",
+                "x = *(int8_t*)((void *)((char *)a1 + 1 + 2));",
+            ),
+        ] {
+            assert_eq!(iso(line), want, "{line}");
+            assert_eq!(iso(want), want, "{line}");
+        }
     }
 
     /// Each kind of `void *` arithmetic is written as standard C that keeps

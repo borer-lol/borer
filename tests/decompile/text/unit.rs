@@ -152,6 +152,27 @@ fn a_c_library_name_gets_no_abi_prototype() {
     );
 }
 
+/// A store through the base can change the indexed byte. Both reads
+/// must survive, and neither may use arithmetic on a void pointer in C.
+#[test]
+fn masked_byte_reads_straddle_an_aliasing_store() {
+    let p = crate::program64(&[
+        0x0f, 0xb6, 0x41, 0x01, // ASM: movzx eax, byte ptr [rcx+1]
+        0x44, 0x8b, 0xc2, // ASM: mov r8d, edx
+        0x41, 0x83, 0xe0, 0x03, // ASM: and r8d, 3
+        0x41, 0x0f, 0xb6, 0x14, 0x08, // ASM: movzx edx, byte ptr [r8+rcx]
+        0x88, 0x01, // ASM: mov byte ptr [rcx], al
+        0x33, 0xc0, // ASM: xor eax, eax
+        0x41, 0x38, 0x14, 0x08, // ASM: cmp byte ptr [r8+rcx], dl
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0xc3, // ASM: ret
+    ]);
+    let file = exported_file(&p, &Analysis::compute(&p), &Overlay::default(), None);
+    let (before, after) = file.split_once("*(uint8_t*)a1 = ").expect("store");
+    let read = "((uint8_t*)a1)[a2 & 3]";
+    assert!(before.contains(read) && after.contains(read), "{file}");
+}
+
 /// Two exports of one binary are the same bytes, whatever order the cores
 /// finish their functions in.
 #[test]
