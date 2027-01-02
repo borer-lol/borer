@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::lexer::{Lex, Line};
-use super::super::line::header_len;
+use super::super::line::{header_len, parse_const};
 use super::super::origin::LineMap;
 use super::super::traces::blank;
 use super::{Parts, declaration, is_var_name, parts, return_type};
@@ -283,6 +283,8 @@ impl<'t> Source<'t> {
     }
 
     /// Clears the origin of each line a fold may have made from several.
+    /// Substituting a literal in a return keeps the return instruction's
+    /// block. A call or an expression folded into it can span blocks.
     ///
     /// # Arguments
     ///
@@ -291,7 +293,16 @@ impl<'t> Source<'t> {
         if self.original.is_empty() {
             return;
         }
-        for &i in &edits.at {
+        for (&i, line) in edits.at.iter().zip(edits.text.lines()) {
+            if line
+                .trim()
+                .strip_prefix("return ")
+                .and_then(|v| v.strip_suffix(';'))
+                .and_then(parse_const)
+                .is_some()
+            {
+                continue;
+            }
             if let Some(origin) = self.original.get_mut(i) {
                 *origin = None;
             }
